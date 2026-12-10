@@ -17,6 +17,7 @@ import {
   layout,
   nextCommand,
   notify,
+  pickFiles,
   playSound,
   props,
   readTextFile,
@@ -24,6 +25,8 @@ import {
   shared,
   window,
 } from "herdr";
+import { readFile } from "fs/promises";
+import { Buffer } from "buffer";
 import { WebSocket } from "websocket";
 
 const DEFAULT_WS_URL = "ws://127.0.0.1:4390/ws";
@@ -31,6 +34,66 @@ const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", 
 const MAX_RECONNECT_MS = 10000;
 const INITIAL_RECONNECT_MS = 1000;
 const STREAM_MAX_WIDTH = 840;
+const MAX_PENDING_IMAGES = 6;
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+const EXEC_STDOUT_GUARD_BYTES = 8 * 1024 * 1024 - 1024;
+
+const SUPPORTED_IMAGE_MIMES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+]);
+
+const EXT_TO_IMAGE_MIME = Object.freeze({
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  webp: "image/webp",
+  gif: "image/gif",
+});
+
+const MIME_TO_EXT = Object.freeze({
+  "image/png": "png",
+  "image/jpeg": "jpg",
+  "image/webp": "webp",
+  "image/gif": "gif",
+});
+
+const CLIPBOARD_IMAGE_SCRIPT = [
+  "set -e",
+  'if [ -n "${WAYLAND_DISPLAY:-}" ] && command -v wl-paste >/dev/null 2>&1; then',
+  '  types=$(wl-paste --list-types 2>/dev/null || true)',
+  '  mime=""',
+  "  for m in image/png image/jpeg image/webp image/gif; do",
+  '    if printf "%s\\n" "$types" | tr -d "\\r" | grep -qx "$m"; then',
+  '      mime="$m"',
+  "      break",
+  "    fi",
+  "  done",
+  '  [ -n "$mime" ] || exit 3',
+  '  printf "%s\\n" "$mime"',
+  '  wl-paste --no-newline -t "$mime" 2>/dev/null | base64 | tr -d "\\r\\n"',
+  "elif command -v xclip >/dev/null 2>&1; then",
+  '  types=$(xclip -selection clipboard -t TARGETS -o 2>/dev/null || true)',
+  '  mime=""',
+  "  for m in image/png image/jpeg image/webp image/gif; do",
+  '    if printf "%s\\n" "$types" | tr -d "\\r" | grep -qx "$m"; then',
+  '      mime="$m"',
+  "      break",
+  "    fi",
+  "  done",
+  '  [ -n "$mime" ] || exit 3',
+  '  printf "%s\\n" "$mime"',
+  '  xclip -selection clipboard -t "$mime" -o 2>/dev/null | base64 | tr -d "\\r\\n"',
+  "elif command -v pngpaste >/dev/null 2>&1; then",
+  '  data=$(pngpaste - 2>/dev/null | base64 | tr -d "\\r\\n" || true)',
+  '  [ -n "$data" ] || exit 3',
+  '  printf "image/png\\n%s" "$data"',
+  "else",
+  "  exit 4",
+  "fi",
+].join("\n");
 
 // Strictly Noir Design System tokens (design/system.md)
 const NOIR = Object.freeze({
@@ -89,9 +152,50 @@ function statusMeta(status) {
     case "handed_off":
       return { color: NOIR.iris, glyph: "◇", label: "handed off", active: false };
     case "idle":
+      return { color: NOIR.foam, glyph: "●", label: "listo", active: false };
     default:
       return { color: NOIR.subtle, glyph: "◌", label: status ?? "idle", active: false };
   }
+}
+
+function baseName(filePath) {
+  if (typeof filePath !== "string") return "imagen";
+  const parts = filePath.split(/[/\\]/).filter(Boolean);
+  return parts.length > 0 ? parts[parts.length - 1] : "imagen";
+}
+
+function mimeTypeFromPath(filePath) {
+  const name = baseName(filePath);
+  const dot = name.lastIndexOf(".");
+  if (dot <= 0 || dot === name.length - 1) return null;
+  const ext = name.slice(dot + 1).toLowerCase();
+  return EXT_TO_IMAGE_MIME[ext] ?? null;
+}
+
+function estimateBase64Bytes(b64) {
+  const clean = b64.replace(/\s+/g, "");
+  if (!clean) return 0;
+  const pad = clean.endsWith("==") ? 2 : clean.endsWith("=") ? 1 : 0;
+  return Math.max(0, Math.floor((clean.length * 3) / 4) - pad);
+}
+
+function formatImageSizeKb(bytes) {
+  return Math.max(1, Math.round((bytes ?? 0) / 1024));
+}
+
+function formatImageCountTag(count) {
+  return count === 1 ? "[1 imagen]" : `[${count} imágenes]`;
+}
+
+function extractImageCount(obj) {
+  if (!obj || typeof obj !== "object") return 0;
+  if (typeof obj.image_count === "number" && obj.image_count > 0) {
+    return obj.image_count;
+  }
+  if (Array.isArray(obj.images) && obj.images.length > 0) {
+    return obj.images.length;
+  }
+  return 0;
 }
 
 function isTerminalStatus(status) {
@@ -335,7 +439,17 @@ function buildWorkerHistoryItems(events) {
     if (ev?.kind === "message") {
       const role = payload.role ?? "assistant";
       const text = extractText(payload);
+      const imageCount = extractImageCount(payload);
+      if (role === "assistant" && !text.trim()) {
+        continue;
+      }
+      if (role === "system_notice" && !text.trim()) {
+        continue;
+      }
       if (role === "user") {
+        if (!text.trim() && imageCount === 0) {
+          continue;
+        }
         const prev = items[items.length - 1];
         if (
           prev &&
@@ -343,6 +457,9 @@ function buildWorkerHistoryItems(events) {
           prev.role === "user" &&
           prev.text.trim() === text.trim()
         ) {
+          if (imageCount > (prev.image_count ?? 0)) {
+            prev.image_count = imageCount;
+          }
           continue;
         }
       }
@@ -351,6 +468,7 @@ function buildWorkerHistoryItems(events) {
         id: `ev-${ev.id}`,
         role,
         text,
+        image_count: imageCount,
         created_at: ev.created_at,
       });
       continue;
@@ -440,6 +558,9 @@ export default class VesapaOrchestrator extends View {
     this.chatThinkingText = "";
     this.chatLiveTools = [];
     this.nextLocalId = 1;
+    this.nextClipboardImageSeq = 1;
+    this.pendingImages = [];
+    this.attachError = null;
 
     // Workers, profiles, and pending inputs
     this.workers = new Map();
@@ -473,6 +594,11 @@ export default class VesapaOrchestrator extends View {
     this.composerState.on("submit", (ev, scx) => {
       if (!ev?.shift) {
         this.sendComposer(scx);
+      }
+    });
+    this.composerState.on("paste_other", (_ev, scx) => {
+      if (!checking()) {
+        this.pasteImageFromClipboard(scx);
       }
     });
 
@@ -1064,7 +1190,12 @@ export default class VesapaOrchestrator extends View {
         const role = event.role ?? "assistant";
         const text = event.text ?? "";
         const last = this.chatMessages[this.chatMessages.length - 1];
-        if (role === "user" && last && last._optimistic && extractText(last.content) === text) {
+        if (
+          role === "user" &&
+          last &&
+          last._optimistic &&
+          extractText(last.content).trim() === text.trim()
+        ) {
           last._optimistic = false;
         } else if (text.trim() || this.chatLiveTools.length > 0) {
           this.chatMessages.push({
@@ -1225,7 +1356,12 @@ export default class VesapaOrchestrator extends View {
         const role = event.role ?? "assistant";
         const text = event.text ?? "";
         const last = st.liveItems[st.liveItems.length - 1];
-        if (role === "user" && last && last._optimistic && last.text === text) {
+        if (
+          role === "user" &&
+          last &&
+          last._optimistic &&
+          (last.text ?? "").trim() === text.trim()
+        ) {
           last._optimistic = false;
         } else if (text.trim() || st.liveTools.length > 0) {
           st.liveItems.push({
@@ -1507,6 +1643,7 @@ export default class VesapaOrchestrator extends View {
     this.activeWorkerId = null;
     this.workerDrawerOpen = false;
     this.lastError = null;
+    this.attachError = null;
     this.pinned = true;
     cx.notify();
   }
@@ -1526,6 +1663,7 @@ export default class VesapaOrchestrator extends View {
     }
     this.activeWorkerId = workerId;
     this.lastError = null;
+    this.attachError = null;
     this.pinned = true;
     this.getWorkerStream(workerId);
     if (this.connState === "connected") {
@@ -1537,13 +1675,247 @@ export default class VesapaOrchestrator extends View {
     cx.notify();
   }
 
+  removePendingImage(imageId, cx) {
+    this.pendingImages = this.pendingImages.filter((img) => img.id !== imageId);
+    this.attachError = null;
+    cx.notify();
+  }
+
+  pickImages(cx) {
+    if (checking() || this.closed) return;
+    if (this.pendingImages.length >= MAX_PENDING_IMAGES) {
+      this.attachError = `Máximo ${MAX_PENDING_IMAGES} imágenes por mensaje.`;
+      cx.notify();
+      return;
+    }
+    this.attachError = null;
+    cx.notify();
+    cx.spawn(async (tcx) => {
+      let paths;
+      try {
+        paths = await pickFiles({ prompt: "Adjuntar imágenes", multiple: true });
+      } catch (err) {
+        if (this.closed) return;
+        this.attachError = `No se pudo abrir el selector: ${err?.message ?? String(err)}`;
+        tcx.notify();
+        return;
+      }
+      if (this.closed || !Array.isArray(paths) || paths.length === 0) return;
+      await this.attachImagePathsAsync(paths, tcx);
+    });
+  }
+
+  attachImagePaths(paths, cx) {
+    if (checking() || this.closed || !Array.isArray(paths) || paths.length === 0) return;
+    cx.spawn(async (tcx) => {
+      await this.attachImagePathsAsync(paths, tcx);
+    });
+  }
+
+  async attachImagePathsAsync(paths, cx) {
+    let firstError = null;
+
+    for (const filePath of paths) {
+      if (this.closed) return;
+      if (typeof filePath !== "string" || !filePath.trim()) continue;
+
+      if (this.pendingImages.length >= MAX_PENDING_IMAGES) {
+        firstError = firstError ?? `Máximo ${MAX_PENDING_IMAGES} imágenes por mensaje.`;
+        break;
+      }
+
+      const name = baseName(filePath);
+      const mime = mimeTypeFromPath(filePath);
+      if (!mime) {
+        firstError =
+          firstError ?? `Formato no soportado (${name}). Usá PNG, JPG, WEBP o GIF.`;
+        continue;
+      }
+
+      let dataBase64 = "";
+      let bytes = 0;
+
+      try {
+        const raw = await readFile(filePath);
+        if (this.closed) return;
+        bytes = raw?.byteLength ?? raw?.length ?? 0;
+        if (bytes === 0) {
+          firstError = firstError ?? `El archivo está vacío (${name}).`;
+          continue;
+        }
+        if (bytes > MAX_IMAGE_BYTES) {
+          firstError = firstError ?? `Imagen demasiado grande (${name}, máx. 10 MiB).`;
+          continue;
+        }
+        dataBase64 = Buffer.from(raw).toString("base64");
+      } catch (err) {
+        const errMsg = err?.message ?? String(err);
+        if (/outside every granted read root/i.test(errMsg)) {
+          try {
+            const res = await exec(
+              "sh",
+              [
+                "-lc",
+                'size=$(wc -c < "$1" 2>/dev/null | tr -d "[:space:]") || exit 2; [ -n "$size" ] && [ "$size" -le 10485760 ] || exit 3; base64 "$1" | tr -d "\\r\\n"',
+                "_",
+                filePath,
+              ],
+              { timeout: 5000 },
+            );
+            if (this.closed) return;
+            if (res.code === 3) {
+              firstError = firstError ?? `Imagen demasiado grande (${name}, máx. 10 MiB).`;
+              continue;
+            }
+            if (res.code !== 0 || !res.stdout) {
+              firstError = firstError ?? `No se pudo leer ${name}.`;
+              continue;
+            }
+            if (res.stdout.length >= EXEC_STDOUT_GUARD_BYTES) {
+              firstError =
+                firstError ?? `La imagen excede el límite de lectura por fallback (${name}).`;
+              continue;
+            }
+            const cleanB64 = res.stdout.replace(/\s+/g, "");
+            bytes = estimateBase64Bytes(cleanB64);
+            if (bytes === 0) {
+              firstError = firstError ?? `El archivo está vacío (${name}).`;
+              continue;
+            }
+            if (bytes > MAX_IMAGE_BYTES) {
+              firstError = firstError ?? `Imagen demasiado grande (${name}, máx. 10 MiB).`;
+              continue;
+            }
+            dataBase64 = cleanB64;
+          } catch (execErr) {
+            if (this.closed) return;
+            firstError =
+              firstError ?? `No se pudo leer ${name}: ${execErr?.message ?? String(execErr)}`;
+            continue;
+          }
+        } else {
+          firstError = firstError ?? `No se pudo leer ${name}: ${errMsg}`;
+          continue;
+        }
+      }
+
+      if (this.pendingImages.length >= MAX_PENDING_IMAGES) {
+        firstError = firstError ?? `Máximo ${MAX_PENDING_IMAGES} imágenes por mensaje.`;
+        break;
+      }
+
+      this.pendingImages.push({
+        id: `img-${this.nextLocalId++}`,
+        name,
+        mime_type: mime,
+        data_base64: dataBase64,
+        bytes,
+      });
+    }
+
+    this.attachError = firstError;
+    cx.notify();
+  }
+
+  pasteImageFromClipboard(cx) {
+    if (checking() || this.closed) return;
+    if (this.pendingImages.length >= MAX_PENDING_IMAGES) {
+      this.attachError = `Máximo ${MAX_PENDING_IMAGES} imágenes por mensaje.`;
+      cx.notify();
+      return;
+    }
+
+    cx.spawn(async (tcx) => {
+      let res;
+      try {
+        res = await exec("sh", ["-lc", CLIPBOARD_IMAGE_SCRIPT], { timeout: 5000 });
+      } catch (err) {
+        if (this.closed) return;
+        this.attachError = `No se pudo leer el portapapeles: ${err?.message ?? String(err)}`;
+        tcx.notify();
+        return;
+      }
+      if (this.closed) return;
+
+      if (res.code === 4) {
+        this.attachError = "Falta wl-paste, xclip o pngpaste para pegar imágenes.";
+        tcx.notify();
+        return;
+      }
+      if (res.code === 3 || !res.stdout) {
+        this.attachError = "El portapapeles no tiene una imagen compatible.";
+        tcx.notify();
+        return;
+      }
+      if (res.code !== 0) {
+        this.attachError = "No se pudo leer la imagen del portapapeles.";
+        tcx.notify();
+        return;
+      }
+      if (res.stdout.length >= EXEC_STDOUT_GUARD_BYTES) {
+        this.attachError = "La imagen del portapapeles supera el límite permitido.";
+        tcx.notify();
+        return;
+      }
+
+      const nlIdx = res.stdout.indexOf("\n");
+      if (nlIdx <= 0) {
+        this.attachError = "El portapapeles no tiene una imagen compatible.";
+        tcx.notify();
+        return;
+      }
+
+      const mime = res.stdout.slice(0, nlIdx).trim().toLowerCase();
+      const dataBase64 = res.stdout.slice(nlIdx + 1).replace(/\s+/g, "");
+      if (!SUPPORTED_IMAGE_MIMES.has(mime) || !dataBase64) {
+        this.attachError = "El portapapeles no tiene una imagen compatible.";
+        tcx.notify();
+        return;
+      }
+
+      const bytes = estimateBase64Bytes(dataBase64);
+      if (bytes === 0) {
+        this.attachError = "El portapapeles no tiene una imagen compatible.";
+        tcx.notify();
+        return;
+      }
+      if (bytes > MAX_IMAGE_BYTES) {
+        this.attachError = "La imagen del portapapeles supera el límite de 10 MiB.";
+        tcx.notify();
+        return;
+      }
+      if (this.pendingImages.length >= MAX_PENDING_IMAGES) {
+        this.attachError = `Máximo ${MAX_PENDING_IMAGES} imágenes por mensaje.`;
+        tcx.notify();
+        return;
+      }
+
+      const ext = MIME_TO_EXT[mime] ?? "png";
+      this.pendingImages.push({
+        id: `img-${this.nextLocalId++}`,
+        name: `clipboard-${this.nextClipboardImageSeq++}.${ext}`,
+        mime_type: mime,
+        data_base64: dataBase64,
+        bytes,
+      });
+      this.attachError = null;
+      tcx.notify();
+    });
+  }
+
   sendComposer(cx) {
     if (this.connState !== "connected") return;
     const raw = this.composerState?.value() ?? "";
     const text = raw.trim();
-    if (!text) return;
+    const images = this.pendingImages.map(({ mime_type, data_base64 }) => ({
+      mime_type,
+      data_base64,
+    }));
+    if (!text && images.length === 0) return;
 
     this.composerState.set_value("");
+    this.pendingImages = [];
+    this.attachError = null;
     this.lastError = null;
     this.pinned = true;
 
@@ -1552,12 +1924,12 @@ export default class VesapaOrchestrator extends View {
         id: `local-${this.nextLocalId++}`,
         session_id: this.chatSessionId ?? "",
         role: "user",
-        content: { text },
+        content: images.length > 0 ? { text, image_count: images.length } : { text },
         created_at: Math.floor(Date.now() / 1000),
         _optimistic: true,
       });
       this.sendFrame(
-        { type: "chat.send", text, images: [], delivery_mode: "default" },
+        { type: "chat.send", text, images, delivery_mode: "default" },
         cx,
       );
     } else {
@@ -1568,11 +1940,12 @@ export default class VesapaOrchestrator extends View {
         kind: "message",
         role: "user",
         text,
+        image_count: images.length,
         created_at: Math.floor(Date.now() / 1000),
         _optimistic: true,
       });
       this.sendFrame(
-        { type: "worker.send", worker_id: workerId, text, delivery_mode: "default" },
+        { type: "worker.send", worker_id: workerId, text, images, delivery_mode: "default" },
         cx,
       );
     }
@@ -1653,15 +2026,20 @@ export default class VesapaOrchestrator extends View {
     let failed = 0;
     const needsSet = new Set();
 
-    for (const w of this.workers.values()) {
-      if (w.status === "running" || w.status === "starting") working += 1;
-      else if (w.status === "waiting_input") needsSet.add(w.id);
-      else if (w.status === "completed") done += 1;
-      else if (w.status === "failed") failed += 1;
-    }
     for (const inp of this.pendingInputs.values()) {
       if (inp.status === "open" && inp.worker_id) {
         needsSet.add(inp.worker_id);
+      }
+    }
+    for (const w of this.workers.values()) {
+      if (w.status === "waiting_input" || needsSet.has(w.id)) {
+        needsSet.add(w.id);
+      } else if (w.status === "running" || w.status === "starting") {
+        working += 1;
+      } else if (w.status === "completed" || w.status === "idle") {
+        done += 1;
+      } else if (w.status === "failed") {
+        failed += 1;
       }
     }
 
@@ -1731,7 +2109,10 @@ export default class VesapaOrchestrator extends View {
       .child(label);
   }
 
-  renderUserTurn({ id, text, timestamp }) {
+  renderUserTurn({ id, text, imageCount = 0, timestamp }) {
+    const bodyText = (text ?? "").trim();
+    const imageTag = imageCount > 0 ? formatImageCountTag(imageCount) : "";
+
     return h_flex()
       .id(`turn-user-${id}`)
       .w_full()
@@ -1755,13 +2136,40 @@ export default class VesapaOrchestrator extends View {
           .child("›"),
       )
       .child(
-        div()
+        v_flex()
           .flex_1()
           .min_w(0)
-          .font_family(FONTS.mono)
-          .text_size(13.5)
-          .text_color(NOIR.text)
-          .child((text ?? "").trim()),
+          .gap(6)
+          .when(Boolean(bodyText), (el) =>
+            el.child(
+              div()
+                .w_full()
+                .font_family(FONTS.mono)
+                .text_size(13.5)
+                .text_color(NOIR.text)
+                .child(bodyText),
+            ),
+          )
+          .when(Boolean(imageTag), (el) =>
+            el.child(
+              h_flex()
+                .items_center()
+                .child(
+                  div()
+                    .px(6)
+                    .py(1)
+                    .rounded(2)
+                    .bg(NOIR.overlay)
+                    .border(1)
+                    .border_color(NOIR.border)
+                    .font_family(FONTS.mono)
+                    .text_size(11.5)
+                    .text_color(NOIR.foam)
+                    .whitespace_nowrap()
+                    .child(imageTag),
+                ),
+            ),
+          ),
       )
       .when(Boolean(timestamp), (el) =>
         el.child(
@@ -2304,7 +2712,19 @@ export default class VesapaOrchestrator extends View {
       );
     }
 
-    if (this.chatMessages.length === 0 && !this.chatStreaming && !this.chatStreamText) {
+    const visibleChatMessages = this.chatMessages.filter((msg) => {
+      const text = extractText(msg.content).trim();
+      if (msg.role === "user") {
+        return Boolean(text) || extractImageCount(msg.content) > 0;
+      }
+      if (msg.role === "system_notice") {
+        return Boolean(text);
+      }
+      const hasTools = Array.isArray(msg.tools) && msg.tools.length > 0;
+      return Boolean(text) || hasTools;
+    });
+
+    if (visibleChatMessages.length === 0 && !this.chatStreaming && !this.chatStreamText) {
       nodes.push(
         v_flex()
           .id("central-empty-state")
@@ -2356,13 +2776,14 @@ export default class VesapaOrchestrator extends View {
       );
     }
 
-    for (const msg of this.chatMessages) {
+    for (const msg of visibleChatMessages) {
       const text = extractText(msg.content);
       if (msg.role === "user") {
         nodes.push(
           this.renderUserTurn({
             id: `chat-${msg.id}`,
             text,
+            imageCount: extractImageCount(msg.content),
             timestamp: formatTime(msg.created_at),
           }),
         );
@@ -2489,20 +2910,27 @@ export default class VesapaOrchestrator extends View {
         );
       } else if (item.kind === "message") {
         if (item.role === "user") {
+          const imageCount = item.image_count ?? 0;
+          if (!(item.text ?? "").trim() && imageCount === 0) continue;
           nodes.push(
             this.renderUserTurn({
               id: `whist-${worker.id}-${item.id}`,
               text: item.text,
+              imageCount,
               timestamp: formatTime(item.created_at),
             }),
           );
         } else if (item.role === "system_notice") {
+          if (!(item.text ?? "").trim()) continue;
           nodes.push(this.renderNoticeLine(`whist-${worker.id}-${item.id}`, item.text, false));
         } else {
+          const hasTools = Array.isArray(item.tools) && item.tools.length > 0;
+          if (!(item.text ?? "").trim() && !hasTools) continue;
           nodes.push(
             this.renderAssistantTurn({
               id: `whist-${worker.id}-${item.id}`,
               text: item.text,
+              tools: item.tools,
             }),
           );
         }
@@ -2525,16 +2953,22 @@ export default class VesapaOrchestrator extends View {
       ) {
         nodes.push(this.renderNoticeLine(`${worker.id}-${item.id}`, item.text, false));
       } else if (item.role === "user") {
+        const imageCount = item.image_count ?? 0;
+        if (!(item.text ?? "").trim() && imageCount === 0) continue;
         nodes.push(
           this.renderUserTurn({
             id: `${worker.id}-${item.id}`,
             text: item.text,
+            imageCount,
             timestamp: formatTime(item.created_at),
           }),
         );
       } else if (item.role === "system_notice") {
+        if (!(item.text ?? "").trim()) continue;
         nodes.push(this.renderNoticeLine(`${worker.id}-${item.id}`, item.text, false));
       } else {
+        const hasTools = Array.isArray(item.tools) && item.tools.length > 0;
+        if (!(item.text ?? "").trim() && !hasTools) continue;
         nodes.push(
           this.renderAssistantTurn({
             id: `${worker.id}-${item.id}`,
@@ -2682,6 +3116,17 @@ export default class VesapaOrchestrator extends View {
               .text_color(NOIR.iris)
               .whitespace_nowrap()
               .child(activeWorker.profile_id || "worker"),
+          )
+          .when(activeWorker.status === "idle", (el) =>
+            el.child(
+              div()
+                .flex_none()
+                .font_family(FONTS.mono)
+                .text_size(11.5)
+                .text_color(NOIR.foam)
+                .whitespace_nowrap()
+                .child("listo · esperando instrucciones"),
+            ),
           )
           .when(Boolean(activeWorker.cwd), (el) =>
             el.child(
@@ -2919,14 +3364,14 @@ export default class VesapaOrchestrator extends View {
             ),
           )
           .when(counts.done > 0, (el) =>
-            el.child(pill("strip-done", "●", `${counts.done} done`, NOIR.green, NOIR.subtle)),
+            el.child(pill("strip-done", "●", `${counts.done} listo`, NOIR.green, NOIR.subtle)),
           )
           .when(counts.failed > 0, (el) =>
             el.child(pill("strip-failed", "■", `${counts.failed} failed`, NOIR.love, NOIR.love)),
           )
           .when(counts.total > 0 && !hasAnyTyped, (el) =>
             el.child(
-              pill("strip-idle", "◌", `${counts.total} idle`, NOIR.subtle, NOIR.subtle),
+              pill("strip-inactive", "◌", `${counts.total} inactivos`, NOIR.subtle, NOIR.subtle),
             ),
           ),
       )
@@ -3010,6 +3455,93 @@ export default class VesapaOrchestrator extends View {
       );
   }
 
+  renderPendingImagesBar() {
+    return v_flex()
+      .id("pending-images-bar")
+      .w_full()
+      .gap(6)
+      .when(this.pendingImages.length > 0, (el) =>
+        el.child(
+          h_flex()
+            .id("pending-images-chips")
+            .w_full()
+            .items_center()
+            .gap(6)
+            .flex_wrap()
+            .children(
+              this.pendingImages.map((img) =>
+                h_flex()
+                  .id(`pending-img-${img.id}`)
+                  .items_center()
+                  .gap(6)
+                  .bg(NOIR.surface)
+                  .border(1)
+                  .border_color(NOIR.border)
+                  .rounded(2)
+                  .pl(8)
+                  .pr(4)
+                  .py(3)
+                  .font_family(FONTS.mono)
+                  .text_size(11.5)
+                  .child(
+                    div()
+                      .text_color(NOIR.text)
+                      .whitespace_nowrap()
+                      .child(`◫ ${img.name} · ${formatImageSizeKb(img.bytes)} KB`),
+                  )
+                  .child(
+                    div()
+                      .id(`remove-img-${img.id}`)
+                      .px(4)
+                      .py(1)
+                      .rounded(2)
+                      .text_color(NOIR.subtle)
+                      .cursor_pointer()
+                      .hover((s) => s.bg(NOIR.overlay).text_color(NOIR.love))
+                      .on_click((_e, cx) => this.removePendingImage(img.id, cx))
+                      .child("×"),
+                  ),
+              ),
+            ),
+        ),
+      )
+      .when(Boolean(this.attachError), (el) =>
+        el.child(
+          h_flex()
+            .id("attach-error-row")
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap(8)
+            .font_family(FONTS.mono)
+            .text_size(11.5)
+            .child(
+              div()
+                .flex_1()
+                .min_w(0)
+                .truncate()
+                .text_color(NOIR.love)
+                .child(this.attachError),
+            )
+            .child(
+              div()
+                .id("dismiss-attach-error-btn")
+                .px(4)
+                .py(1)
+                .rounded(2)
+                .text_color(NOIR.subtle)
+                .cursor_pointer()
+                .hover((s) => s.bg(NOIR.overlay).text_color(NOIR.text))
+                .on_click((_e, cx) => {
+                  this.attachError = null;
+                  cx.notify();
+                })
+                .child("×"),
+            ),
+        ),
+      );
+  }
+
   renderComposer(activeWorker, isStreaming) {
     const connected = this.connState === "connected";
     const rightMeta = activeWorker
@@ -3035,6 +3567,9 @@ export default class VesapaOrchestrator extends View {
           .max_w(STREAM_MAX_WIDTH)
           .gap(8)
           .child(this.renderStatusStrip())
+          .when(this.pendingImages.length > 0 || Boolean(this.attachError), (el) =>
+            el.child(this.renderPendingImagesBar()),
+          )
           .child(
             h_flex()
               .id("prompt-box")
@@ -3065,6 +3600,15 @@ export default class VesapaOrchestrator extends View {
                   .text_size(13.5)
                   .text_color(NOIR.text)
                   .child(Textarea.new(this.composerState)),
+              )
+              .child(
+                this.renderButton(
+                  "composer-attach-btn",
+                  "+ Imagen",
+                  (_e, cx) => this.pickImages(cx),
+                  "ghost",
+                  this.pendingImages.length >= MAX_PENDING_IMAGES,
+                ),
               )
               .when(isStreaming && connected, (el) =>
                 el.child(
@@ -3097,7 +3641,7 @@ export default class VesapaOrchestrator extends View {
               .font_family(FONTS.mono)
               .text_size(11)
               .text_color(NOIR.muted)
-              .child("Enter enviar · Shift+Enter nueva línea")
+              .child("Enter enviar · Shift+Enter nueva línea · Ctrl+V / arrastrar imagen")
               .child(div().truncate().child(rightMeta)),
           ),
       );
@@ -3160,6 +3704,11 @@ export default class VesapaOrchestrator extends View {
       .text_color(NOIR.text)
       .font_family(FONTS.sans)
       .track_focus(this.focusHandle)
+      .on_drop((e, dcx) => {
+        if (!checking() && e?.paths?.length) {
+          this.attachImagePaths(e.paths, dcx);
+        }
+      })
       .on_key_down((e, kcx) => {
         if (e.keystroke === "escape") {
           if (this.workerDrawerOpen) {
