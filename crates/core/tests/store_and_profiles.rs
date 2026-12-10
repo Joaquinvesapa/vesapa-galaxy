@@ -794,3 +794,192 @@ unknown_key = true
         assert!(ProfileRegistry::load_from_dir(dir.path()).is_err());
     }
 }
+
+#[test]
+fn store_reconcile_orphaned_workers_stops_live_cancels_open_inputs_and_preserves_non_orphans() {
+    let store = StateStore::open_in_memory().expect("open store");
+
+    let mut w_starting = sample_worker("w-starting", "Starting", 1_000);
+    w_starting.status = WorkerStatus::Starting;
+    w_starting.latest_summary = String::new();
+
+    let mut w_running = sample_worker("w-running", "Running", 1_100);
+    w_running.status = WorkerStatus::Running;
+    w_running.latest_summary = "Running cargo test".to_string();
+
+    let mut w_waiting = sample_worker("w-waiting", "Waiting", 1_200);
+    w_waiting.status = WorkerStatus::WaitingInput;
+    w_waiting.latest_summary = "Waiting for input: Deploy?".to_string();
+
+    let mut w_idle = sample_worker("w-idle", "Idle", 1_300);
+    w_idle.status = WorkerStatus::Idle;
+    w_idle.latest_summary = "z".repeat(240);
+
+    let mut w_completed = sample_worker("w-completed", "Completed", 1_400);
+    w_completed.status = WorkerStatus::Completed;
+    w_completed.latest_summary = "All done".to_string();
+
+    let mut w_failed = sample_worker("w-failed", "Failed", 1_500);
+    w_failed.status = WorkerStatus::Failed;
+    w_failed.latest_summary = "Exit code 1".to_string();
+
+    let mut w_stopped = sample_worker("w-stopped", "Stopped", 1_600);
+    w_stopped.status = WorkerStatus::Stopped;
+    w_stopped.latest_summary = "Stopped manually".to_string();
+
+    let mut w_paused = sample_worker("w-paused", "Paused", 1_700);
+    w_paused.status = WorkerStatus::Paused;
+    w_paused.latest_summary = "Paused by user".to_string();
+
+    let mut w_handed_off = sample_worker("w-handed-off", "HandedOff", 1_800);
+    w_handed_off.status = WorkerStatus::HandedOff;
+    w_handed_off.latest_summary = "Handed off".to_string();
+
+    for w in [
+        &w_starting,
+        &w_running,
+        &w_waiting,
+        &w_idle,
+        &w_completed,
+        &w_failed,
+        &w_stopped,
+        &w_paused,
+        &w_handed_off,
+    ] {
+        store.insert_worker(w).expect("insert worker");
+    }
+
+    // Open inputs on orphaned workers, an already-terminal worker, and a paused worker,
+    // plus an already-answered input on an orphaned worker.
+    let in_waiting_open = sample_pending_input(
+        "in-waiting-open",
+        "w-waiting",
+        PendingInputKind::Confirm,
+        "Deploy?",
+        None,
+        2_000,
+    );
+    let in_waiting_answered = sample_pending_input(
+        "in-waiting-answered",
+        "w-waiting",
+        PendingInputKind::Input,
+        "Tag?",
+        None,
+        2_010,
+    );
+    let in_running_open = sample_pending_input(
+        "in-running-open",
+        "w-running",
+        PendingInputKind::Select,
+        "Env?",
+        Some(vec!["dev".into(), "prod".into()]),
+        2_020,
+    );
+    let in_failed_open = sample_pending_input(
+        "in-failed-open",
+        "w-failed",
+        PendingInputKind::Confirm,
+        "Stale on failed?",
+        None,
+        2_030,
+    );
+    let in_paused_open = sample_pending_input(
+        "in-paused-open",
+        "w-paused",
+        PendingInputKind::Confirm,
+        "Keep open while paused?",
+        None,
+        2_040,
+    );
+
+    for input in [
+        &in_waiting_open,
+        &in_waiting_answered,
+        &in_running_open,
+        &in_failed_open,
+        &in_paused_open,
+    ] {
+        store.insert_pending_input(input).expect("insert input");
+    }
+    let answered_payload = json!({ "kind": "text", "value": "v1.0.0" });
+    let answered_before = store
+        .resolve_pending_input(
+            "in-waiting-answered",
+            PendingInputStatus::Answered,
+            Some(&answered_payload),
+        )
+        .expect("resolve answered input");
+
+    let reconciled = store
+        .reconcile_orphaned_workers("daemon restarted")
+        .expect("reconcile orphaned workers");
+    let mut reconciled_ids: Vec<&str> = reconciled.iter().map(|w| w.id.as_str()).collect();
+    reconciled_ids.sort();
+    assert_eq!(
+        reconciled_ids,
+        vec!["w-idle", "w-running", "w-starting", "w-waiting"]
+    );
+    for w in &reconciled {
+        assert_eq!(w.status, WorkerStatus::Stopped);
+        assert!(w.updated_at > 1_800);
+        assert!(w.latest_summary.chars().count() <= 240);
+        assert!(w.latest_summary.contains("daemon restarted"));
+    }
+
+    // Verify exact summaries for each orphaned worker.
+    let got_starting = store.get_worker("w-starting").unwrap().unwrap();
+    assert_eq!(got_starting.status, WorkerStatus::Stopped);
+    assert_eq!(got_starting.latest_summary, "Stopped (daemon restarted)");
+
+    let got_running = store.get_worker("w-running").unwrap().unwrap();
+    assert_eq!(got_running.status, WorkerStatus::Stopped);
+    assert_eq!(
+        got_running.latest_summary,
+        "Running cargo test [daemon restarted]"
+    );
+
+    let got_waiting = store.get_worker("w-waiting").unwrap().unwrap();
+    assert_eq!(got_waiting.status, WorkerStatus::Stopped);
+    assert_eq!(
+        got_waiting.latest_summary,
+        "Waiting for input: Deploy? [daemon restarted]"
+    );
+
+    let got_idle = store.get_worker("w-idle").unwrap().unwrap();
+    assert_eq!(got_idle.status, WorkerStatus::Stopped);
+    assert!(got_idle.latest_summary.chars().count() <= 240);
+    assert!(got_idle.latest_summary.ends_with("[daemon restarted]"));
+
+    // Verify non-orphaned workers were left completely untouched.
+    for original in [&w_completed, &w_failed, &w_stopped, &w_paused, &w_handed_off] {
+        let fetched = store.get_worker(&original.id).unwrap().unwrap();
+        assert_eq!(&fetched, original, "worker {} should stay untouched", original.id);
+    }
+
+    // Verify pending inputs: orphaned + terminal open inputs are cancelled; answered & paused preserved.
+    for cancelled_id in ["in-waiting-open", "in-running-open", "in-failed-open"] {
+        let fetched = store.get_pending_input(cancelled_id).unwrap().unwrap();
+        assert_eq!(
+            fetched.status,
+            PendingInputStatus::Cancelled,
+            "input {cancelled_id} should be cancelled"
+        );
+        assert!(fetched.resolved_at.is_some());
+    }
+
+    let still_answered = store
+        .get_pending_input("in-waiting-answered")
+        .unwrap()
+        .unwrap();
+    assert_eq!(still_answered, answered_before);
+
+    let still_paused_open = store.get_pending_input("in-paused-open").unwrap().unwrap();
+    assert_eq!(still_paused_open.status, PendingInputStatus::Open);
+    assert_eq!(still_paused_open.resolved_at, None);
+
+    // Calling reconcile a second time is a no-op.
+    let second = store
+        .reconcile_orphaned_workers("daemon restarted")
+        .expect("second reconcile");
+    assert!(second.is_empty());
+}

@@ -26,6 +26,7 @@ use crate::store::StateStore;
 
 const SUMMARY_MAX_CHARS: usize = 240;
 const SUMMARY_MAX_LINES: usize = 3;
+const NOTICE_MAX_CHARS: usize = 280;
 const BROADCAST_CAPACITY: usize = 512;
 
 /// Configuration for [`OrchestratorManager`].
@@ -79,13 +80,21 @@ pub struct OrchestratorManager {
 }
 
 impl OrchestratorManager {
-    /// Creates a new manager and ensures an active central chat session row exists in SQLite.
+    /// Creates a new manager, reconciles any orphaned live workers left from a
+    /// previous daemon run, and ensures an active central chat session row exists in SQLite.
     pub fn new(
         store: StateStore,
         profiles: ProfileRegistry,
         runtimes: HashMap<String, Arc<dyn AgentRuntime>>,
         config: OrchestratorConfig,
     ) -> Result<Arc<Self>> {
+        let reconciled = store.reconcile_orphaned_workers("daemon restarted")?;
+        if !reconciled.is_empty() {
+            debug!(
+                count = reconciled.len(),
+                "reconciled orphaned workers on manager startup"
+            );
+        }
         let active_session = store.ensure_active_chat_session(&config.default_runtime)?;
         let (events_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
         let rotator = SessionRotator::new(config.rotation_limits);
@@ -242,12 +251,22 @@ impl OrchestratorManager {
         let session = match runtime.spawn(spec).await {
             Ok(session) => session,
             Err(err) => {
+                let summary = summarize_concisely(&format!("Spawn failed: {err}"));
                 let failed = self.store.update_worker_status_and_summary(
                     &worker_id,
                     WorkerStatus::Failed,
-                    Some(&summarize_concisely(&format!("Spawn failed: {err}"))),
+                    Some(&summary),
                 )?;
-                self.broadcast(ServerMessage::WorkerUpdated { worker: failed });
+                self.broadcast(ServerMessage::WorkerUpdated {
+                    worker: failed.clone(),
+                });
+                self.emit_central_notice(
+                    &worker_id,
+                    format!(
+                        "✗ Worker '{}' ({}) falló al iniciar: {}",
+                        failed.label, failed.profile_id, summary
+                    ),
+                );
                 return Err(err);
             }
         };
@@ -284,12 +303,22 @@ impl OrchestratorManager {
         });
 
         if let Err(err) = session.send(&prompt, &[], DeliveryMode::Default).await {
+            let summary = summarize_concisely(&format!("Failed to start task: {err}"));
             let failed = self.store.update_worker_status_and_summary(
                 &worker_id,
                 WorkerStatus::Failed,
-                Some(&summarize_concisely(&format!("Failed to start task: {err}"))),
+                Some(&summary),
             )?;
-            self.broadcast(ServerMessage::WorkerUpdated { worker: failed });
+            self.broadcast(ServerMessage::WorkerUpdated {
+                worker: failed.clone(),
+            });
+            self.emit_central_notice(
+                &worker_id,
+                format!(
+                    "✗ Worker '{}' ({}) falló al iniciar: {}",
+                    failed.label, failed.profile_id, summary
+                ),
+            );
             return Err(err);
         }
 
@@ -508,7 +537,7 @@ impl OrchestratorManager {
         let central_dir = self.config.data_dir.join("central");
         let home_dir = central_dir.join("home");
         let session_dir = central_dir.join("sessions");
-        let default_workspace = central_dir.join("workspace");
+        let default_workspace = central_dir.join("vesapa-central");
 
         match std::fs::symlink_metadata(&home_dir) {
             Ok(meta) => {
@@ -681,7 +710,9 @@ impl OrchestratorManager {
                         .config
                         .central_cwd
                         .clone()
-                        .unwrap_or_else(|| self.config.data_dir.join("central").join("workspace"));
+                        .unwrap_or_else(|| {
+                            self.config.data_dir.join("central").join("vesapa-central")
+                        });
                     match self
                         .rotator
                         .maybe_rotate(
@@ -862,7 +893,17 @@ impl OrchestratorManager {
                     WorkerStatus::WaitingInput,
                     Some(&summarize_concisely(&format!("Waiting for input: {prompt}"))),
                 ) {
-                    self.broadcast(ServerMessage::WorkerUpdated { worker: updated });
+                    self.broadcast(ServerMessage::WorkerUpdated {
+                        worker: updated.clone(),
+                    });
+                    let concise_prompt = summarize_concisely(prompt);
+                    self.emit_central_notice(
+                        worker_id,
+                        format!(
+                            "◆ Worker '{}' ({}) necesita respuesta: {}",
+                            updated.label, updated.profile_id, concise_prompt
+                        ),
+                    );
                 }
                 self.broadcast(ServerMessage::WorkerNeedsInput { input: record });
             }
@@ -881,12 +922,42 @@ impl OrchestratorManager {
                         if !current.status.is_terminal()
                             && current.status != WorkerStatus::WaitingInput
                         {
+                            let transitioned_from_active = current.status != WorkerStatus::Idle;
                             if let Ok(updated) = self.store.update_worker_status_and_summary(
                                 worker_id,
                                 WorkerStatus::Idle,
                                 None,
                             ) {
-                                self.broadcast(ServerMessage::WorkerUpdated { worker: updated });
+                                self.broadcast(ServerMessage::WorkerUpdated {
+                                    worker: updated.clone(),
+                                });
+                                if transitioned_from_active {
+                                    let summary = summarize_concisely(&updated.latest_summary);
+                                    let notice = if *aborted {
+                                        if summary.is_empty() {
+                                            format!(
+                                                "✓ Worker '{}' ({}) terminó turno (abortado)",
+                                                updated.label, updated.profile_id
+                                            )
+                                        } else {
+                                            format!(
+                                                "✓ Worker '{}' ({}) terminó turno (abortado): {}",
+                                                updated.label, updated.profile_id, summary
+                                            )
+                                        }
+                                    } else if summary.is_empty() {
+                                        format!(
+                                            "✓ Worker '{}' ({}) terminó turno",
+                                            updated.label, updated.profile_id
+                                        )
+                                    } else {
+                                        format!(
+                                            "✓ Worker '{}' ({}) terminó turno: {}",
+                                            updated.label, updated.profile_id, summary
+                                        )
+                                    };
+                                    self.emit_central_notice(worker_id, notice);
+                                }
                             }
                         }
                     }
@@ -924,7 +995,7 @@ impl OrchestratorManager {
                     &json!({ "event": "exited", "code": code }),
                 );
                 if let Ok(Some(current)) = self.store.get_worker(worker_id) {
-                    if current.status != WorkerStatus::Stopped {
+                    if !current.status.is_terminal() {
                         let next_status = if *code == Some(0) {
                             WorkerStatus::Completed
                         } else {
@@ -940,7 +1011,30 @@ impl OrchestratorManager {
                             next_status,
                             summary.as_deref(),
                         ) {
-                            self.broadcast(ServerMessage::WorkerUpdated { worker: updated });
+                            self.broadcast(ServerMessage::WorkerUpdated {
+                                worker: updated.clone(),
+                            });
+                            if next_status == WorkerStatus::Failed {
+                                let concise = summarize_concisely(&updated.latest_summary);
+                                self.emit_central_notice(
+                                    worker_id,
+                                    format!(
+                                        "✗ Worker '{}' ({}) falló: {}",
+                                        updated.label, updated.profile_id, concise
+                                    ),
+                                );
+                            } else if next_status == WorkerStatus::Completed
+                                && current.status != WorkerStatus::Idle
+                            {
+                                let concise = summarize_concisely(&updated.latest_summary);
+                                self.emit_central_notice(
+                                    worker_id,
+                                    format!(
+                                        "✓ Worker '{}' ({}) completado: {}",
+                                        updated.label, updated.profile_id, concise
+                                    ),
+                                );
+                            }
                         }
                     }
                 }
@@ -968,10 +1062,47 @@ impl OrchestratorManager {
             .ok_or_else(|| anyhow!("worker '{worker_id}' is not currently running"))
     }
 
+    fn emit_central_notice(&self, worker_id: &str, text: String) {
+        let bounded = bound_notice(&text);
+        let session_id = self.active_chat_session_id();
+        if let Err(err) = self.store.append_chat_message(
+            &session_id,
+            ChatRole::SystemNotice,
+            &json!({ "text": bounded, "worker_id": worker_id }),
+        ) {
+            warn!(
+                worker_id = %worker_id,
+                error = %err,
+                "failed to persist central system notice"
+            );
+        }
+        self.broadcast(ServerMessage::ChatEvent {
+            event: AgentStreamEvent::MessageEnd {
+                role: ChatRole::SystemNotice,
+                text: bounded,
+            },
+        });
+    }
+
     fn broadcast(&self, msg: ServerMessage) {
         if self.events_tx.send(msg).is_err() {
             debug!("no active websocket subscribers for broadcast event");
         }
+    }
+}
+
+fn bound_notice(text: &str) -> String {
+    let joined = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if joined.chars().count() <= NOTICE_MAX_CHARS {
+        joined
+    } else {
+        let head: String = joined.chars().take(NOTICE_MAX_CHARS - 1).collect();
+        format!("{head}…")
     }
 }
 

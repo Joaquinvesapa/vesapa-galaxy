@@ -52,7 +52,13 @@ Operating guidelines:\n\
 1. Delegate scoped or parallelizable tasks to workers using the most suitable profile.\n\
 2. Keep replies to the user concise and grounded in observed tool outputs; never invent worker progress.\n\
 3. When a worker enters `waiting_input`, check its pending prompt via `agent_status` or `agent_list`, ask the user if a human decision is needed, and relay the decision back via `agent_message`.\n\
-4. Prefer `agent_status` summaries over dumping raw logs; call `agent_output` only when detailed inspection is required.";
+4. Prefer `agent_status` summaries over dumping raw logs; call `agent_output` only when detailed inspection is required.\n\
+\n\
+Memory & cross-project recall:\n\
+- When saving memories of your own, always use `project: \"vesapa-central\"`; never write to other projects' memories.\n\
+- When the user asks what was worked on recently (without naming a specific project), do NOT run a generic `mem_search` query like \"session summary\" — `mem_search` ranks by text match (BM25), not recency, so it surfaces old summaries.\n\
+- Instead, call `mem_stats` first (its `projects` list is ordered by most recent activity), then call `mem_context` with `project: \"<name>\"` and `compact: true` on the top 3–5 most recently active projects to see the truly latest work.\n\
+- Use `mem_search` with `all_projects: true` only when searching for a specific topic, bug, or keyword across projects.";
 
 /// Shared runtime state held by the Axum server.
 pub struct DaemonState {
@@ -252,5 +258,17 @@ mod tests {
                 "CENTRAL_SYSTEM_PROMPT must preserve MCP tool `{tool}`"
             );
         }
+        assert!(
+            CENTRAL_SYSTEM_PROMPT.contains("`mem_stats`"),
+            "CENTRAL_SYSTEM_PROMPT must instruct using `mem_stats` to find recently active projects"
+        );
+        assert!(
+            CENTRAL_SYSTEM_PROMPT.contains("`mem_context`"),
+            "CENTRAL_SYSTEM_PROMPT must instruct calling `mem_context` per recent project"
+        );
+        assert!(
+            CENTRAL_SYSTEM_PROMPT.contains("vesapa-central"),
+            "CENTRAL_SYSTEM_PROMPT must scope Central's own memory saves to `vesapa-central`"
+        );
     }
 }

@@ -192,7 +192,7 @@ fn default_data_dir() -> Result<PathBuf> {
 }
 
 fn default_central_workspace(data_dir: &Path) -> PathBuf {
-    data_dir.join("central").join("workspace")
+    data_dir.join("central").join("vesapa-central")
 }
 
 fn home_dir() -> Result<PathBuf> {
@@ -262,7 +262,7 @@ mod tests {
         let data_dir = Path::new("/tmp/vesapa-galaxy-test-data");
         assert_eq!(
             default_central_workspace(data_dir),
-            PathBuf::from("/tmp/vesapa-galaxy-test-data/central/workspace")
+            PathBuf::from("/tmp/vesapa-galaxy-test-data/central/vesapa-central")
         );
     }
 }

@@ -20,6 +20,8 @@ use serde_json::Value;
 use thiserror::Error;
 use uuid::Uuid;
 
+const RECONCILED_SUMMARY_MAX_CHARS: usize = 240;
+
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS workers (
     id TEXT PRIMARY KEY,
@@ -252,6 +254,67 @@ impl StateStore {
             entity: "worker",
             id: id.to_string(),
         })
+    }
+
+    /// Reconciles workers left in non-terminal live-process states (`starting`,
+    /// `running`, `waiting_input`, `idle`) after a daemon restart.
+    ///
+    /// Runs in a single SQLite transaction: marks those workers `stopped` with a
+    /// concise summary incorporating `reason`, and cancels any open `pending_inputs`
+    /// belonging to those workers or any worker now in a terminal status.
+    pub fn reconcile_orphaned_workers(&self, reason: &str) -> StoreResult<Vec<WorkerRecord>> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let now = now_ms();
+
+        let orphaned: Vec<WorkerRecord> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, label, profile_id, runtime, model, cwd,
+                        status, session_ref, latest_summary, created_at, updated_at
+                 FROM workers
+                 WHERE status IN ('starting', 'running', 'waiting_input', 'idle')
+                 ORDER BY created_at DESC, rowid DESC",
+            )?;
+            let rows = stmt.query_map([], read_worker_raw)?;
+            let mut workers = Vec::new();
+            for row in rows {
+                workers.push(row?.into_record()?);
+            }
+            workers
+        };
+
+        let mut updated = Vec::with_capacity(orphaned.len());
+        for mut worker in orphaned {
+            let new_summary = format_reconciled_summary(&worker.latest_summary, reason);
+            tx.execute(
+                "UPDATE workers
+                 SET status = ?1, latest_summary = ?2, updated_at = ?3
+                 WHERE id = ?4",
+                params![WorkerStatus::Stopped.as_str(), new_summary, now, worker.id],
+            )?;
+            worker.status = WorkerStatus::Stopped;
+            worker.latest_summary = new_summary;
+            worker.updated_at = now;
+            updated.push(worker);
+        }
+
+        tx.execute(
+            "UPDATE pending_inputs
+             SET status = ?1, resolved_at = ?2
+             WHERE status = ?3
+               AND worker_id IN (
+                   SELECT id FROM workers
+                   WHERE status IN ('completed', 'failed', 'stopped')
+               )",
+            params![
+                PendingInputStatus::Cancelled.as_str(),
+                now,
+                PendingInputStatus::Open.as_str(),
+            ],
+        )?;
+
+        tx.commit()?;
+        Ok(updated)
     }
 
     // -------------------------------------------------------------------------
@@ -658,6 +721,35 @@ fn init_connection(conn: &Connection) -> StoreResult<()> {
 
 fn now_ms() -> i64 {
     Utc::now().timestamp_millis()
+}
+
+fn format_reconciled_summary(existing: &str, reason: &str) -> String {
+    let reason = reason.trim();
+    let existing = existing.trim();
+    if existing.is_empty() {
+        let candidate = format!("Stopped ({reason})");
+        return truncate_chars(&candidate, RECONCILED_SUMMARY_MAX_CHARS);
+    }
+    let suffix = format!(" [{reason}]");
+    let suffix_len = suffix.chars().count();
+    if existing.chars().count() + suffix_len <= RECONCILED_SUMMARY_MAX_CHARS {
+        format!("{existing}{suffix}")
+    } else if suffix_len + 1 < RECONCILED_SUMMARY_MAX_CHARS {
+        let head_budget = RECONCILED_SUMMARY_MAX_CHARS - suffix_len - 1;
+        let head: String = existing.chars().take(head_budget).collect();
+        format!("{head}…{suffix}")
+    } else {
+        truncate_chars(&format!("{existing}{suffix}"), RECONCILED_SUMMARY_MAX_CHARS)
+    }
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        text.to_string()
+    } else {
+        let head: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{head}…")
+    }
 }
 
 fn get_worker_inner(conn: &Connection, id: &str) -> StoreResult<Option<WorkerRecord>> {

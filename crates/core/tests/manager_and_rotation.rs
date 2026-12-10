@@ -15,7 +15,7 @@ use orchestrator_core::runtime::{AgentRuntime, AgentSession, PromptDisposition, 
 use orchestrator_core::store::StateStore;
 use orchestrator_protocol::{
     AgentStreamEvent, ChatRole, DeliveryMode, ImageAttachment, InputResponse, PendingInputKind,
-    PendingInputStatus, ServerMessage, WorkerStatus,
+    PendingInputRecord, PendingInputStatus, ServerMessage, WorkerRecord, WorkerStatus,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -30,6 +30,7 @@ struct MockSessionState {
     is_streaming: bool,
     is_compacting: bool,
     fail_switch: bool,
+    fail_send: bool,
     aborted: bool,
     shutdown: bool,
 }
@@ -65,6 +66,9 @@ impl AgentSession for MockSession {
         mode: DeliveryMode,
     ) -> Result<PromptDisposition> {
         let mut st = self.state.lock().unwrap();
+        if st.fail_send {
+            return Err(anyhow!("simulated send failure"));
+        }
         st.sent_prompts.push((message.to_string(), mode));
         Ok(PromptDisposition::Started)
     }
@@ -142,6 +146,8 @@ struct MockRuntime {
     spawned_specs: Mutex<Vec<SpawnSpec>>,
     sessions: Mutex<Vec<Arc<MockSession>>>,
     next_session_files: Mutex<Vec<Option<PathBuf>>>,
+    fail_next_spawn: Mutex<bool>,
+    fail_next_send: Mutex<bool>,
 }
 
 impl MockRuntime {
@@ -151,6 +157,8 @@ impl MockRuntime {
             spawned_specs: Mutex::new(Vec::new()),
             sessions: Mutex::new(Vec::new()),
             next_session_files: Mutex::new(Vec::new()),
+            fail_next_spawn: Mutex::new(false),
+            fail_next_send: Mutex::new(false),
         })
     }
 
@@ -167,11 +175,25 @@ impl AgentRuntime for MockRuntime {
 
     async fn spawn(&self, spec: SpawnSpec) -> Result<Arc<dyn AgentSession>> {
         self.spawned_specs.lock().unwrap().push(spec);
+        {
+            let mut fail = self.fail_next_spawn.lock().unwrap();
+            if *fail {
+                *fail = false;
+                return Err(anyhow!("simulated spawn failure"));
+            }
+        }
         let file = {
             let mut q = self.next_session_files.lock().unwrap();
             if q.is_empty() { None } else { q.remove(0) }
         };
         let session = MockSession::new(file);
+        {
+            let mut fail_send = self.fail_next_send.lock().unwrap();
+            if *fail_send {
+                *fail_send = false;
+                session.state.lock().unwrap().fail_send = true;
+            }
+        }
         self.sessions.lock().unwrap().push(Arc::clone(&session));
         Ok(session)
     }
@@ -380,7 +402,17 @@ async fn orchestrator_manager_spawns_workers_isolates_transcripts_and_handles_ne
     assert_eq!(snap.open_inputs[0].id, "req-42");
 
     let (_sid, chat_msgs, _, _) = manager.chat_history(None, 50).unwrap();
-    assert!(chat_msgs.is_empty(), "worker transcript must not leak into central chat");
+    assert!(
+        chat_msgs.iter().all(|m| m.role == ChatRole::SystemNotice),
+        "only bounded system notices may appear in central chat, never worker user/assistant messages"
+    );
+    assert!(
+        chat_msgs.iter().all(|m| {
+            let text = m.content["text"].as_str().unwrap_or("");
+            !text.contains("xxxx") && text.chars().count() <= 280
+        }),
+        "raw worker transcript must not leak into central chat"
+    );
 
     // 3. Respond to pending input (simulating direct worker view or central chat relay).
     let resolved = manager
@@ -489,10 +521,10 @@ async fn orchestrator_manager_handles_central_chat_and_persists_messages() {
 
 #[tokio::test]
 async fn central_session_uses_neutral_workspace_and_disables_context_files() {
-    // 1. When central_cwd is None, defaults to <data_dir>/central/workspace, creates it,
+    // 1. When central_cwd is None, defaults to <data_dir>/central/vesapa-central, creates it,
     //    and disables context file loading (--no-context-files).
     let dir = TempDir::new().unwrap();
-    let expected_workspace = dir.path().join("central").join("workspace");
+    let expected_workspace = dir.path().join("central").join("vesapa-central");
     assert!(!expected_workspace.exists());
 
     let store = StateStore::open_in_memory().unwrap();
@@ -531,17 +563,21 @@ async fn central_session_uses_neutral_workspace_and_disables_context_files() {
     assert_eq!(
         specs[0].cwd.as_deref(),
         Some(expected_workspace.as_path()),
-        "central_cwd=None must default to <data_dir>/central/workspace"
+        "central_cwd=None must default to <data_dir>/central/vesapa-central"
     );
     assert!(
         expected_workspace.is_dir(),
         "default neutral central workspace directory must be created automatically"
     );
 
-    // 2. When central_cwd is explicitly set inside <data_dir>/central/workspace and does not
+    // 2. When central_cwd is explicitly set inside <data_dir>/central/vesapa-central and does not
     //    exist yet, ensure_central_session creates it and still sets load_context_files = false.
     let dir2 = TempDir::new().unwrap();
-    let nested_workspace = dir2.path().join("central").join("workspace").join("nested");
+    let nested_workspace = dir2
+        .path()
+        .join("central")
+        .join("vesapa-central")
+        .join("nested");
     assert!(!nested_workspace.exists());
 
     let store2 = StateStore::open_in_memory().unwrap();
@@ -577,4 +613,365 @@ async fn central_session_uses_neutral_workspace_and_disables_context_files() {
         nested_workspace.is_dir(),
         "central_cwd inside <data_dir>/central/workspace must be created automatically"
     );
+}
+
+#[tokio::test]
+async fn manager_startup_reconciles_orphaned_workers_and_cancels_open_inputs() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("state.db");
+
+    // Seed persisted SQLite state simulating a previous daemon run before crash/restart.
+    {
+        let store = StateStore::open(&db_path).unwrap();
+        let make_worker = |id: &str, status: WorkerStatus, summary: &str| WorkerRecord {
+            id: id.into(),
+            label: format!("Worker {id}"),
+            profile_id: "coder".into(),
+            runtime: "gentle-shell".into(),
+            model: None,
+            cwd: Some(dir.path().to_string_lossy().into_owned()),
+            status,
+            session_ref: None,
+            latest_summary: summary.into(),
+            created_at: 1_000,
+            updated_at: 1_000,
+        };
+
+        store
+            .insert_worker(&make_worker("w-start", WorkerStatus::Starting, ""))
+            .unwrap();
+        store
+            .insert_worker(&make_worker("w-run", WorkerStatus::Running, "Building"))
+            .unwrap();
+        store
+            .insert_worker(&make_worker(
+                "w-wait",
+                WorkerStatus::WaitingInput,
+                "Waiting for input: Approve?",
+            ))
+            .unwrap();
+        store
+            .insert_worker(&make_worker("w-idle", WorkerStatus::Idle, "Ready"))
+            .unwrap();
+        store
+            .insert_worker(&make_worker("w-done", WorkerStatus::Completed, "Finished"))
+            .unwrap();
+
+        store
+            .insert_pending_input(&PendingInputRecord {
+                id: "req-orphan".into(),
+                worker_id: "w-wait".into(),
+                kind: PendingInputKind::Confirm,
+                prompt: "Approve?".into(),
+                options: None,
+                status: PendingInputStatus::Open,
+                answer: None,
+                created_at: 1_100,
+                resolved_at: None,
+            })
+            .unwrap();
+    }
+
+    // Restart manager over the persisted store.
+    let reopened = StateStore::open(&db_path).unwrap();
+    let mock_runtime = MockRuntime::new("gentle-shell");
+    let mut runtimes: HashMap<String, Arc<dyn AgentRuntime>> = HashMap::new();
+    runtimes.insert("gentle-shell".into(), mock_runtime);
+
+    let manager = OrchestratorManager::new(
+        reopened.clone(),
+        ProfileRegistry::built_in(),
+        runtimes,
+        OrchestratorConfig {
+            data_dir: dir.path().to_path_buf(),
+            default_runtime: "gentle-shell".into(),
+            central_cwd: Some(dir.path().to_path_buf()),
+            central_system_prompt: "Central".into(),
+            central_mcp_servers: vec![],
+            rotation_limits: RotationLimits::default(),
+        },
+    )
+    .unwrap();
+
+    let (workers, open_inputs) = manager.list_workers().unwrap();
+    assert!(
+        open_inputs.is_empty(),
+        "stale open pending inputs must be cancelled on manager startup"
+    );
+
+    let by_id: HashMap<&str, &WorkerRecord> = workers.iter().map(|w| (w.id.as_str(), w)).collect();
+    for orphan_id in ["w-start", "w-run", "w-wait", "w-idle"] {
+        let w = by_id[orphan_id];
+        assert_eq!(w.status, WorkerStatus::Stopped, "{orphan_id} should be stopped");
+        assert!(
+            w.latest_summary.contains("daemon restarted"),
+            "{orphan_id} summary should include restart reason, got: {}",
+            w.latest_summary
+        );
+    }
+    assert_eq!(by_id["w-done"].status, WorkerStatus::Completed);
+    assert_eq!(by_id["w-done"].latest_summary, "Finished");
+
+    let resolved_input = reopened
+        .get_pending_input("req-orphan")
+        .unwrap()
+        .expect("pending input row exists");
+    assert_eq!(resolved_input.status, PendingInputStatus::Cancelled);
+    assert!(resolved_input.resolved_at.is_some());
+}
+
+#[tokio::test]
+async fn manager_emits_bounded_central_notices_for_worker_milestones_without_leaking_transcripts() {
+    let dir = TempDir::new().unwrap();
+    let store = StateStore::open_in_memory().unwrap();
+    let mock_runtime = MockRuntime::new("gentle-shell");
+    let mut runtimes: HashMap<String, Arc<dyn AgentRuntime>> = HashMap::new();
+    runtimes.insert("gentle-shell".into(), mock_runtime.clone());
+
+    let manager = OrchestratorManager::new(
+        store,
+        ProfileRegistry::built_in(),
+        runtimes,
+        OrchestratorConfig {
+            data_dir: dir.path().to_path_buf(),
+            default_runtime: "gentle-shell".into(),
+            central_cwd: Some(dir.path().to_path_buf()),
+            central_system_prompt: "Central".into(),
+            central_mcp_servers: vec![],
+            rotation_limits: RotationLimits::default(),
+        },
+    )
+    .unwrap();
+
+    let mut rx = manager.subscribe();
+
+    async fn next_notice(rx: &mut broadcast::Receiver<ServerMessage>) -> String {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(ServerMessage::ChatEvent {
+                    event:
+                        AgentStreamEvent::MessageEnd {
+                            role: ChatRole::SystemNotice,
+                            text,
+                        },
+                }) = rx.recv().await
+                {
+                    return text;
+                }
+            }
+        })
+        .await
+        .expect("expected SystemNotice ChatEvent broadcast")
+    }
+
+    // 1. Spawn worker and emit raw verbose assistant transcript + NeedsInput.
+    let worker = manager
+        .spawn_worker(SpawnWorkerRequest {
+            profile: "coder".into(),
+            task: "Refactor login".into(),
+            cwd: Some(dir.path().to_string_lossy().into_owned()),
+            label: Some("Auth worker".into()),
+            runtime: None,
+            model: None,
+            context: None,
+        })
+        .await
+        .unwrap();
+    let worker_session = mock_runtime.latest_session();
+
+    let raw_transcript = format!("Finished initial scan.\n{}", "x".repeat(600));
+    worker_session.emit(AgentStreamEvent::MessageEnd {
+        role: ChatRole::Assistant,
+        text: raw_transcript,
+    });
+    let long_prompt = format!("Apply migration? {}", "y".repeat(400));
+    worker_session.emit(AgentStreamEvent::NeedsInput {
+        request_id: "req-notice-1".into(),
+        input_kind: PendingInputKind::Confirm,
+        prompt: long_prompt,
+        options: None,
+    });
+
+    let needs_input_notice = next_notice(&mut rx).await;
+    assert!(
+        needs_input_notice.starts_with("◆ Worker 'Auth worker' (coder) necesita respuesta:"),
+        "unexpected NeedsInput notice: {needs_input_notice}"
+    );
+    assert!(needs_input_notice.chars().count() <= 280);
+    assert!(!needs_input_notice.contains("xxxx"));
+
+    // 2. Answer input -> Running, then TurnSettled -> Idle emits concise notice.
+    manager
+        .respond_worker_input(
+            &worker.id,
+            "req-notice-1",
+            InputResponse::Confirmed { confirmed: true },
+        )
+        .await
+        .unwrap();
+    worker_session.emit(AgentStreamEvent::MessageEnd {
+        role: ChatRole::Assistant,
+        text: "Migration applied cleanly.".into(),
+    });
+    worker_session.emit(AgentStreamEvent::TurnSettled { aborted: false });
+
+    let idle_notice = next_notice(&mut rx).await;
+    assert!(
+        idle_notice.starts_with("✓ Worker 'Auth worker' (coder) terminó turno:"),
+        "unexpected TurnSettled notice: {idle_notice}"
+    );
+    assert!(idle_notice.contains("Migration applied cleanly."));
+    assert!(idle_notice.chars().count() <= 280);
+
+    // 3. Non-zero exit -> Failed emits failure notice.
+    worker_session.emit(AgentStreamEvent::Exited { code: Some(2) });
+
+    let failed_notice = next_notice(&mut rx).await;
+    assert!(
+        failed_notice.starts_with("✗ Worker 'Auth worker' (coder) falló:"),
+        "unexpected Failed notice: {failed_notice}"
+    );
+    assert!(failed_notice.chars().count() <= 280);
+
+    // 4. Direct Exited { code: Some(0) } from active (non-idle) state -> Completed notice.
+    let worker2 = manager
+        .spawn_worker(SpawnWorkerRequest {
+            profile: "reviewer".into(),
+            task: "Audit diff".into(),
+            cwd: Some(dir.path().to_string_lossy().into_owned()),
+            label: Some("Quick check".into()),
+            runtime: None,
+            model: None,
+            context: None,
+        })
+        .await
+        .unwrap();
+    let worker2_session = mock_runtime.latest_session();
+    worker2_session.emit(AgentStreamEvent::MessageEnd {
+        role: ChatRole::Assistant,
+        text: "No issues found.".into(),
+    });
+    worker2_session.emit(AgentStreamEvent::Exited { code: Some(0) });
+
+    let completed_notice = next_notice(&mut rx).await;
+    assert!(
+        completed_notice.starts_with("✓ Worker 'Quick check' (reviewer) completado:"),
+        "unexpected Completed notice: {completed_notice}"
+    );
+    assert!(completed_notice.contains("No issues found."));
+    assert!(completed_notice.chars().count() <= 280);
+
+    // 5. Spawn failure (runtime.spawn) emits start-failure notice.
+    *mock_runtime.fail_next_spawn.lock().unwrap() = true;
+    let spawn_err = manager
+        .spawn_worker(SpawnWorkerRequest {
+            profile: "coder".into(),
+            task: "Will fail to spawn".into(),
+            cwd: Some(dir.path().to_string_lossy().into_owned()),
+            label: Some("Broken spawn".into()),
+            runtime: None,
+            model: None,
+            context: None,
+        })
+        .await;
+    assert!(spawn_err.is_err());
+
+    let spawn_fail_notice = next_notice(&mut rx).await;
+    assert!(
+        spawn_fail_notice.starts_with("✗ Worker 'Broken spawn' (coder) falló al iniciar:"),
+        "unexpected spawn failure notice: {spawn_fail_notice}"
+    );
+    assert!(spawn_fail_notice.chars().count() <= 280);
+
+    // 6. Initial send failure (session.send) emits start-failure notice.
+    *mock_runtime.fail_next_send.lock().unwrap() = true;
+    let send_err = manager
+        .spawn_worker(SpawnWorkerRequest {
+            profile: "coder".into(),
+            task: "Will fail initial send".into(),
+            cwd: Some(dir.path().to_string_lossy().into_owned()),
+            label: Some("Broken send".into()),
+            runtime: None,
+            model: None,
+            context: None,
+        })
+        .await;
+    assert!(send_err.is_err());
+
+    let send_fail_notice = next_notice(&mut rx).await;
+    assert!(
+        send_fail_notice.starts_with("✗ Worker 'Broken send' (coder) falló al iniciar:"),
+        "unexpected send failure notice: {send_fail_notice}"
+    );
+    assert!(send_fail_notice.chars().count() <= 280);
+
+    // 7. Aborted TurnSettled -> Idle emits aborted wording, and subsequent Exited(0) from Idle
+    //    does not emit a duplicate completion notice.
+    let worker3 = manager
+        .spawn_worker(SpawnWorkerRequest {
+            profile: "general".into(),
+            task: "Long search".into(),
+            cwd: Some(dir.path().to_string_lossy().into_owned()),
+            label: Some("Abortable".into()),
+            runtime: None,
+            model: None,
+            context: None,
+        })
+        .await
+        .unwrap();
+    let worker3_session = mock_runtime.latest_session();
+    worker3_session.emit(AgentStreamEvent::TurnSettled { aborted: true });
+
+    let aborted_notice = next_notice(&mut rx).await;
+    assert!(
+        aborted_notice.starts_with("✓ Worker 'Abortable' (general) terminó turno (abortado):"),
+        "unexpected aborted TurnSettled notice: {aborted_notice}"
+    );
+    assert!(aborted_notice.chars().count() <= 280);
+
+    worker3_session.emit(AgentStreamEvent::Exited { code: Some(0) });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(ServerMessage::WorkerUpdated { worker: w }) = rx.recv().await {
+                if w.id == worker3.id && w.status == WorkerStatus::Completed {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("worker3 Completed update");
+
+    // 8. Verify persisted chat_messages: only bounded SystemNotice entries, zero raw transcripts,
+    //    zero worker User/Assistant messages, and zero central LLM spawns.
+    let (_sid, messages, _, _) = manager.chat_history(None, 50).unwrap();
+    assert_eq!(messages.len(), 7);
+    let expected_notices = [
+        (Some(worker.id.as_str()), needs_input_notice),
+        (Some(worker.id.as_str()), idle_notice),
+        (Some(worker.id.as_str()), failed_notice),
+        (Some(worker2.id.as_str()), completed_notice),
+        (None, spawn_fail_notice),
+        (None, send_fail_notice),
+        (Some(worker3.id.as_str()), aborted_notice),
+    ];
+    for (i, (expected_wid, expected_text)) in expected_notices.iter().enumerate() {
+        assert_eq!(messages[i].role, ChatRole::SystemNotice);
+        assert_eq!(messages[i].content["text"].as_str(), Some(expected_text.as_str()));
+        if let Some(wid) = expected_wid {
+            assert_eq!(messages[i].content["worker_id"].as_str(), Some(*wid));
+        } else {
+            assert!(messages[i].content["worker_id"].as_str().is_some());
+        }
+    }
+
+    for msg in &messages {
+        assert_eq!(msg.role, ChatRole::SystemNotice);
+        let text = msg.content["text"].as_str().expect("notice text");
+        assert!(text.chars().count() <= 280);
+        assert!(!text.contains("xxxx"), "raw worker transcript leaked: {text}");
+    }
+
+    // Only the 5 worker spawn attempts happened; central session was never started (0 LLM tokens).
+    assert_eq!(mock_runtime.spawned_specs.lock().unwrap().len(), 5);
 }
