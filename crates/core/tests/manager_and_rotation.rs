@@ -34,6 +34,7 @@ struct MockSessionState {
     fail_send: bool,
     aborted: bool,
     shutdown: bool,
+    shutdown_exit_code: Option<i32>,
 }
 
 struct MockSession {
@@ -47,6 +48,7 @@ impl MockSession {
         Arc::new(Self {
             state: Mutex::new(MockSessionState {
                 session_file: session_file.map(|p| p.to_string_lossy().into_owned()),
+                shutdown_exit_code: Some(0),
                 ..Default::default()
             }),
             tx,
@@ -136,8 +138,12 @@ impl AgentSession for MockSession {
     }
 
     async fn shutdown(&self) -> Result<()> {
-        self.state.lock().unwrap().shutdown = true;
-        let _ = self.tx.send(AgentStreamEvent::Exited { code: Some(0) });
+        let code = {
+            let mut st = self.state.lock().unwrap();
+            st.shutdown = true;
+            st.shutdown_exit_code
+        };
+        let _ = self.tx.send(AgentStreamEvent::Exited { code });
         Ok(())
     }
 }
@@ -1295,4 +1301,357 @@ async fn worker_run_start_flips_idle_to_running_and_background_activity_prevents
     .expect("second Idle transition");
 
     manager.stop_worker(&worker.id).await.unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_marks_live_workers_stopped_cancels_inputs_and_ignores_code_130_exit() {
+    let dir = TempDir::new().unwrap();
+    let store = StateStore::open_in_memory().unwrap();
+    let mock_runtime = MockRuntime::new("gentle-shell");
+    let mut runtimes: HashMap<String, Arc<dyn AgentRuntime>> = HashMap::new();
+    runtimes.insert("gentle-shell".into(), mock_runtime.clone());
+
+    let manager = OrchestratorManager::new(
+        store.clone(),
+        ProfileRegistry::built_in(),
+        runtimes,
+        OrchestratorConfig {
+            data_dir: dir.path().to_path_buf(),
+            default_runtime: "gentle-shell".into(),
+            central_cwd: Some(dir.path().to_path_buf()),
+            central_system_prompt: "Central".into(),
+            central_mcp_servers: vec![],
+            rotation_limits: RotationLimits::default(),
+        },
+    )
+    .unwrap();
+
+    let mut rx = manager.subscribe();
+
+    // Worker 1: Running, whose child exits with code 130 (SIGINT) on shutdown.
+    let w_running = manager
+        .spawn_worker(SpawnWorkerRequest {
+            profile: "coder".into(),
+            task: "Long build".into(),
+            cwd: Some(dir.path().to_string_lossy().into_owned()),
+            label: Some("Runner".into()),
+            runtime: None,
+            model: None,
+            context: None,
+        })
+        .await
+        .unwrap();
+    let s_running = mock_runtime.latest_session();
+    s_running.state.lock().unwrap().shutdown_exit_code = Some(130);
+
+    // Worker 2: WaitingInput with an open pending input, also exits with code 130.
+    let w_waiting = manager
+        .spawn_worker(SpawnWorkerRequest {
+            profile: "coder".into(),
+            task: "Ask question".into(),
+            cwd: Some(dir.path().to_string_lossy().into_owned()),
+            label: Some("Waiter".into()),
+            runtime: None,
+            model: None,
+            context: None,
+        })
+        .await
+        .unwrap();
+    let s_waiting = mock_runtime.latest_session();
+    s_waiting.state.lock().unwrap().shutdown_exit_code = Some(130);
+    s_waiting.emit(AgentStreamEvent::NeedsInput {
+        request_id: "req-shutdown-1".into(),
+        input_kind: PendingInputKind::Confirm,
+        prompt: "Continue?".into(),
+        options: None,
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(ServerMessage::WorkerNeedsInput { input }) = rx.recv().await
+                && input.id == "req-shutdown-1"
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("NeedsInput persisted before shutdown");
+
+    // Worker 3: Already Completed before shutdown; must remain Completed.
+    let w_done = manager
+        .spawn_worker(SpawnWorkerRequest {
+            profile: "reviewer".into(),
+            task: "Done task".into(),
+            cwd: Some(dir.path().to_string_lossy().into_owned()),
+            label: Some("Finished".into()),
+            runtime: None,
+            model: None,
+            context: None,
+        })
+        .await
+        .unwrap();
+    let s_done = mock_runtime.latest_session();
+    s_done.emit(AgentStreamEvent::Exited { code: Some(0) });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(ServerMessage::WorkerUpdated { worker }) = rx.recv().await
+                && worker.id == w_done.id
+                && worker.status == WorkerStatus::Completed
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("w_done completed");
+
+    // Trigger clean daemon shutdown.
+    manager.shutdown().await;
+
+    // Wait for both code-130 Exited events to be processed by worker event pumps.
+    let mut exited_ids = std::collections::HashSet::new();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while exited_ids.len() < 2 {
+            if let Ok(ServerMessage::WorkerEvent {
+                worker_id,
+                event: AgentStreamEvent::Exited { code: Some(130) },
+            }) = rx.recv().await
+            {
+                exited_ids.insert(worker_id);
+            }
+        }
+    })
+    .await
+    .expect("both Exited(130) events pumped");
+
+    // Also simulate a late Exited(130) after shutdown has finished.
+    s_running.emit(AgentStreamEvent::Exited { code: Some(130) });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let snap_running = manager.get_worker_status(&w_running.id, 10).unwrap();
+    assert_eq!(
+        snap_running.worker.status,
+        WorkerStatus::Stopped,
+        "running worker must be Stopped after clean shutdown, never Failed"
+    );
+
+    let snap_waiting = manager.get_worker_status(&w_waiting.id, 10).unwrap();
+    assert_eq!(
+        snap_waiting.worker.status,
+        WorkerStatus::Stopped,
+        "waiting worker must be Stopped after clean shutdown, never Failed"
+    );
+    assert!(
+        snap_waiting.open_inputs.is_empty(),
+        "open pending inputs must be cancelled on shutdown"
+    );
+    let resolved = store
+        .get_pending_input("req-shutdown-1")
+        .unwrap()
+        .expect("pending input row exists");
+    assert_eq!(resolved.status, PendingInputStatus::Cancelled);
+
+    let snap_done = manager.get_worker_status(&w_done.id, 10).unwrap();
+    assert_eq!(snap_done.worker.status, WorkerStatus::Completed);
+
+    // Ensure no failure central notice was emitted for shutdown.
+    let (_sid, chat_msgs, _, _) = manager.chat_history(None, 50).unwrap();
+    assert!(
+        chat_msgs.iter().all(|m| {
+            let text = m.content["text"].as_str().unwrap_or("");
+            !text.contains("falló") && !text.contains("130")
+        }),
+        "clean shutdown must never emit a failure central notice: {chat_msgs:?}"
+    );
+}
+
+#[tokio::test]
+async fn dismiss_worker_rejects_active_deletes_terminal_and_broadcasts_dismissed() {
+    let dir = TempDir::new().unwrap();
+    let store = StateStore::open_in_memory().unwrap();
+    let mock_runtime = MockRuntime::new("gentle-shell");
+    let mut runtimes: HashMap<String, Arc<dyn AgentRuntime>> = HashMap::new();
+    runtimes.insert("gentle-shell".into(), mock_runtime.clone());
+
+    let manager = OrchestratorManager::new(
+        store,
+        ProfileRegistry::built_in(),
+        runtimes,
+        OrchestratorConfig {
+            data_dir: dir.path().to_path_buf(),
+            default_runtime: "gentle-shell".into(),
+            central_cwd: Some(dir.path().to_path_buf()),
+            central_system_prompt: "Central".into(),
+            central_mcp_servers: vec![],
+            rotation_limits: RotationLimits::default(),
+        },
+    )
+    .unwrap();
+
+    let mut rx = manager.subscribe();
+
+    // Missing worker returns error.
+    assert!(manager.dismiss_worker("non-existent").is_err());
+
+    // 1. Running worker must be rejected with exact guidance and remain intact.
+    let w_run = manager
+        .spawn_worker(SpawnWorkerRequest {
+            profile: "coder".into(),
+            task: "Still running".into(),
+            cwd: Some(dir.path().to_string_lossy().into_owned()),
+            label: Some("Running".into()),
+            runtime: None,
+            model: None,
+            context: None,
+        })
+        .await
+        .unwrap();
+    let err_run = manager.dismiss_worker(&w_run.id).unwrap_err();
+    assert_eq!(
+        err_run.to_string(),
+        format!("cannot dismiss active worker '{}'; stop it first", w_run.id)
+    );
+    assert!(manager.get_worker_status(&w_run.id, 5).is_ok());
+
+    // 2. Idle worker must also be rejected and remain intact.
+    let w_idle = manager
+        .spawn_worker(SpawnWorkerRequest {
+            profile: "coder".into(),
+            task: "Becomes idle".into(),
+            cwd: Some(dir.path().to_string_lossy().into_owned()),
+            label: Some("Idle".into()),
+            runtime: None,
+            model: None,
+            context: None,
+        })
+        .await
+        .unwrap();
+    let s_idle = mock_runtime.latest_session();
+    s_idle.emit(AgentStreamEvent::TurnSettled { aborted: false });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(ServerMessage::WorkerUpdated { worker }) = rx.recv().await
+                && worker.id == w_idle.id
+                && worker.status == WorkerStatus::Idle
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("w_idle became Idle");
+
+    let err_idle = manager.dismiss_worker(&w_idle.id).unwrap_err();
+    assert_eq!(
+        err_idle.to_string(),
+        format!("cannot dismiss active worker '{}'; stop it first", w_idle.id)
+    );
+    assert!(manager.get_worker_status(&w_idle.id, 5).is_ok());
+
+    // 3. Stopped worker can be dismissed and broadcasts WorkerDismissed.
+    manager.stop_worker(&w_run.id).await.unwrap();
+    manager.dismiss_worker(&w_run.id).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(ServerMessage::WorkerDismissed { worker_id }) = rx.recv().await
+                && worker_id == w_run.id
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("WorkerDismissed for stopped worker");
+    assert!(manager.get_worker_status(&w_run.id, 5).is_err());
+
+    // 4. Failed worker can be dismissed and broadcasts WorkerDismissed.
+    let w_fail = manager
+        .spawn_worker(SpawnWorkerRequest {
+            profile: "coder".into(),
+            task: "Fails".into(),
+            cwd: Some(dir.path().to_string_lossy().into_owned()),
+            label: Some("Failed".into()),
+            runtime: None,
+            model: None,
+            context: None,
+        })
+        .await
+        .unwrap();
+    let s_fail = mock_runtime.latest_session();
+    s_fail.emit(AgentStreamEvent::Exited { code: Some(1) });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(ServerMessage::WorkerUpdated { worker }) = rx.recv().await
+                && worker.id == w_fail.id
+                && worker.status == WorkerStatus::Failed
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("w_fail Failed");
+
+    manager.dismiss_worker(&w_fail.id).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(ServerMessage::WorkerDismissed { worker_id }) = rx.recv().await
+                && worker_id == w_fail.id
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("WorkerDismissed for failed worker");
+    assert!(manager.get_worker_status(&w_fail.id, 5).is_err());
+
+    // 5. Completed worker can be dismissed and broadcasts WorkerDismissed.
+    let w_done = manager
+        .spawn_worker(SpawnWorkerRequest {
+            profile: "reviewer".into(),
+            task: "Completes".into(),
+            cwd: Some(dir.path().to_string_lossy().into_owned()),
+            label: Some("Completed".into()),
+            runtime: None,
+            model: None,
+            context: None,
+        })
+        .await
+        .unwrap();
+    let s_done = mock_runtime.latest_session();
+    s_done.emit(AgentStreamEvent::Exited { code: Some(0) });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(ServerMessage::WorkerUpdated { worker }) = rx.recv().await
+                && worker.id == w_done.id
+                && worker.status == WorkerStatus::Completed
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("w_done Completed");
+
+    manager.dismiss_worker(&w_done.id).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(ServerMessage::WorkerDismissed { worker_id }) = rx.recv().await
+                && worker_id == w_done.id
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("WorkerDismissed for completed worker");
+    assert!(manager.get_worker_status(&w_done.id, 5).is_err());
+
+    // Only the untouched Idle worker remains.
+    let (workers, _) = manager.list_workers().unwrap();
+    assert_eq!(workers.len(), 1);
+    assert_eq!(workers[0].id, w_idle.id);
+
+    manager.shutdown().await;
 }

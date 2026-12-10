@@ -223,6 +223,29 @@ function createEmptyWorkerStream() {
   };
 }
 
+function formatStateEventText(payload) {
+  if (payload?.event === "exited") {
+    const code = payload.code;
+    if (code === 0) return "Proceso finalizado correctamente (código 0).";
+    if (typeof code === "number") return `Proceso finalizado (código ${code}).`;
+    return "Proceso finalizado.";
+  }
+  if (typeof payload?.message === "string" && payload.message.trim()) {
+    return payload.message.replace(/\s+/g, " ").trim();
+  }
+  if (typeof payload?.event === "string" && payload.event.trim()) {
+    return payload.event.replace(/\s+/g, " ").trim();
+  }
+  if (typeof payload?.status === "string" && payload.status.trim()) {
+    const reason =
+      typeof payload.reason === "string" && payload.reason.trim()
+        ? ` — ${payload.reason.replace(/\s+/g, " ").trim()}`
+        : "";
+    return `Estado: ${payload.status.replace(/\s+/g, " ").trim()}${reason}`;
+  }
+  return "Cambio de estado";
+}
+
 // Merge start + end tool events sharing the same call_id in replayed worker.history
 // and group consecutive tool calls into a single inline trace block.
 function buildWorkerHistoryItems(events) {
@@ -364,15 +387,22 @@ function buildWorkerHistoryItems(events) {
       continue;
     }
 
-    const stateText =
-      typeof payload.status === "string"
-        ? `Estado: ${payload.status}${payload.reason ? ` — ${payload.reason}` : ""}`
-        : extractText(payload);
-    if (stateText.trim()) {
+    if (ev?.kind === "state") {
       items.push({
-        kind: "notice",
+        kind: "system_notice",
         id: `ev-${ev.id}`,
-        text: stateText,
+        text: formatStateEventText(payload),
+        created_at: ev.created_at,
+      });
+      continue;
+    }
+
+    const fallbackText = formatStateEventText(payload);
+    if (fallbackText.trim()) {
+      items.push({
+        kind: "system_notice",
+        id: `ev-${ev.id}`,
+        text: fallbackText,
         created_at: ev.created_at,
       });
     }
@@ -886,6 +916,30 @@ export default class VesapaOrchestrator extends View {
         break;
       }
 
+      case "worker.dismissed": {
+        if (!msg.worker_id) break;
+        this.workers.delete(msg.worker_id);
+        this.workerStreams.delete(msg.worker_id);
+        this.prevWorkerStatus.delete(msg.worker_id);
+        for (const [reqId, inp] of Array.from(this.pendingInputs.entries())) {
+          if (inp?.worker_id === msg.worker_id) {
+            this.pendingInputs.delete(reqId);
+            this.notifiedInputIds.delete(reqId);
+            this.releaseInputState(reqId);
+          }
+        }
+        if (this.subscribedWorkerId === msg.worker_id) {
+          this.subscribedWorkerId = null;
+        }
+        if (this.activeWorkerId === msg.worker_id) {
+          this.activeWorkerId = null;
+          this.lastError = null;
+          this.pinned = true;
+        }
+        this.publishSharedStatus();
+        break;
+      }
+
       case "worker.history": {
         if (!msg.worker_id) break;
         const st = this.getWorkerStream(msg.worker_id);
@@ -1268,8 +1322,8 @@ export default class VesapaOrchestrator extends View {
         st.backgroundActivity = null;
         st.liveItems.push({
           id: `wexit-${this.nextLocalId++}`,
-          kind: "notice",
-          text: `Proceso del worker finalizado${event.code != null ? ` (código ${event.code})` : ""}.`,
+          kind: "system_notice",
+          text: formatStateEventText({ event: "exited", code: event.code }),
           created_at: Math.floor(Date.now() / 1000),
         });
         break;
@@ -1537,6 +1591,11 @@ export default class VesapaOrchestrator extends View {
   stopWorker(workerId, cx) {
     if (this.connState !== "connected") return;
     this.sendFrame({ type: "worker.stop", worker_id: workerId }, cx);
+  }
+
+  dismissWorker(workerId, cx) {
+    if (this.connState !== "connected") return;
+    this.sendFrame({ type: "worker.dismiss", worker_id: workerId }, cx);
   }
 
   respondInput(workerId, requestId, response, cx) {
@@ -2449,6 +2508,8 @@ export default class VesapaOrchestrator extends View {
         }
       } else if (item.kind === "error") {
         nodes.push(this.renderNoticeLine(`whist-${worker.id}-${item.id}`, item.text, true));
+      } else if (item.kind === "system_notice") {
+        nodes.push(this.renderNoticeLine(`whist-${worker.id}-${item.id}`, item.text, false));
       } else {
         nodes.push(this.renderNoticeLine(`whist-${worker.id}-${item.id}`, item.text, false));
       }
@@ -2457,7 +2518,11 @@ export default class VesapaOrchestrator extends View {
     for (const item of st.liveItems) {
       if (item.kind === "error") {
         nodes.push(this.renderNoticeLine(`${worker.id}-${item.id}`, item.text, true));
-      } else if (item.kind === "notice" || item.kind === "state") {
+      } else if (
+        item.kind === "notice" ||
+        item.kind === "system_notice" ||
+        item.kind === "state"
+      ) {
         nodes.push(this.renderNoticeLine(`${worker.id}-${item.id}`, item.text, false));
       } else if (item.role === "user") {
         nodes.push(
@@ -2654,6 +2719,16 @@ export default class VesapaOrchestrator extends View {
                 "danger",
               ),
             ),
+          )
+          .when(isTerminalStatus(activeWorker.status) && connected, (el) =>
+            el.child(
+              this.renderButton(
+                "worker-dismiss-btn",
+                "Descartar",
+                (_e, cx) => this.dismissWorker(activeWorker.id, cx),
+                "danger",
+              ),
+            ),
           ),
       );
   }
@@ -2755,6 +2830,27 @@ export default class VesapaOrchestrator extends View {
                     .text_color(stateColor)
                     .whitespace_nowrap()
                     .child(stateText),
+                )
+                .when(isTerminalStatus(worker.status), (row) =>
+                  row.child(
+                    div()
+                      .id(`drawer-dismiss-${worker.id}`)
+                      .flex_none()
+                      .px(6)
+                      .py(2)
+                      .rounded(2)
+                      .font_family(FONTS.mono)
+                      .text_size(12)
+                      .text_color(NOIR.subtle)
+                      .cursor_pointer()
+                      .hover((s) => s.bg(NOIR.overlay).text_color(NOIR.love))
+                      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                      .on_click((_e, cx) => {
+                        cx.stop_propagation();
+                        this.dismissWorker(worker.id, cx);
+                      })
+                      .child("×"),
+                  ),
                 );
             }),
           ),

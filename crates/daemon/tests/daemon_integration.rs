@@ -1387,3 +1387,172 @@ async fn mcp_agent_message_with_cancelled_false_sends_text_normally() {
         "worker session should have received the text message"
     );
 }
+
+#[tokio::test]
+async fn websocket_worker_dismiss_rejects_active_and_deletes_stopped_with_broadcast() {
+    let (_dir, host, ws_token, mcp_token, _runtime) = start_test_server().await;
+
+    // Connect two authenticated WS clients.
+    let (mut ws1, _) = tokio_tungstenite::connect_async(format!("ws://{host}/ws"))
+        .await
+        .unwrap();
+    let (mut ws2, _) = tokio_tungstenite::connect_async(format!("ws://{host}/ws"))
+        .await
+        .unwrap();
+
+    for ws in [&mut ws1, &mut ws2] {
+        ws.send(WsMessage::Text(
+            serde_json::to_string(&ClientMessage::Auth {
+                token: ws_token.clone(),
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        let frame = ws.next().await.unwrap().unwrap();
+        let msg: ServerMessage = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+        assert!(matches!(msg, ServerMessage::AuthOk { .. }));
+    }
+
+    // Spawn a worker via MCP.
+    let http = reqwest::Client::new();
+    let spawn: Value = http
+        .post(format!("http://{host}/mcp"))
+        .bearer_auth(&mcp_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "agent_spawn",
+                "arguments": { "profile": "coder", "task": "Dismiss test" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let worker_val: Value =
+        serde_json::from_str(spawn["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let worker_id = worker_val["id"].as_str().unwrap().to_string();
+
+    // Subscribe ws1 to the worker.
+    ws1.send(WsMessage::Text(
+        serde_json::to_string(&ClientMessage::WorkerSubscribe {
+            worker_id: worker_id.clone(),
+        })
+        .unwrap()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(Ok(frame)) = ws1.next().await {
+            if matches!(
+                serde_json::from_str::<ServerMessage>(frame.to_text().unwrap_or("")),
+                Ok(ServerMessage::WorkerHistory { .. })
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("WorkerHistory received");
+
+    // Attempting to dismiss while active returns worker_dismiss_failed.
+    ws1.send(WsMessage::Text(
+        serde_json::to_string(&ClientMessage::WorkerDismiss {
+            worker_id: worker_id.clone(),
+        })
+        .unwrap()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(Ok(frame)) = ws1.next().await {
+            if let Ok(ServerMessage::Error { code, .. }) =
+                serde_json::from_str::<ServerMessage>(frame.to_text().unwrap_or(""))
+            {
+                assert_eq!(code, "worker_dismiss_failed");
+                break;
+            }
+        }
+    })
+    .await
+    .expect("worker_dismiss_failed error");
+
+    // Stop the worker, wait for Stopped update, then dismiss it.
+    ws1.send(WsMessage::Text(
+        serde_json::to_string(&ClientMessage::WorkerStop {
+            worker_id: worker_id.clone(),
+        })
+        .unwrap()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(Ok(frame)) = ws1.next().await {
+            if let Ok(ServerMessage::WorkerUpdated { worker }) =
+                serde_json::from_str::<ServerMessage>(frame.to_text().unwrap_or(""))
+                && worker.id == worker_id
+                && worker.status == WorkerStatus::Stopped
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("WorkerUpdated(Stopped)");
+
+    ws1.send(WsMessage::Text(
+        serde_json::to_string(&ClientMessage::WorkerDismiss {
+            worker_id: worker_id.clone(),
+        })
+        .unwrap()
+        .into(),
+    ))
+    .await
+    .unwrap();
+
+    // Both authenticated clients must receive WorkerDismissed.
+    for ws in [&mut ws1, &mut ws2] {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(Ok(frame)) = ws.next().await {
+                if let Ok(ServerMessage::WorkerDismissed { worker_id: wid }) =
+                    serde_json::from_str::<ServerMessage>(frame.to_text().unwrap_or(""))
+                    && wid == worker_id
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("WorkerDismissed broadcast");
+    }
+
+    // Worker list is now empty.
+    ws1.send(WsMessage::Text(
+        serde_json::to_string(&ClientMessage::WorkerList)
+            .unwrap()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(Ok(frame)) = ws1.next().await {
+            if let Ok(ServerMessage::WorkerSnapshot { workers, .. }) =
+                serde_json::from_str::<ServerMessage>(frame.to_text().unwrap_or(""))
+            {
+                assert!(workers.is_empty(), "dismissed worker should be deleted");
+                break;
+            }
+        }
+    })
+    .await
+    .expect("WorkerSnapshot after dismiss");
+}

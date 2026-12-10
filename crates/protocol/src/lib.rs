@@ -382,6 +382,8 @@ pub enum ClientMessage {
     WorkerAbort { worker_id: String },
     #[serde(rename = "worker.stop")]
     WorkerStop { worker_id: String },
+    #[serde(rename = "worker.dismiss")]
+    WorkerDismiss { worker_id: String },
     #[serde(rename = "worker.respond_input")]
     WorkerRespondInput {
         worker_id: String,
@@ -415,6 +417,8 @@ pub enum ServerMessage {
     },
     #[serde(rename = "worker.updated")]
     WorkerUpdated { worker: WorkerRecord },
+    #[serde(rename = "worker.dismissed")]
+    WorkerDismissed { worker_id: String },
     #[serde(rename = "worker.history")]
     WorkerHistory {
         worker_id: String,

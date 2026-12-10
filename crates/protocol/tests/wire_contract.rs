@@ -64,6 +64,12 @@ fn client_message_wire_tags_match_architecture() {
             "worker.stop",
         ),
         (
+            ClientMessage::WorkerDismiss {
+                worker_id: "w-1".into(),
+            },
+            "worker.dismiss",
+        ),
+        (
             ClientMessage::WorkerRespondInput {
                 worker_id: "w-1".into(),
                 request_id: "req-1".into(),
@@ -150,6 +156,9 @@ fn server_message_round_trip_covers_worker_and_stream_events() {
             pending_inputs: vec![input.clone()],
         },
         ServerMessage::WorkerUpdated { worker },
+        ServerMessage::WorkerDismissed {
+            worker_id: "w-1".into(),
+        },
         ServerMessage::WorkerHistory {
             worker_id: "w-1".into(),
             events: vec![WorkerEventRecord {
@@ -202,4 +211,11 @@ fn server_message_round_trip_covers_worker_and_stream_events() {
             serde_json::from_str(&encoded).expect("deserialize server message");
         assert_eq!(decoded, msg);
     }
+
+    let dismissed_val = serde_json::to_value(ServerMessage::WorkerDismissed {
+        worker_id: "w-1".into(),
+    })
+    .expect("serialize worker.dismissed");
+    assert_eq!(dismissed_val["type"], "worker.dismissed");
+    assert_eq!(dismissed_val["worker_id"], "w-1");
 }

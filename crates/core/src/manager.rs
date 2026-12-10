@@ -82,6 +82,7 @@ pub struct OrchestratorManager {
     central_session: AsyncMutex<Option<Arc<dyn AgentSession>>>,
     central_session_id: RwLock<String>,
     central_busy: AtomicBool,
+    shutting_down: AtomicBool,
     live_workers: RwLock<HashMap<String, Arc<dyn AgentSession>>>,
     worker_activity: RwLock<HashMap<String, WorkerRuntimeActivity>>,
     events_tx: broadcast::Sender<ServerMessage>,
@@ -116,6 +117,7 @@ impl OrchestratorManager {
             central_session: AsyncMutex::new(None),
             central_session_id: RwLock::new(active_session.id),
             central_busy: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
             live_workers: RwLock::new(HashMap::new()),
             worker_activity: RwLock::new(HashMap::new()),
             events_tx,
@@ -488,20 +490,7 @@ impl OrchestratorManager {
             .get_worker(worker_id)?
             .ok_or_else(|| anyhow!("worker '{worker_id}' not found"))?;
 
-        let open_inputs = self.store.list_open_pending_inputs(Some(worker_id))?;
-        for input in open_inputs {
-            if self
-                .store
-                .resolve_pending_input(&input.id, PendingInputStatus::Cancelled, None)
-                .is_ok()
-            {
-                self.broadcast(ServerMessage::WorkerInputResolved {
-                    worker_id: worker_id.to_string(),
-                    request_id: input.id,
-                    status: PendingInputStatus::Cancelled,
-                });
-            }
-        }
+        self.cancel_open_pending_inputs(worker_id)?;
 
         let live = {
             let mut map = self.live_workers.write().expect("live_workers lock");
@@ -531,20 +520,67 @@ impl OrchestratorManager {
         Ok(stopped)
     }
 
+    /// Permanently removes a finished (terminal) worker and broadcasts `worker.dismissed`.
+    pub fn dismiss_worker(&self, worker_id: &str) -> Result<()> {
+        let worker = self
+            .store
+            .get_worker(worker_id)?
+            .ok_or_else(|| anyhow!("worker '{worker_id}' not found"))?;
+        if !worker.status.is_terminal() {
+            return Err(anyhow!(
+                "cannot dismiss active worker '{worker_id}'; stop it first"
+            ));
+        }
+
+        self.live_workers
+            .write()
+            .expect("live_workers lock")
+            .remove(worker_id);
+        self.worker_activity
+            .write()
+            .expect("worker_activity lock")
+            .remove(worker_id);
+
+        self.store.delete_worker(worker_id)?;
+        self.broadcast(ServerMessage::WorkerDismissed {
+            worker_id: worker_id.to_string(),
+        });
+        Ok(())
+    }
+
     /// Gracefully shuts down the central session and every live worker.
     pub async fn shutdown(&self) {
-        if let Some(central) = self.central_session.lock().await.take() {
-            let _ = central.shutdown().await;
-        }
-        let workers: Vec<Arc<dyn AgentSession>> = {
+        self.shutting_down.store(true, Ordering::SeqCst);
+
+        let workers: Vec<(String, Arc<dyn AgentSession>)> = {
             let mut map = self.live_workers.write().expect("live_workers lock");
-            map.drain().map(|(_, s)| s).collect()
+            map.drain().collect()
         };
         self.worker_activity
             .write()
             .expect("worker_activity lock")
             .clear();
-        for worker in workers {
+
+        // Cancel open pending inputs and transition live workers to Stopped BEFORE
+        // shutting down child processes so exit signals cannot race with `Failed`.
+        for (worker_id, _) in &workers {
+            let _ = self.cancel_open_pending_inputs(worker_id);
+            if let Ok(Some(existing)) = self.store.get_worker(worker_id)
+                && !existing.status.is_terminal()
+                && let Ok(stopped) = self.store.update_worker_status_and_summary(
+                    worker_id,
+                    WorkerStatus::Stopped,
+                    None,
+                )
+            {
+                self.broadcast(ServerMessage::WorkerUpdated { worker: stopped });
+            }
+        }
+
+        if let Some(central) = self.central_session.lock().await.take() {
+            let _ = central.shutdown().await;
+        }
+        for (_, worker) in workers {
             let _ = worker.shutdown().await;
         }
     }
@@ -1105,7 +1141,18 @@ impl OrchestratorManager {
                     &json!({ "event": "exited", "code": code }),
                 );
                 if let Ok(Some(current)) = self.store.get_worker(worker_id)
-                    && !current.status.is_terminal() {
+                    && !current.status.is_terminal()
+                {
+                    if self.shutting_down.load(Ordering::SeqCst) {
+                        let _ = self.cancel_open_pending_inputs(worker_id);
+                        if let Ok(updated) = self.store.update_worker_status_and_summary(
+                            worker_id,
+                            WorkerStatus::Stopped,
+                            None,
+                        ) {
+                            self.broadcast(ServerMessage::WorkerUpdated { worker: updated });
+                        }
+                    } else {
                         let next_status = if *code == Some(0) {
                             WorkerStatus::Completed
                         } else {
@@ -1147,6 +1194,7 @@ impl OrchestratorManager {
                             }
                         }
                     }
+                }
             }
             AgentStreamEvent::TextDelta { .. }
             | AgentStreamEvent::ThinkingDelta { .. }
@@ -1187,6 +1235,24 @@ impl OrchestratorManager {
             )
         };
         self.emit_central_notice(worker_id, notice);
+    }
+
+    fn cancel_open_pending_inputs(&self, worker_id: &str) -> Result<()> {
+        let open_inputs = self.store.list_open_pending_inputs(Some(worker_id))?;
+        for input in open_inputs {
+            if self
+                .store
+                .resolve_pending_input(&input.id, PendingInputStatus::Cancelled, None)
+                .is_ok()
+            {
+                self.broadcast(ServerMessage::WorkerInputResolved {
+                    worker_id: worker_id.to_string(),
+                    request_id: input.id,
+                    status: PendingInputStatus::Cancelled,
+                });
+            }
+        }
+        Ok(())
     }
 
     fn get_live_worker(&self, worker_id: &str) -> Result<Arc<dyn AgentSession>> {

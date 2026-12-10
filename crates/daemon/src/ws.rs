@@ -87,6 +87,13 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<DaemonState>) {
                         | ServerMessage::WorkerUpdated { .. }
                         | ServerMessage::WorkerNeedsInput { .. }
                         | ServerMessage::WorkerInputResolved { .. } => true,
+                        ServerMessage::WorkerDismissed { worker_id } => {
+                            broadcast_subs
+                                .write()
+                                .expect("subscribed_workers lock")
+                                .remove(worker_id);
+                            true
+                        }
                         ServerMessage::WorkerEvent { worker_id, .. } => broadcast_subs
                             .read()
                             .expect("subscribed_workers lock")
@@ -359,6 +366,24 @@ async fn handle_client_message(
                         message: err.to_string(),
                     })
                     .await;
+            }
+        }
+        ClientMessage::WorkerDismiss { worker_id } => {
+            match state.manager.dismiss_worker(&worker_id) {
+                Ok(()) => {
+                    subscribed_workers
+                        .write()
+                        .expect("subscribed_workers lock")
+                        .remove(&worker_id);
+                }
+                Err(err) => {
+                    let _ = out_tx
+                        .send(ServerMessage::Error {
+                            code: "worker_dismiss_failed".to_string(),
+                            message: err.to_string(),
+                        })
+                        .await;
+                }
             }
         }
         ClientMessage::WorkerRespondInput {

@@ -134,6 +134,13 @@ impl PiRpcRuntime {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        #[cfg(unix)]
+        {
+            // Place the child in its own process group so terminal Ctrl+C (SIGINT)
+            // targets orchestrator-daemon cleanly instead of racing manager.shutdown()
+            // with exit code 130.
+            cmd.process_group(0);
+        }
 
         if let Some(cwd) = &spec.cwd {
             cmd.current_dir(cwd);

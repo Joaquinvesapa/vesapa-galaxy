@@ -95,6 +95,21 @@ impl App {
                 self.sort_workers();
                 self.normalize_selection();
             }
+            ServerMessage::WorkerDismissed { worker_id } => {
+                let prev_idx = self.selected_index();
+                self.workers.retain(|w| w.id != worker_id);
+                self.pending_inputs.retain(|p| p.worker_id != worker_id);
+                if self.selected_index().is_none() {
+                    self.selected_worker_id = if self.workers.is_empty() {
+                        None
+                    } else if let Some(idx) = prev_idx {
+                        let clamped = idx.min(self.workers.len() - 1);
+                        Some(self.workers[clamped].id.clone())
+                    } else {
+                        self.workers.first().map(|w| w.id.clone())
+                    };
+                }
+            }
             ServerMessage::WorkerNeedsInput { input } => {
                 if input.status == PendingInputStatus::Open
                     && !self.pending_inputs.iter().any(|p| p.id == input.id)
@@ -369,5 +384,74 @@ pub(crate) mod tests {
                 reason: "connection lost".into()
             }
         );
+    }
+
+    #[test]
+    fn worker_dismissed_removes_worker_and_pending_inputs_and_clamps_selection() {
+        let mut app = connected();
+        app.apply(ServerMessage::WorkerSnapshot {
+            workers: vec![
+                worker("a", WorkerStatus::Completed, 30),
+                worker("b", WorkerStatus::Stopped, 20),
+                worker("c", WorkerStatus::Failed, 10),
+            ],
+            pending_inputs: vec![
+                pending("p-a", "a"),
+                pending("p-b", "b"),
+                pending("p-c", "c"),
+            ],
+        });
+        assert_eq!(ids(&app), ["a", "b", "c"]);
+
+        // Select the last row ("c"), then dismiss it -> clamps selection to new last row ("b").
+        app.on_key(press(KeyCode::Char('j')));
+        app.on_key(press(KeyCode::Char('j')));
+        assert_eq!(app.selected_worker_id.as_deref(), Some("c"));
+
+        app.apply(ServerMessage::WorkerDismissed {
+            worker_id: "c".into(),
+        });
+        assert_eq!(ids(&app), ["a", "b"]);
+        assert_eq!(app.pending_count("c"), 0);
+        assert_eq!(app.pending_count("a"), 1);
+        assert_eq!(app.pending_count("b"), 1);
+        assert_eq!(app.selected_worker_id.as_deref(), Some("b"));
+        assert_eq!(app.selected_index(), Some(1));
+
+        // Dismissing a non-selected row ("a") keeps selection on "b".
+        app.apply(ServerMessage::WorkerDismissed {
+            worker_id: "a".into(),
+        });
+        assert_eq!(ids(&app), ["b"]);
+        assert_eq!(app.pending_count("a"), 0);
+        assert_eq!(app.selected_worker_id.as_deref(), Some("b"));
+        assert_eq!(app.selected_index(), Some(0));
+
+        // Dismissing the last remaining worker clears selection and inputs.
+        app.apply(ServerMessage::WorkerDismissed {
+            worker_id: "b".into(),
+        });
+        assert!(app.workers.is_empty());
+        assert!(app.pending_inputs.is_empty());
+        assert_eq!(app.selected_worker_id, None);
+        assert_eq!(app.selected_index(), None);
+
+        // Dismissing a selected middle row keeps selection at the same index (the next row).
+        app.apply(ServerMessage::WorkerSnapshot {
+            workers: vec![
+                worker("x", WorkerStatus::Completed, 30),
+                worker("y", WorkerStatus::Stopped, 20),
+                worker("z", WorkerStatus::Failed, 10),
+            ],
+            pending_inputs: vec![],
+        });
+        app.on_key(press(KeyCode::Char('j')));
+        assert_eq!(app.selected_worker_id.as_deref(), Some("y"));
+        app.apply(ServerMessage::WorkerDismissed {
+            worker_id: "y".into(),
+        });
+        assert_eq!(ids(&app), ["x", "z"]);
+        assert_eq!(app.selected_worker_id.as_deref(), Some("z"));
+        assert_eq!(app.selected_index(), Some(1));
     }
 }

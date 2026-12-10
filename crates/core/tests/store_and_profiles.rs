@@ -983,3 +983,101 @@ fn store_reconcile_orphaned_workers_stops_live_cancels_open_inputs_and_preserves
         .expect("second reconcile");
     assert!(second.is_empty());
 }
+
+#[test]
+fn store_delete_worker_cascades_events_and_pending_inputs_and_errors_on_missing() {
+    let store = StateStore::open_in_memory().expect("open store");
+    store
+        .insert_worker(&sample_worker("w-del", "To Delete", 1_000))
+        .expect("insert w-del");
+    store
+        .insert_worker(&sample_worker("w-keep", "To Keep", 2_000))
+        .expect("insert w-keep");
+
+    store
+        .append_worker_event("w-del", WorkerEventKind::State, &json!({"step": 1}))
+        .expect("append w-del event 1");
+    store
+        .append_worker_event("w-del", WorkerEventKind::Message, &json!({"text": "bye"}))
+        .expect("append w-del event 2");
+    store
+        .append_worker_event("w-keep", WorkerEventKind::State, &json!({"step": 1}))
+        .expect("append w-keep event");
+
+    store
+        .insert_pending_input(&sample_pending_input(
+            "req-del",
+            "w-del",
+            PendingInputKind::Confirm,
+            "Delete me?",
+            None,
+            1_100,
+        ))
+        .expect("insert req-del");
+    store
+        .insert_pending_input(&sample_pending_input(
+            "req-keep",
+            "w-keep",
+            PendingInputKind::Confirm,
+            "Keep me?",
+            None,
+            2_100,
+        ))
+        .expect("insert req-keep");
+
+    store.delete_worker("w-del").expect("delete w-del");
+
+    assert!(store.get_worker("w-del").expect("get w-del").is_none());
+    assert!(
+        store
+            .list_worker_events("w-del", None)
+            .expect("list w-del events")
+            .is_empty()
+    );
+    assert!(
+        store
+            .get_pending_input("req-del")
+            .expect("get req-del")
+            .is_none()
+    );
+    assert!(
+        store
+            .list_open_pending_inputs(Some("w-del"))
+            .expect("list w-del pending")
+            .is_empty()
+    );
+
+    // Other worker and its child records remain intact.
+    assert!(store.get_worker("w-keep").expect("get w-keep").is_some());
+    assert_eq!(
+        store
+            .list_worker_events("w-keep", None)
+            .expect("list w-keep events")
+            .len(),
+        1
+    );
+    assert!(
+        store
+            .get_pending_input("req-keep")
+            .expect("get req-keep")
+            .is_some()
+    );
+
+    // Deleting an already-deleted or non-existent worker returns NotFound.
+    let err_again = store.delete_worker("w-del");
+    assert!(matches!(
+        err_again,
+        Err(StoreError::NotFound {
+            entity: "worker",
+            ..
+        })
+    ));
+    let err_missing = store.delete_worker("no-such-worker");
+    assert!(matches!(
+        err_missing,
+        Err(StoreError::NotFound {
+            entity: "worker",
+            ..
+        })
+    ));
+}

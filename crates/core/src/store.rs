@@ -256,6 +256,20 @@ impl StateStore {
         })
     }
 
+    /// Permanently deletes a worker row (cascading `worker_events` and `pending_inputs`
+    /// via SQLite `ON DELETE CASCADE`).
+    pub fn delete_worker(&self, id: &str) -> StoreResult<()> {
+        let conn = self.lock()?;
+        let affected = conn.execute("DELETE FROM workers WHERE id = ?1", params![id])?;
+        if affected == 0 {
+            return Err(StoreError::NotFound {
+                entity: "worker",
+                id: id.to_string(),
+            });
+        }
+        Ok(())
+    }
+
     /// Reconciles workers left in non-terminal live-process states (`starting`,
     /// `running`, `waiting_input`, `idle`) after a daemon restart.
     ///
