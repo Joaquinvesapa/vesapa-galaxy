@@ -226,6 +226,9 @@ impl ChatStream {
         match event {
             AgentStreamEvent::RunStart => self.busy = true,
             AgentStreamEvent::TextDelta { delta } => {
+                // Output means a turn is running, even when its `run_start`
+                // was missed (e.g. it arrived before a reconnect).
+                self.busy = true;
                 append_delta(
                     &mut self.entries,
                     &mut self.open_text,
@@ -234,6 +237,7 @@ impl ChatStream {
                 );
             }
             AgentStreamEvent::ThinkingDelta { delta } => {
+                self.busy = true;
                 append_delta(
                     &mut self.entries,
                     &mut self.open_thinking,

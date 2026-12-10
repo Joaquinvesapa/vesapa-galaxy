@@ -119,7 +119,7 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
             ("↑/↓", "Select a worker while the drawer is open"),
             ("Wheel PgUp/PgDn", "Scroll the stream"),
             ("Shift+drag", "Select text with the terminal"),
-            ("Ctrl-R", "Refresh workers, chat and the open worker"),
+            ("Ctrl-R", "Refresh; while disconnected, reconnect now"),
             ("F1", "Show / hide this help"),
             ("Ctrl-C", "Quit"),
         ],
@@ -385,6 +385,18 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
         ConnectionState::Disconnected { reason } => {
             ("○", format!("disconnected: {reason}"), noir::LOVE)
         }
+        ConnectionState::Reconnecting {
+            attempt,
+            delay_ms,
+            reason,
+        } => (
+            "◐",
+            format!(
+                "reconnecting in {}s (attempt {attempt}) · Ctrl-R now · {reason}",
+                *delay_ms as f64 / 1000.0
+            ),
+            noir::GOLD,
+        ),
     };
     let mut spans = vec![
         Span::styled(
@@ -2288,5 +2300,45 @@ mod tests {
             assert!(hints.contains("F1 help"), "{hints}");
             assert!(hints.chars().count() < 159, "{hints}");
         }
+    }
+
+    #[test]
+    fn header_shows_the_reconnect_countdown_and_the_way_to_skip_it() {
+        let mut app = connected_app();
+        app.on_server_event(crate::client::ServerEvent::Closed("connection lost".into()));
+        let header = render_to_string(&app, 120, 10)
+            .lines()
+            .next()
+            .unwrap()
+            .to_string();
+        assert!(
+            header.contains("○ disconnected: connection lost"),
+            "{header}"
+        );
+
+        app.on_link_retrying(
+            3,
+            std::time::Duration::from_millis(2_000),
+            "connection refused".into(),
+        );
+        let header = render_to_string(&app, 120, 10)
+            .lines()
+            .next()
+            .unwrap()
+            .to_string();
+        assert!(
+            header.contains("◐ reconnecting in 2s (attempt 3) · Ctrl-R now · connection refused"),
+            "{header}"
+        );
+        app.on_link_retrying(1, std::time::Duration::from_millis(500), "x".into());
+        let header = render_to_string(&app, 120, 10)
+            .lines()
+            .next()
+            .unwrap()
+            .to_string();
+        assert!(
+            header.contains("reconnecting in 0.5s (attempt 1)"),
+            "{header}"
+        );
     }
 }

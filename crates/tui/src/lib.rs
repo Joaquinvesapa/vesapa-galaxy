@@ -11,6 +11,7 @@ pub mod client;
 pub mod composer;
 pub mod config;
 pub mod highlight;
+pub mod link;
 pub mod markdown;
 pub mod terminal;
 pub mod ui;

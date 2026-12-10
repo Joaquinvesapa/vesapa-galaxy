@@ -7,8 +7,9 @@ orchestration state of its own.
 Phase 2 is delivered in sub-phases (`odd/tasks/phase-2-tui.md`). This crate
 currently implements **2.1: connection + live worker list**, **2.2: the
 central orchestrator chat** (stream + composer, worker list in a drawer),
-**2.3: markdown replies + image attachments** and **2.4: the direct worker
-view**.
+**2.3: markdown replies + image attachments**, **2.4: the direct worker
+view**, **2.5: input requests** and **2.6: reconnect, help overlay and
+terminal restore**, plus model and context usage.
 
 ## Layout
 
@@ -166,7 +167,7 @@ input request's ask box is open; see the end of this section.
 | Mouse wheel | Scroll the chat stream (3 lines per tick) |
 | `PgUp` / `PgDn` | Scroll the chat stream (10 lines) |
 | `Shift+drag` | Select text with the terminal (mouse capture is on, so a plain drag does not select) |
-| `Ctrl-R` | Refresh workers and chat (`worker.list` + `chat.history`), and the open worker's history |
+| `Ctrl-R` | Refresh workers and chat (`worker.list` + `chat.history`), and the open worker's history. While disconnected: reconnect now instead of waiting |
 | `F1` | Show / hide the key list overlay (`Esc` also closes it; other keys do nothing while it is open) |
 | `Ctrl-C` | Quit |
 
@@ -203,5 +204,35 @@ signal: `◐` starting/running, `▲` waiting_input, `●` idle/done, `■` fail
 `○` stopped/paused/handed_off. A worker with an open input request also shows
 `▲ N input`.
 
-The connection does not reconnect yet (sub-phase 2.6). If the daemon goes
-away, the header shows `disconnected` and you restart the TUI.
+## Reconnect
+
+If the daemon goes away (restart, crash, closed socket), the TUI keeps
+everything on screen and reconnects by itself. The header shows
+
+```
+◐ reconnecting in 2s (attempt 3) · Ctrl-R now · connection refused
+```
+
+- Waits double from 0.5 s up to 15 s (0.5, 1, 2, 4, 8, 15, 15, …) and reset
+  after a successful connection. It never gives up; `Ctrl-R` skips the wait.
+- Every attempt runs discovery again, so a daemon that comes back on another
+  port (`daemon.json`) or with a new token is found. A `--url` flag stays
+  fixed.
+- On reconnect it authenticates, requests `worker.list` and `chat.history`
+  again, and subscribes the open worker view again (which resends its
+  history). The composer draft, attachments, the open view and the scroll
+  stay as they were.
+- Answers to input requests that were in flight show their request again;
+  the fresh snapshots drop the ones the daemon did get.
+- A Central turn cut by the outage stops showing as running; its next
+  streamed output marks it running again.
+- A message sent while disconnected is not queued: `Enter` keeps it in the
+  composer and the status strip says `not connected to the daemon`.
+
+## Terminal restore
+
+The TUI turns on raw mode, the alternate screen, bracketed paste, the kitty
+keyboard flags and mouse capture. One guard turns them all off exactly once,
+whichever way it ends: `Ctrl-C`, an error, `SIGTERM`/`SIGHUP`/`SIGINT`, or a
+panic in any thread (the panic report prints on the normal screen and the
+process exits with status 101).

@@ -40,10 +40,25 @@ pub fn refresh_requests() -> Vec<ClientMessage> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionState {
-    Connecting { url: String },
-    Connected { url: String, auth: AuthInfo },
-    Failed { message: String },
-    Disconnected { reason: String },
+    Connecting {
+        url: String,
+    },
+    Connected {
+        url: String,
+        auth: AuthInfo,
+    },
+    Failed {
+        message: String,
+    },
+    Disconnected {
+        reason: String,
+    },
+    /// The next connection attempt starts in `delay_ms` (or on Ctrl-R).
+    Reconnecting {
+        attempt: u32,
+        delay_ms: u64,
+        reason: String,
+    },
 }
 
 /// Shared clipboard behind [`Clipboard`]; equal only to clones of itself, so
@@ -81,6 +96,10 @@ pub struct WorkerView {
 #[derive(Debug, Clone, PartialEq)]
 pub struct App {
     pub connection: ConnectionState,
+    /// The daemon URL in use; discovery may change it between attempts.
+    pub url: String,
+    /// Ctrl-R while disconnected: the UI loop wakes the reconnect wait.
+    pub reconnect_requested: bool,
     /// Sorted by `updated_at` descending (most recent activity first).
     pub workers: Vec<WorkerRecord>,
     /// Open pending inputs of workers only.
@@ -120,8 +139,11 @@ pub struct App {
 
 impl App {
     pub fn new(url: impl Into<String>) -> Self {
+        let url = url.into();
         Self {
-            connection: ConnectionState::Connecting { url: url.into() },
+            connection: ConnectionState::Connecting { url: url.clone() },
+            url,
+            reconnect_requested: false,
             workers: Vec::new(),
             pending_inputs: Vec::new(),
             central_inputs: Vec::new(),
@@ -150,15 +172,36 @@ impl App {
         self
     }
 
+    /// Authenticated (first time or after a reconnect). View state is kept;
+    /// the snapshots requested on connect replace it as they arrive, and
+    /// [`App::resume_requests`] brings the open worker back.
     pub fn on_connected(&mut self, auth: AuthInfo) {
-        let url = match &self.connection {
-            ConnectionState::Connecting { url } | ConnectionState::Connected { url, .. } => {
-                url.clone()
-            }
-            _ => String::new(),
+        self.connection = ConnectionState::Connected {
+            url: self.url.clone(),
+            auth,
         };
-        self.connection = ConnectionState::Connected { url, auth };
         self.last_error = None;
+        self.reconnect_requested = false;
+    }
+
+    /// The connection is down and the next attempt waits `delay`.
+    pub fn on_link_retrying(&mut self, attempt: u32, delay: std::time::Duration, reason: String) {
+        self.connection = ConnectionState::Reconnecting {
+            attempt,
+            delay_ms: u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+            reason,
+        };
+    }
+
+    /// Sent after a (re)connect on top of the bootstrap snapshots: the open
+    /// worker view subscribes again, which also resends its history.
+    pub fn resume_requests(&self) -> Vec<ClientMessage> {
+        self.viewed_worker_id()
+            .map(|worker_id| ClientMessage::WorkerSubscribe {
+                worker_id: worker_id.to_string(),
+            })
+            .into_iter()
+            .collect()
     }
 
     pub fn on_connect_failed(&mut self, message: impl Into<String>) {
@@ -175,6 +218,13 @@ impl App {
             }
             ServerEvent::Closed(reason) => {
                 self.connection = ConnectionState::Disconnected { reason };
+                // Answers in flight may be lost: show their requests again;
+                // the snapshots after reconnecting drop the answered ones.
+                self.ask.answering.clear();
+                // Central's turn may settle while we are away and the
+                // snapshot does not say; its next streamed event marks it
+                // running again. (A worker view reloads busy from its status.)
+                self.chat.busy = false;
             }
         }
     }
@@ -420,6 +470,7 @@ impl App {
                     }
                     return requests;
                 }
+                self.reconnect_requested = true;
             }
             KeyCode::Enter if newline => self.composer.insert_char('\n'),
             KeyCode::Enter => return self.send_composer(),
@@ -2572,5 +2623,98 @@ pub(crate) mod tests {
         app.on_key(press(KeyCode::Esc));
         assert!(!app.help_open);
         assert!(app.ask_open(), "the ask box is still there");
+    }
+
+    // --- reconnect (T6, S8) ---
+
+    #[test]
+    fn a_dropped_connection_keeps_the_view_and_shows_the_retry() {
+        let mut app = viewing_a();
+        type_text(&mut app, "half a thought");
+        app.ask.answering.insert("r1".into());
+        let workers = app.workers.clone();
+
+        app.on_server_event(ServerEvent::Closed("connection lost".into()));
+        assert!(app.ask.answering.is_empty(), "lost answers show again");
+        app.on_link_retrying(
+            3,
+            std::time::Duration::from_secs(2),
+            "connection refused".into(),
+        );
+        assert_eq!(
+            app.connection,
+            ConnectionState::Reconnecting {
+                attempt: 3,
+                delay_ms: 2_000,
+                reason: "connection refused".into()
+            }
+        );
+        assert_eq!(app.workers, workers);
+        assert_eq!(app.viewed_worker_id(), Some("a"));
+        assert_eq!(app.composer.text(), "half a thought");
+
+        app.on_connected(AuthInfo {
+            version: "1".into(),
+            daemon_id: "d2".into(),
+        });
+        assert!(app.is_connected());
+        assert!(matches!(
+            &app.connection,
+            ConnectionState::Connected { url, .. } if url == "ws://127.0.0.1:4390/ws"
+        ));
+        assert_eq!(app.resume_requests(), vec![subscribe("a")]);
+    }
+
+    #[test]
+    fn resume_requests_are_empty_without_an_open_worker() {
+        assert_eq!(connected().resume_requests(), vec![]);
+    }
+
+    #[test]
+    fn ctrl_r_while_disconnected_asks_to_reconnect_now() {
+        let mut app = connected();
+        app.on_key(ctrl('r'));
+        assert!(!app.reconnect_requested);
+
+        app.on_server_event(ServerEvent::Closed("gone".into()));
+        assert_eq!(app.on_key(ctrl('r')), vec![]);
+        assert!(app.reconnect_requested);
+        assert_eq!(app.composer.text(), "");
+    }
+
+    #[test]
+    fn a_new_endpoint_url_is_shown_once_connected() {
+        let mut app = connected();
+        app.on_server_event(ServerEvent::Closed("gone".into()));
+        app.url = "ws://127.0.0.1:5000/ws".into();
+        app.on_connected(AuthInfo {
+            version: "1".into(),
+            daemon_id: "d1".into(),
+        });
+        assert!(matches!(
+            &app.connection,
+            ConnectionState::Connected { url, .. } if url == "ws://127.0.0.1:5000/ws"
+        ));
+    }
+
+    #[test]
+    fn a_turn_cut_by_the_outage_stops_showing_as_running_until_it_streams_again() {
+        let mut app = connected();
+        app.apply(ServerMessage::ChatEvent {
+            event: AgentStreamEvent::RunStart,
+        });
+        app.on_server_event(ServerEvent::Closed("gone".into()));
+        assert!(!app.chat.busy, "it may have settled while we were away");
+
+        app.on_connected(AuthInfo {
+            version: "1".into(),
+            daemon_id: "d1".into(),
+        });
+        app.apply(ServerMessage::ChatEvent {
+            event: AgentStreamEvent::TextDelta {
+                delta: "still going".into(),
+            },
+        });
+        assert!(app.chat.busy, "a streamed delta means the turn still runs");
     }
 }

@@ -4,16 +4,18 @@ use anyhow::Result;
 use clap::Parser;
 use orchestrator_protocol::ClientMessage;
 use orchestrator_tui::app::App;
-use orchestrator_tui::client::{self, AuthInfo, ServerEvent};
+use orchestrator_tui::client::ServerEvent;
 use orchestrator_tui::config::{self, DiscoveryInput};
+use orchestrator_tui::link::{self, Backoff, LinkEvent};
 use orchestrator_tui::terminal::{self, Restorer};
 use orchestrator_tui::ui;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::event::{self, Event, MouseEventKind};
 use ratatui::crossterm::terminal::{disable_raw_mode, enable_raw_mode};
+use std::sync::Arc;
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 /// Restores the terminal once, from a normal exit, an error, a signal or a panic.
 static TERMINAL: Restorer = Restorer::new();
@@ -43,9 +45,7 @@ struct Cli {
 
 enum AppEvent {
     Input(Event),
-    Connected(AuthInfo, mpsc::UnboundedSender<ClientMessage>),
-    ConnectFailed(String),
-    Server(ServerEvent),
+    Link(LinkEvent),
     /// SIGTERM / SIGHUP / SIGINT: quit and restore the terminal.
     Quit,
 }
@@ -57,12 +57,14 @@ async fn main() -> Result<()> {
         Some(dir) => dir,
         None => config::default_config_dir()?,
     };
-    // Resolve before touching the terminal so config errors print plainly.
-    let endpoint = config::resolve(&DiscoveryInput {
+    // Resolve before touching the terminal so config errors print plainly;
+    // reconnect attempts resolve again (the daemon may move port or token).
+    let discovery = DiscoveryInput {
         url: cli.url,
         token_file: cli.token_file,
         config_dir,
-    })?;
+    };
+    let endpoint = config::resolve(&discovery)?;
 
     // A panic anywhere (UI or a background task) restores the terminal,
     // prints the report on the normal screen, and ends the process: a
@@ -84,8 +86,9 @@ async fn main() -> Result<()> {
         let (tx, rx) = mpsc::unbounded_channel::<AppEvent>();
         spawn_input_reader(tx.clone());
         spawn_signal_listener(tx.clone())?;
-        spawn_connection(endpoint.clone(), tx);
-        run(&mut terminal, App::new(endpoint.url.clone()), rx).await
+        let wake = Arc::new(Notify::new());
+        spawn_link(discovery, tx, Arc::clone(&wake));
+        run(&mut terminal, App::new(endpoint.url.clone()), rx, wake).await
     }
     .await;
     restore_terminal();
@@ -113,6 +116,7 @@ async fn run(
     terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
     mut app: App,
     mut rx: mpsc::UnboundedReceiver<AppEvent>,
+    wake: Arc<Notify>,
 ) -> Result<()> {
     let mut outgoing: Option<mpsc::UnboundedSender<ClientMessage>> = None;
     loop {
@@ -134,18 +138,33 @@ async fn run(
                 app.on_mouse(mouse);
             }
             AppEvent::Input(_) => {}
-            AppEvent::Connected(auth, sender) => {
+            AppEvent::Link(LinkEvent::Connected {
+                url,
+                auth,
+                outgoing: sender,
+            }) => {
+                app.url = url;
                 app.on_connected(auth);
+                for message in app.resume_requests() {
+                    let _ = sender.send(message);
+                }
                 outgoing = Some(sender);
             }
-            AppEvent::ConnectFailed(message) => app.on_connect_failed(message),
-            AppEvent::Quit => return Ok(()),
-            AppEvent::Server(server_event) => {
+            AppEvent::Link(LinkEvent::Server(server_event)) => {
                 if matches!(server_event, ServerEvent::Closed(_)) {
                     outgoing = None;
                 }
                 app.on_server_event(server_event);
             }
+            AppEvent::Link(LinkEvent::Retrying {
+                attempt,
+                delay,
+                reason,
+            }) => app.on_link_retrying(attempt, delay, reason),
+            AppEvent::Quit => return Ok(()),
+        }
+        if std::mem::take(&mut app.reconnect_requested) {
+            wake.notify_one();
         }
         if app.should_quit {
             return Ok(());
@@ -174,24 +193,15 @@ fn spawn_input_reader(tx: mpsc::UnboundedSender<AppEvent>) {
     });
 }
 
-fn spawn_connection(endpoint: config::Endpoint, tx: mpsc::UnboundedSender<AppEvent>) {
+/// Keeps the daemon connection up, reconnecting with backoff (S8).
+fn spawn_link(discovery: DiscoveryInput, tx: mpsc::UnboundedSender<AppEvent>, wake: Arc<Notify>) {
+    let (link_tx, mut link_rx) = mpsc::unbounded_channel::<LinkEvent>();
+    let resolve = move || config::resolve(&discovery).map_err(|err| err.to_string());
+    tokio::spawn(link::maintain(resolve, link_tx, wake, Backoff::default()));
     tokio::spawn(async move {
-        match client::connect(&endpoint).await {
-            Ok(mut connection) => {
-                if tx
-                    .send(AppEvent::Connected(connection.auth, connection.outgoing))
-                    .is_err()
-                {
-                    return;
-                }
-                while let Some(event) = connection.incoming.recv().await {
-                    if tx.send(AppEvent::Server(event)).is_err() {
-                        return;
-                    }
-                }
-            }
-            Err(err) => {
-                let _ = tx.send(AppEvent::ConnectFailed(err.to_string()));
+        while let Some(event) = link_rx.recv().await {
+            if tx.send(AppEvent::Link(event)).is_err() {
+                return;
             }
         }
     });
