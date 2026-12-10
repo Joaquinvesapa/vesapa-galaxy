@@ -7,7 +7,8 @@ use std::time::Duration;
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use orchestrator_core::manager::{
-    DEFAULT_BACKGROUND_IDLE_DEBOUNCE, OrchestratorConfig, OrchestratorManager, SpawnWorkerRequest,
+    CentralPendingInput, DEFAULT_BACKGROUND_IDLE_DEBOUNCE, OrchestratorConfig, OrchestratorManager,
+    SpawnWorkerRequest,
 };
 use orchestrator_core::profiles::ProfileRegistry;
 use orchestrator_core::rotation::{
@@ -2509,4 +2510,376 @@ async fn send_chat_slash_new_rotates_session_without_forwarding_prompt() {
             .any(|m| m.role == ChatRole::User && m.content["text"] == "/new")
     );
     assert_eq!(messages.last().unwrap().role, ChatRole::SystemNotice);
+}
+
+#[tokio::test]
+async fn central_needs_input_tracks_responds_and_clears_on_abort_and_exit() {
+    let dir = TempDir::new().unwrap();
+    let mock_runtime = MockRuntime::new("gentle-shell");
+    let manager = new_test_manager(&dir, &mock_runtime);
+    let mut rx = manager.subscribe();
+
+    manager
+        .send_chat("Remove old worktree", &[], DeliveryMode::Default)
+        .await
+        .unwrap();
+    let central = mock_runtime.latest_session();
+
+    // 1. Emit NeedsInput from Central -> tracked and broadcast as ChatNeedsInput.
+    central.emit(AgentStreamEvent::NeedsInput {
+        request_id: "central-req-1".into(),
+        input_kind: PendingInputKind::Confirm,
+        prompt: "Run git worktree remove?".into(),
+        options: None,
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(ServerMessage::ChatNeedsInput {
+                request_id,
+                kind,
+                prompt,
+                options,
+            }) = rx.recv().await
+            {
+                assert_eq!(request_id, "central-req-1");
+                assert_eq!(kind, PendingInputKind::Confirm);
+                assert_eq!(prompt, "Run git worktree remove?");
+                assert_eq!(options, None);
+                break;
+            }
+        }
+    })
+    .await
+    .expect("ChatNeedsInput broadcast");
+
+    assert_eq!(
+        manager.list_central_pending_inputs(),
+        vec![CentralPendingInput {
+            request_id: "central-req-1".into(),
+            kind: PendingInputKind::Confirm,
+            prompt: "Run git worktree remove?".into(),
+            options: None,
+        }]
+    );
+
+    // Unknown request_id returns clear error and keeps open pending input intact.
+    assert!(
+        manager
+            .respond_chat_input("does-not-exist", InputResponse::Cancelled)
+            .await
+            .is_err()
+    );
+    assert_eq!(manager.list_central_pending_inputs().len(), 1);
+
+    // 2. Responding forwards to central session and broadcasts ChatInputResolved(Answered).
+    let status = manager
+        .respond_chat_input("central-req-1", InputResponse::Confirmed { confirmed: true })
+        .await
+        .unwrap();
+    assert_eq!(status, PendingInputStatus::Answered);
+    assert!(manager.list_central_pending_inputs().is_empty());
+    assert_eq!(
+        central.state.lock().unwrap().ui_responses,
+        vec![(
+            "central-req-1".to_string(),
+            InputResponse::Confirmed { confirmed: true }
+        )]
+    );
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(ServerMessage::ChatInputResolved { request_id, status }) = rx.recv().await
+                && request_id == "central-req-1"
+            {
+                assert_eq!(status, PendingInputStatus::Answered);
+                break;
+            }
+        }
+    })
+    .await
+    .expect("ChatInputResolved(Answered) broadcast");
+
+    // 3. Cancelled response returns PendingInputStatus::Cancelled and broadcasts it.
+    central.emit(AgentStreamEvent::NeedsInput {
+        request_id: "central-req-cancel".into(),
+        input_kind: PendingInputKind::Select,
+        prompt: "Choose option".into(),
+        options: Some(vec!["x".into(), "y".into()]),
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(ServerMessage::ChatNeedsInput { request_id, .. }) = rx.recv().await
+                && request_id == "central-req-cancel"
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("cancel ChatNeedsInput");
+
+    let cancel_status = manager
+        .respond_chat_input("central-req-cancel", InputResponse::Cancelled)
+        .await
+        .unwrap();
+    assert_eq!(cancel_status, PendingInputStatus::Cancelled);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(ServerMessage::ChatInputResolved { request_id, status }) = rx.recv().await
+                && request_id == "central-req-cancel"
+            {
+                assert_eq!(status, PendingInputStatus::Cancelled);
+                break;
+            }
+        }
+    })
+    .await
+    .expect("ChatInputResolved(Cancelled) on Cancelled response");
+
+    // 4. Open pending input is cancelled and broadcast on abort_chat.
+    central.emit(AgentStreamEvent::NeedsInput {
+        request_id: "central-req-abort".into(),
+        input_kind: PendingInputKind::Input,
+        prompt: "Enter tag".into(),
+        options: None,
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(ServerMessage::ChatNeedsInput { request_id, .. }) = rx.recv().await
+                && request_id == "central-req-abort"
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("second ChatNeedsInput");
+
+    manager.abort_chat().await.unwrap();
+    assert!(manager.list_central_pending_inputs().is_empty());
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(ServerMessage::ChatInputResolved { request_id, status }) = rx.recv().await
+                && request_id == "central-req-abort"
+            {
+                assert_eq!(status, PendingInputStatus::Cancelled);
+                break;
+            }
+        }
+    })
+    .await
+    .expect("ChatInputResolved(Cancelled) on abort_chat");
+
+    // 5. Open pending input is cancelled and broadcast on new_chat_session.
+    central.emit(AgentStreamEvent::NeedsInput {
+        request_id: "central-req-new-session".into(),
+        input_kind: PendingInputKind::Confirm,
+        prompt: "Proceed?".into(),
+        options: None,
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(ServerMessage::ChatNeedsInput { request_id, .. }) = rx.recv().await
+                && request_id == "central-req-new-session"
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("new_session ChatNeedsInput");
+
+    manager.new_chat_session().await.unwrap();
+    assert!(manager.list_central_pending_inputs().is_empty());
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(ServerMessage::ChatInputResolved { request_id, status }) = rx.recv().await
+                && request_id == "central-req-new-session"
+            {
+                assert_eq!(status, PendingInputStatus::Cancelled);
+                break;
+            }
+        }
+    })
+    .await
+    .expect("ChatInputResolved(Cancelled) on new_chat_session");
+
+    // 6. Open pending input is cancelled and broadcast on central Exited.
+    central.emit(AgentStreamEvent::NeedsInput {
+        request_id: "central-req-exit".into(),
+        input_kind: PendingInputKind::Select,
+        prompt: "Pick one".into(),
+        options: Some(vec!["a".into(), "b".into()]),
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(ServerMessage::ChatNeedsInput { request_id, .. }) = rx.recv().await
+                && request_id == "central-req-exit"
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("third ChatNeedsInput");
+
+    central.emit(AgentStreamEvent::Exited { code: Some(1) });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(ServerMessage::ChatInputResolved { request_id, status }) = rx.recv().await
+                && request_id == "central-req-exit"
+            {
+                assert_eq!(status, PendingInputStatus::Cancelled);
+                break;
+            }
+        }
+    })
+    .await
+    .expect("ChatInputResolved(Cancelled) on Exited");
+    assert!(manager.list_central_pending_inputs().is_empty());
+}
+
+#[tokio::test]
+async fn resume_worker_and_send_worker_message_reopen_stopped_worker_with_saved_session() {
+    let dir = TempDir::new().unwrap();
+    let saved_session_path = dir.path().join("saved_worker_session.jsonl");
+    fs::write(
+        &saved_session_path,
+        "{\"type\":\"session\",\"version\":3,\"id\":\"w-s1\"}\n",
+    )
+    .unwrap();
+
+    let mock_runtime = MockRuntime::new("gentle-shell");
+    mock_runtime
+        .next_session_files
+        .lock()
+        .unwrap()
+        .push(Some(saved_session_path.clone()));
+    let manager = new_test_manager(&dir, &mock_runtime);
+    let mut rx = manager.subscribe();
+
+    let worker = manager
+        .spawn_worker(SpawnWorkerRequest {
+            profile: "coder".into(),
+            task: "Build feature".into(),
+            cwd: Some(dir.path().to_string_lossy().into_owned()),
+            label: Some("Feature worker".into()),
+            runtime: None,
+            model: Some("anthropic/claude-sonnet".into()),
+            context: None,
+        })
+        .await
+        .unwrap();
+
+    // Stop the worker cleanly so it is no longer live.
+    let stopped = manager.stop_worker(&worker.id).await.unwrap();
+    assert_eq!(stopped.status, WorkerStatus::Stopped);
+    assert_eq!(
+        stopped.session_ref.as_deref(),
+        Some(saved_session_path.to_string_lossy().as_ref())
+    );
+
+    // 1. Explicit resume_worker respawns with saved session_file and flips status to Idle.
+    mock_runtime
+        .next_session_files
+        .lock()
+        .unwrap()
+        .push(Some(saved_session_path.clone()));
+    let resumed = manager.resume_worker(&worker.id).await.unwrap();
+    assert_eq!(resumed.status, WorkerStatus::Idle);
+    assert_eq!(
+        resumed.session_ref.as_deref(),
+        Some(saved_session_path.to_string_lossy().as_ref())
+    );
+    {
+        let specs = mock_runtime.spawned_specs.lock().unwrap();
+        assert_eq!(specs.len(), 2);
+        assert_eq!(
+            specs[1].session_file.as_deref(),
+            Some(saved_session_path.as_path())
+        );
+        assert_eq!(
+            specs[1].env.get("GENTLE_SHELL_INTERACTIVE_HOST").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(specs[1].cwd.as_deref(), Some(dir.path()));
+        assert_eq!(specs[1].model.as_deref(), Some("anthropic/claude-sonnet"));
+    }
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(ServerMessage::WorkerUpdated { worker: w }) = rx.recv().await
+                && w.id == worker.id
+                && w.status == WorkerStatus::Idle
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("WorkerUpdated(Idle) on resume");
+
+    let resumed_events = manager.list_worker_events(&worker.id, None).unwrap();
+    assert!(
+        resumed_events
+            .iter()
+            .any(|e| e.kind == WorkerEventKind::State && e.payload["event"] == "resumed"),
+        "resume_worker should append State {{ event: \"resumed\" }}"
+    );
+
+    // Calling resume_worker while already live is idempotent (no extra spawn).
+    let idempotent = manager.resume_worker(&worker.id).await.unwrap();
+    assert_eq!(idempotent.id, worker.id);
+    assert_eq!(mock_runtime.spawned_specs.lock().unwrap().len(), 2);
+
+    // 2. Stop again, then send_worker_message auto-resumes with saved session_file and delivers.
+    manager.stop_worker(&worker.id).await.unwrap();
+    mock_runtime
+        .next_session_files
+        .lock()
+        .unwrap()
+        .push(Some(saved_session_path.clone()));
+
+    let disposition = manager
+        .send_worker_message(
+            &worker.id,
+            "Continue implementing tests",
+            &[],
+            DeliveryMode::Default,
+        )
+        .await
+        .unwrap();
+    assert_eq!(disposition, PromptDisposition::Started);
+    {
+        let specs = mock_runtime.spawned_specs.lock().unwrap();
+        assert_eq!(specs.len(), 3);
+        assert_eq!(
+            specs[2].session_file.as_deref(),
+            Some(saved_session_path.as_path())
+        );
+    }
+    let auto_resumed_session = mock_runtime.latest_session();
+    {
+        let st = auto_resumed_session.state.lock().unwrap();
+        assert_eq!(
+            st.sent_prompts,
+            vec![("Continue implementing tests".to_string(), DeliveryMode::Default)]
+        );
+    }
+    assert_eq!(
+        manager.get_worker_status(&worker.id, 10).unwrap().worker.status,
+        WorkerStatus::Running
+    );
+
+    // Unknown worker fails cleanly without spawning.
+    assert!(
+        manager
+            .send_worker_message("non-existent-worker", "hello", &[], DeliveryMode::Default)
+            .await
+            .is_err()
+    );
+    assert_eq!(mock_runtime.spawned_specs.lock().unwrap().len(), 3);
+
+    manager.shutdown().await;
 }

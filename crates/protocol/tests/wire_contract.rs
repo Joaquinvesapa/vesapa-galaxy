@@ -31,6 +31,13 @@ fn client_message_wire_tags_match_architecture() {
             },
             "chat.history",
         ),
+        (
+            ClientMessage::ChatRespondInput {
+                request_id: "chat-req-1".into(),
+                response: InputResponse::Confirmed { confirmed: true },
+            },
+            "chat.respond_input",
+        ),
         (ClientMessage::WorkerList, "worker.list"),
         (
             ClientMessage::WorkerSubscribe {
@@ -64,6 +71,12 @@ fn client_message_wire_tags_match_architecture() {
                 worker_id: "w-1".into(),
             },
             "worker.stop",
+        ),
+        (
+            ClientMessage::WorkerResume {
+                worker_id: "w-1".into(),
+            },
+            "worker.resume",
         ),
         (
             ClientMessage::WorkerDismiss {
@@ -191,6 +204,16 @@ fn server_message_round_trip_covers_worker_and_stream_events() {
             has_more: false,
             next_cursor: None,
         },
+        ServerMessage::ChatNeedsInput {
+            request_id: "chat-req-1".into(),
+            kind: PendingInputKind::Select,
+            prompt: "Confirm removing worktree?".into(),
+            options: Some(vec!["yes".into(), "no".into()]),
+        },
+        ServerMessage::ChatInputResolved {
+            request_id: "chat-req-1".into(),
+            status: PendingInputStatus::Answered,
+        },
         ServerMessage::WorkerSnapshot {
             workers: vec![worker.clone()],
             pending_inputs: vec![input.clone()],
@@ -258,4 +281,24 @@ fn server_message_round_trip_covers_worker_and_stream_events() {
     .expect("serialize worker.dismissed");
     assert_eq!(dismissed_val["type"], "worker.dismissed");
     assert_eq!(dismissed_val["worker_id"], "w-1");
+
+    let chat_needs_val = serde_json::to_value(ServerMessage::ChatNeedsInput {
+        request_id: "chat-req-2".into(),
+        kind: PendingInputKind::Confirm,
+        prompt: "Remove worktree?".into(),
+        options: None,
+    })
+    .expect("serialize chat.needs_input");
+    assert_eq!(chat_needs_val["type"], "chat.needs_input");
+    assert_eq!(chat_needs_val["request_id"], "chat-req-2");
+    assert_eq!(chat_needs_val["kind"], "confirm");
+
+    let chat_resolved_val = serde_json::to_value(ServerMessage::ChatInputResolved {
+        request_id: "chat-req-2".into(),
+        status: PendingInputStatus::Cancelled,
+    })
+    .expect("serialize chat.input_resolved");
+    assert_eq!(chat_resolved_val["type"], "chat.input_resolved");
+    assert_eq!(chat_resolved_val["request_id"], "chat-req-2");
+    assert_eq!(chat_resolved_val["status"], "cancelled");
 }

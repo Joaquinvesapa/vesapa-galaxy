@@ -367,6 +367,11 @@ pub enum ClientMessage {
         #[serde(default)]
         limit: Option<usize>,
     },
+    #[serde(rename = "chat.respond_input")]
+    ChatRespondInput {
+        request_id: String,
+        response: InputResponse,
+    },
     #[serde(rename = "worker.list")]
     WorkerList,
     #[serde(rename = "worker.subscribe")]
@@ -386,6 +391,8 @@ pub enum ClientMessage {
     WorkerAbort { worker_id: String },
     #[serde(rename = "worker.stop")]
     WorkerStop { worker_id: String },
+    #[serde(rename = "worker.resume")]
+    WorkerResume { worker_id: String },
     #[serde(rename = "worker.dismiss")]
     WorkerDismiss { worker_id: String },
     #[serde(rename = "worker.respond_input")]
@@ -414,6 +421,18 @@ pub enum ServerMessage {
     },
     #[serde(rename = "chat.event")]
     ChatEvent { event: AgentStreamEvent },
+    #[serde(rename = "chat.needs_input")]
+    ChatNeedsInput {
+        request_id: String,
+        kind: PendingInputKind,
+        prompt: String,
+        options: Option<Vec<String>>,
+    },
+    #[serde(rename = "chat.input_resolved")]
+    ChatInputResolved {
+        request_id: String,
+        status: PendingInputStatus,
+    },
     #[serde(rename = "worker.snapshot")]
     WorkerSnapshot {
         workers: Vec<WorkerRecord>,

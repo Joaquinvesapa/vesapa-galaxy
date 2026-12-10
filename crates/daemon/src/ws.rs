@@ -85,6 +85,8 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<DaemonState>) {
                     let should_send = match &msg {
                         ServerMessage::ChatEvent { .. }
                         | ServerMessage::ChatSnapshot { .. }
+                        | ServerMessage::ChatNeedsInput { .. }
+                        | ServerMessage::ChatInputResolved { .. }
                         | ServerMessage::WorkerUpdated { .. }
                         | ServerMessage::WorkerNeedsInput { .. }
                         | ServerMessage::WorkerInputResolved { .. } => true,
@@ -279,6 +281,16 @@ async fn handle_client_message(
                             next_cursor,
                         })
                         .await;
+                    for pending in state.manager.list_central_pending_inputs() {
+                        let _ = out_tx
+                            .send(ServerMessage::ChatNeedsInput {
+                                request_id: pending.request_id,
+                                kind: pending.kind,
+                                prompt: pending.prompt,
+                                options: pending.options,
+                            })
+                            .await;
+                    }
                 }
                 Err(err) => {
                     let _ = out_tx
@@ -288,6 +300,23 @@ async fn handle_client_message(
                         })
                         .await;
                 }
+            }
+        }
+        ClientMessage::ChatRespondInput {
+            request_id,
+            response,
+        } => {
+            if let Err(err) = state
+                .manager
+                .respond_chat_input(&request_id, response)
+                .await
+            {
+                let _ = out_tx
+                    .send(ServerMessage::Error {
+                        code: "chat_respond_input_failed".to_string(),
+                        message: err.to_string(),
+                    })
+                    .await;
             }
         }
         ClientMessage::WorkerList => match state.manager.list_workers() {
@@ -376,6 +405,16 @@ async fn handle_client_message(
                 let _ = out_tx
                     .send(ServerMessage::Error {
                         code: "worker_stop_failed".to_string(),
+                        message: err.to_string(),
+                    })
+                    .await;
+            }
+        }
+        ClientMessage::WorkerResume { worker_id } => {
+            if let Err(err) = state.manager.resume_worker(&worker_id).await {
+                let _ = out_tx
+                    .send(ServerMessage::Error {
+                        code: "worker_resume_failed".to_string(),
                         message: err.to_string(),
                     })
                     .await;

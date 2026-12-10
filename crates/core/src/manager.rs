@@ -10,9 +10,9 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow};
 use chrono::Utc;
 use orchestrator_protocol::{
-    AgentStreamEvent, ChatMessage, ChatRole, ChatSessionRecord, DeliveryMode, ImageAttachment, InputResponse,
-    PendingInputRecord, PendingInputStatus, ProfileSummary, ServerMessage, WorkerEventKind,
-    WorkerEventRecord, WorkerRecord, WorkerStatus,
+    AgentStreamEvent, ChatMessage, ChatRole, ChatSessionRecord, DeliveryMode, ImageAttachment,
+    InputResponse, PendingInputKind, PendingInputRecord, PendingInputStatus, ProfileSummary,
+    ServerMessage, WorkerEventKind, WorkerEventRecord, WorkerRecord, WorkerStatus,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -62,6 +62,15 @@ pub struct SpawnWorkerRequest {
     pub context: Option<String>,
 }
 
+/// Open `NeedsInput` request emitted by the central orchestrator chat session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CentralPendingInput {
+    pub request_id: String,
+    pub kind: PendingInputKind,
+    pub prompt: String,
+    pub options: Option<Vec<String>>,
+}
+
 /// Structured status snapshot returned by `agent_status`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkerStatusSnapshot {
@@ -90,6 +99,7 @@ pub struct OrchestratorManager {
     central_session: AsyncMutex<Option<Arc<dyn AgentSession>>>,
     central_session_id: RwLock<String>,
     central_busy: AtomicBool,
+    central_pending_inputs: RwLock<HashMap<String, CentralPendingInput>>,
     shutting_down: AtomicBool,
     live_workers: RwLock<HashMap<String, Arc<dyn AgentSession>>>,
     worker_activity: RwLock<HashMap<String, WorkerRuntimeActivity>>,
@@ -126,6 +136,7 @@ impl OrchestratorManager {
             central_session: AsyncMutex::new(None),
             central_session_id: RwLock::new(active_session.id),
             central_busy: AtomicBool::new(false),
+            central_pending_inputs: RwLock::new(HashMap::new()),
             shutting_down: AtomicBool::new(false),
             live_workers: RwLock::new(HashMap::new()),
             worker_activity: RwLock::new(HashMap::new()),
@@ -164,6 +175,19 @@ impl OrchestratorManager {
             .read()
             .expect("central_session_id lock")
             .clone()
+    }
+
+    /// Lists open `NeedsInput` requests currently waiting on the central chat session.
+    pub fn list_central_pending_inputs(&self) -> Vec<CentralPendingInput> {
+        let mut items: Vec<CentralPendingInput> = self
+            .central_pending_inputs
+            .read()
+            .expect("central_pending_inputs lock")
+            .values()
+            .cloned()
+            .collect();
+        items.sort_by(|a, b| a.request_id.cmp(&b.request_id));
+        items
     }
 
     /// Returns `(active_session_id, messages, has_more, next_cursor)` across rotated sessions.
@@ -230,6 +254,7 @@ impl OrchestratorManager {
             None => None,
         };
         self.central_busy.store(false, Ordering::SeqCst);
+        self.clear_central_pending_inputs();
 
         let new_id = Uuid::new_v4().to_string();
         let record = self.store.rotate_chat_session(
@@ -267,7 +292,51 @@ impl OrchestratorManager {
             session.abort().await?;
         }
         self.central_busy.store(false, Ordering::SeqCst);
+        self.clear_central_pending_inputs();
         Ok(())
+    }
+
+    /// Answers or cancels an open `NeedsInput` request for the central chat session.
+    pub async fn respond_chat_input(
+        &self,
+        request_id: &str,
+        response: InputResponse,
+    ) -> Result<PendingInputStatus> {
+        let exists = self
+            .central_pending_inputs
+            .read()
+            .expect("central_pending_inputs lock")
+            .contains_key(request_id);
+        if !exists {
+            return Err(anyhow!("central pending input '{request_id}' not found"));
+        }
+
+        let session = self
+            .central_session
+            .lock()
+            .await
+            .clone()
+            .ok_or_else(|| anyhow!("central chat session is not currently running"))?;
+
+        session
+            .respond_ui_request(request_id, response.clone())
+            .await?;
+
+        self.central_pending_inputs
+            .write()
+            .expect("central_pending_inputs lock")
+            .remove(request_id);
+
+        let status = if matches!(response, InputResponse::Cancelled) {
+            PendingInputStatus::Cancelled
+        } else {
+            PendingInputStatus::Answered
+        };
+        self.broadcast(ServerMessage::ChatInputResolved {
+            request_id: request_id.to_string(),
+            status,
+        });
+        Ok(status)
     }
 
     /// Spawns a new isolated worker from a profile and dispatches its initial task.
@@ -466,15 +535,153 @@ impl OrchestratorManager {
         Ok(self.store.list_worker_events(worker_id, limit)?)
     }
 
-    /// Sends a follow-up or steering message directly to a live worker session.
+    /// Resumes a stopped, completed, or failed worker onto its saved session file.
+    ///
+    /// Idempotent: if the worker already has a live session, returns its current record.
+    pub async fn resume_worker(self: &Arc<Self>, worker_id: &str) -> Result<WorkerRecord> {
+        let worker = self
+            .store
+            .get_worker(worker_id)?
+            .ok_or_else(|| anyhow!("worker '{worker_id}' not found"))?;
+
+        if self
+            .live_workers
+            .read()
+            .expect("live_workers lock")
+            .contains_key(worker_id)
+        {
+            return Ok(worker);
+        }
+
+        let profile = self
+            .profiles
+            .get(&worker.profile_id)
+            .or_else(|| self.profiles.get("general"))
+            .ok_or_else(|| anyhow!("unknown worker profile '{}'", worker.profile_id))?
+            .clone();
+
+        let runtime = self
+            .runtimes
+            .get(&worker.runtime)
+            .cloned()
+            .ok_or_else(|| anyhow!("unknown agent runtime '{}'", worker.runtime))?;
+
+        let session_dir = self
+            .config
+            .data_dir
+            .join("workers")
+            .join(worker_id)
+            .join("sessions");
+        std::fs::create_dir_all(&session_dir).with_context(|| {
+            format!(
+                "failed to create worker session dir '{}'",
+                session_dir.display()
+            )
+        })?;
+
+        let session_file = worker
+            .session_ref
+            .as_deref()
+            .map(PathBuf::from)
+            .filter(|p| p.exists());
+
+        let mut env = HashMap::new();
+        env.insert("GENTLE_SHELL_INTERACTIVE_HOST".to_string(), "1".to_string());
+
+        let spec = SpawnSpec {
+            runtime_id: worker.runtime.clone(),
+            cwd: worker.cwd.as_ref().map(PathBuf::from),
+            session_dir: Some(session_dir),
+            session_file,
+            append_system_prompt: vec![profile.instructions.clone()],
+            model: worker.model.clone().or_else(|| profile.model.clone()),
+            thinking: profile.thinking.clone(),
+            read_only: profile.isolation.read_only,
+            load_context_files: profile.isolation.load_context_files,
+            env,
+            ..SpawnSpec::default()
+        };
+
+        let session = runtime.spawn(spec).await?;
+        if let Ok(state) = session.get_state().await
+            && let Some(session_file) = state.session_file.as_deref()
+        {
+            let _ = self
+                .store
+                .update_worker_session_ref(worker_id, Some(session_file));
+        }
+
+        let already_live = {
+            let mut map = self.live_workers.write().expect("live_workers lock");
+            if map.contains_key(worker_id) {
+                true
+            } else {
+                map.insert(worker_id.to_string(), Arc::clone(&session));
+                false
+            }
+        };
+        if already_live {
+            let _ = session.shutdown().await;
+            return self
+                .store
+                .get_worker(worker_id)?
+                .ok_or_else(|| anyhow!("worker '{worker_id}' not found"));
+        }
+
+        {
+            let mut activity = self.worker_activity.write().expect("worker_activity lock");
+            activity.insert(
+                worker_id.to_string(),
+                WorkerRuntimeActivity {
+                    turn_active: false,
+                    ..WorkerRuntimeActivity::default()
+                },
+            );
+        }
+
+        self.spawn_worker_event_pump(worker_id.to_string(), Arc::clone(&session));
+
+        let _ = self.store.append_worker_event(
+            worker_id,
+            WorkerEventKind::State,
+            &json!({ "event": "resumed" }),
+        );
+
+        let summary = if worker.latest_summary.trim().is_empty() {
+            "Sesión retomada.".to_string()
+        } else {
+            worker.latest_summary
+        };
+        let updated = self.store.update_worker_status_and_summary(
+            worker_id,
+            WorkerStatus::Idle,
+            Some(&summary),
+        )?;
+        self.broadcast(ServerMessage::WorkerUpdated {
+            worker: updated.clone(),
+        });
+        Ok(updated)
+    }
+
+    /// Sends a follow-up or steering message directly to a worker session, automatically
+    /// resuming a stopped, completed, or failed worker onto its saved session first.
     pub async fn send_worker_message(
-        &self,
+        self: &Arc<Self>,
         worker_id: &str,
         text: &str,
         images: &[ImageAttachment],
         mode: DeliveryMode,
     ) -> Result<PromptDisposition> {
-        let session = self.get_live_worker(worker_id)?;
+        let session = match self.get_live_worker(worker_id) {
+            Ok(session) => session,
+            Err(_) => {
+                if self.store.get_worker(worker_id)?.is_none() {
+                    return Err(anyhow!("worker '{worker_id}' not found"));
+                }
+                self.resume_worker(worker_id).await?;
+                self.get_live_worker(worker_id)?
+            }
+        };
         {
             let mut map = self.worker_activity.write().expect("worker_activity lock");
             let entry = map.entry(worker_id.to_string()).or_default();
@@ -666,6 +873,7 @@ impl OrchestratorManager {
             }
         }
 
+        self.clear_central_pending_inputs();
         if let Some(central) = self.central_session.lock().await.take() {
             let _ = central.shutdown().await;
         }
@@ -903,11 +1111,41 @@ impl OrchestratorManager {
                 }
                 return;
             }
+            AgentStreamEvent::NeedsInput {
+                request_id,
+                input_kind,
+                prompt,
+                options,
+            } => {
+                let pending = CentralPendingInput {
+                    request_id: request_id.clone(),
+                    kind: *input_kind,
+                    prompt: prompt.clone(),
+                    options: options.clone(),
+                };
+                self.central_pending_inputs
+                    .write()
+                    .expect("central_pending_inputs lock")
+                    .insert(request_id.clone(), pending);
+                self.broadcast(ServerMessage::ChatNeedsInput {
+                    request_id: request_id.clone(),
+                    kind: *input_kind,
+                    prompt: prompt.clone(),
+                    options: options.clone(),
+                });
+            }
             AgentStreamEvent::Exited { .. } => {
                 self.central_busy.store(false, Ordering::SeqCst);
-                let mut guard = self.central_session.lock().await;
-                if guard.as_ref().is_some_and(|s| Arc::ptr_eq(s, session)) {
-                    *guard = None;
+                let mut cleared_active = false;
+                {
+                    let mut guard = self.central_session.lock().await;
+                    if guard.as_ref().is_some_and(|s| Arc::ptr_eq(s, session)) {
+                        *guard = None;
+                        cleared_active = true;
+                    }
+                }
+                if cleared_active {
+                    self.clear_central_pending_inputs();
                 }
             }
             _ => {}
@@ -1470,6 +1708,23 @@ impl OrchestratorManager {
             )
         };
         self.emit_central_notice(worker_id, notice);
+    }
+
+    fn clear_central_pending_inputs(&self) {
+        let mut cleared: Vec<String> = {
+            let mut map = self
+                .central_pending_inputs
+                .write()
+                .expect("central_pending_inputs lock");
+            map.drain().map(|(id, _)| id).collect()
+        };
+        cleared.sort();
+        for request_id in cleared {
+            self.broadcast(ServerMessage::ChatInputResolved {
+                request_id,
+                status: PendingInputStatus::Cancelled,
+            });
+        }
     }
 
     fn cancel_open_pending_inputs(&self, worker_id: &str) -> Result<()> {

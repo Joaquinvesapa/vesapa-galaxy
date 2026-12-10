@@ -44,7 +44,7 @@ You have local MCP tools for managing workers:\n\
 - `agent_spawn`: Launch a new isolated worker with a chosen `profile`, clear `task`, and optional `cwd`, `label`, `runtime`, `model`, or `context`.\n\
 - `agent_list`: View all active and recent workers along with status, concise progress summaries, and open input requests.\n\
 - `agent_status`: Inspect structured status, latest summary, open pending input requests, and recent milestones for a single worker.\n\
-- `agent_message`: Send follow-up or steering instructions (`text`, optional `delivery_mode`), or answer/cancel a `waiting_input` worker's pending request using `request_id` with `confirmed`, `selected`, `value`, or `cancelled`.\n\
+- `agent_message`: Send follow-up or steering instructions (`text`, optional `delivery_mode`), or answer/cancel a `waiting_input` worker's pending request using `request_id` with `confirmed`, `selected`, `value`, or `cancelled`. If the worker is `stopped`, `completed`, or `failed`, `agent_message` automatically resumes it onto its saved session—always use `agent_message` to continue an existing worker rather than spawning a duplicate one.\n\
 - `agent_stop`: Gracefully stop a running worker and cancel any open pending inputs.\n\
 - `agent_output`: Fetch a bounded tail of a worker's recent messages and tool outcomes only when needed.\n\
 \n\
@@ -269,6 +269,10 @@ mod tests {
         assert!(
             CENTRAL_SYSTEM_PROMPT.contains("vesapa-central"),
             "CENTRAL_SYSTEM_PROMPT must scope Central's own memory saves to `vesapa-central`"
+        );
+        assert!(
+            CENTRAL_SYSTEM_PROMPT.contains("automatically resumes"),
+            "CENTRAL_SYSTEM_PROMPT must document that `agent_message` automatically resumes stopped/completed/failed workers"
         );
     }
 }

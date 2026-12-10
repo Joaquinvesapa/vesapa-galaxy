@@ -18,7 +18,7 @@ use orchestrator_daemon::auth::{constant_time_eq, is_allowed_origin, load_or_cre
 use orchestrator_daemon::server::{DaemonState, build_router, seed_central_auth_from};
 use orchestrator_protocol::{
     AgentStreamEvent, ChatRole, ClientMessage, DeliveryMode, ImageAttachment, InputResponse,
-    PendingInputKind, ServerMessage, WorkerStatus,
+    PendingInputKind, PendingInputStatus, ServerMessage, WorkerStatus,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -1773,4 +1773,382 @@ async fn websocket_chat_new_session_rotates_and_broadcasts_snapshot() {
         messages[0].content["text"],
         "Nueva sesión iniciada. El contexto del modelo está limpio."
     );
+}
+
+#[tokio::test]
+async fn websocket_central_needs_input_round_trip_and_replays_on_chat_history() {
+    let (_dir, host, ws_token, _mcp_token, runtime) = start_test_server().await;
+
+    let (mut ws1, _) = tokio_tungstenite::connect_async(format!("ws://{host}/ws"))
+        .await
+        .unwrap();
+    ws1.send(WsMessage::Text(
+        serde_json::to_string(&ClientMessage::Auth {
+            token: ws_token.clone(),
+        })
+        .unwrap()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let frame = ws1.next().await.unwrap().unwrap();
+    assert!(matches!(
+        serde_json::from_str::<ServerMessage>(frame.to_text().unwrap()).unwrap(),
+        ServerMessage::AuthOk { .. }
+    ));
+
+    // Trigger central session spawn via ChatSend.
+    ws1.send(WsMessage::Text(
+        serde_json::to_string(&ClientMessage::ChatSend {
+            text: "clean up worktree".into(),
+            images: vec![],
+            delivery_mode: DeliveryMode::Default,
+        })
+        .unwrap()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(Ok(frame)) = ws1.next().await {
+            if matches!(
+                serde_json::from_str::<ServerMessage>(frame.to_text().unwrap_or("")),
+                Ok(ServerMessage::ChatEvent {
+                    event: AgentStreamEvent::TurnSettled { .. }
+                })
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("central TurnSettled");
+
+    // Emit NeedsInput from Central session.
+    let central_session = runtime.latest();
+    let _ = central_session.tx.send(AgentStreamEvent::NeedsInput {
+        request_id: "central-ws-req-1".into(),
+        input_kind: PendingInputKind::Confirm,
+        prompt: "Remove worktree /tmp/wt?".into(),
+        options: None,
+    });
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(Ok(frame)) = ws1.next().await {
+            if let Ok(ServerMessage::ChatNeedsInput {
+                request_id,
+                kind,
+                prompt,
+                options,
+            }) = serde_json::from_str::<ServerMessage>(frame.to_text().unwrap_or(""))
+                && request_id == "central-ws-req-1"
+            {
+                assert_eq!(kind, PendingInputKind::Confirm);
+                assert_eq!(prompt, "Remove worktree /tmp/wt?");
+                assert_eq!(options, None);
+                break;
+            }
+        }
+    })
+    .await
+    .expect("ws1 received ChatNeedsInput");
+
+    // A reconnecting client requesting ChatHistory must receive ChatSnapshot followed by open ChatNeedsInput.
+    let (mut ws2, _) = tokio_tungstenite::connect_async(format!("ws://{host}/ws"))
+        .await
+        .unwrap();
+    ws2.send(WsMessage::Text(
+        serde_json::to_string(&ClientMessage::Auth { token: ws_token })
+            .unwrap()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let frame2 = ws2.next().await.unwrap().unwrap();
+    assert!(matches!(
+        serde_json::from_str::<ServerMessage>(frame2.to_text().unwrap()).unwrap(),
+        ServerMessage::AuthOk { .. }
+    ));
+
+    ws2.send(WsMessage::Text(
+        serde_json::to_string(&ClientMessage::ChatHistory {
+            cursor: None,
+            limit: Some(20),
+        })
+        .unwrap()
+        .into(),
+    ))
+    .await
+    .unwrap();
+
+    let mut saw_snapshot = false;
+    let mut saw_replayed_needs_input = false;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(Ok(frame)) = ws2.next().await {
+            match serde_json::from_str::<ServerMessage>(frame.to_text().unwrap_or("")) {
+                Ok(ServerMessage::ChatSnapshot { .. }) => {
+                    saw_snapshot = true;
+                }
+                Ok(ServerMessage::ChatNeedsInput {
+                    request_id,
+                    kind,
+                    prompt,
+                    ..
+                }) if request_id == "central-ws-req-1" => {
+                    assert!(saw_snapshot, "ChatNeedsInput replay must follow ChatSnapshot");
+                    assert_eq!(kind, PendingInputKind::Confirm);
+                    assert_eq!(prompt, "Remove worktree /tmp/wt?");
+                    saw_replayed_needs_input = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("ws2 received replayed ChatNeedsInput on ChatHistory");
+    assert!(saw_replayed_needs_input);
+
+    // Respond via ws2 and confirm both ws1 and ws2 receive ChatInputResolved(Answered).
+    ws2.send(WsMessage::Text(
+        serde_json::to_string(&ClientMessage::ChatRespondInput {
+            request_id: "central-ws-req-1".into(),
+            response: InputResponse::Confirmed { confirmed: true },
+        })
+        .unwrap()
+        .into(),
+    ))
+    .await
+    .unwrap();
+
+    for ws in [&mut ws1, &mut ws2] {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(Ok(frame)) = ws.next().await {
+                if let Ok(ServerMessage::ChatInputResolved { request_id, status }) =
+                    serde_json::from_str::<ServerMessage>(frame.to_text().unwrap_or(""))
+                    && request_id == "central-ws-req-1"
+                {
+                    assert_eq!(status, PendingInputStatus::Answered);
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("ChatInputResolved broadcast");
+    }
+
+    assert_eq!(
+        central_session.ui_responses.lock().unwrap().as_slice(),
+        &[(
+            "central-ws-req-1".to_string(),
+            InputResponse::Confirmed { confirmed: true }
+        )]
+    );
+
+    // Responding to an unknown request returns chat_respond_input_failed.
+    ws2.send(WsMessage::Text(
+        serde_json::to_string(&ClientMessage::ChatRespondInput {
+            request_id: "unknown-req".into(),
+            response: InputResponse::Cancelled,
+        })
+        .unwrap()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(Ok(frame)) = ws2.next().await {
+            if let Ok(ServerMessage::Error { code, .. }) =
+                serde_json::from_str::<ServerMessage>(frame.to_text().unwrap_or(""))
+            {
+                assert_eq!(code, "chat_respond_input_failed");
+                break;
+            }
+        }
+    })
+    .await
+    .expect("chat_respond_input_failed error");
+}
+
+#[tokio::test]
+async fn mcp_agent_message_auto_resumes_and_ws_worker_resume_reopens_stopped_worker() {
+    let (_dir, host, ws_token, mcp_token, runtime) = start_test_server().await;
+    let http = reqwest::Client::new();
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{host}/ws"))
+        .await
+        .unwrap();
+    ws.send(WsMessage::Text(
+        serde_json::to_string(&ClientMessage::Auth { token: ws_token })
+            .unwrap()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let frame = ws.next().await.unwrap().unwrap();
+    assert!(matches!(
+        serde_json::from_str::<ServerMessage>(frame.to_text().unwrap()).unwrap(),
+        ServerMessage::AuthOk { .. }
+    ));
+
+    // Spawn worker via MCP.
+    let spawn: Value = http
+        .post(format!("http://{host}/mcp"))
+        .bearer_auth(&mcp_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "agent_spawn",
+                "arguments": { "profile": "coder", "task": "Initial work" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let worker_val: Value =
+        serde_json::from_str(spawn["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let worker_id = worker_val["id"].as_str().unwrap().to_string();
+    assert_eq!(runtime.sessions.lock().unwrap().len(), 1);
+
+    // Stop worker via WS and wait for Stopped status.
+    ws.send(WsMessage::Text(
+        serde_json::to_string(&ClientMessage::WorkerStop {
+            worker_id: worker_id.clone(),
+        })
+        .unwrap()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(Ok(frame)) = ws.next().await {
+            if let Ok(ServerMessage::WorkerUpdated { worker }) =
+                serde_json::from_str::<ServerMessage>(frame.to_text().unwrap_or(""))
+                && worker.id == worker_id
+                && worker.status == WorkerStatus::Stopped
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("WorkerUpdated(Stopped) #1");
+
+    // 1. Explicit WS ClientMessage::WorkerResume resumes the stopped worker cleanly.
+    ws.send(WsMessage::Text(
+        serde_json::to_string(&ClientMessage::WorkerResume {
+            worker_id: worker_id.clone(),
+        })
+        .unwrap()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(Ok(frame)) = ws.next().await {
+            if let Ok(ServerMessage::WorkerUpdated { worker }) =
+                serde_json::from_str::<ServerMessage>(frame.to_text().unwrap_or(""))
+                && worker.id == worker_id
+                && worker.status == WorkerStatus::Idle
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("WorkerUpdated(Idle) after WorkerResume");
+    assert_eq!(runtime.sessions.lock().unwrap().len(), 2);
+
+    // Stop worker again.
+    ws.send(WsMessage::Text(
+        serde_json::to_string(&ClientMessage::WorkerStop {
+            worker_id: worker_id.clone(),
+        })
+        .unwrap()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(Ok(frame)) = ws.next().await {
+            if let Ok(ServerMessage::WorkerUpdated { worker }) =
+                serde_json::from_str::<ServerMessage>(frame.to_text().unwrap_or(""))
+                && worker.id == worker_id
+                && worker.status == WorkerStatus::Stopped
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("WorkerUpdated(Stopped) #2");
+
+    // 2. MCP agent_message on the stopped worker auto-resumes it and delivers the prompt.
+    let resp: Value = http
+        .post(format!("http://{host}/mcp"))
+        .bearer_auth(&mcp_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "agent_message",
+                "arguments": {
+                    "worker_id": worker_id,
+                    "text": "Pick up where you left off"
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp["result"]["isError"], false,
+        "agent_message should auto-resume stopped worker, got: {resp}"
+    );
+    let payload: Value =
+        serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(payload["kind"], "message_sent");
+    assert_eq!(runtime.sessions.lock().unwrap().len(), 3);
+    let resumed_session = runtime.latest();
+    assert!(
+        resumed_session
+            .sent_messages
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(txt, _)| txt == "Pick up where you left off"),
+        "auto-resumed worker session must receive the MCP message"
+    );
+
+    // 3. Unknown worker on WS WorkerResume returns worker_resume_failed.
+    ws.send(WsMessage::Text(
+        serde_json::to_string(&ClientMessage::WorkerResume {
+            worker_id: "missing-worker".into(),
+        })
+        .unwrap()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(Ok(frame)) = ws.next().await {
+            if let Ok(ServerMessage::Error { code, .. }) =
+                serde_json::from_str::<ServerMessage>(frame.to_text().unwrap_or(""))
+            {
+                assert_eq!(code, "worker_resume_failed");
+                break;
+            }
+        }
+    })
+    .await
+    .expect("worker_resume_failed error");
 }

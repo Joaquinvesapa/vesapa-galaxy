@@ -501,7 +501,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "agent_message",
-            "description": "Send a follow-up or steering message to a live worker, or answer/cancel an open waiting_input request.",
+            "description": "Send a follow-up or steering message to a worker, or answer/cancel an open waiting_input request. Automatically resumes a stopped, completed, or failed worker onto its saved session—use this to continue an existing worker rather than spawning a duplicate one.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
