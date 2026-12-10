@@ -14,7 +14,8 @@ view**.
 
 Top to bottom, following design `01-terminal-stream`:
 
-1. Header: daemon id, protocol version and URL.
+1. Header: daemon id, protocol version and URL; on the right, Central's
+   model and context usage (see [Context usage](#context-usage)).
 2. Chat stream (cardless): your messages sit on a highlighted band with a
    rose `▌›` edge; assistant replies start with `◆` on the plain background;
    `∴` thinking, `▸ tool  args … ok · 180ms` tool calls, dimmed `◇` system
@@ -59,6 +60,32 @@ the way back and which worker it is:
   `▲ Ctrl+K again to stop <label>` in the status strip and any other key
   cancels it. The view stays open on the stopped worker.
 - If the worker is dismissed elsewhere, the view closes by itself.
+
+## Context usage
+
+The daemon reports how full each agent's context window is
+(`chat.context_usage` for Central, `worker.context_usage` per worker: after
+every turn and compaction, and replayed on `chat.history`, `worker.list` and
+`worker.subscribe`). The TUI shows it in three places:
+
+```
+ vesapa-galaxy orchestrator-tui  ● daemon …        central · claude-sonnet-4 ▰▰▱▱▱▱▱▱ 42k/200k 21%
+ ← Central (Esc · Ctrl+O)   ◐ running  auth tests  [coder]   gpt-5 ▰▰▰▰▰▱▱▱ 130k/200k 65%  direct worker view
+ ● idle  auth tests  [coder]  12k/200k·6%  finished the fixture split
+```
+
+- Header: Central's model and usage.
+- Worker banner: the open worker's model and usage. The model comes from the
+  usage report, else from the worker record.
+- Drawer rows: each worker's `used/limit·pct%`.
+
+The meter and the percent are foam, gold from 65% and love from 85%. On a
+narrow terminal the header shortens the daemon URL first, then drops the
+model, then the meter. Nothing shows until the daemon has reported usage
+(Central reports after its first turn).
+
+The thinking level (effort) is not shown: the protocol does not carry it
+for Central or workers yet.
 
 ## Input requests (`needs_input`)
 

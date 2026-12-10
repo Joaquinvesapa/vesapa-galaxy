@@ -2,10 +2,11 @@
 //! no orchestration logic lives here.
 
 use orchestrator_protocol::{
-    ClientMessage, DeliveryMode, PendingInputRecord, PendingInputStatus, ServerMessage,
-    WorkerRecord, WorkerStatus,
+    ClientMessage, ContextUsage, DeliveryMode, PendingInputRecord, PendingInputStatus,
+    ServerMessage, WorkerRecord, WorkerStatus,
 };
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
@@ -88,6 +89,10 @@ pub struct App {
     pub central_inputs: Vec<Prompt>,
     /// The ask box answering those requests.
     pub ask: AskBox,
+    /// Central's context window usage (`chat.context_usage`), if reported.
+    pub central_usage: Option<ContextUsage>,
+    /// Each worker's context window usage (`worker.context_usage`).
+    worker_usage: HashMap<String, ContextUsage>,
     pub selected_worker_id: Option<String>,
     pub chat: ChatStream,
     /// The open direct worker view (Ctrl+O), if any.
@@ -119,6 +124,8 @@ impl App {
             pending_inputs: Vec::new(),
             central_inputs: Vec::new(),
             ask: AskBox::default(),
+            central_usage: None,
+            worker_usage: HashMap::new(),
             selected_worker_id: None,
             chat: ChatStream::default(),
             worker_view: None,
@@ -192,6 +199,9 @@ impl App {
                 for id in open {
                     self.prompt_arrived(&id);
                 }
+                let workers = &self.workers;
+                self.worker_usage
+                    .retain(|id, _| workers.iter().any(|w| &w.id == id));
                 self.normalize_selection();
                 if self.worker_view.is_some() && self.viewed_worker().is_none() {
                     self.close_worker_view();
@@ -210,6 +220,7 @@ impl App {
                     self.close_worker_view();
                 }
                 let prev_idx = self.selected_index();
+                self.worker_usage.remove(&worker_id);
                 self.workers.retain(|w| w.id != worker_id);
                 self.pending_inputs.retain(|p| p.worker_id != worker_id);
                 if self.selected_index().is_none() {
@@ -269,7 +280,16 @@ impl App {
                 for prompt in std::mem::take(&mut self.central_inputs) {
                     self.ask.answering.remove(&prompt.request_id);
                 }
+                // Another session's usage no longer applies; the daemon
+                // sends the current one right after the snapshot.
+                if self.chat.session_id.as_deref() != Some(session_id.as_str()) {
+                    self.central_usage = None;
+                }
                 self.chat.load_snapshot(session_id, messages, has_more);
+            }
+            ServerMessage::ChatContextUsage { usage } => self.central_usage = usage,
+            ServerMessage::WorkerContextUsage { worker_id, usage } => {
+                self.worker_usage.insert(worker_id, usage);
             }
             ServerMessage::ChatEvent { event } => self.chat.apply_event(event),
             ServerMessage::WorkerHistory { worker_id, events } => {
@@ -564,6 +584,11 @@ impl App {
     }
 
     /// The record of the worker open in the direct view.
+    /// A worker's last reported context usage.
+    pub fn worker_usage(&self, worker_id: &str) -> Option<&ContextUsage> {
+        self.worker_usage.get(worker_id)
+    }
+
     pub fn viewed_worker(&self) -> Option<&WorkerRecord> {
         let id = self.viewed_worker_id()?;
         self.workers.iter().find(|w| w.id == id)
@@ -2390,5 +2415,96 @@ pub(crate) mod tests {
             app.last_error.as_deref(),
             Some("not connected to the daemon")
         );
+    }
+
+    fn ctx(tokens: u64, model: Option<&str>) -> orchestrator_protocol::ContextUsage {
+        orchestrator_protocol::ContextUsage {
+            tokens: Some(tokens),
+            context_window: 200_000,
+            percent: None,
+            model: model.map(str::to_string),
+        }
+    }
+
+    fn snapshot(session: &str) -> ServerMessage {
+        ServerMessage::ChatSnapshot {
+            session_id: session.into(),
+            messages: vec![],
+            has_more: false,
+            next_cursor: None,
+        }
+    }
+
+    #[test]
+    fn context_usage_is_mirrored_for_central_and_each_worker() {
+        let mut app = connected();
+        assert_eq!(app.central_usage, None);
+        app.apply(ServerMessage::ChatContextUsage {
+            usage: Some(ctx(42_000, Some("anthropic/claude"))),
+        });
+        assert_eq!(
+            app.central_usage,
+            Some(ctx(42_000, Some("anthropic/claude")))
+        );
+        app.apply(ServerMessage::WorkerContextUsage {
+            worker_id: "a".into(),
+            usage: ctx(1_000, None),
+        });
+        app.apply(ServerMessage::WorkerContextUsage {
+            worker_id: "a".into(),
+            usage: ctx(2_000, None),
+        });
+        assert_eq!(app.worker_usage("a"), Some(&ctx(2_000, None)));
+        assert_eq!(app.worker_usage("b"), None);
+        // A reset Central reports no usage.
+        app.apply(ServerMessage::ChatContextUsage { usage: None });
+        assert_eq!(app.central_usage, None);
+        assert_eq!(app.worker_usage("a"), Some(&ctx(2_000, None)));
+    }
+
+    #[test]
+    fn worker_usage_goes_with_dismissed_or_vanished_workers() {
+        let mut app = connected();
+        app.apply(ServerMessage::WorkerSnapshot {
+            workers: vec![
+                worker("a", WorkerStatus::Idle, 2),
+                worker("b", WorkerStatus::Idle, 1),
+                worker("c", WorkerStatus::Idle, 0),
+            ],
+            pending_inputs: vec![],
+        });
+        for id in ["a", "b", "c"] {
+            app.apply(ServerMessage::WorkerContextUsage {
+                worker_id: id.into(),
+                usage: ctx(1_000, None),
+            });
+        }
+        app.apply(ServerMessage::WorkerDismissed {
+            worker_id: "a".into(),
+        });
+        assert_eq!(app.worker_usage("a"), None);
+        app.apply(ServerMessage::WorkerSnapshot {
+            workers: vec![worker("c", WorkerStatus::Idle, 0)],
+            pending_inputs: vec![],
+        });
+        assert_eq!(app.worker_usage("b"), None);
+        assert_eq!(app.worker_usage("c"), Some(&ctx(1_000, None)));
+    }
+
+    #[test]
+    fn a_new_central_session_drops_the_old_usage() {
+        let mut app = connected();
+        app.apply(snapshot("s1"));
+        app.apply(ServerMessage::ChatContextUsage {
+            usage: Some(ctx(42_000, None)),
+        });
+        app.apply(snapshot("s1"));
+        assert_eq!(
+            app.central_usage,
+            Some(ctx(42_000, None)),
+            "same session keeps it"
+        );
+        app.apply(snapshot("s2"));
+        assert_eq!(app.central_usage, None);
     }
 }

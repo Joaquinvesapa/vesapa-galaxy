@@ -21,8 +21,8 @@ use orchestrator_core::store::StateStore;
 use orchestrator_daemon::auth::load_or_create_token;
 use orchestrator_daemon::server::{DaemonState, build_router};
 use orchestrator_protocol::{
-    AgentStreamEvent, ChatRole, DeliveryMode, ImageAttachment, InputResponse, ServerMessage,
-    WorkerRecord, WorkerStatus,
+    AgentStreamEvent, ChatRole, ContextUsage, DeliveryMode, ImageAttachment, InputResponse,
+    ServerMessage, WorkerRecord, WorkerStatus,
 };
 use orchestrator_tui::client::{self, ServerEvent};
 use serde_json::json;
@@ -152,12 +152,15 @@ pub async fn read_until(
 /// `hold`, which stays running until `chat.abort` settles it as aborted.
 pub struct StubRuntime {
     pub sessions: Mutex<Vec<Arc<StubSession>>>,
+    /// Context usage every session spawned from now on reports.
+    pub usage: Mutex<Option<ContextUsage>>,
 }
 
 impl StubRuntime {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             sessions: Mutex::new(Vec::new()),
+            usage: Mutex::new(None),
         })
     }
 
@@ -180,6 +183,7 @@ impl AgentRuntime for StubRuntime {
             images: Mutex::new(Vec::new()),
             aborts: Mutex::new(0),
             responses: Mutex::new(Vec::new()),
+            usage: Mutex::new(self.usage.lock().unwrap().clone()),
         });
         self.sessions.lock().unwrap().push(Arc::clone(&session));
         Ok(session)
@@ -194,6 +198,8 @@ pub struct StubSession {
     pub aborts: Mutex<usize>,
     /// `respond_ui_request` calls, in order.
     pub responses: Mutex<Vec<(String, InputResponse)>>,
+    /// Returned by `get_context_usage`.
+    pub usage: Mutex<Option<ContextUsage>>,
 }
 
 impl StubSession {
@@ -243,6 +249,10 @@ impl AgentSession for StubSession {
 
     async fn get_state(&self) -> Result<SessionState> {
         Ok(SessionState::default())
+    }
+
+    async fn get_context_usage(&self) -> Result<Option<ContextUsage>> {
+        Ok(self.usage.lock().unwrap().clone())
     }
 
     async fn switch_session(&self, _session_path: &Path) -> Result<()> {

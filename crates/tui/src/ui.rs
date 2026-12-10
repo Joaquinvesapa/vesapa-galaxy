@@ -12,6 +12,8 @@ use crate::app::{App, ConnectionState};
 use crate::ask::Choice;
 use crate::chat::{ChatEntry, ToolState};
 use crate::markdown;
+use crate::usage::{self, Level};
+use orchestrator_protocol::ContextUsage;
 
 /// Noir palette tokens used by the TUI.
 pub mod noir {
@@ -176,12 +178,93 @@ fn render_worker_banner(frame: &mut Frame, area: Rect, app: &App) {
             spans.push(Span::styled(format!("  {cwd}"), bar.fg(noir::SUBTLE)));
         }
     }
-    let tag = "direct worker view ";
-    let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
-    let pad = (area.width as usize).saturating_sub(used + tag.chars().count());
+    let width = area.width as usize;
+    let used = spans_width(&spans);
+    let tag = Span::styled("direct worker view ", bar.fg(noir::MUTED));
+    let worker_usage = app
+        .viewed_worker()
+        .and_then(|w| app.worker_usage(&w.id).map(|u| (w, u)));
+    // The worker's usage goes right, before the tag; the tag goes first
+    // when both do not fit.
+    let right = match worker_usage {
+        Some((worker, usage)) => {
+            let model = usage.model.as_deref().or(worker.model.as_deref());
+            let with_tag = width.saturating_sub(used + tag.content.chars().count() + 4);
+            match fit_usage(usage, model, with_tag, bar) {
+                Some(mut fitted) => {
+                    fitted.push(Span::styled("  ", bar));
+                    fitted.push(tag);
+                    fitted
+                }
+                None => {
+                    let mut fitted = fit_usage(usage, model, width.saturating_sub(used + 3), bar)
+                        .unwrap_or_default();
+                    fitted.push(Span::styled(" ", bar));
+                    fitted
+                }
+            }
+        }
+        None => vec![tag],
+    };
+    let pad = width.saturating_sub(used + spans_width(&right));
     spans.push(Span::styled(" ".repeat(pad.max(2)), bar));
-    spans.push(Span::styled(tag, bar.fg(noir::MUTED)));
+    spans.extend(right);
     frame.render_widget(Paragraph::new(Line::from(spans)).style(bar), area);
+}
+
+fn spans_width(spans: &[Span]) -> usize {
+    spans.iter().map(|s| s.content.chars().count()).sum()
+}
+
+fn usage_color(level: Level) -> Color {
+    match level {
+        Level::Normal => noir::FOAM,
+        Level::High => noir::GOLD,
+        Level::Critical => noir::LOVE,
+    }
+}
+
+/// `[model ]▰▰▱▱▱▱▱▱ 42k/200k 21%`: the meter and percent take the fill
+/// color (foam, gold from 65%, love from 85%), empty cells stay muted.
+fn usage_spans(usage: &ContextUsage, model: Option<&str>, base: Style) -> Vec<Span<'static>> {
+    let pct = usage::percent(usage);
+    let color = usage_color(usage::level(pct));
+    let filled = usage::filled_cells(pct);
+    let mut spans = Vec::new();
+    if let Some(model) = model.and_then(usage::model_short) {
+        spans.push(Span::styled(format!("{model} "), base.fg(noir::SUBTLE)));
+    }
+    spans.push(Span::styled("▰".repeat(filled), base.fg(color)));
+    spans.push(Span::styled(
+        "▱".repeat(usage::METER_CELLS - filled),
+        base.fg(noir::MUTED),
+    ));
+    let numbers = usage::numbers(usage);
+    match numbers.rsplit_once(' ') {
+        Some((counts, pct)) => {
+            spans.push(Span::styled(format!(" {counts} "), base.fg(noir::SUBTLE)));
+            spans.push(Span::styled(pct.to_string(), base.fg(color)));
+        }
+        None => spans.push(Span::styled(format!(" {numbers}"), base.fg(noir::SUBTLE))),
+    }
+    spans
+}
+
+/// The widest usage form that fits in `room` cells: with the model, then
+/// without it, then the bare numbers.
+fn fit_usage(
+    usage: &ContextUsage,
+    model: Option<&str>,
+    room: usize,
+    base: Style,
+) -> Option<Vec<Span<'static>>> {
+    [
+        usage_spans(usage, model, base),
+        usage_spans(usage, None, base),
+        vec![Span::styled(usage::numbers(usage), base.fg(noir::SUBTLE))],
+    ]
+    .into_iter()
+    .find(|spans| spans_width(spans) <= room)
 }
 
 fn render_header(frame: &mut Frame, area: Rect, app: &App) {
@@ -200,16 +283,53 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
             ("○", format!("disconnected: {reason}"), noir::LOVE)
         }
     };
-    let line = Line::from(vec![
+    let mut spans = vec![
         Span::styled(
             " vesapa-galaxy ",
             Style::default().fg(noir::ROSE).add_modifier(Modifier::BOLD),
         ),
         Span::styled("orchestrator-tui  ", Style::default().fg(noir::SUBTLE)),
         Span::styled(format!("{glyph} "), Style::default().fg(color)),
-        Span::styled(text, Style::default().fg(noir::TEXT)),
-    ]);
-    frame.render_widget(Paragraph::new(line), area);
+    ];
+    let width = area.width as usize;
+    let fixed = spans_width(&spans);
+    // Central's usage sits on the right; the connection text is shortened
+    // for it, down to this many cells.
+    const MIN_TEXT: usize = 12;
+    let right = app.central_usage.as_ref().and_then(|usage| {
+        let room = width.saturating_sub(fixed + MIN_TEXT + 3);
+        let labeled = |mut spans: Vec<Span<'static>>| {
+            spans.insert(
+                0,
+                Span::styled("central · ", Style::default().fg(noir::MUTED)),
+            );
+            spans
+        };
+        let base = Style::default();
+        [
+            labeled(usage_spans(usage, usage.model.as_deref(), base)),
+            labeled(usage_spans(usage, None, base)),
+            vec![Span::styled(usage::numbers(usage), base.fg(noir::SUBTLE))],
+        ]
+        .into_iter()
+        .find(|spans| spans_width(spans) <= room)
+        .map(|mut right| {
+            right.push(Span::raw(" "));
+            right
+        })
+    });
+    match right {
+        Some(right) => {
+            let room = width.saturating_sub(fixed + spans_width(&right) + 2);
+            let text = truncate(&text, room);
+            let pad = width.saturating_sub(fixed + text.chars().count() + spans_width(&right));
+            spans.push(Span::styled(text, Style::default().fg(noir::TEXT)));
+            spans.push(Span::raw(" ".repeat(pad)));
+            spans.extend(right);
+        }
+        None => spans.push(Span::styled(text, Style::default().fg(noir::TEXT))),
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 fn render_stream(frame: &mut Frame, area: Rect, app: &App) {
@@ -716,6 +836,7 @@ fn render_workers(frame: &mut Frame, area: Rect, app: &App) {
             ListItem::new(worker_line(
                 worker,
                 app.pending_count(&worker.id),
+                app.worker_usage(&worker.id),
                 label_width,
             ))
         })
@@ -810,7 +931,12 @@ fn render_composer(frame: &mut Frame, area: Rect, app: &App) {
     }
 }
 
-fn worker_line(worker: &WorkerRecord, pending: usize, label_width: usize) -> Line<'static> {
+fn worker_line(
+    worker: &WorkerRecord,
+    pending: usize,
+    usage: Option<&ContextUsage>,
+    label_width: usize,
+) -> Line<'static> {
     let badge = status_badge(worker.status);
     let mut spans = vec![
         Span::styled(
@@ -830,6 +956,13 @@ fn worker_line(worker: &WorkerRecord, pending: usize, label_width: usize) -> Lin
             Style::default().fg(noir::IRIS),
         ),
     ];
+    if let Some(usage) = usage {
+        let color = usage_color(usage::level(usage::percent(usage)));
+        spans.push(Span::styled(
+            format!("{}  ", usage::short(usage)),
+            Style::default().fg(color),
+        ));
+    }
     if pending > 0 {
         spans.push(Span::styled(
             format!("▲ {pending} input  "),
@@ -1862,5 +1995,156 @@ mod tests {
             assert!(ASK_KEY_HINTS.contains(hint), "{hint}");
         }
         assert!(ASK_KEY_HINTS.chars().count() < 159);
+    }
+
+    fn usage(tokens: u64, model: Option<&str>) -> orchestrator_protocol::ContextUsage {
+        orchestrator_protocol::ContextUsage {
+            tokens: Some(tokens),
+            context_window: 200_000,
+            percent: None,
+            model: model.map(str::to_string),
+        }
+    }
+
+    /// Foreground of the meter cells in the row holding `needle`.
+    fn meter_colors(buffer: &ratatui::buffer::Buffer, needle: &str) -> Vec<(String, Color)> {
+        let (y, _) = row_with(buffer, needle);
+        (0..buffer.area.width)
+            .map(|x| &buffer[(x, y)])
+            .filter(|cell| matches!(cell.symbol(), "▰" | "▱"))
+            .map(|cell| (cell.symbol().to_string(), cell.fg))
+            .collect()
+    }
+
+    #[test]
+    fn header_shows_central_model_and_a_colored_context_meter() {
+        let mut app = connected_app();
+        let screen = render_to_string(&app, 160, 10);
+        let header = screen.lines().next().unwrap();
+        assert!(
+            !header.contains("central ·"),
+            "no usage, no meter: {header}"
+        );
+        assert!(!header.contains('▱'), "{header}");
+
+        app.apply(ServerMessage::ChatContextUsage {
+            usage: Some(usage(42_000, Some("anthropic/claude-sonnet-4"))),
+        });
+        let screen = render_to_string(&app, 160, 10);
+        let header = screen.lines().next().unwrap();
+        assert!(
+            header
+                .trim_end()
+                .ends_with("central · claude-sonnet-4 ▰▰▱▱▱▱▱▱ 42k/200k 21%"),
+            "{header}"
+        );
+        assert!(
+            header.contains("● daemon daemon-abc · protocol v1"),
+            "{header}"
+        );
+        let buffer = render_buffer(&app, 160, 10);
+        let meter = meter_colors(&buffer, "42k/200k");
+        assert_eq!(meter.len(), 8);
+        assert_eq!(meter[0], ("▰".to_string(), noir::FOAM));
+        assert_eq!(meter[7], ("▱".to_string(), noir::MUTED));
+    }
+
+    #[test]
+    fn meter_turns_gold_then_love_as_the_window_fills() {
+        let mut app = connected_app();
+        for (tokens, color) in [(130_000, noir::GOLD), (180_000, noir::LOVE)] {
+            app.apply(ServerMessage::ChatContextUsage {
+                usage: Some(usage(tokens, None)),
+            });
+            let buffer = render_buffer(&app, 160, 10);
+            let meter = meter_colors(&buffer, "/200k");
+            assert!(
+                meter
+                    .iter()
+                    .filter(|(s, _)| s == "▰")
+                    .all(|(_, c)| *c == color)
+            );
+            let (y, text) = row_with(&buffer, "/200k");
+            let pct = col_of(&text, "%") - 1;
+            assert_eq!(buffer[(pct, y)].fg, color, "{text}");
+        }
+        let screen = render_to_string(&app, 160, 10);
+        assert!(
+            screen
+                .lines()
+                .next()
+                .unwrap()
+                .contains("central · ▰▰▰▰▰▰▰▱ 180k/200k 90%")
+        );
+    }
+
+    #[test]
+    fn narrow_headers_shorten_the_url_before_the_meter() {
+        let mut app = connected_app();
+        app.apply(ServerMessage::ChatContextUsage {
+            usage: Some(usage(42_000, Some("anthropic/claude-sonnet-4"))),
+        });
+        let screen = render_to_string(&app, 110, 10);
+        let header = screen.lines().next().unwrap();
+        assert!(
+            header.contains("central · claude-sonnet-4 ▰▰▱▱▱▱▱▱ 42k/200k 21%"),
+            "{header}"
+        );
+        assert!(header.contains("● daemon daemon-abc"), "{header}");
+        assert!(header.contains('…'), "{header}");
+
+        let screen = render_to_string(&app, 70, 10);
+        let header = screen.lines().next().unwrap();
+        assert!(header.contains("42k/200k"), "the numbers stay: {header}");
+        assert!(header.contains("● "), "{header}");
+        assert!(
+            !header.contains("claude-sonnet-4"),
+            "the model goes first: {header}"
+        );
+    }
+
+    #[test]
+    fn worker_banner_and_drawer_rows_show_each_worker_usage() {
+        let mut app = connected_app();
+        let mut w1 = worker("w1", WorkerStatus::Running, 30);
+        w1.model = Some("openai/gpt-5".into());
+        app.apply(ServerMessage::WorkerSnapshot {
+            workers: vec![w1, worker("w2", WorkerStatus::Idle, 20)],
+            pending_inputs: vec![],
+        });
+        app.apply(ServerMessage::WorkerContextUsage {
+            worker_id: "w1".into(),
+            usage: usage(12_000, None),
+        });
+        app.drawer_open = true;
+        let screen = render_to_string(&app, 160, 14);
+        let row1 = screen.lines().find(|l| l.contains("label-w1")).unwrap();
+        assert!(
+            row1.contains("[coder]  12k/200k·6%  summary of w1"),
+            "{row1}"
+        );
+        let row2 = screen.lines().find(|l| l.contains("label-w2")).unwrap();
+        assert!(
+            row2.contains("[coder]  summary of w2"),
+            "no usage yet: {row2}"
+        );
+
+        app.on_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        let screen = render_to_string(&app, 160, 14);
+        let banner = screen.lines().find(|l| l.contains(BACK_HINT)).unwrap();
+        assert!(
+            banner.contains("gpt-5 ▰▱▱▱▱▱▱▱ 12k/200k 6%  direct worker view"),
+            "model falls back to the worker record: {banner}"
+        );
+        assert!(!banner.contains("central ·"), "{banner}");
+
+        // The usage's own model wins over the record's.
+        app.apply(ServerMessage::WorkerContextUsage {
+            worker_id: "w1".into(),
+            usage: usage(12_000, Some("openai/gpt-5-mini")),
+        });
+        let screen = render_to_string(&app, 160, 14);
+        let banner = screen.lines().find(|l| l.contains(BACK_HINT)).unwrap();
+        assert!(banner.contains("gpt-5-mini ▰▱"), "{banner}");
     }
 }

@@ -13,3 +13,4 @@ pub mod config;
 pub mod highlight;
 pub mod markdown;
 pub mod ui;
+pub mod usage;
