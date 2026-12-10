@@ -25,7 +25,10 @@ pub fn load_or_create_token(path: &Path) -> Result<String> {
     {
         reject_symlink(parent)?;
         fs::create_dir_all(parent).with_context(|| {
-            format!("failed to create token parent directory '{}'", parent.display())
+            format!(
+                "failed to create token parent directory '{}'",
+                parent.display()
+            )
         })?;
         enforce_dir_permissions(parent)?;
     }
@@ -33,7 +36,10 @@ pub fn load_or_create_token(path: &Path) -> Result<String> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
-                bail!("refusing to follow symlink at token file '{}'", path.display());
+                bail!(
+                    "refusing to follow symlink at token file '{}'",
+                    path.display()
+                );
             }
             if !meta.file_type().is_file() {
                 bail!(
@@ -72,18 +78,20 @@ pub(crate) fn reject_symlink(path: &Path) -> Result<()> {
             Ok(())
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err).with_context(|| {
-            format!("failed to inspect metadata for '{}'", path.display())
-        }),
+        Err(err) => {
+            Err(err).with_context(|| format!("failed to inspect metadata for '{}'", path.display()))
+        }
     }
 }
 
 pub(crate) fn enforce_dir_permissions(path: &Path) -> Result<()> {
-    let meta = fs::symlink_metadata(path).with_context(|| {
-        format!("failed to inspect directory metadata '{}'", path.display())
-    })?;
+    let meta = fs::symlink_metadata(path)
+        .with_context(|| format!("failed to inspect directory metadata '{}'", path.display()))?;
     if meta.file_type().is_symlink() {
-        bail!("refusing to follow symlink at directory '{}'", path.display());
+        bail!(
+            "refusing to follow symlink at directory '{}'",
+            path.display()
+        );
     }
     if !meta.file_type().is_dir() {
         bail!("expected directory at '{}'", path.display());
@@ -106,7 +114,10 @@ pub(crate) fn write_secret_file(path: &Path, contents: &[u8]) -> Result<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
-                bail!("refusing to follow symlink at secret file '{}'", path.display());
+                bail!(
+                    "refusing to follow symlink at secret file '{}'",
+                    path.display()
+                );
             }
             if !meta.file_type().is_file() {
                 bail!(
@@ -118,7 +129,10 @@ pub(crate) fn write_secret_file(path: &Path, contents: &[u8]) -> Result<()> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => {
             return Err(err).with_context(|| {
-                format!("failed to inspect secret file metadata '{}'", path.display())
+                format!(
+                    "failed to inspect secret file metadata '{}'",
+                    path.display()
+                )
             });
         }
     }
@@ -186,7 +200,10 @@ pub(crate) fn write_secret_file(path: &Path, contents: &[u8]) -> Result<()> {
 
 pub(crate) fn enforce_token_file_permissions(path: &Path) -> Result<()> {
     let meta = fs::symlink_metadata(path).with_context(|| {
-        format!("failed to inspect secret file metadata '{}'", path.display())
+        format!(
+            "failed to inspect secret file metadata '{}'",
+            path.display()
+        )
     })?;
     if meta.file_type().is_symlink() {
         bail!(
@@ -204,9 +221,8 @@ pub(crate) fn enforce_token_file_permissions(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).with_context(|| {
-            format!("failed to set 0600 permissions on '{}'", path.display())
-        })?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("failed to set 0600 permissions on '{}'", path.display()))?;
     }
     Ok(())
 }

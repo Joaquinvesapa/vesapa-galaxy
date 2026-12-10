@@ -42,10 +42,8 @@ impl fmt::Debug for McpTransport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Http { url, headers } => {
-                let redacted_headers: BTreeMap<&str, &str> = headers
-                    .keys()
-                    .map(|k| (k.as_str(), "<redacted>"))
-                    .collect();
+                let redacted_headers: BTreeMap<&str, &str> =
+                    headers.keys().map(|k| (k.as_str(), "<redacted>")).collect();
                 f.debug_struct("Http")
                     .field("url", url)
                     .field("headers", &redacted_headers)
@@ -57,10 +55,8 @@ impl fmt::Debug for McpTransport {
                 env,
                 cwd,
             } => {
-                let redacted_env: BTreeMap<&str, &str> = env
-                    .keys()
-                    .map(|k| (k.as_str(), "<redacted>"))
-                    .collect();
+                let redacted_env: BTreeMap<&str, &str> =
+                    env.keys().map(|k| (k.as_str(), "<redacted>")).collect();
                 f.debug_struct("Stdio")
                     .field("command", command)
                     .field("args", args)
@@ -127,11 +123,7 @@ impl McpServerConfig {
     }
 
     /// Create a stdio MCP server entry.
-    pub fn stdio(
-        name: impl Into<String>,
-        command: impl Into<String>,
-        args: Vec<String>,
-    ) -> Self {
+    pub fn stdio(name: impl Into<String>, command: impl Into<String>, args: Vec<String>) -> Self {
         Self {
             name: name.into(),
             transport: McpTransport::Stdio {
@@ -388,12 +380,8 @@ pub trait AgentSession: Send + Sync {
     async fn new_session(&self, parent_session: Option<&Path>) -> Result<SessionState>;
 
     /// Switch the active provider/model and optional thinking level.
-    async fn set_model(
-        &self,
-        provider: &str,
-        model_id: &str,
-        thinking: Option<&str>,
-    ) -> Result<()>;
+    async fn set_model(&self, provider: &str, model_id: &str, thinking: Option<&str>)
+    -> Result<()>;
 
     /// Update only the thinking/reasoning effort level on the live session.
     async fn set_thinking_level(&self, _level: &str) -> Result<()> {

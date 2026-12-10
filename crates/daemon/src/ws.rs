@@ -4,8 +4,8 @@ use std::collections::HashSet;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::http::header::ORIGIN;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -112,7 +112,10 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<DaemonState>) {
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                    warn!(skipped, "websocket client lagged behind daemon broadcast stream");
+                    warn!(
+                        skipped,
+                        "websocket client lagged behind daemon broadcast stream"
+                    );
                 }
                 Err(broadcast::error::RecvError::Closed) => break,
             }
@@ -165,7 +168,9 @@ async fn perform_auth_handshake(socket: &mut WebSocket, state: &DaemonState) -> 
                 Some(Ok(Message::Text(text))) => return Ok(text.to_string()),
                 Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => continue,
                 Some(Ok(Message::Close(_))) | None => return Err("connection closed before auth"),
-                Some(Ok(Message::Binary(_))) => return Err("first frame must be a JSON auth frame"),
+                Some(Ok(Message::Binary(_))) => {
+                    return Err("first frame must be a JSON auth frame");
+                }
                 Some(Err(_)) => return Err("websocket read error during auth"),
             }
         }

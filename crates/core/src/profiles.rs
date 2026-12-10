@@ -252,10 +252,11 @@ fn load_profile_file(path: &Path) -> ProfileResult<WorkerProfile> {
         source,
     })?;
 
-    let raw: RawWorkerProfile = toml::from_str(&raw_toml).map_err(|source| ProfileError::Parse {
-        path: path.to_path_buf(),
-        source,
-    })?;
+    let raw: RawWorkerProfile =
+        toml::from_str(&raw_toml).map_err(|source| ProfileError::Parse {
+            path: path.to_path_buf(),
+            source,
+        })?;
 
     let id = raw.id.trim().to_string();
     if id.is_empty() {

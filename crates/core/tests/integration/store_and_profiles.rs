@@ -66,8 +66,12 @@ fn store_file_enables_wal_and_foreign_keys_and_persists_across_reopen() {
         assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
 
         // Foreign keys enforced: inserting an event for a non-existent worker must fail.
-        let fk_err = store.append_worker_event("missing-worker", WorkerEventKind::State, &json!({}));
-        assert!(fk_err.is_err(), "foreign keys must reject orphan worker_events");
+        let fk_err =
+            store.append_worker_event("missing-worker", WorkerEventKind::State, &json!({}));
+        assert!(
+            fk_err.is_err(),
+            "foreign keys must reject orphan worker_events"
+        );
 
         let worker = sample_worker("w-persist", "Persist Test", 1_000);
         store.insert_worker(&worker).expect("insert worker");
@@ -249,9 +253,7 @@ fn store_pending_inputs_open_and_resolve_transitions() {
     assert_eq!(fetched, req2);
 
     // List all open vs filtered by worker.
-    let all_open = store
-        .list_open_pending_inputs(None)
-        .expect("list all open");
+    let all_open = store.list_open_pending_inputs(None).expect("list all open");
     assert_eq!(all_open.len(), 3);
 
     let w1_open = store
@@ -290,7 +292,10 @@ fn store_pending_inputs_open_and_resolve_transitions() {
         PendingInputStatus::Cancelled,
         Some(&json!({"changed": true})),
     );
-    assert!(matches!(double_resolve, Err(StoreError::InvalidTransition(_))));
+    assert!(matches!(
+        double_resolve,
+        Err(StoreError::InvalidTransition(_))
+    ));
     let still_answered = store
         .get_pending_input("req-1")
         .expect("get req1")
@@ -678,7 +683,10 @@ instructions_file = "prompts/security.md"
 
     let comb = registry.get("combined").expect("combined profile");
     assert!(comb.instructions.contains("Inline header."));
-    assert!(comb.instructions.contains("Audit every boundary carefully."));
+    assert!(
+        comb.instructions
+            .contains("Audit every boundary carefully.")
+    );
 
     // Missing instructions_file must return an error.
     let bad_dir = tempdir().expect("tempdir bad");
@@ -952,9 +960,19 @@ fn store_reconcile_orphaned_workers_stops_live_cancels_open_inputs_and_preserves
     assert!(got_idle.latest_summary.ends_with("[daemon restarted]"));
 
     // Verify non-orphaned workers were left completely untouched.
-    for original in [&w_completed, &w_failed, &w_stopped, &w_paused, &w_handed_off] {
+    for original in [
+        &w_completed,
+        &w_failed,
+        &w_stopped,
+        &w_paused,
+        &w_handed_off,
+    ] {
         let fetched = store.get_worker(&original.id).unwrap().unwrap();
-        assert_eq!(&fetched, original, "worker {} should stay untouched", original.id);
+        assert_eq!(
+            &fetched, original,
+            "worker {} should stay untouched",
+            original.id
+        );
     }
 
     // Verify pending inputs: orphaned + terminal open inputs are cancelled; answered & paused preserved.
@@ -1136,11 +1154,19 @@ fn store_migrates_legacy_workers_table_and_persists_preferences_and_usage_ledger
         .set_preference("central.model", Some("claude-bridge/claude-haiku-5-5"))
         .expect("set pref");
     assert_eq!(
-        store.get_preference("central.model").expect("get pref").as_deref(),
+        store
+            .get_preference("central.model")
+            .expect("get pref")
+            .as_deref(),
         Some("claude-bridge/claude-haiku-5-5")
     );
-    store.set_preference("central.model", None).expect("clear pref");
-    assert_eq!(store.get_preference("central.model").expect("get cleared"), None);
+    store
+        .set_preference("central.model", None)
+        .expect("clear pref");
+    assert_eq!(
+        store.get_preference("central.model").expect("get cleared"),
+        None
+    );
 
     // Usage ledger upserts monotonically.
     let t1 = UsageTotals {
@@ -1166,7 +1192,9 @@ fn store_migrates_legacy_workers_table_and_persists_preferences_and_usage_ledger
         .upsert_usage_totals("worker", "w-old", &t2)
         .expect("upsert usage 2");
     assert_eq!(
-        store.get_usage_totals("worker", "w-old").expect("get usage"),
+        store
+            .get_usage_totals("worker", "w-old")
+            .expect("get usage"),
         Some(t2)
     );
 }

@@ -323,8 +323,8 @@ fn render_model_picker(frame: &mut Frame, area: Rect, app: &App, picker: &ModelP
             .style(panel)
             .highlight_style(Style::default().bg(noir::SELECTION).fg(noir::TEXT))
             .highlight_symbol("▌");
-        let mut state = ListState::default()
-            .with_selected(Some(picker.selected.min(filtered.len() - 1)));
+        let mut state =
+            ListState::default().with_selected(Some(picker.selected.min(filtered.len() - 1)));
         frame.render_stateful_widget(list, list_area, &mut state);
     }
 
@@ -2546,7 +2546,12 @@ mod tests {
                     max_output_tokens: Some(128_000),
                     supports_thinking: true,
                     supports_images: true,
-                    thinking_levels: vec!["off".into(), "low".into(), "medium".into(), "high".into()],
+                    thinking_levels: vec![
+                        "off".into(),
+                        "low".into(),
+                        "medium".into(),
+                        "high".into(),
+                    ],
                 },
                 ModelInfo {
                     id: "openai-codex/gpt-6-luna".into(),
@@ -2590,7 +2595,10 @@ mod tests {
         ctrl(&mut app, 'o');
         ctrl(&mut app, 'p');
         let worker_screen = render_to_string(&app, 120, 28);
-        assert!(worker_screen.contains("Model · Worker (refactor)"), "{worker_screen}");
+        assert!(
+            worker_screen.contains("Model · Worker (refactor)"),
+            "{worker_screen}"
+        );
         app.on_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
         let worker_sent = app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(

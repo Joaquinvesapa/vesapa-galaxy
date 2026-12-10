@@ -802,7 +802,10 @@ impl App {
     }
 
     /// Returns the currently configured `(model, thinking)` for a picker target.
-    pub fn target_current_model(&self, target: &ModelPickerTarget) -> (Option<String>, Option<String>) {
+    pub fn target_current_model(
+        &self,
+        target: &ModelPickerTarget,
+    ) -> (Option<String>, Option<String>) {
         match target {
             ModelPickerTarget::Central => (
                 self.central_model
@@ -832,7 +835,10 @@ impl App {
         }
     }
 
-    fn open_model_picker(&mut self, explicit_target: Option<ModelPickerTarget>) -> Vec<ClientMessage> {
+    fn open_model_picker(
+        &mut self,
+        explicit_target: Option<ModelPickerTarget>,
+    ) -> Vec<ClientMessage> {
         if !self.is_connected() {
             self.last_error = Some("connect to the daemon before selecting a model".into());
             return Vec::new();
@@ -858,7 +864,11 @@ impl App {
         let (current_model, current_thinking) = self.target_current_model(&target);
         let selected = current_model
             .as_deref()
-            .and_then(|cur| self.models.iter().position(|m| m.id == cur || m.model_id == cur))
+            .and_then(|cur| {
+                self.models
+                    .iter()
+                    .position(|m| m.id == cur || m.model_id == cur)
+            })
             .unwrap_or(0);
         let loading = self.models.is_empty();
         self.model_picker = Some(ModelPicker {
@@ -945,9 +955,10 @@ impl App {
             KeyCode::Left | KeyCode::Right => {
                 // Cycle target: Central <-> active/selected Worker <-> DefaultWorker.
                 let mut targets = vec![ModelPickerTarget::Central];
-                if let Some(w) = self.viewed_worker().or_else(|| {
-                    self.selected_index().and_then(|i| self.workers.get(i))
-                }) {
+                if let Some(w) = self
+                    .viewed_worker()
+                    .or_else(|| self.selected_index().and_then(|i| self.workers.get(i)))
+                {
                     targets.push(ModelPickerTarget::Worker {
                         worker_id: w.id.clone(),
                         label: w.label.clone(),
@@ -955,10 +966,7 @@ impl App {
                 }
                 targets.push(ModelPickerTarget::DefaultWorker);
                 let switch_plan = self.model_picker.as_ref().map(|p| {
-                    let idx = targets
-                        .iter()
-                        .position(|t| t == &p.target)
-                        .unwrap_or(0);
+                    let idx = targets.iter().position(|t| t == &p.target).unwrap_or(0);
                     let next = if key.code == KeyCode::Right {
                         (idx + 1) % targets.len()
                     } else if idx == 0 {
@@ -1037,7 +1045,9 @@ impl App {
                 if let Some((target, model, thinking)) = chosen {
                     self.model_picker = None;
                     return vec![match target {
-                        ModelPickerTarget::Central => ClientMessage::ChatSetModel { model, thinking },
+                        ModelPickerTarget::Central => {
+                            ClientMessage::ChatSetModel { model, thinking }
+                        }
                         ModelPickerTarget::Worker { worker_id, .. } => {
                             ClientMessage::WorkerSetModel {
                                 worker_id,
@@ -1045,12 +1055,10 @@ impl App {
                                 thinking,
                             }
                         }
-                        ModelPickerTarget::DefaultWorker => {
-                            ClientMessage::DefaultsSetWorkerModel {
-                                model: Some(model),
-                                thinking,
-                            }
-                        }
+                        ModelPickerTarget::DefaultWorker => ClientMessage::DefaultsSetWorkerModel {
+                            model: Some(model),
+                            thinking,
+                        },
                     }];
                 }
             }

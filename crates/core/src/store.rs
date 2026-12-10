@@ -682,7 +682,8 @@ impl StateStore {
     ) -> StoreResult<ChatSessionRecord> {
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
-        let created = insert_chat_session_tx(&tx, new_id, runtime, new_session_ref, handoff_summary)?;
+        let created =
+            insert_chat_session_tx(&tx, new_id, runtime, new_session_ref, handoff_summary)?;
         tx.commit()?;
         Ok(created)
     }

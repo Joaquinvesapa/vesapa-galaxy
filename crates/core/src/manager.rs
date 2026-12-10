@@ -735,9 +735,9 @@ impl OrchestratorManager {
 
         // Any explicit user turn resets the automatic wake-loop guard and delivers any
         // worker updates that were held back while wakes were paused (zero extra LLM calls).
-        let was_paused =
-            self.consecutive_wake_turns.swap(0, Ordering::SeqCst) >= MAX_CONSECUTIVE_WAKE_TURNS
-                || self.wake_pause_notified.swap(false, Ordering::SeqCst);
+        let was_paused = self.consecutive_wake_turns.swap(0, Ordering::SeqCst)
+            >= MAX_CONSECUTIVE_WAKE_TURNS
+            || self.wake_pause_notified.swap(false, Ordering::SeqCst);
         let deferred_wakes = if was_paused {
             let mut q = self.pending_wakes.lock().expect("pending_wakes lock");
             q.generation = q.generation.wrapping_add(1);
@@ -760,7 +760,9 @@ impl OrchestratorManager {
             .central_busy
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok();
-        let res = session.send(&prompt_to_send, &normalized_images, mode).await;
+        let res = session
+            .send(&prompt_to_send, &normalized_images, mode)
+            .await;
         if let Err(err) = res {
             if acquired_busy {
                 self.central_busy.store(false, Ordering::SeqCst);
@@ -904,10 +906,7 @@ impl OrchestratorManager {
     }
 
     /// Spawns a new isolated worker from a profile and dispatches its initial task.
-    pub async fn spawn_worker(
-        self: &Arc<Self>,
-        req: SpawnWorkerRequest,
-    ) -> Result<WorkerRecord> {
+    pub async fn spawn_worker(self: &Arc<Self>, req: SpawnWorkerRequest) -> Result<WorkerRecord> {
         let profile = self
             .profiles
             .get(&req.profile)
@@ -959,7 +958,12 @@ impl OrchestratorManager {
             worker: initial_record.clone(),
         });
 
-        let session_dir = self.config.data_dir.join("workers").join(&worker_id).join("sessions");
+        let session_dir = self
+            .config
+            .data_dir
+            .join("workers")
+            .join(&worker_id)
+            .join("sessions");
         std::fs::create_dir_all(&session_dir).with_context(|| {
             format!(
                 "failed to create worker session dir '{}'",
@@ -1029,11 +1033,12 @@ impl OrchestratorManager {
         };
 
         if let Ok(state) = session.get_state().await
-            && let Some(session_file) = state.session_file.as_deref() {
-                let _ = self
-                    .store
-                    .update_worker_session_ref(&worker_id, Some(session_file));
-            }
+            && let Some(session_file) = state.session_file.as_deref()
+        {
+            let _ = self
+                .store
+                .update_worker_session_ref(&worker_id, Some(session_file));
+        }
 
         {
             let mut map = self.live_workers.write().expect("live_workers lock");
@@ -1435,9 +1440,10 @@ impl OrchestratorManager {
                 worker_id,
                 WorkerStatus::Running,
                 Some("Input received; resuming."),
-            ) {
-                self.broadcast(ServerMessage::WorkerUpdated { worker: updated });
-            }
+            )
+        {
+            self.broadcast(ServerMessage::WorkerUpdated { worker: updated });
+        }
 
         Ok(resolved)
     }
@@ -1707,11 +1713,12 @@ impl OrchestratorManager {
 
         let session = runtime.spawn(spec).await?;
         if let Ok(state) = session.get_state().await
-            && let Some(session_file) = state.session_file.as_deref() {
-                let _ = self
-                    .store
-                    .update_chat_session_ref(&active.id, Some(session_file));
-            }
+            && let Some(session_file) = state.session_file.as_deref()
+        {
+            let _ = self
+                .store
+                .update_chat_session_ref(&active.id, Some(session_file));
+        }
 
         self.spawn_central_event_pump(Arc::clone(&session));
         *guard = Some(Arc::clone(&session));
@@ -1906,7 +1913,10 @@ impl OrchestratorManager {
                 self.touch_central_activity();
                 // If Central settled cleanly without dispatching more worker work, this is not
                 // a runaway ping-pong loop — reset the consecutive wake counter.
-                if !aborted && !self.central_dispatched_worker_this_turn.swap(false, Ordering::SeqCst)
+                if !aborted
+                    && !self
+                        .central_dispatched_worker_this_turn
+                        .swap(false, Ordering::SeqCst)
                 {
                     self.consecutive_wake_turns.store(0, Ordering::SeqCst);
                     self.wake_pause_notified.store(false, Ordering::SeqCst);
@@ -2132,13 +2142,14 @@ impl OrchestratorManager {
                         summarize_concisely(&format!("Tool '{tool_name}' failed: {output}"));
                     if let Ok(Some(current)) = self.store.get_worker(worker_id)
                         && !current.status.is_terminal()
-                            && let Ok(updated) = self.store.update_worker_status_and_summary(
-                                worker_id,
-                                current.status,
-                                Some(&summary),
-                            ) {
-                                self.broadcast(ServerMessage::WorkerUpdated { worker: updated });
-                            }
+                        && let Ok(updated) = self.store.update_worker_status_and_summary(
+                            worker_id,
+                            current.status,
+                            Some(&summary),
+                        )
+                    {
+                        self.broadcast(ServerMessage::WorkerUpdated { worker: updated });
+                    }
                 }
             }
             AgentStreamEvent::NeedsInput {
@@ -2179,7 +2190,9 @@ impl OrchestratorManager {
                 if let Ok(updated) = self.store.update_worker_status_and_summary(
                     worker_id,
                     WorkerStatus::WaitingInput,
-                    Some(&summarize_concisely(&format!("Waiting for input: {prompt}"))),
+                    Some(&summarize_concisely(&format!(
+                        "Waiting for input: {prompt}"
+                    ))),
                 ) {
                     self.broadcast(ServerMessage::WorkerUpdated {
                         worker: updated.clone(),
@@ -2343,13 +2356,14 @@ impl OrchestratorManager {
                 let summary = summarize_concisely(&format!("Error: {message}"));
                 if let Ok(Some(current)) = self.store.get_worker(worker_id)
                     && !current.status.is_terminal()
-                        && let Ok(updated) = self.store.update_worker_status_and_summary(
-                            worker_id,
-                            current.status,
-                            Some(&summary),
-                        ) {
-                            self.broadcast(ServerMessage::WorkerUpdated { worker: updated });
-                        }
+                    && let Ok(updated) = self.store.update_worker_status_and_summary(
+                        worker_id,
+                        current.status,
+                        Some(&summary),
+                    )
+                {
+                    self.broadcast(ServerMessage::WorkerUpdated { worker: updated });
+                }
             }
             AgentStreamEvent::Exited { code } => {
                 let (last_assistant_detail, last_turn_origin) = {
@@ -2451,11 +2465,7 @@ impl OrchestratorManager {
         });
     }
 
-    fn finalize_debounced_background_idle(
-        self: &Arc<Self>,
-        worker_id: &str,
-        expected_gen: u64,
-    ) {
+    fn finalize_debounced_background_idle(self: &Arc<Self>, worker_id: &str, expected_gen: u64) {
         if self.shutting_down.load(Ordering::SeqCst) {
             return;
         }
@@ -2891,7 +2901,9 @@ impl OrchestratorManager {
                         mgr.refresh_worker_context_usage(worker_id, session);
                     }
                     Ok(false) => {}
-                    Err(err) => warn!(worker_id = %worker_id, error = %err, "worker rotation failed"),
+                    Err(err) => {
+                        warn!(worker_id = %worker_id, error = %err, "worker rotation failed")
+                    }
                 }
             }
         });
@@ -2919,10 +2931,7 @@ impl OrchestratorManager {
     }
 
     fn worker_lock(&self, worker_id: &str) -> Arc<AsyncMutex<()>> {
-        let mut guard = self
-            .worker_op_locks
-            .write()
-            .expect("worker_op_locks lock");
+        let mut guard = self.worker_op_locks.write().expect("worker_op_locks lock");
         Arc::clone(
             guard
                 .entry(worker_id.to_string())

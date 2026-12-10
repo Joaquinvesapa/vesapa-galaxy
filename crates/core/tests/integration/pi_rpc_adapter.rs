@@ -756,8 +756,10 @@ async fn async_out_of_order_response_correlation_by_id() {
     let tmp = TempDir::new().unwrap();
     let script = write_fake_agent(&tmp);
     let mut spec = base_spec(&script, tmp.path());
-    spec.env
-        .insert("FAKE_SLOW_FIRST_GET_STATE_MS".to_string(), "180".to_string());
+    spec.env.insert(
+        "FAKE_SLOW_FIRST_GET_STATE_MS".to_string(),
+        "180".to_string(),
+    );
 
     let runtime = PiRpcRuntime::new().with_startup_timeout(Duration::from_secs(5));
     let session: Arc<dyn AgentSession> = runtime.spawn(spec).await.expect("spawn fake agent");
@@ -943,7 +945,12 @@ async fn extension_ui_request_and_response_roundtrip() {
                 prompt,
                 options,
             } => {
-                seen_requests.push((request_id.clone(), input_kind, prompt.clone(), options.clone()));
+                seen_requests.push((
+                    request_id.clone(),
+                    input_kind,
+                    prompt.clone(),
+                    options.clone(),
+                ));
                 match request_id.as_str() {
                     "ui-confirm" => {
                         assert_eq!(input_kind, PendingInputKind::Confirm);
@@ -1010,7 +1017,11 @@ async fn extension_ui_request_and_response_roundtrip() {
         }
     }
 
-    assert_eq!(seen_requests.len(), 4, "fire-and-forget notify must not emit NeedsInput");
+    assert_eq!(
+        seen_requests.len(),
+        4,
+        "fire-and-forget notify must not emit NeedsInput"
+    );
     let collected: Value =
         serde_json::from_str(final_json_text.as_deref().expect("assistant summary")).unwrap();
     assert_eq!(collected["ui-confirm"]["type"], "extension_ui_response");
@@ -1041,7 +1052,10 @@ async fn switch_session_while_streaming_sends_clear_queue_abort_waits_settled_th
 
     // Wait until streaming has started
     loop {
-        if matches!(recv_event(&mut events).await, AgentStreamEvent::TextDelta { .. }) {
+        if matches!(
+            recv_event(&mut events).await,
+            AgentStreamEvent::TextDelta { .. }
+        ) {
             break;
         }
     }
@@ -1063,7 +1077,12 @@ async fn switch_session_while_streaming_sends_clear_queue_abort_waits_settled_th
     let raw = std::fs::read_to_string(tmp.path().join("commands.jsonl")).unwrap();
     let types: Vec<String> = raw
         .lines()
-        .map(|l| serde_json::from_str::<Value>(l).unwrap()["type"].as_str().unwrap().to_string())
+        .map(|l| {
+            serde_json::from_str::<Value>(l).unwrap()["type"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
         .collect();
 
     // Expected sequence:
@@ -1118,7 +1137,8 @@ async fn orderly_shutdown_closes_stdin_cleanly_and_emits_exited() {
 }
 
 #[tokio::test]
-async fn spawn_passes_cli_flags_writes_mcp_json_switches_session_and_supports_images_model_new_session() {
+async fn spawn_passes_cli_flags_writes_mcp_json_switches_session_and_supports_images_model_new_session()
+ {
     let tmp = TempDir::new().unwrap();
     let script = write_fake_agent(&tmp);
     let home_dir = tmp.path().join("agent-home");
@@ -1158,8 +1178,7 @@ async fn spawn_passes_cli_flags_writes_mcp_json_switches_session_and_supports_im
         "Bearer secret-token"
     );
     assert_eq!(
-        mcp_json["mcpServers"]["orchestrator"]["exposure"],
-        "direct",
+        mcp_json["mcpServers"]["orchestrator"]["exposure"], "direct",
         "Pi defaults omitted MCP exposure to hidden codemode; runtime-configured servers must default to direct"
     );
 
@@ -1168,15 +1187,18 @@ async fn spawn_passes_cli_flags_writes_mcp_json_switches_session_and_supports_im
         serde_json::from_str(&std::fs::read_to_string(tmp.path().join("argv.json")).unwrap())
             .unwrap();
     assert!(argv.windows(2).any(|w| w == ["--mode", "rpc"]));
-    assert!(argv
-        .windows(2)
-        .any(|w| w == ["--home", home_dir.to_string_lossy().as_ref()]));
-    assert!(argv
-        .windows(2)
-        .any(|w| w == ["--session-dir", session_dir.to_string_lossy().as_ref()]));
-    assert!(argv
-        .windows(2)
-        .any(|w| w == ["--system-prompt", "Base prompt"]));
+    assert!(
+        argv.windows(2)
+            .any(|w| w == ["--home", home_dir.to_string_lossy().as_ref()])
+    );
+    assert!(
+        argv.windows(2)
+            .any(|w| w == ["--session-dir", session_dir.to_string_lossy().as_ref()])
+    );
+    assert!(
+        argv.windows(2)
+            .any(|w| w == ["--system-prompt", "Base prompt"])
+    );
     assert_eq!(
         argv.windows(2)
             .filter(|w| w[0] == "--append-system-prompt")
@@ -1184,13 +1206,15 @@ async fn spawn_passes_cli_flags_writes_mcp_json_switches_session_and_supports_im
         2
     );
     assert!(argv.contains(&"--no-context-files".to_string()));
-    assert!(argv
-        .windows(2)
-        .any(|w| w == ["--model", "anthropic/claude-sonnet-4"]));
+    assert!(
+        argv.windows(2)
+            .any(|w| w == ["--model", "anthropic/claude-sonnet-4"])
+    );
     assert!(argv.windows(2).any(|w| w == ["--thinking", "high"]));
-    assert!(argv
-        .windows(2)
-        .any(|w| w == ["--tools", "read,grep,find,ls"]));
+    assert!(
+        argv.windows(2)
+            .any(|w| w == ["--tools", "read,grep,find,ls"])
+    );
 
     // Verify startup auto-switched to spec.session_file
     let state = session.get_state().await.unwrap();
@@ -1249,7 +1273,10 @@ async fn abort_clears_queue_aborts_and_waits_for_agent_settled() {
         .expect("start streaming");
 
     loop {
-        if matches!(recv_event(&mut events).await, AgentStreamEvent::TextDelta { .. }) {
+        if matches!(
+            recv_event(&mut events).await,
+            AgentStreamEvent::TextDelta { .. }
+        ) {
             break;
         }
     }
@@ -1369,11 +1396,7 @@ async fn mcp_json_rejects_symlinks_hardens_home_dir_0700_and_writes_0600() {
 #[test]
 fn mcp_server_config_debug_redacts_bearer_token() {
     let secret = "super-secret-bearer-token-9876543210";
-    let cfg = McpServerConfig::http_bearer(
-        "orchestrator",
-        "http://127.0.0.1:43210/mcp",
-        secret,
-    );
+    let cfg = McpServerConfig::http_bearer("orchestrator", "http://127.0.0.1:43210/mcp", secret);
 
     let dbg = format!("{cfg:?}");
     assert!(
@@ -1480,10 +1503,7 @@ async fn maps_gentle_agents_widget_and_jobs_status_to_background_activity() {
         "setWidget and setStatus must not emit NeedsInput"
     );
     let counts: Vec<(usize, usize)> = activities.iter().map(|(s, j, _)| (*s, *j)).collect();
-    assert_eq!(
-        counts,
-        vec![(2, 0), (2, 2), (1, 2), (1, 1), (0, 1), (0, 0)]
-    );
+    assert_eq!(counts, vec![(2, 0), (2, 2), (1, 2), (1, 1), (0, 1), (0, 0)]);
     assert!(activities[0].2.is_some());
     assert!(activities[5].2.is_none());
 
@@ -1640,20 +1660,26 @@ async fn tool_policy_translates_to_lean_pi_cli_flags_for_central_and_workers() {
     assert!(central_argv.contains(&"--no-skill-registry".to_string()));
     assert!(central_argv.contains(&"--no-prompt-templates".to_string()));
     assert!(central_argv.contains(&"--no-themes".to_string()));
-    assert!(central_argv
-        .windows(2)
-        .any(|w| w == ["--tools", "mcp__*,mem_*,ask_user*"]));
+    assert!(
+        central_argv
+            .windows(2)
+            .any(|w| w == ["--tools", "mcp__*,mem_*,ask_user*"])
+    );
     assert!(!central_argv.contains(&"--no-mcp".to_string()));
     let central_env: HashMap<String, String> =
         serde_json::from_str(&std::fs::read_to_string(tmp.path().join("env.json")).unwrap())
             .unwrap();
     assert_eq!(
-        central_env.get("GENTLE_SHELL_INTERACTIVE_HOST").map(String::as_str),
+        central_env
+            .get("GENTLE_SHELL_INTERACTIVE_HOST")
+            .map(String::as_str),
         Some("1"),
         "Central needs interactive host enabled so ask_user* tools work in RPC mode"
     );
     assert_eq!(
-        central_env.get("GENTLE_PI_AGENTS_CHILD").map(String::as_str),
+        central_env
+            .get("GENTLE_PI_AGENTS_CHILD")
+            .map(String::as_str),
         Some("1"),
         "Central must disable nested subagent/primary-session harness bloat"
     );
@@ -1677,14 +1703,18 @@ async fn tool_policy_translates_to_lean_pi_cli_flags_for_central_and_workers() {
             .unwrap();
     assert!(worker_argv.contains(&"--no-mcp".to_string()));
     assert!(worker_argv.contains(&"--no-skills".to_string()));
-    assert!(worker_argv
-        .windows(2)
-        .any(|w| w == ["--tools", "read,grep,find,ls,ask_user*"]));
+    assert!(
+        worker_argv
+            .windows(2)
+            .any(|w| w == ["--tools", "read,grep,find,ls,ask_user*"])
+    );
     let worker_env: HashMap<String, String> =
         serde_json::from_str(&std::fs::read_to_string(tmp.path().join("env.json")).unwrap())
             .unwrap();
     assert_eq!(
-        worker_env.get("GENTLE_SHELL_INTERACTIVE_HOST").map(String::as_str),
+        worker_env
+            .get("GENTLE_SHELL_INTERACTIVE_HOST")
+            .map(String::as_str),
         Some("1"),
         "Workers must keep interactive host enabled so NeedsInput dialogs work"
     );

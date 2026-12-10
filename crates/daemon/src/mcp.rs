@@ -4,12 +4,12 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
+use axum::Json;
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::header::{AUTHORIZATION, ORIGIN};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
 use orchestrator_core::manager::{SpawnWorkerRequest, TurnOrigin};
 use orchestrator_protocol::{
     DeliveryMode, InputResponse, WorkerEventKind, WorkerEventRecord, WorkerRecord,
@@ -59,7 +59,11 @@ pub async fn handle_mcp_post(
     body: Bytes,
 ) -> Response {
     if headers.contains_key(ORIGIN) {
-        return (StatusCode::FORBIDDEN, "Origin header is not allowed on /mcp").into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            "Origin header is not allowed on /mcp",
+        )
+            .into_response();
     }
 
     if !is_authorized(&headers, &state.mcp_token) {
@@ -129,8 +133,12 @@ pub async fn handle_mcp_post(
         }
         "tools/call" => {
             let Some(name) = req.params.get("name").and_then(Value::as_str) else {
-                return Json(jsonrpc_error(id, -32602, "Invalid params: missing tool name"))
-                    .into_response();
+                return Json(jsonrpc_error(
+                    id,
+                    -32602,
+                    "Invalid params: missing tool name",
+                ))
+                .into_response();
             };
             let args = req
                 .params
@@ -357,7 +365,12 @@ async fn handle_agent_message(state: &DaemonState, args: Value) -> Result<Value>
         || parsed.cancelled == Some(true);
 
     if has_input_fields {
-        let request_id = match parsed.request_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let request_id = match parsed
+            .request_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             Some(id) => id.to_string(),
             None => {
                 let snapshot = state.manager.get_worker_status(&parsed.worker_id, 1)?;
@@ -403,7 +416,11 @@ async fn handle_agent_message(state: &DaemonState, args: Value) -> Result<Value>
             .await?;
 
         if !consumed_text_as_input
-            && let Some(follow_up) = parsed.text.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            && let Some(follow_up) = parsed
+                .text
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
         {
             let mode = parsed.delivery_mode.unwrap_or(DeliveryMode::FollowUp);
             let disposition = state
@@ -443,13 +460,7 @@ async fn handle_agent_message(state: &DaemonState, args: Value) -> Result<Value>
     let mode = parsed.delivery_mode.unwrap_or_default();
     let disposition = state
         .manager
-        .send_worker_message_with_origin(
-            &parsed.worker_id,
-            text,
-            &[],
-            mode,
-            TurnOrigin::Central,
-        )
+        .send_worker_message_with_origin(&parsed.worker_id, text, &[], mode, TurnOrigin::Central)
         .await?;
 
     Ok(json!({
@@ -524,7 +535,8 @@ fn compact_status_events(events: &[WorkerEventRecord], limit: usize) -> (Vec<Val
                     && let Some(out) = event.payload.get("output").and_then(Value::as_str)
                     && !out.trim().is_empty()
                 {
-                    obj["error_preview"] = Value::String(clip_chars(out.trim(), STATUS_EVENT_MAX_CHARS));
+                    obj["error_preview"] =
+                        Value::String(clip_chars(out.trim(), STATUS_EVENT_MAX_CHARS));
                 }
                 Some(obj)
             }
@@ -554,10 +566,9 @@ fn compact_status_events(events: &[WorkerEventRecord], limit: usize) -> (Vec<Val
             }
             WorkerEventKind::Milestone
             | WorkerEventKind::State
-            | WorkerEventKind::InputResponse => Some(clip_json_strings(
-                &event.payload,
-                STATUS_EVENT_MAX_CHARS,
-            )),
+            | WorkerEventKind::InputResponse => {
+                Some(clip_json_strings(&event.payload, STATUS_EVENT_MAX_CHARS))
+            }
         };
 
         if let Some(payload) = maybe_payload {
@@ -598,7 +609,8 @@ fn compact_output_events(events: &[WorkerEventRecord]) -> (Vec<Value>, bool, usi
                         .get("args")
                         .map(|v| v.to_string())
                         .unwrap_or_default();
-                    let (clipped, was_clipped) = clip_chars_flagged(&args_str, OUTPUT_TOOL_ARGS_MAX_CHARS);
+                    let (clipped, was_clipped) =
+                        clip_chars_flagged(&args_str, OUTPUT_TOOL_ARGS_MAX_CHARS);
                     if was_clipped {
                         any_clipped = true;
                     }
@@ -716,7 +728,11 @@ fn clip_head_tail_flagged(text: &str, max_chars: usize) -> (String, bool) {
 fn clip_json_strings(val: &Value, max_chars: usize) -> Value {
     match val {
         Value::String(s) => Value::String(clip_chars(s, max_chars)),
-        Value::Array(arr) => Value::Array(arr.iter().map(|v| clip_json_strings(v, max_chars)).collect()),
+        Value::Array(arr) => Value::Array(
+            arr.iter()
+                .map(|v| clip_json_strings(v, max_chars))
+                .collect(),
+        ),
         Value::Object(map) => Value::Object(
             map.iter()
                 .map(|(k, v)| (k.clone(), clip_json_strings(v, max_chars)))

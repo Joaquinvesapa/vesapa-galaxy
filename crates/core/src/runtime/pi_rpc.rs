@@ -206,7 +206,9 @@ impl PiRpcRuntime {
                 let diag = session.stderr_summary();
                 let _ = session.shutdown().await;
                 if diag.is_empty() {
-                    return Err(err.context("Pi RPC startup readiness handshake (get_state) failed"));
+                    return Err(
+                        err.context("Pi RPC startup readiness handshake (get_state) failed")
+                    );
                 }
                 return Err(err.context(format!(
                     "Pi RPC startup readiness handshake (get_state) failed; stderr:\n{diag}"
@@ -221,14 +223,13 @@ impl PiRpcRuntime {
                 .as_deref()
                 .map(|cur| Path::new(cur) != target_session.as_path())
                 .unwrap_or(true);
-            if needs_switch
-                && let Err(err) = session.switch_session(target_session).await {
-                    let _ = session.shutdown().await;
-                    return Err(err.context(format!(
-                        "failed to switch to initial session `{}`",
-                        target_session.display()
-                    )));
-                }
+            if needs_switch && let Err(err) = session.switch_session(target_session).await {
+                let _ = session.shutdown().await;
+                return Err(err.context(format!(
+                    "failed to switch to initial session `{}`",
+                    target_session.display()
+                )));
+            }
         }
 
         Ok(session)
@@ -324,9 +325,10 @@ pub struct PiRpcSession {
 impl Drop for PiRpcSession {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.kill_tx.lock()
-            && let Some(tx) = guard.take() {
-                let _ = tx.send(());
-            }
+            && let Some(tx) = guard.take()
+        {
+            let _ = tx.send(());
+        }
     }
 }
 
@@ -461,7 +463,11 @@ impl PiRpcSession {
         Ok(())
     }
 
-    async fn send_command(&self, command_type: &str, mut body: Map<String, Value>) -> Result<Value> {
+    async fn send_command(
+        &self,
+        command_type: &str,
+        mut body: Map<String, Value>,
+    ) -> Result<Value> {
         self.send_command_with_timeout(command_type, &mut body, self.request_timeout)
             .await
     }
@@ -747,10 +753,7 @@ impl AgentSession for PiRpcSession {
 
     async fn compact(&self, custom_instructions: Option<&str>) -> Result<()> {
         let mut body = Map::new();
-        if let Some(instructions) = custom_instructions
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(instructions) = custom_instructions.map(str::trim).filter(|s| !s.is_empty()) {
             body.insert(
                 "customInstructions".to_string(),
                 Value::String(instructions.to_string()),
@@ -813,9 +816,10 @@ impl AgentSession for PiRpcSession {
 
         // 3. Force kill child after timeout.
         if let Ok(mut guard) = self.kill_tx.lock()
-            && let Some(tx) = guard.take() {
-                let _ = tx.send(());
-            }
+            && let Some(tx) = guard.take()
+        {
+            let _ = tx.send(());
+        }
 
         let _ = timeout(Duration::from_secs(5), async {
             loop {
@@ -841,9 +845,9 @@ async fn prepare_isolation_dirs_and_mcp(spec: &SpawnSpec) -> Result<()> {
             .context("home_dir hardening task panicked")??;
     }
     if let Some(session_dir) = &spec.session_dir {
-        tokio::fs::create_dir_all(session_dir).await.with_context(|| {
-            format!("failed to create session_dir `{}`", session_dir.display())
-        })?;
+        tokio::fs::create_dir_all(session_dir)
+            .await
+            .with_context(|| format!("failed to create session_dir `{}`", session_dir.display()))?;
     }
 
     if !spec.mcp_servers.is_empty() {
@@ -970,7 +974,10 @@ fn write_mcp_json_sync(home_dir: &Path, bytes: &[u8]) -> Result<()> {
                 bail!("refusing to follow symlink at `{}`", path.display());
             }
             if !meta.file_type().is_file() {
-                bail!("refusing to overwrite non-regular file `{}`", path.display());
+                bail!(
+                    "refusing to overwrite non-regular file `{}`",
+                    path.display()
+                );
             }
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -1017,13 +1024,13 @@ fn write_mcp_json_sync(home_dir: &Path, bytes: &[u8]) -> Result<()> {
         drop(file);
 
         if let Ok(meta) = std::fs::symlink_metadata(&path)
-            && meta.file_type().is_symlink() {
-                bail!("refusing to follow symlink at `{}`", path.display());
-            }
+            && meta.file_type().is_symlink()
+        {
+            bail!("refusing to follow symlink at `{}`", path.display());
+        }
 
-        std::fs::rename(&tmp_path, &path).with_context(|| {
-            format!("failed to atomically replace `{}`", path.display())
-        })?;
+        std::fs::rename(&tmp_path, &path)
+            .with_context(|| format!("failed to atomically replace `{}`", path.display()))?;
         Ok(())
     })();
 
@@ -1399,11 +1406,12 @@ fn map_pi_event(record: &Value) -> Vec<AgentStreamEvent> {
                 .map(str::to_string);
             let mut out = vec![AgentStreamEvent::CompactionEnd { summary }];
             if let Some(err_msg) = record.get("errorMessage").and_then(Value::as_str)
-                && !err_msg.is_empty() {
-                    out.push(AgentStreamEvent::Error {
-                        message: err_msg.to_string(),
-                    });
-                }
+                && !err_msg.is_empty()
+            {
+                out.push(AgentStreamEvent::Error {
+                    message: err_msg.to_string(),
+                });
+            }
             out
         }
         "extension_error" => {
@@ -1508,11 +1516,12 @@ fn map_message_end(record: &Value) -> Vec<AgentStreamEvent> {
     if role == ChatRole::Assistant
         && msg.get("stopReason").and_then(Value::as_str) == Some("error")
         && let Some(err_msg) = msg.get("errorMessage").and_then(Value::as_str)
-            && !err_msg.is_empty() {
-                out.push(AgentStreamEvent::Error {
-                    message: err_msg.to_string(),
-                });
-            }
+        && !err_msg.is_empty()
+    {
+        out.push(AgentStreamEvent::Error {
+            message: err_msg.to_string(),
+        });
+    }
 
     out
 }
@@ -1703,15 +1712,12 @@ fn map_extension_ui_request(record: &Value) -> Option<AgentStreamEvent> {
                 .and_then(Value::as_str)
                 .unwrap_or("Select an option")
                 .to_string();
-            let options = record
-                .get("options")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_string)
-                        .collect()
-                });
+            let options = record.get("options").and_then(Value::as_array).map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            });
             (PendingInputKind::Select, prompt, options)
         }
         "input" | "editor" => {
@@ -1748,9 +1754,10 @@ fn extract_message_text(content: Option<&Value>) -> String {
         let mut out = String::new();
         for block in blocks {
             if block.get("type").and_then(Value::as_str) == Some("text")
-                && let Some(text) = block.get("text").and_then(Value::as_str) {
-                    out.push_str(text);
-                }
+                && let Some(text) = block.get("text").and_then(Value::as_str)
+            {
+                out.push_str(text);
+            }
         }
         return out;
     }
@@ -1842,7 +1849,10 @@ fn parse_usage_totals(data: &Value) -> Option<UsageTotals> {
     let input_tokens = tokens.get("input").and_then(Value::as_u64).unwrap_or(0);
     let output_tokens = tokens.get("output").and_then(Value::as_u64).unwrap_or(0);
     let cache_read_tokens = tokens.get("cacheRead").and_then(Value::as_u64).unwrap_or(0);
-    let cache_write_tokens = tokens.get("cacheWrite").and_then(Value::as_u64).unwrap_or(0);
+    let cache_write_tokens = tokens
+        .get("cacheWrite")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     let cost_usd = data
         .get("cost")
         .and_then(|c| {
@@ -1905,7 +1915,12 @@ fn parse_rpc_available_models(data: &Value) -> Vec<ModelInfo> {
     };
     let mut out = Vec::with_capacity(models.len());
     for item in models {
-        let Some(model_id) = item.get("id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+        let Some(model_id) = item
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
             continue;
         };
         let provider = item

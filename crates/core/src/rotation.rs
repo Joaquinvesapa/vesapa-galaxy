@@ -232,9 +232,12 @@ pub fn write_handoff_session(
     text: &str,
     fallback_cwd: &Path,
 ) -> Result<PathBuf> {
-    let parent_dir = previous_file
-        .parent()
-        .ok_or_else(|| anyhow!("session file '{}' has no parent directory", previous_file.display()))?;
+    let parent_dir = previous_file.parent().ok_or_else(|| {
+        anyhow!(
+            "session file '{}' has no parent directory",
+            previous_file.display()
+        )
+    })?;
 
     let cwd = read_session_cwd(previous_file)
         .unwrap_or_else(|| fallback_cwd.to_string_lossy().into_owned());
@@ -252,7 +255,12 @@ pub fn write_handoff_session(
         "cwd": cwd,
         "parentSession": previous_file.to_string_lossy().as_ref(),
     });
-    let entry_id: String = Uuid::new_v4().simple().to_string().chars().take(8).collect();
+    let entry_id: String = Uuid::new_v4()
+        .simple()
+        .to_string()
+        .chars()
+        .take(8)
+        .collect();
     let handoff = json!({
         "type": "custom_message",
         "customType": HANDOFF_TYPE,
@@ -348,8 +356,8 @@ impl SessionRotator {
                 .flatten()
                 .and_then(|u| u.tokens),
         };
-        let over_tokens = self.limits.max_tokens > 0
-            && tokens.is_some_and(|t| t >= self.limits.max_tokens);
+        let over_tokens =
+            self.limits.max_tokens > 0 && tokens.is_some_and(|t| t >= self.limits.max_tokens);
 
         let old_file_opt = state
             .session_file
@@ -393,7 +401,12 @@ impl SessionRotator {
                 let verified = session.get_state().await?;
                 if verified.session_file.as_deref() == Some(seed_str.as_str()) {
                     let new_id = Uuid::new_v4().to_string();
-                    store.rotate_chat_session(&new_id, runtime_id, Some(&seed_str), Some(&summary))?;
+                    store.rotate_chat_session(
+                        &new_id,
+                        runtime_id,
+                        Some(&seed_str),
+                        Some(&summary),
+                    )?;
                     return Ok(true);
                 }
                 warn!(
@@ -535,9 +548,10 @@ fn count_compactions(file: &Path) -> Result<usize> {
             continue;
         }
         if let Ok(val) = serde_json::from_str::<Value>(line)
-            && val.get("type").and_then(Value::as_str) == Some("compaction") {
-                count += 1;
-            }
+            && val.get("type").and_then(Value::as_str) == Some("compaction")
+        {
+            count += 1;
+        }
     }
     Ok(count)
 }
@@ -550,9 +564,10 @@ fn read_session_cwd(file: &Path) -> Option<String> {
         }
         if let Ok(val) = serde_json::from_str::<Value>(line)
             && val.get("type").and_then(Value::as_str) == Some("session")
-                && let Some(cwd) = val.get("cwd").and_then(Value::as_str) {
-                    return Some(cwd.to_string());
-                }
+            && let Some(cwd) = val.get("cwd").and_then(Value::as_str)
+        {
+            return Some(cwd.to_string());
+        }
     }
     None
 }

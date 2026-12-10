@@ -137,7 +137,12 @@ impl AgentSession for MockSession {
         })
     }
 
-    async fn set_model(&self, _provider: &str, _model_id: &str, _thinking: Option<&str>) -> Result<()> {
+    async fn set_model(
+        &self,
+        _provider: &str,
+        _model_id: &str,
+        _thinking: Option<&str>,
+    ) -> Result<()> {
         Ok(())
     }
 
@@ -191,7 +196,12 @@ impl MockRuntime {
     }
 
     fn latest_session(&self) -> Arc<MockSession> {
-        self.sessions.lock().unwrap().last().cloned().expect("spawned session")
+        self.sessions
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .expect("spawned session")
     }
 }
 
@@ -277,7 +287,12 @@ fn handoff_text_prefers_latest_compaction_summary_and_writes_v3_handoff_file() {
     assert_eq!(custom["type"], "custom_message");
     assert_eq!(custom["customType"], HANDOFF_TYPE);
     assert_eq!(custom["display"], false);
-    assert!(custom["content"].as_str().unwrap().contains("Latest authoritative summary"));
+    assert!(
+        custom["content"]
+            .as_str()
+            .unwrap()
+            .contains("Latest authoritative summary")
+    );
 }
 
 #[test]
@@ -318,7 +333,12 @@ async fn rotator_switches_session_when_idle_and_falls_back_to_new_session_on_err
     ];
     fs::write(
         &old_file,
-        lines.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("\n") + "\n",
+        lines
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n",
     )
     .unwrap();
 
@@ -338,25 +358,52 @@ async fn rotator_switches_session_when_idle_and_falls_back_to_new_session_on_err
     let session = MockSession::new(Some(old_file.clone()));
     session.state.lock().unwrap().is_streaming = true;
     let session_dyn: Arc<dyn AgentSession> = session.clone();
-    assert!(!rotator.maybe_rotate(&session_dyn, &store, "gentle-shell", dir.path()).await.unwrap());
+    assert!(
+        !rotator
+            .maybe_rotate(&session_dyn, &store, "gentle-shell", dir.path())
+            .await
+            .unwrap()
+    );
 
     // Once idle, rotation writes handoff, switches session, and chains chat_sessions in SQLite.
     session.state.lock().unwrap().is_streaming = false;
-    assert!(rotator.maybe_rotate(&session_dyn, &store, "gentle-shell", dir.path()).await.unwrap());
+    assert!(
+        rotator
+            .maybe_rotate(&session_dyn, &store, "gentle-shell", dir.path())
+            .await
+            .unwrap()
+    );
     let sessions = store.list_chat_sessions().unwrap();
     assert_eq!(sessions.len(), 2);
     assert!(!sessions[0].active);
     assert!(sessions[1].active);
-    assert!(sessions[1].handoff_summary.as_deref().unwrap().contains("Final condensed context"));
+    assert!(
+        sessions[1]
+            .handoff_summary
+            .as_deref()
+            .unwrap()
+            .contains("Final condensed context")
+    );
 
     // On switch_session error, falls back to new_session so chat stays alive.
     let failing = MockSession::new(Some(old_file.clone()));
     failing.state.lock().unwrap().fail_switch = true;
     let failing_dyn: Arc<dyn AgentSession> = failing.clone();
-    assert!(rotator.maybe_rotate(&failing_dyn, &store, "gentle-shell", dir.path()).await.unwrap());
+    assert!(
+        rotator
+            .maybe_rotate(&failing_dyn, &store, "gentle-shell", dir.path())
+            .await
+            .unwrap()
+    );
     let sessions = store.list_chat_sessions().unwrap();
     assert_eq!(sessions.len(), 3);
-    assert!(sessions[2].session_ref.as_deref().unwrap().ends_with("fresh_fallback.jsonl"));
+    assert!(
+        sessions[2]
+            .session_ref
+            .as_deref()
+            .unwrap()
+            .ends_with("fresh_fallback.jsonl")
+    );
 }
 
 #[tokio::test]
@@ -428,9 +475,10 @@ async fn orchestrator_manager_spawns_workers_isolates_transcripts_and_handles_ne
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             if let Ok(ServerMessage::WorkerNeedsInput { input }) = rx.recv().await
-                && input.id == "req-42" {
-                    break;
-                }
+                && input.id == "req-42"
+            {
+                break;
+            }
         }
     })
     .await
@@ -477,9 +525,11 @@ async fn orchestrator_manager_spawns_workers_isolates_transcripts_and_handles_ne
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             if let Ok(ServerMessage::WorkerUpdated { worker: w }) = rx.recv().await
-                && w.id == worker.id && w.status == WorkerStatus::Idle {
-                    break;
-                }
+                && w.id == worker.id
+                && w.status == WorkerStatus::Idle
+            {
+                break;
+            }
         }
     })
     .await
@@ -744,7 +794,11 @@ async fn manager_startup_reconciles_orphaned_workers_and_cancels_open_inputs() {
     let by_id: HashMap<&str, &WorkerRecord> = workers.iter().map(|w| (w.id.as_str(), w)).collect();
     for orphan_id in ["w-start", "w-run", "w-wait", "w-idle"] {
         let w = by_id[orphan_id];
-        assert_eq!(w.status, WorkerStatus::Stopped, "{orphan_id} should be stopped");
+        assert_eq!(
+            w.status,
+            WorkerStatus::Stopped,
+            "{orphan_id} should be stopped"
+        );
         assert!(
             w.latest_summary.contains("daemon restarted"),
             "{orphan_id} summary should include restart reason, got: {}",
@@ -980,9 +1034,11 @@ async fn manager_emits_bounded_central_notices_for_worker_milestones_without_lea
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             if let Ok(ServerMessage::WorkerUpdated { worker: w }) = rx.recv().await
-                && w.id == worker3.id && w.status == WorkerStatus::Completed {
-                    break;
-                }
+                && w.id == worker3.id
+                && w.status == WorkerStatus::Completed
+            {
+                break;
+            }
         }
     })
     .await
@@ -1003,7 +1059,10 @@ async fn manager_emits_bounded_central_notices_for_worker_milestones_without_lea
     ];
     for (i, (expected_wid, expected_text)) in expected_notices.iter().enumerate() {
         assert_eq!(messages[i].role, ChatRole::SystemNotice);
-        assert_eq!(messages[i].content["text"].as_str(), Some(expected_text.as_str()));
+        assert_eq!(
+            messages[i].content["text"].as_str(),
+            Some(expected_text.as_str())
+        );
         if let Some(wid) = expected_wid {
             assert_eq!(messages[i].content["worker_id"].as_str(), Some(*wid));
         } else {
@@ -1015,7 +1074,10 @@ async fn manager_emits_bounded_central_notices_for_worker_milestones_without_lea
         assert_eq!(msg.role, ChatRole::SystemNotice);
         let text = msg.content["text"].as_str().expect("notice text");
         assert!(text.chars().count() <= 280);
-        assert!(!text.contains("xxxx"), "raw worker transcript leaked: {text}");
+        assert!(
+            !text.contains("xxxx"),
+            "raw worker transcript leaked: {text}"
+        );
     }
 
     // Only the 5 worker spawn attempts happened; central session was never started (0 LLM tokens).
@@ -1081,7 +1143,12 @@ async fn worker_user_prompts_are_not_duplicated_when_runtime_echoes_message_end(
 
     // Follow-up message via send_worker_message, also echoed back by Pi RPC.
     manager
-        .send_worker_message(&worker.id, "Follow-up instruction", &[], DeliveryMode::Default)
+        .send_worker_message(
+            &worker.id,
+            "Follow-up instruction",
+            &[],
+            DeliveryMode::Default,
+        )
         .await
         .unwrap();
     session.emit(AgentStreamEvent::MessageEnd {
@@ -1163,7 +1230,10 @@ async fn worker_run_start_flips_idle_to_running_and_background_activity_prevents
         },
     )
     .unwrap();
-    assert_eq!(manager.background_idle_debounce(), DEFAULT_BACKGROUND_IDLE_DEBOUNCE);
+    assert_eq!(
+        manager.background_idle_debounce(),
+        DEFAULT_BACKGROUND_IDLE_DEBOUNCE
+    );
     manager.set_background_idle_debounce(Duration::from_millis(50));
 
     let mut rx = manager.subscribe();
@@ -1336,7 +1406,11 @@ async fn worker_run_start_flips_idle_to_running_and_background_activity_prevents
     .expect("RunStart flips Idle -> Running");
 
     assert_eq!(
-        manager.get_worker_status(&worker.id, 10).unwrap().worker.status,
+        manager
+            .get_worker_status(&worker.id, 10)
+            .unwrap()
+            .worker
+            .status,
         WorkerStatus::Running
     );
 
@@ -1604,7 +1678,10 @@ async fn dismiss_worker_rejects_active_deletes_terminal_and_broadcasts_dismissed
     let err_idle = manager.dismiss_worker(&w_idle.id).unwrap_err();
     assert_eq!(
         err_idle.to_string(),
-        format!("cannot dismiss active worker '{}'; stop it first", w_idle.id)
+        format!(
+            "cannot dismiss active worker '{}'; stop it first",
+            w_idle.id
+        )
     );
     assert!(manager.get_worker_status(&w_idle.id, 5).is_ok());
 
@@ -1719,7 +1796,8 @@ async fn dismiss_worker_rejects_active_deletes_terminal_and_broadcasts_dismissed
 }
 
 #[tokio::test]
-async fn background_activity_zero_followed_by_run_start_does_not_falsely_settle_or_leak_bg_summary() {
+async fn background_activity_zero_followed_by_run_start_does_not_falsely_settle_or_leak_bg_summary()
+{
     let dir = TempDir::new().unwrap();
     let store = StateStore::open_in_memory().unwrap();
     let mock_runtime = MockRuntime::new("gentle-shell");
@@ -2061,11 +2139,20 @@ async fn worker_completion_and_failure_proactively_wake_active_central_without_f
         let st = central_session.state.lock().unwrap();
         let (prompt, mode) = &st.sent_prompts[1];
         assert_eq!(*mode, DeliveryMode::Default);
-        assert!(prompt.starts_with("[Worker update] Worker 'Auth fix'"), "prompt: {prompt}");
-        assert!(prompt.contains(&format!("id={}", w1.id)), "prompt: {prompt}");
+        assert!(
+            prompt.starts_with("[Worker update] Worker 'Auth fix'"),
+            "prompt: {prompt}"
+        );
+        assert!(
+            prompt.contains(&format!("id={}", w1.id)),
+            "prompt: {prompt}"
+        );
         assert!(prompt.contains("profile=coder"), "prompt: {prompt}");
         assert!(prompt.contains("status=idle"), "prompt: {prompt}");
-        assert!(prompt.contains("Auth bug fixed and verified."), "prompt: {prompt}");
+        assert!(
+            prompt.contains("Auth bug fixed and verified."),
+            "prompt: {prompt}"
+        );
     }
 
     // 2. While Central is now BUSY (hasn't settled the previous wake), a second worker fails -> DeliveryMode::FollowUp.
@@ -2100,8 +2187,14 @@ async fn worker_completion_and_failure_proactively_wake_active_central_without_f
         let st = central_session.state.lock().unwrap();
         let (prompt, mode) = &st.sent_prompts[2];
         assert_eq!(*mode, DeliveryMode::FollowUp);
-        assert!(prompt.starts_with("[Worker update] Worker 'Diff audit'"), "prompt: {prompt}");
-        assert!(prompt.contains(&format!("id={}", w2.id)), "prompt: {prompt}");
+        assert!(
+            prompt.starts_with("[Worker update] Worker 'Diff audit'"),
+            "prompt: {prompt}"
+        );
+        assert!(
+            prompt.contains(&format!("id={}", w2.id)),
+            "prompt: {prompt}"
+        );
         assert!(prompt.contains("status=failed"), "prompt: {prompt}");
     }
 
@@ -2164,7 +2257,10 @@ async fn worker_completion_and_failure_proactively_wake_active_central_without_f
         let st = central_session.state.lock().unwrap();
         let (prompt, mode) = &st.sent_prompts[3];
         assert_eq!(*mode, DeliveryMode::FollowUp);
-        assert!(prompt.contains(&format!("id={}", w3.id)), "prompt: {prompt}");
+        assert!(
+            prompt.contains(&format!("id={}", w3.id)),
+            "prompt: {prompt}"
+        );
         assert!(prompt.contains("status=completed"), "prompt: {prompt}");
         assert!(prompt.contains("All checks green."), "prompt: {prompt}");
         assert!(
@@ -2397,14 +2493,22 @@ async fn send_worker_message_forwards_images_and_persists_image_count() {
         },
     ];
     manager
-        .send_worker_message(&worker.id, "Compare both frames", &attachments, DeliveryMode::Steer)
+        .send_worker_message(
+            &worker.id,
+            "Compare both frames",
+            &attachments,
+            DeliveryMode::Steer,
+        )
         .await
         .unwrap();
 
     {
         let st = session.state.lock().unwrap();
         assert_eq!(st.sent_prompts.len(), 2);
-        assert_eq!(st.sent_prompts[1], ("Compare both frames".to_string(), DeliveryMode::Steer));
+        assert_eq!(
+            st.sent_prompts[1],
+            ("Compare both frames".to_string(), DeliveryMode::Steer)
+        );
         assert_eq!(st.sent_images[1], attachments);
     }
 
@@ -2616,7 +2720,10 @@ async fn central_needs_input_tracks_responds_and_clears_on_abort_and_exit() {
 
     // 2. Responding forwards to central session and broadcasts ChatInputResolved(Answered).
     let status = manager
-        .respond_chat_input("central-req-1", InputResponse::Confirmed { confirmed: true })
+        .respond_chat_input(
+            "central-req-1",
+            InputResponse::Confirmed { confirmed: true },
+        )
         .await
         .unwrap();
     assert_eq!(status, PendingInputStatus::Answered);
@@ -2916,11 +3023,18 @@ async fn resume_worker_and_send_worker_message_reopen_stopped_worker_with_saved_
         let st = auto_resumed_session.state.lock().unwrap();
         assert_eq!(
             st.sent_prompts,
-            vec![("Continue implementing tests".to_string(), DeliveryMode::Default)]
+            vec![(
+                "Continue implementing tests".to_string(),
+                DeliveryMode::Default
+            )]
         );
     }
     assert_eq!(
-        manager.get_worker_status(&worker.id, 10).unwrap().worker.status,
+        manager
+            .get_worker_status(&worker.id, 10)
+            .unwrap()
+            .worker
+            .status,
         WorkerStatus::Running
     );
 
@@ -2977,7 +3091,10 @@ async fn context_usage_caches_broadcasts_updates_and_clears_for_central_and_work
     })
     .await
     .expect("initial ChatContextUsage broadcast");
-    assert_eq!(manager.central_context_usage(), Some(central_initial.clone()));
+    assert_eq!(
+        manager.central_context_usage(),
+        Some(central_initial.clone())
+    );
 
     // 2. Central MessageEnd(Assistant) and TurnSettled refresh updated usage.
     let central_after_msg = ContextUsage {
@@ -3325,7 +3442,12 @@ async fn token_based_rotation_bounds_central_and_workers_and_preserves_post_comp
     ];
     fs::write(
         &session_file,
-        lines.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("\n") + "\n",
+        lines
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n",
     )
     .unwrap();
     let text = handoff_text(&session_file).unwrap();
@@ -3343,7 +3465,12 @@ async fn token_based_rotation_bounds_central_and_workers_and_preserves_post_comp
     ];
     fs::write(
         &snowball_file,
-        snowball_lines.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("\n") + "\n",
+        snowball_lines
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n",
     )
     .unwrap();
     let bounded = handoff_text(&snowball_file).unwrap();
@@ -3495,7 +3622,10 @@ async fn central_and_worker_model_and_thinking_selection_persists_and_applies() 
         .set_worker_model(&w.id, "claude-bridge/claude-fable-5-2", Some("medium"))
         .await
         .unwrap();
-    assert_eq!(updated.model.as_deref(), Some("claude-bridge/claude-fable-5-2"));
+    assert_eq!(
+        updated.model.as_deref(),
+        Some("claude-bridge/claude-fable-5-2")
+    );
     assert_eq!(updated.thinking.as_deref(), Some("medium"));
 
     tokio::time::timeout(Duration::from_secs(2), async {
@@ -3518,7 +3648,10 @@ async fn central_and_worker_model_and_thinking_selection_persists_and_applies() 
     {
         let specs = mock_runtime.spawned_specs.lock().unwrap();
         let last = specs.last().unwrap();
-        assert_eq!(last.model.as_deref(), Some("claude-bridge/claude-fable-5-2"));
+        assert_eq!(
+            last.model.as_deref(),
+            Some("claude-bridge/claude-fable-5-2")
+        );
         assert_eq!(last.thinking.as_deref(), Some("medium"));
     }
 
@@ -3539,7 +3672,8 @@ fn handoff_preserves_worker_roster_and_newest_messages_despite_huge_summary() {
     );
     std::fs::write(&session_path, content).unwrap();
 
-    let roster = "Current workers roster:\n- BuildWorker (id=w-99, status=idle, model=sonnet): ready";
+    let roster =
+        "Current workers roster:\n- BuildWorker (id=w-99, status=idle, model=sonnet): ready";
     let handoff =
         orchestrator_core::rotation::handoff_text_with_context(&session_path, Some(roster))
             .unwrap();

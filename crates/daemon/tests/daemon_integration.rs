@@ -471,9 +471,10 @@ async fn websocket_enforces_origin_and_first_frame_auth_and_streams_chat_and_wor
         while let Some(Ok(frame)) = ws.next().await {
             if let Ok(ServerMessage::WorkerNeedsInput { input }) =
                 serde_json::from_str::<ServerMessage>(frame.to_text().unwrap_or(""))
-                && input.id == "req-ws-1" {
-                    break;
-                }
+                && input.id == "req-ws-1"
+            {
+                break;
+            }
         }
     })
     .await
@@ -495,9 +496,10 @@ async fn websocket_enforces_origin_and_first_frame_auth_and_streams_chat_and_wor
         while let Some(Ok(frame)) = ws.next().await {
             if let Ok(ServerMessage::WorkerInputResolved { request_id, .. }) =
                 serde_json::from_str::<ServerMessage>(frame.to_text().unwrap_or(""))
-                && request_id == "req-ws-1" {
-                    break;
-                }
+                && request_id == "req-ws-1"
+            {
+                break;
+            }
         }
     })
     .await
@@ -657,7 +659,10 @@ async fn health_endpoint_leaks_no_secrets() {
     let json_body: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(json_body["status"], "ok");
     assert_eq!(json_body["daemon_id"], "daemon-test-1");
-    assert_eq!(json_body["version"], orchestrator_protocol::PROTOCOL_VERSION);
+    assert_eq!(
+        json_body["version"],
+        orchestrator_protocol::PROTOCOL_VERSION
+    );
 }
 
 #[tokio::test]
@@ -797,10 +802,9 @@ async fn mcp_protocol_and_agent_message_answers_needs_input_and_sends_followup()
                 .json()
                 .await
                 .unwrap();
-            let snap: Value = serde_json::from_str(
-                status["result"]["content"][0]["text"].as_str().unwrap(),
-            )
-            .unwrap();
+            let snap: Value =
+                serde_json::from_str(status["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
             if snap["open_inputs"].as_array().unwrap().len() == 1 {
                 break;
             }
@@ -1009,10 +1013,12 @@ async fn websocket_worker_subscribe_returns_history_and_filters_worker_events() 
                 worker_id: wid,
                 events,
             }) = serde_json::from_str::<ServerMessage>(frame.to_text().unwrap_or(""))
-                && wid == worker_id && !events.is_empty() {
-                    saw_history = true;
-                    break;
-                }
+                && wid == worker_id
+                && !events.is_empty()
+            {
+                saw_history = true;
+                break;
+            }
         }
     })
     .await
@@ -1031,10 +1037,12 @@ async fn websocket_worker_subscribe_returns_history_and_filters_worker_events() 
                 worker_id: wid,
                 event: AgentStreamEvent::TextDelta { delta },
             }) = serde_json::from_str::<ServerMessage>(frame.to_text().unwrap_or(""))
-                && wid == worker_id && delta == "subscriber-only-token" {
-                    sub_saw_delta = true;
-                    break;
-                }
+                && wid == worker_id
+                && delta == "subscriber-only-token"
+            {
+                sub_saw_delta = true;
+                break;
+            }
         }
     })
     .await
@@ -1197,9 +1205,11 @@ async fn websocket_worker_subscribe_returns_history_and_filters_worker_events() 
         while let Some(Ok(frame)) = ws_sub.next().await {
             if let Ok(ServerMessage::WorkerUpdated { worker }) =
                 serde_json::from_str::<ServerMessage>(frame.to_text().unwrap_or(""))
-                && worker.id == worker_id && worker.status == WorkerStatus::Stopped {
-                    break;
-                }
+                && worker.id == worker_id
+                && worker.status == WorkerStatus::Stopped
+            {
+                break;
+            }
         }
     })
     .await
@@ -1953,7 +1963,10 @@ async fn websocket_central_needs_input_round_trip_and_replays_on_chat_history() 
                     prompt,
                     ..
                 }) if request_id == "central-ws-req-1" => {
-                    assert!(saw_snapshot, "ChatNeedsInput replay must follow ChatSnapshot");
+                    assert!(
+                        saw_snapshot,
+                        "ChatNeedsInput replay must follow ChatSnapshot"
+                    );
                     assert_eq!(kind, PendingInputKind::Confirm);
                     assert_eq!(prompt, "Remove worktree /tmp/wt?");
                     saw_replayed_needs_input = true;
@@ -2508,7 +2521,9 @@ async fn mcp_status_output_and_list_bound_payloads_and_strip_raw_tool_transcript
         .json()
         .await
         .unwrap();
-    let status_text = status_resp["result"]["content"][0]["text"].as_str().unwrap();
+    let status_text = status_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
     assert!(
         status_text.len() < 4_500,
         "agent_status must stay compact, got {} bytes",
@@ -2538,7 +2553,9 @@ async fn mcp_status_output_and_list_bound_payloads_and_strip_raw_tool_transcript
         .json()
         .await
         .unwrap();
-    let output_text = output_resp["result"]["content"][0]["text"].as_str().unwrap();
+    let output_text = output_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
     assert!(
         output_text.len() <= 9_000,
         "agent_output must stay within byte budget, got {} bytes",

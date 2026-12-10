@@ -208,7 +208,10 @@ pub fn seed_agent_home_from(
         }
         Err(err) => {
             return Err(err).with_context(|| {
-                format!("failed to inspect metadata for '{}'", dst_settings.display())
+                format!(
+                    "failed to inspect metadata for '{}'",
+                    dst_settings.display()
+                )
             });
         }
     }
@@ -288,7 +291,11 @@ mod tests {
         fs::write(src.join("auth.json"), r#"{"token":"user-auth"}"#).unwrap();
         fs::write(src.join("models.json"), r#"{"default":"x"}"#).unwrap();
         fs::write(src.join("settings.json"), r#"{"theme":"dark"}"#).unwrap();
-        fs::write(src.join("mcp.json"), r#"{"mcpServers":{"should_not_copy":{}}}"#).unwrap();
+        fs::write(
+            src.join("mcp.json"),
+            r#"{"mcpServers":{"should_not_copy":{}}}"#,
+        )
+        .unwrap();
 
         seed_central_auth_from(&dst, &src).unwrap();
 

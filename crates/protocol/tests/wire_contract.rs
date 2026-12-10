@@ -94,10 +94,7 @@ fn client_message_wire_tags_match_architecture() {
             "worker.respond_input",
         ),
         (ClientMessage::ProfileList, "profile.list"),
-        (
-            ClientMessage::ModelList { runtime: None },
-            "model.list",
-        ),
+        (ClientMessage::ModelList { runtime: None }, "model.list"),
         (
             ClientMessage::ChatSetModel {
                 model: "claude-bridge/claude-sonnet-5-5".into(),
