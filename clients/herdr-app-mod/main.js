@@ -34,15 +34,15 @@ const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", 
 const MAX_RECONNECT_MS = 10000;
 const INITIAL_RECONNECT_MS = 1000;
 const STREAM_MAX_WIDTH = 840;
-const MAX_PENDING_IMAGES = 6;
-const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+const MAX_PENDING_IMAGES = 4;
+const MAX_IMAGE_BYTES = 3 * 1024 * 1024;
+const DEFAULT_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 const EXEC_STDOUT_GUARD_BYTES = 8 * 1024 * 1024 - 1024;
 
 const SUPPORTED_IMAGE_MIMES = new Set([
   "image/png",
   "image/jpeg",
   "image/webp",
-  "image/gif",
 ]);
 
 const EXT_TO_IMAGE_MIME = Object.freeze({
@@ -50,14 +50,12 @@ const EXT_TO_IMAGE_MIME = Object.freeze({
   jpg: "image/jpeg",
   jpeg: "image/jpeg",
   webp: "image/webp",
-  gif: "image/gif",
 });
 
 const MIME_TO_EXT = Object.freeze({
   "image/png": "png",
   "image/jpeg": "jpg",
   "image/webp": "webp",
-  "image/gif": "gif",
 });
 
 const CLIPBOARD_IMAGE_SCRIPT = [
@@ -65,7 +63,7 @@ const CLIPBOARD_IMAGE_SCRIPT = [
   'if [ -n "${WAYLAND_DISPLAY:-}" ] && command -v wl-paste >/dev/null 2>&1; then',
   '  types=$(wl-paste --list-types 2>/dev/null || true)',
   '  mime=""',
-  "  for m in image/png image/jpeg image/webp image/gif; do",
+  "  for m in image/png image/jpeg image/webp; do",
   '    if printf "%s\\n" "$types" | tr -d "\\r" | grep -qx "$m"; then',
   '      mime="$m"',
   "      break",
@@ -77,7 +75,7 @@ const CLIPBOARD_IMAGE_SCRIPT = [
   "elif command -v xclip >/dev/null 2>&1; then",
   '  types=$(xclip -selection clipboard -t TARGETS -o 2>/dev/null || true)',
   '  mime=""',
-  "  for m in image/png image/jpeg image/webp image/gif; do",
+  "  for m in image/png image/jpeg image/webp; do",
   '    if printf "%s\\n" "$types" | tr -d "\\r" | grep -qx "$m"; then',
   '      mime="$m"',
   "      break",
@@ -278,6 +276,19 @@ function formatModelShort(model) {
   return trimmed;
 }
 
+function formatModelWithThinking(model, thinking) {
+  const short = formatModelShort(model);
+  if (!short) return "";
+  const t = typeof thinking === "string" ? thinking.trim() : "";
+  return t ? `${short} · ${t}` : short;
+}
+
+function formatCostShort(usage) {
+  const cost = usage?.totals?.cost_usd;
+  if (typeof cost !== "number" || !Number.isFinite(cost) || cost <= 0) return "";
+  return cost >= 0.01 ? `$${cost.toFixed(2)}` : `$${cost.toFixed(3)}`;
+}
+
 function formatContextLabel(usage) {
   if (!usage || !usage.context_window) return null;
   const used = formatTokensCompact(usage.tokens);
@@ -290,8 +301,11 @@ function formatContextLabel(usage) {
           usage.context_window > 0
         ? Math.round((usage.tokens / usage.context_window) * 100)
         : null;
-  const text = pct !== null ? `ctx ${used} / ${max} (${pct}%)` : `ctx ${used} / ${max}`;
-  const shortText = pct !== null ? `${used}/${max} · ${pct}%` : `${used}/${max}`;
+  const cost = formatCostShort(usage);
+  const costSuffix = cost ? ` · ${cost}` : "";
+  const text =
+    (pct !== null ? `ctx ${used} / ${max} (${pct}%)` : `ctx ${used} / ${max}`) + costSuffix;
+  const shortText = (pct !== null ? `${used}/${max} · ${pct}%` : `${used}/${max}`) + costSuffix;
   const color =
     pct !== null && pct >= 85
       ? NOIR.love
@@ -605,6 +619,16 @@ export default class VesapaOrchestrator extends View {
     this.chatThinkingText = "";
     this.chatLiveTools = [];
     this.centralContextUsage = null;
+    this.centralModel = null;
+    this.centralThinking = null;
+    this.defaultWorkerModel = null;
+    this.defaultWorkerThinking = null;
+    this.models = [];
+    this.modelsRuntime = null;
+    this.modelsLoading = false;
+    this.modelPickerOpen = false;
+    this.modelPickerTarget = { kind: "central" }; // { kind: "central" | "worker" | "default_worker", workerId?, label? }
+    this.modelPickerThinking = null;
     this.nextLocalId = 1;
     this.nextClipboardImageSeq = 1;
     this.pendingImages = [];
@@ -637,6 +661,12 @@ export default class VesapaOrchestrator extends View {
     // Retained UI handles (created outside render)
     this.focusHandle = cx.focus_handle();
     this.scroll = ScrollHandle.new();
+    this.modelFilterState = InputState.new({
+      placeholder: "Filtrar modelos por provider o nombre...",
+    });
+    this.modelFilterState.on("change", (_ev, icx) => {
+      icx.notify();
+    });
     this.composerState = TextareaState.new({
       placeholder: "Pedile una tarea, consultá estado o dirigí un worker...",
       rows: 1,
@@ -674,6 +704,9 @@ export default class VesapaOrchestrator extends View {
           this.selectCentralChat(tcx);
         } else if (cmd === "toggle_workers") {
           this.workerDrawerOpen = !this.workerDrawerOpen;
+          if (this.workerDrawerOpen) {
+            this.modelPickerOpen = false;
+          }
         }
         tcx.notify();
       }
@@ -716,6 +749,9 @@ export default class VesapaOrchestrator extends View {
     this.inputStates.clear();
     this.centralPendingInputs.clear();
 
+    try {
+      this.modelFilterState?.release();
+    } catch {}
     try {
       this.composerState?.release();
     } catch {}
@@ -1038,6 +1074,7 @@ export default class VesapaOrchestrator extends View {
         this.sendFrame({ type: "chat.history", limit: 100 }, cx);
         this.sendFrame({ type: "worker.list" }, cx);
         this.sendFrame({ type: "profile.list" }, cx);
+        this.sendFrame({ type: "model.list" }, cx);
         if (this.activeWorkerId) {
           this.subscribedWorkerId = this.activeWorkerId;
           this.sendFrame({ type: "worker.subscribe", worker_id: this.activeWorkerId }, cx);
@@ -1100,6 +1137,36 @@ export default class VesapaOrchestrator extends View {
 
       case "chat.context_usage": {
         this.centralContextUsage = msg.usage ?? null;
+        if (msg.usage?.model) {
+          this.centralModel = msg.usage.model;
+        }
+        if (msg.usage?.thinking_level) {
+          this.centralThinking = msg.usage.thinking_level;
+        }
+        break;
+      }
+
+      case "chat.model_updated": {
+        this.centralModel = msg.model ?? this.centralModel;
+        this.centralThinking = msg.thinking ?? null;
+        if (this.centralContextUsage) {
+          this.centralContextUsage = {
+            ...this.centralContextUsage,
+            model: this.centralModel,
+            thinking_level: this.centralThinking,
+          };
+        }
+        break;
+      }
+
+      case "model.snapshot": {
+        this.modelsLoading = false;
+        this.modelsRuntime = msg.runtime ?? this.modelsRuntime;
+        this.models = Array.isArray(msg.models) ? msg.models : [];
+        if (msg.central_model) this.centralModel = msg.central_model;
+        if (msg.central_thinking !== undefined) this.centralThinking = msg.central_thinking;
+        this.defaultWorkerModel = msg.default_worker_model ?? null;
+        this.defaultWorkerThinking = msg.default_worker_thinking ?? null;
         break;
       }
 
@@ -1275,6 +1342,9 @@ export default class VesapaOrchestrator extends View {
       }
 
       case "error": {
+        if (msg.code === "model_list_failed") {
+          this.modelsLoading = false;
+        }
         this.lastError = {
           code: msg.code ?? "error",
           message: msg.message ?? "Error desconocido del daemon",
@@ -2077,6 +2147,25 @@ export default class VesapaOrchestrator extends View {
     if (!this.activeWorkerId && text === "/new" && images.length === 0) {
       this.composerState.set_value("");
       this.startNewCentralSession(cx);
+      return;
+    }
+
+    if ((text === "/model" || text.startsWith("/model ")) && images.length === 0) {
+      this.composerState.set_value("");
+      const arg = text.slice(6).trim();
+      const target =
+        arg === "central"
+          ? { kind: "central" }
+          : arg === "default" || arg === "workers"
+            ? { kind: "default_worker" }
+            : this.activeWorkerId
+              ? {
+                  kind: "worker",
+                  workerId: this.activeWorkerId,
+                  label: this.workers.get(this.activeWorkerId)?.label || this.activeWorkerId,
+                }
+              : { kind: "central" };
+      this.openModelPicker(target, cx);
       return;
     }
 
@@ -3363,13 +3452,364 @@ export default class VesapaOrchestrator extends View {
       );
   }
 
+  openModelPicker(target, cx) {
+    if (this.connState !== "connected") return;
+    this.modelPickerTarget = target || { kind: "central" };
+    this.modelPickerThinking = this.getTargetThinking(this.modelPickerTarget);
+    this.modelPickerOpen = true;
+    this.workerDrawerOpen = false;
+    this.modelFilterState?.set_value("");
+    this.modelFilterState?.focus();
+    if (this.models.length === 0) {
+      this.modelsLoading = true;
+    }
+    this.sendFrame({ type: "model.list" }, cx);
+    cx.notify();
+  }
+
+  closeModelPicker(cx) {
+    this.modelPickerOpen = false;
+    cx.notify();
+  }
+
+  getTargetCurrentModel(target) {
+    if (!target || target.kind === "central") {
+      return this.centralContextUsage?.model || this.centralModel || null;
+    }
+    if (target.kind === "default_worker") {
+      return this.defaultWorkerModel || null;
+    }
+    const w = this.workers.get(target.workerId);
+    const u = this.workerContextUsage.get(target.workerId);
+    return u?.model || w?.model || null;
+  }
+
+  getTargetThinking(target) {
+    if (!target || target.kind === "central") {
+      return this.centralContextUsage?.thinking_level || this.centralThinking || null;
+    }
+    if (target.kind === "default_worker") {
+      return this.defaultWorkerThinking || null;
+    }
+    const w = this.workers.get(target.workerId);
+    const u = this.workerContextUsage.get(target.workerId);
+    return u?.thinking_level || w?.thinking || null;
+  }
+
+  applyModelSelection(modelInfo, cx) {
+    if (this.connState !== "connected" || !modelInfo?.id) return;
+    let thinking = undefined;
+    if (modelInfo.supports_thinking && this.modelPickerThinking) {
+      const allowed = Array.isArray(modelInfo.thinking_levels) ? modelInfo.thinking_levels : [];
+      if (allowed.length === 0 || allowed.includes(this.modelPickerThinking)) {
+        thinking = this.modelPickerThinking;
+      }
+    }
+    const target = this.modelPickerTarget || { kind: "central" };
+    if (target.kind === "central") {
+      this.sendFrame({ type: "chat.set_model", model: modelInfo.id, thinking }, cx);
+    } else if (target.kind === "worker" && target.workerId) {
+      this.sendFrame(
+        { type: "worker.set_model", worker_id: target.workerId, model: modelInfo.id, thinking },
+        cx,
+      );
+    } else if (target.kind === "default_worker") {
+      this.sendFrame(
+        { type: "defaults.set_worker_model", model: modelInfo.id, thinking },
+        cx,
+      );
+    }
+    this.modelPickerOpen = false;
+    cx.notify();
+  }
+
+  renderModelPicker(activeWorker) {
+    const target = this.modelPickerTarget || { kind: "central" };
+    const currentModel = this.getTargetCurrentModel(target);
+    const rawQuery = (this.modelFilterState?.value() ?? "").trim().toLowerCase();
+    const terms = rawQuery ? rawQuery.split(/\s+/) : [];
+    const filtered = this.models.filter((m) => {
+      if (terms.length === 0) return true;
+      const hay = `${m.id || ""} ${m.provider || ""} ${m.model_id || ""} ${m.display_name || ""}`.toLowerCase();
+      return terms.every((t) => hay.includes(t));
+    });
+
+    const targetLabel =
+      target.kind === "central"
+        ? "Central"
+        : target.kind === "default_worker"
+          ? "Default nuevos workers"
+          : `Worker · ${target.label || target.workerId}`;
+
+    const switchTarget = (nextTarget, cx) => {
+      this.modelPickerTarget = nextTarget;
+      this.modelPickerThinking = this.getTargetThinking(nextTarget);
+      cx.notify();
+    };
+
+    return v_flex()
+      .id("model-picker-drawer")
+      .w_full()
+      .flex_none()
+      .bg(NOIR.surface)
+      .border_t(1)
+      .border_color(NOIR.iris)
+      .px(24)
+      .py(12)
+      .items_center()
+      .child(
+        v_flex()
+          .w_full()
+          .max_w(STREAM_MAX_WIDTH)
+          .gap(10)
+          .child(
+            h_flex()
+              .w_full()
+              .items_center()
+              .justify_between()
+              .gap(8)
+              .child(
+                h_flex()
+                  .items_center()
+                  .gap(8)
+                  .child(
+                    div()
+                      .font_family(FONTS.mono)
+                      .text_size(12)
+                      .font_semibold()
+                      .text_color(NOIR.rose)
+                      .child(`Modelo · ${targetLabel}`),
+                  )
+                  .child(
+                    this.renderButton(
+                      "model-target-central",
+                      "Central",
+                      (_e, cx) => switchTarget({ kind: "central" }, cx),
+                      target.kind === "central" ? "primary" : "ghost",
+                    ),
+                  )
+                  .when(Boolean(activeWorker), (row) =>
+                    row.child(
+                      this.renderButton(
+                        "model-target-active-worker",
+                        activeWorker.label || "Worker",
+                        (_e, cx) =>
+                          switchTarget(
+                            {
+                              kind: "worker",
+                              workerId: activeWorker.id,
+                              label: activeWorker.label || activeWorker.id,
+                            },
+                            cx,
+                          ),
+                        target.kind === "worker" && target.workerId === activeWorker.id
+                          ? "primary"
+                          : "ghost",
+                      ),
+                    ),
+                  )
+                  .child(
+                    this.renderButton(
+                      "model-target-default-worker",
+                      "Default workers",
+                      (_e, cx) => switchTarget({ kind: "default_worker" }, cx),
+                      target.kind === "default_worker" ? "primary" : "ghost",
+                    ),
+                  ),
+              )
+              .child(
+                h_flex()
+                  .items_center()
+                  .gap(6)
+                  .when(
+                    target.kind === "default_worker" && Boolean(this.defaultWorkerModel),
+                    (row) =>
+                      row.child(
+                        this.renderButton(
+                          "model-picker-clear-default",
+                          "Limpiar default",
+                          (_e, cx) => {
+                            this.sendFrame(
+                              {
+                                type: "defaults.set_worker_model",
+                                model: null,
+                                thinking: null,
+                              },
+                              cx,
+                            );
+                            this.closeModelPicker(cx);
+                          },
+                          "ghost",
+                        ),
+                      ),
+                  )
+                  .child(
+                    this.renderButton(
+                      "model-picker-close",
+                      "Cerrar",
+                      (_e, cx) => this.closeModelPicker(cx),
+                      "ghost",
+                    ),
+                  ),
+              ),
+          )
+          .child(
+            h_flex()
+              .w_full()
+              .items_center()
+              .gap(8)
+              .child(
+                div()
+                  .flex_1()
+                  .min_w(0)
+                  .bg(NOIR.crust)
+                  .border(1)
+                  .border_color(NOIR.border)
+                  .rounded(2)
+                  .px(8)
+                  .py(4)
+                  .font_family(FONTS.mono)
+                  .text_size(12)
+                  .child(Input.new(this.modelFilterState)),
+              )
+              .child(
+                h_flex()
+                  .flex_none()
+                  .items_center()
+                  .gap(4)
+                  .child(
+                    div()
+                      .font_family(FONTS.mono)
+                      .text_size(11)
+                      .text_color(NOIR.subtle)
+                      .child("thinking:"),
+                  )
+                  .children(
+                    DEFAULT_THINKING_LEVELS.map((lvl) => {
+                      const active = this.modelPickerThinking === lvl;
+                      return div()
+                        .id(`model-think-${lvl}`)
+                        .px(6)
+                        .py(2)
+                        .rounded(2)
+                        .border(1)
+                        .border_color(active ? NOIR.gold : NOIR.border)
+                        .bg(active ? NOIR.selection : NOIR.crust)
+                        .font_family(FONTS.mono)
+                        .text_size(11)
+                        .text_color(active ? NOIR.gold : NOIR.subtle)
+                        .cursor_pointer()
+                        .on_click((_e, cx) => {
+                          this.modelPickerThinking = active ? null : lvl;
+                          cx.notify();
+                        })
+                        .child(lvl);
+                    }),
+                  ),
+              ),
+          )
+          .child(
+            v_flex()
+              .id("model-picker-list")
+              .w_full()
+              .max_h(260)
+              .overflow_y_scrollbar()
+              .bg(NOIR.crust)
+              .border(1)
+              .border_color(NOIR.border)
+              .rounded(2)
+              .when(filtered.length === 0, (col) =>
+                col.child(
+                  div()
+                    .px(10)
+                    .py(10)
+                    .font_family(FONTS.mono)
+                    .text_size(12)
+                    .text_color(NOIR.subtle)
+                    .child(
+                      this.modelsLoading
+                        ? "Cargando modelos disponibles del runtime..."
+                        : "Sin modelos coincidentes.",
+                    ),
+                ),
+              )
+              .children(
+                filtered.map((m, idx) => {
+                  const isActive = currentModel === m.id || currentModel === m.model_id;
+                  const ctx = m.context_window ? formatTokensCompact(m.context_window) : "";
+                  return h_flex()
+                    .id(`model-row-${idx}-${m.id}`)
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(10)
+                    .px(10)
+                    .py(6)
+                    .cursor_pointer()
+                    .when(idx > 0, (row) => row.border_t(1).border_color(NOIR.border))
+                    .when(isActive, (row) => row.bg(NOIR.selection))
+                    .when(!isActive, (row) => row.hover((s) => s.bg(NOIR.overlay)))
+                    .on_click((_e, cx) => this.applyModelSelection(m, cx))
+                    .child(
+                      h_flex()
+                        .flex_1()
+                        .min_w(0)
+                        .items_center()
+                        .gap(8)
+                        .child(
+                          div()
+                            .w(12)
+                            .flex_none()
+                            .font_family(FONTS.mono)
+                            .text_size(11)
+                            .text_color(isActive ? NOIR.green : NOIR.muted)
+                            .child(isActive ? "●" : " "),
+                        )
+                        .child(
+                          div()
+                            .w(120)
+                            .flex_none()
+                            .truncate()
+                            .font_family(FONTS.mono)
+                            .text_size(11)
+                            .text_color(NOIR.iris)
+                            .child(m.provider || ""),
+                        )
+                        .child(
+                          div()
+                            .flex_1()
+                            .min_w(0)
+                            .truncate()
+                            .font_family(FONTS.mono)
+                            .text_size(12)
+                            .text_color(NOIR.text)
+                            .child(m.model_id || m.id),
+                        ),
+                    )
+                    .child(
+                      div()
+                        .flex_none()
+                        .font_family(FONTS.mono)
+                        .text_size(11)
+                        .text_color(NOIR.subtle)
+                        .child(`${ctx}${m.supports_thinking ? " · think" : ""}`),
+                    );
+                }),
+              ),
+          ),
+      );
+  }
+
   renderDirectWorkerBanner(activeWorker, isStreaming) {
     const meta = statusMeta(activeWorker.status);
     const connected = this.connState === "connected";
     const isTerminal = isTerminalStatus(activeWorker.status);
     const workerUsage = this.workerContextUsage.get(activeWorker.id) ?? null;
     const contextLabel = formatContextLabel(workerUsage);
-    const modelShort = formatModelShort(workerUsage?.model || activeWorker.model);
+    const modelShort = formatModelWithThinking(
+      workerUsage?.model || activeWorker.model,
+      workerUsage?.thinking_level || activeWorker.thinking,
+    );
 
     return h_flex()
       .id("direct-worker-banner")
@@ -3424,22 +3864,32 @@ export default class VesapaOrchestrator extends View {
               .whitespace_nowrap()
               .child(activeWorker.profile_id || "worker"),
           )
-          .when(Boolean(modelShort), (el) =>
-            el.child(
-              div()
-                .id(`worker-banner-model-${activeWorker.id}`)
-                .flex_none()
-                .px(6)
-                .py(1)
-                .rounded(2)
-                .border(1)
-                .border_color(NOIR.border)
-                .font_family(FONTS.mono)
-                .text_size(11)
-                .text_color(NOIR.subtle)
-                .whitespace_nowrap()
-                .child(modelShort),
-            ),
+          .child(
+            div()
+              .id(`worker-banner-model-${activeWorker.id}`)
+              .flex_none()
+              .px(6)
+              .py(1)
+              .rounded(2)
+              .border(1)
+              .border_color(NOIR.border)
+              .font_family(FONTS.mono)
+              .text_size(11)
+              .text_color(modelShort ? NOIR.subtle : NOIR.muted)
+              .whitespace_nowrap()
+              .cursor_pointer()
+              .hover((s) => s.bg(NOIR.overlay).text_color(NOIR.text))
+              .on_click((_e, cx) =>
+                this.openModelPicker(
+                  {
+                    kind: "worker",
+                    workerId: activeWorker.id,
+                    label: activeWorker.label || activeWorker.id,
+                  },
+                  cx,
+                ),
+              )
+              .child(modelShort ? `${modelShort} ▾` : "elegir modelo ▾"),
           )
           .when(Boolean(contextLabel), (el) =>
             el.child(
@@ -3566,7 +4016,10 @@ export default class VesapaOrchestrator extends View {
               const glyph = pendingCount > 0 ? "◆" : meta.glyph;
               const workerUsage = this.workerContextUsage.get(worker.id) ?? null;
               const contextLabel = formatContextLabel(workerUsage);
-              const modelShort = formatModelShort(workerUsage?.model || worker.model);
+              const modelShort = formatModelWithThinking(
+                workerUsage?.model || worker.model,
+                workerUsage?.thinking_level || worker.thinking,
+              );
 
               return h_flex()
                 .id(`drawer-worker-${worker.id}`)
@@ -3605,16 +4058,31 @@ export default class VesapaOrchestrator extends View {
                         .text_color(NOIR.text)
                         .child(worker.label || worker.id),
                     )
-                    .when(Boolean(modelShort), (col) =>
-                      col.child(
-                        div()
-                          .w_full()
-                          .truncate()
-                          .font_family(FONTS.mono)
-                          .text_size(10.5)
-                          .text_color(NOIR.subtle)
-                          .child(modelShort),
-                      ),
+                    .child(
+                      div()
+                        .id(`drawer-worker-model-${worker.id}`)
+                        .w_full()
+                        .truncate()
+                        .font_family(FONTS.mono)
+                        .text_size(10.5)
+                        .text_color(modelShort ? NOIR.subtle : NOIR.muted)
+                        .cursor_pointer()
+                        .hover((s) => s.text_color(NOIR.rose))
+                        .on_mouse_down("left", (_e, cx) => {
+                          cx.stop_propagation();
+                        })
+                        .on_click((_e, cx) => {
+                          cx.stop_propagation();
+                          this.openModelPicker(
+                            {
+                              kind: "worker",
+                              workerId: worker.id,
+                              label: worker.label || worker.id,
+                            },
+                            cx,
+                          );
+                        })
+                        .child(modelShort ? `${modelShort} ▾` : "elegir modelo ▾"),
                     ),
                 )
                 .child(
@@ -3688,6 +4156,9 @@ export default class VesapaOrchestrator extends View {
     const counts = this.workerCounts();
     const toggleDrawer = (_e, cx) => {
       this.workerDrawerOpen = !this.workerDrawerOpen;
+      if (this.workerDrawerOpen) {
+        this.modelPickerOpen = false;
+      }
       cx.notify();
     };
 
@@ -3951,10 +4422,13 @@ export default class VesapaOrchestrator extends View {
       ? this.workerContextUsage.get(activeWorker.id) ?? null
       : this.centralContextUsage;
     const contextLabel = formatContextLabel(activeContextUsage);
-    const activeModel = formatModelShort(
+    const activeModel = formatModelWithThinking(
       activeWorker
         ? activeContextUsage?.model || activeWorker.model
-        : this.centralContextUsage?.model,
+        : this.centralContextUsage?.model || this.centralModel,
+      activeWorker
+        ? activeContextUsage?.thinking_level || activeWorker.thinking
+        : this.centralContextUsage?.thinking_level || this.centralThinking,
     );
 
     return v_flex()
@@ -4065,19 +4539,35 @@ export default class VesapaOrchestrator extends View {
                   .items_center()
                   .gap(6)
                   .child(div().min_w(0).truncate().child(rightMeta))
-                  .when(Boolean(activeModel), (el) =>
-                    el
-                      .child(div().flex_none().text_color(NOIR.muted).child("·"))
-                      .child(
-                        div()
-                          .id("composer-active-model")
-                          .flex_none()
-                          .font_family(FONTS.mono)
-                          .text_size(11)
-                          .text_color(NOIR.subtle)
-                          .whitespace_nowrap()
-                          .child(activeModel),
-                      ),
+                  .child(div().flex_none().text_color(NOIR.muted).child("·"))
+                  .child(
+                    div()
+                      .id("composer-active-model")
+                      .flex_none()
+                      .px(5)
+                      .py(1)
+                      .rounded(2)
+                      .font_family(FONTS.mono)
+                      .text_size(11)
+                      .text_color(activeModel ? NOIR.subtle : NOIR.muted)
+                      .whitespace_nowrap()
+                      .cursor_pointer()
+                      .hover((s) => s.bg(NOIR.overlay).text_color(NOIR.text))
+                      .on_click((_e, cx) => {
+                        const target = activeWorker
+                          ? {
+                              kind: "worker",
+                              workerId: activeWorker.id,
+                              label: activeWorker.label || activeWorker.id,
+                            }
+                          : { kind: "central" };
+                        if (this.modelPickerOpen) {
+                          this.closeModelPicker(cx);
+                        } else {
+                          this.openModelPicker(target, cx);
+                        }
+                      })
+                      .child(activeModel ? `${activeModel} ▾` : "elegir modelo ▾"),
                   )
                   .when(Boolean(contextLabel), (el) =>
                     el
@@ -4163,6 +4653,12 @@ export default class VesapaOrchestrator extends View {
       })
       .on_key_down((e, kcx) => {
         if (e.keystroke === "escape") {
+          if (this.modelPickerOpen) {
+            this.modelPickerOpen = false;
+            kcx.stop_propagation();
+            kcx.notify();
+            return;
+          }
           if (this.workerDrawerOpen) {
             this.workerDrawerOpen = false;
             kcx.stop_propagation();
@@ -4304,6 +4800,7 @@ export default class VesapaOrchestrator extends View {
           })
           .children(feedNodes),
       )
+      .when(this.modelPickerOpen, (el) => el.child(this.renderModelPicker(activeWorker)))
       .when(this.workerDrawerOpen, (el) => el.child(this.renderWorkerDrawer()))
       .child(this.renderComposer(activeWorker, isStreaming));
   }
