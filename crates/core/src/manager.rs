@@ -1,0 +1,934 @@
+//! Central orchestrator manager coordinating the continuous chat session,
+//! isolated worker lifecycles, concise progress summaries, and dual input routing.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
+
+use anyhow::{Context, Result, anyhow};
+use chrono::Utc;
+use orchestrator_protocol::{
+    AgentStreamEvent, ChatMessage, ChatRole, DeliveryMode, ImageAttachment, InputResponse,
+    PendingInputRecord, PendingInputStatus, ProfileSummary, ServerMessage, WorkerEventKind,
+    WorkerEventRecord, WorkerRecord, WorkerStatus,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use tokio::sync::{Mutex as AsyncMutex, broadcast};
+use tracing::{debug, warn};
+use uuid::Uuid;
+
+use crate::profiles::ProfileRegistry;
+use crate::rotation::{RotationLimits, SessionRotator};
+use crate::runtime::{AgentRuntime, AgentSession, McpServerConfig, PromptDisposition, SpawnSpec};
+use crate::store::StateStore;
+
+const SUMMARY_MAX_CHARS: usize = 240;
+const SUMMARY_MAX_LINES: usize = 3;
+const BROADCAST_CAPACITY: usize = 512;
+
+/// Configuration for [`OrchestratorManager`].
+#[derive(Debug, Clone)]
+pub struct OrchestratorConfig {
+    pub data_dir: PathBuf,
+    pub default_runtime: String,
+    pub central_cwd: Option<PathBuf>,
+    pub central_system_prompt: String,
+    pub central_mcp_servers: Vec<McpServerConfig>,
+    pub rotation_limits: RotationLimits,
+}
+
+/// Request payload for spawning a new isolated worker from a profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpawnWorkerRequest {
+    pub profile: String,
+    pub task: String,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub runtime: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub context: Option<String>,
+}
+
+/// Structured status snapshot returned by `agent_status`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkerStatusSnapshot {
+    pub worker: WorkerRecord,
+    pub open_inputs: Vec<PendingInputRecord>,
+    pub recent_events: Vec<WorkerEventRecord>,
+}
+
+/// Coordinates the central orchestrator chat and all isolated worker sessions.
+pub struct OrchestratorManager {
+    store: StateStore,
+    profiles: ProfileRegistry,
+    runtimes: HashMap<String, Arc<dyn AgentRuntime>>,
+    config: OrchestratorConfig,
+    rotator: SessionRotator,
+    central_session: AsyncMutex<Option<Arc<dyn AgentSession>>>,
+    central_session_id: RwLock<String>,
+    central_busy: AtomicBool,
+    live_workers: RwLock<HashMap<String, Arc<dyn AgentSession>>>,
+    events_tx: broadcast::Sender<ServerMessage>,
+}
+
+impl OrchestratorManager {
+    /// Creates a new manager and ensures an active central chat session row exists in SQLite.
+    pub fn new(
+        store: StateStore,
+        profiles: ProfileRegistry,
+        runtimes: HashMap<String, Arc<dyn AgentRuntime>>,
+        config: OrchestratorConfig,
+    ) -> Result<Arc<Self>> {
+        let active_session = store.ensure_active_chat_session(&config.default_runtime)?;
+        let (events_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
+        let rotator = SessionRotator::new(config.rotation_limits);
+
+        Ok(Arc::new(Self {
+            store,
+            profiles,
+            runtimes,
+            config,
+            rotator,
+            central_session: AsyncMutex::new(None),
+            central_session_id: RwLock::new(active_session.id),
+            central_busy: AtomicBool::new(false),
+            live_workers: RwLock::new(HashMap::new()),
+            events_tx,
+        }))
+    }
+
+    /// Subscribe to real-time [`ServerMessage`] updates broadcast by the manager.
+    pub fn subscribe(&self) -> broadcast::Receiver<ServerMessage> {
+        self.events_tx.subscribe()
+    }
+
+    pub fn list_profiles(&self) -> Vec<ProfileSummary> {
+        self.profiles.summaries()
+    }
+
+    pub fn active_chat_session_id(&self) -> String {
+        self.central_session_id
+            .read()
+            .expect("central_session_id lock")
+            .clone()
+    }
+
+    /// Returns `(active_session_id, messages, has_more, next_cursor)` across rotated sessions.
+    pub fn chat_history(
+        &self,
+        cursor: Option<i64>,
+        limit: usize,
+    ) -> Result<(String, Vec<ChatMessage>, bool, Option<i64>)> {
+        let session_id = self.active_chat_session_id();
+        let (messages, has_more, next_cursor) = self.store.list_chat_messages(cursor, limit)?;
+        Ok((session_id, messages, has_more, next_cursor))
+    }
+
+    /// Sends a user message to the central orchestrator chat, lazily starting its runtime.
+    pub async fn send_chat(
+        self: &Arc<Self>,
+        text: &str,
+        images: &[ImageAttachment],
+        mode: DeliveryMode,
+    ) -> Result<PromptDisposition> {
+        let session = self.ensure_central_session().await?;
+        let session_id = self.active_chat_session_id();
+
+        let content = if images.is_empty() {
+            json!({ "text": text })
+        } else {
+            json!({ "text": text, "image_count": images.len() })
+        };
+        self.store
+            .append_chat_message(&session_id, ChatRole::User, &content)?;
+
+        self.central_busy.store(true, Ordering::SeqCst);
+        let res = session.send(text, images, mode).await;
+        if let Err(err) = res {
+            self.central_busy.store(false, Ordering::SeqCst);
+            return Err(err);
+        }
+        let disposition = res.unwrap();
+        if disposition == PromptDisposition::Handled {
+            self.central_busy.store(false, Ordering::SeqCst);
+        }
+        Ok(disposition)
+    }
+
+    /// Aborts any active turn in the central orchestrator chat.
+    pub async fn abort_chat(&self) -> Result<()> {
+        let maybe_session = self.central_session.lock().await.clone();
+        if let Some(session) = maybe_session {
+            session.abort().await?;
+        }
+        self.central_busy.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Spawns a new isolated worker from a profile and dispatches its initial task.
+    pub async fn spawn_worker(
+        self: &Arc<Self>,
+        req: SpawnWorkerRequest,
+    ) -> Result<WorkerRecord> {
+        let profile = self
+            .profiles
+            .get(&req.profile)
+            .ok_or_else(|| anyhow!("unknown worker profile '{}'", req.profile))?
+            .clone();
+
+        let runtime_id = req.runtime.unwrap_or_else(|| profile.runtime.clone());
+        let runtime = self
+            .runtimes
+            .get(&runtime_id)
+            .cloned()
+            .ok_or_else(|| anyhow!("unknown agent runtime '{runtime_id}'"))?;
+
+        let worker_id = Uuid::new_v4().to_string();
+        let label = req
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| default_worker_label(&profile.name, &req.task));
+
+        let model = req.model.or_else(|| profile.model.clone());
+        let now = Utc::now().timestamp_millis();
+        let initial_record = WorkerRecord {
+            id: worker_id.clone(),
+            label,
+            profile_id: profile.id.clone(),
+            runtime: runtime_id.clone(),
+            model: model.clone(),
+            cwd: req.cwd.clone(),
+            status: WorkerStatus::Starting,
+            session_ref: None,
+            latest_summary: "Starting worker...".to_string(),
+            created_at: now,
+            updated_at: now,
+        };
+        self.store.insert_worker(&initial_record)?;
+        self.broadcast(ServerMessage::WorkerUpdated {
+            worker: initial_record.clone(),
+        });
+
+        let session_dir = self.config.data_dir.join("workers").join(&worker_id).join("sessions");
+        std::fs::create_dir_all(&session_dir).with_context(|| {
+            format!(
+                "failed to create worker session dir '{}'",
+                session_dir.display()
+            )
+        })?;
+
+        let spec = SpawnSpec {
+            runtime_id: runtime_id.clone(),
+            cwd: req.cwd.as_ref().map(PathBuf::from),
+            session_dir: Some(session_dir),
+            append_system_prompt: vec![profile.instructions.clone()],
+            model,
+            thinking: profile.thinking.clone(),
+            read_only: profile.isolation.read_only,
+            load_context_files: profile.isolation.load_context_files,
+            ..SpawnSpec::default()
+        };
+
+        let session = match runtime.spawn(spec).await {
+            Ok(session) => session,
+            Err(err) => {
+                let failed = self.store.update_worker_status_and_summary(
+                    &worker_id,
+                    WorkerStatus::Failed,
+                    Some(&summarize_concisely(&format!("Spawn failed: {err}"))),
+                )?;
+                self.broadcast(ServerMessage::WorkerUpdated { worker: failed });
+                return Err(err);
+            }
+        };
+
+        if let Ok(state) = session.get_state().await {
+            if let Some(session_file) = state.session_file.as_deref() {
+                let _ = self
+                    .store
+                    .update_worker_session_ref(&worker_id, Some(session_file));
+            }
+        }
+
+        {
+            let mut map = self.live_workers.write().expect("live_workers lock");
+            map.insert(worker_id.clone(), Arc::clone(&session));
+        }
+
+        self.spawn_worker_event_pump(worker_id.clone(), Arc::clone(&session));
+
+        let prompt = build_worker_prompt(&req.task, req.context.as_deref());
+        let _ = self.store.append_worker_event(
+            &worker_id,
+            WorkerEventKind::Message,
+            &json!({ "role": "user", "text": prompt }),
+        );
+
+        let running = self.store.update_worker_status_and_summary(
+            &worker_id,
+            WorkerStatus::Running,
+            Some(&summarize_concisely(&format!("Working on: {}", req.task))),
+        )?;
+        self.broadcast(ServerMessage::WorkerUpdated {
+            worker: running.clone(),
+        });
+
+        if let Err(err) = session.send(&prompt, &[], DeliveryMode::Default).await {
+            let failed = self.store.update_worker_status_and_summary(
+                &worker_id,
+                WorkerStatus::Failed,
+                Some(&summarize_concisely(&format!("Failed to start task: {err}"))),
+            )?;
+            self.broadcast(ServerMessage::WorkerUpdated { worker: failed });
+            return Err(err);
+        }
+
+        Ok(running)
+    }
+
+    /// Lists all workers and currently open pending inputs from SQLite.
+    pub fn list_workers(&self) -> Result<(Vec<WorkerRecord>, Vec<PendingInputRecord>)> {
+        let workers = self.store.list_workers()?;
+        let pending_inputs = self.store.list_open_pending_inputs(None)?;
+        Ok((workers, pending_inputs))
+    }
+
+    /// Returns structured status, open inputs, and bounded recent events for one worker.
+    pub fn get_worker_status(
+        &self,
+        worker_id: &str,
+        recent_events_limit: usize,
+    ) -> Result<WorkerStatusSnapshot> {
+        let worker = self
+            .store
+            .get_worker(worker_id)?
+            .ok_or_else(|| anyhow!("worker '{worker_id}' not found"))?;
+        let open_inputs = self.store.list_open_pending_inputs(Some(worker_id))?;
+        let recent_events = self
+            .store
+            .list_worker_events(worker_id, Some(recent_events_limit))?;
+        Ok(WorkerStatusSnapshot {
+            worker,
+            open_inputs,
+            recent_events,
+        })
+    }
+
+    /// Lists normalized events for a worker (ordered ascending by `seq`).
+    pub fn list_worker_events(
+        &self,
+        worker_id: &str,
+        limit: Option<usize>,
+    ) -> Result<Vec<WorkerEventRecord>> {
+        if self.store.get_worker(worker_id)?.is_none() {
+            return Err(anyhow!("worker '{worker_id}' not found"));
+        }
+        Ok(self.store.list_worker_events(worker_id, limit)?)
+    }
+
+    /// Sends a follow-up or steering message directly to a live worker session.
+    pub async fn send_worker_message(
+        &self,
+        worker_id: &str,
+        text: &str,
+        mode: DeliveryMode,
+    ) -> Result<PromptDisposition> {
+        let session = self.get_live_worker(worker_id)?;
+        let _ = self.store.append_worker_event(
+            worker_id,
+            WorkerEventKind::Message,
+            &json!({ "role": "user", "text": text }),
+        );
+        let disposition = session.send(text, &[], mode).await?;
+        if disposition != PromptDisposition::Handled {
+            if let Ok(updated) =
+                self.store
+                    .update_worker_status_and_summary(worker_id, WorkerStatus::Running, None)
+            {
+                self.broadcast(ServerMessage::WorkerUpdated { worker: updated });
+            }
+        }
+        Ok(disposition)
+    }
+
+    /// Answers or cancels an open `NeedsInput` request for a worker.
+    pub async fn respond_worker_input(
+        &self,
+        worker_id: &str,
+        request_id: &str,
+        response: InputResponse,
+    ) -> Result<PendingInputRecord> {
+        let pending = self
+            .store
+            .get_pending_input(request_id)?
+            .ok_or_else(|| anyhow!("pending input '{request_id}' not found"))?;
+        if pending.worker_id != worker_id {
+            return Err(anyhow!(
+                "pending input '{request_id}' does not belong to worker '{worker_id}'"
+            ));
+        }
+
+        let session = self.get_live_worker(worker_id)?;
+        session
+            .respond_ui_request(request_id, response.clone())
+            .await?;
+
+        let status = match response {
+            InputResponse::Cancelled => PendingInputStatus::Cancelled,
+            _ => PendingInputStatus::Answered,
+        };
+        let answer_val = serde_json::to_value(&response)?;
+        let resolved = self
+            .store
+            .resolve_pending_input(request_id, status, Some(&answer_val))?;
+
+        let _ = self.store.append_worker_event(
+            worker_id,
+            WorkerEventKind::InputResponse,
+            &json!({
+                "request_id": request_id,
+                "status": status.as_str(),
+                "response": answer_val,
+            }),
+        );
+
+        self.broadcast(ServerMessage::WorkerInputResolved {
+            worker_id: worker_id.to_string(),
+            request_id: request_id.to_string(),
+            status,
+        });
+
+        let remaining = self.store.list_open_pending_inputs(Some(worker_id))?;
+        if remaining.is_empty() {
+            if let Ok(updated) = self.store.update_worker_status_and_summary(
+                worker_id,
+                WorkerStatus::Running,
+                Some("Input received; resuming."),
+            ) {
+                self.broadcast(ServerMessage::WorkerUpdated { worker: updated });
+            }
+        }
+
+        Ok(resolved)
+    }
+
+    /// Aborts the current turn of a live worker without terminating its session.
+    pub async fn abort_worker(&self, worker_id: &str) -> Result<()> {
+        let session = self.get_live_worker(worker_id)?;
+        session.abort().await
+    }
+
+    /// Gracefully stops a worker, cancelling any open pending inputs.
+    pub async fn stop_worker(&self, worker_id: &str) -> Result<WorkerRecord> {
+        let existing = self
+            .store
+            .get_worker(worker_id)?
+            .ok_or_else(|| anyhow!("worker '{worker_id}' not found"))?;
+
+        let open_inputs = self.store.list_open_pending_inputs(Some(worker_id))?;
+        for input in open_inputs {
+            if self
+                .store
+                .resolve_pending_input(&input.id, PendingInputStatus::Cancelled, None)
+                .is_ok()
+            {
+                self.broadcast(ServerMessage::WorkerInputResolved {
+                    worker_id: worker_id.to_string(),
+                    request_id: input.id,
+                    status: PendingInputStatus::Cancelled,
+                });
+            }
+        }
+
+        let live = {
+            let mut map = self.live_workers.write().expect("live_workers lock");
+            map.remove(worker_id)
+        };
+        if let Some(session) = live {
+            let _ = session.shutdown().await;
+        }
+
+        let summary = if existing.latest_summary.is_empty() {
+            "Stopped by user.".to_string()
+        } else {
+            existing.latest_summary
+        };
+        let stopped = self.store.update_worker_status_and_summary(
+            worker_id,
+            WorkerStatus::Stopped,
+            Some(&summary),
+        )?;
+        self.broadcast(ServerMessage::WorkerUpdated {
+            worker: stopped.clone(),
+        });
+        Ok(stopped)
+    }
+
+    /// Gracefully shuts down the central session and every live worker.
+    pub async fn shutdown(&self) {
+        if let Some(central) = self.central_session.lock().await.take() {
+            let _ = central.shutdown().await;
+        }
+        let workers: Vec<Arc<dyn AgentSession>> = {
+            let mut map = self.live_workers.write().expect("live_workers lock");
+            map.drain().map(|(_, s)| s).collect()
+        };
+        for worker in workers {
+            let _ = worker.shutdown().await;
+        }
+    }
+
+    async fn ensure_central_session(self: &Arc<Self>) -> Result<Arc<dyn AgentSession>> {
+        let mut guard = self.central_session.lock().await;
+        if let Some(session) = guard.as_ref() {
+            return Ok(Arc::clone(session));
+        }
+
+        let runtime = self
+            .runtimes
+            .get(&self.config.default_runtime)
+            .cloned()
+            .ok_or_else(|| {
+                anyhow!(
+                    "default runtime '{}' is not registered",
+                    self.config.default_runtime
+                )
+            })?;
+
+        let central_dir = self.config.data_dir.join("central");
+        let home_dir = central_dir.join("home");
+        let session_dir = central_dir.join("sessions");
+        std::fs::create_dir_all(&home_dir)?;
+        std::fs::create_dir_all(&session_dir)?;
+
+        let active = self
+            .store
+            .ensure_active_chat_session(&self.config.default_runtime)?;
+        let resume_file = active
+            .session_ref
+            .as_deref()
+            .map(PathBuf::from)
+            .filter(|p| p.exists());
+
+        let spec = SpawnSpec {
+            runtime_id: self.config.default_runtime.clone(),
+            cwd: self.config.central_cwd.clone(),
+            home_dir: Some(home_dir),
+            session_dir: Some(session_dir),
+            session_file: resume_file,
+            append_system_prompt: if self.config.central_system_prompt.trim().is_empty() {
+                Vec::new()
+            } else {
+                vec![self.config.central_system_prompt.clone()]
+            },
+            mcp_servers: self.config.central_mcp_servers.clone(),
+            ..SpawnSpec::default()
+        };
+
+        let session = runtime.spawn(spec).await?;
+        if let Ok(state) = session.get_state().await {
+            if let Some(session_file) = state.session_file.as_deref() {
+                let _ = self
+                    .store
+                    .update_chat_session_ref(&active.id, Some(session_file));
+            }
+        }
+
+        self.spawn_central_event_pump(Arc::clone(&session));
+        *guard = Some(Arc::clone(&session));
+        Ok(session)
+    }
+
+    fn spawn_central_event_pump(self: &Arc<Self>, session: Arc<dyn AgentSession>) {
+        let manager = Arc::downgrade(self);
+        let mut rx = session.subscribe();
+        tokio::spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(event) => {
+                        let Some(mgr) = manager.upgrade() else {
+                            break;
+                        };
+                        mgr.handle_central_event(&session, event).await;
+                    }
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        warn!(skipped, "central chat event pump lagged");
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+    }
+
+    async fn handle_central_event(
+        &self,
+        session: &Arc<dyn AgentSession>,
+        event: AgentStreamEvent,
+    ) {
+        match &event {
+            AgentStreamEvent::RunStart => {
+                self.central_busy.store(true, Ordering::SeqCst);
+            }
+            AgentStreamEvent::MessageEnd {
+                role: ChatRole::Assistant,
+                text,
+            } => {
+                let session_id = self.active_chat_session_id();
+                if let Err(err) = self.store.append_chat_message(
+                    &session_id,
+                    ChatRole::Assistant,
+                    &json!({ "text": text }),
+                ) {
+                    warn!(error = %err, "failed to persist central assistant message");
+                }
+            }
+            AgentStreamEvent::TurnSettled { aborted } => {
+                let aborted = *aborted;
+                self.central_busy.store(false, Ordering::SeqCst);
+                self.broadcast(ServerMessage::ChatEvent { event });
+                if !aborted && !self.central_busy.load(Ordering::SeqCst) {
+                    let fallback_cwd = self
+                        .config
+                        .central_cwd
+                        .clone()
+                        .unwrap_or_else(|| self.config.data_dir.clone());
+                    match self
+                        .rotator
+                        .maybe_rotate(
+                            session,
+                            &self.store,
+                            &self.config.default_runtime,
+                            &fallback_cwd,
+                        )
+                        .await
+                    {
+                        Ok(true) => {
+                            if let Ok(Some(active)) = self.store.get_active_chat_session() {
+                                *self
+                                    .central_session_id
+                                    .write()
+                                    .expect("central_session_id lock") = active.id;
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(err) => warn!(error = %err, "central session rotation failed"),
+                    }
+                }
+                return;
+            }
+            AgentStreamEvent::Exited { .. } => {
+                self.central_busy.store(false, Ordering::SeqCst);
+                let mut guard = self.central_session.lock().await;
+                if guard.as_ref().is_some_and(|s| Arc::ptr_eq(s, session)) {
+                    *guard = None;
+                }
+            }
+            _ => {}
+        }
+
+        self.broadcast(ServerMessage::ChatEvent { event });
+    }
+
+    fn spawn_worker_event_pump(
+        self: &Arc<Self>,
+        worker_id: String,
+        session: Arc<dyn AgentSession>,
+    ) {
+        let manager = Arc::downgrade(self);
+        let mut rx = session.subscribe();
+        tokio::spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(event) => {
+                        let Some(mgr) = manager.upgrade() else {
+                            break;
+                        };
+                        mgr.handle_worker_event(&worker_id, &session, event);
+                    }
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        warn!(worker_id = %worker_id, skipped, "worker event pump lagged");
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+    }
+
+    fn handle_worker_event(
+        &self,
+        worker_id: &str,
+        session: &Arc<dyn AgentSession>,
+        event: AgentStreamEvent,
+    ) {
+        match &event {
+            AgentStreamEvent::MessageEnd { role, text } => {
+                let _ = self.store.append_worker_event(
+                    worker_id,
+                    WorkerEventKind::Message,
+                    &json!({ "role": role.as_str(), "text": text }),
+                );
+                if *role == ChatRole::Assistant && !text.trim().is_empty() {
+                    let summary = summarize_concisely(text);
+                    let status = self
+                        .store
+                        .get_worker(worker_id)
+                        .ok()
+                        .flatten()
+                        .map(|w| w.status)
+                        .unwrap_or(WorkerStatus::Running);
+                    if !status.is_terminal() {
+                        if let Ok(updated) =
+                            self.store
+                                .update_worker_status_and_summary(worker_id, status, Some(&summary))
+                        {
+                            self.broadcast(ServerMessage::WorkerUpdated { worker: updated });
+                        }
+                    }
+                }
+            }
+            AgentStreamEvent::ToolStart {
+                call_id,
+                tool_name,
+                args,
+            } => {
+                let _ = self.store.append_worker_event(
+                    worker_id,
+                    WorkerEventKind::Tool,
+                    &json!({
+                        "phase": "start",
+                        "call_id": call_id,
+                        "tool_name": tool_name,
+                        "args": args,
+                    }),
+                );
+            }
+            AgentStreamEvent::ToolEnd {
+                call_id,
+                tool_name,
+                is_error,
+                output,
+                duration_ms,
+            } => {
+                let _ = self.store.append_worker_event(
+                    worker_id,
+                    WorkerEventKind::Tool,
+                    &json!({
+                        "phase": "end",
+                        "call_id": call_id,
+                        "tool_name": tool_name,
+                        "is_error": is_error,
+                        "output": output,
+                        "duration_ms": duration_ms,
+                    }),
+                );
+                if *is_error {
+                    let summary =
+                        summarize_concisely(&format!("Tool '{tool_name}' failed: {output}"));
+                    if let Ok(Some(current)) = self.store.get_worker(worker_id) {
+                        if !current.status.is_terminal() {
+                            if let Ok(updated) = self.store.update_worker_status_and_summary(
+                                worker_id,
+                                current.status,
+                                Some(&summary),
+                            ) {
+                                self.broadcast(ServerMessage::WorkerUpdated { worker: updated });
+                            }
+                        }
+                    }
+                }
+            }
+            AgentStreamEvent::NeedsInput {
+                request_id,
+                input_kind,
+                prompt,
+                options,
+            } => {
+                let record = PendingInputRecord {
+                    id: request_id.clone(),
+                    worker_id: worker_id.to_string(),
+                    kind: *input_kind,
+                    prompt: prompt.clone(),
+                    options: options.clone(),
+                    status: PendingInputStatus::Open,
+                    answer: None,
+                    created_at: Utc::now().timestamp_millis(),
+                    resolved_at: None,
+                };
+                if let Err(err) = self.store.insert_pending_input(&record) {
+                    warn!(worker_id = %worker_id, error = %err, "failed to persist pending input");
+                }
+                let _ = self.store.append_worker_event(
+                    worker_id,
+                    WorkerEventKind::InputRequest,
+                    &json!({
+                        "request_id": request_id,
+                        "kind": input_kind.as_str(),
+                        "prompt": prompt,
+                        "options": options,
+                    }),
+                );
+                if let Ok(updated) = self.store.update_worker_status_and_summary(
+                    worker_id,
+                    WorkerStatus::WaitingInput,
+                    Some(&summarize_concisely(&format!("Waiting for input: {prompt}"))),
+                ) {
+                    self.broadcast(ServerMessage::WorkerUpdated { worker: updated });
+                }
+                self.broadcast(ServerMessage::WorkerNeedsInput { input: record });
+            }
+            AgentStreamEvent::TurnSettled { aborted } => {
+                let _ = self.store.append_worker_event(
+                    worker_id,
+                    WorkerEventKind::Milestone,
+                    &json!({ "kind": "turn_settled", "aborted": aborted }),
+                );
+                let open_inputs = self
+                    .store
+                    .list_open_pending_inputs(Some(worker_id))
+                    .unwrap_or_default();
+                if open_inputs.is_empty() {
+                    if let Ok(Some(current)) = self.store.get_worker(worker_id) {
+                        if !current.status.is_terminal()
+                            && current.status != WorkerStatus::WaitingInput
+                        {
+                            if let Ok(updated) = self.store.update_worker_status_and_summary(
+                                worker_id,
+                                WorkerStatus::Idle,
+                                None,
+                            ) {
+                                self.broadcast(ServerMessage::WorkerUpdated { worker: updated });
+                            }
+                        }
+                    }
+                }
+            }
+            AgentStreamEvent::Error { message } => {
+                let _ = self.store.append_worker_event(
+                    worker_id,
+                    WorkerEventKind::Error,
+                    &json!({ "message": message }),
+                );
+                let summary = summarize_concisely(&format!("Error: {message}"));
+                if let Ok(Some(current)) = self.store.get_worker(worker_id) {
+                    if !current.status.is_terminal() {
+                        if let Ok(updated) = self.store.update_worker_status_and_summary(
+                            worker_id,
+                            current.status,
+                            Some(&summary),
+                        ) {
+                            self.broadcast(ServerMessage::WorkerUpdated { worker: updated });
+                        }
+                    }
+                }
+            }
+            AgentStreamEvent::Exited { code } => {
+                {
+                    let mut map = self.live_workers.write().expect("live_workers lock");
+                    if map.get(worker_id).is_some_and(|s| Arc::ptr_eq(s, session)) {
+                        map.remove(worker_id);
+                    }
+                }
+                let _ = self.store.append_worker_event(
+                    worker_id,
+                    WorkerEventKind::State,
+                    &json!({ "event": "exited", "code": code }),
+                );
+                if let Ok(Some(current)) = self.store.get_worker(worker_id) {
+                    if current.status != WorkerStatus::Stopped {
+                        let next_status = if *code == Some(0) {
+                            WorkerStatus::Completed
+                        } else {
+                            WorkerStatus::Failed
+                        };
+                        let summary = if next_status == WorkerStatus::Failed {
+                            Some(format!("Process exited with code {:?}", code))
+                        } else {
+                            None
+                        };
+                        if let Ok(updated) = self.store.update_worker_status_and_summary(
+                            worker_id,
+                            next_status,
+                            summary.as_deref(),
+                        ) {
+                            self.broadcast(ServerMessage::WorkerUpdated { worker: updated });
+                        }
+                    }
+                }
+            }
+            AgentStreamEvent::RunStart
+            | AgentStreamEvent::TextDelta { .. }
+            | AgentStreamEvent::ThinkingDelta { .. }
+            | AgentStreamEvent::ToolUpdate { .. }
+            | AgentStreamEvent::CompactionStart
+            | AgentStreamEvent::CompactionEnd { .. } => {}
+        }
+
+        self.broadcast(ServerMessage::WorkerEvent {
+            worker_id: worker_id.to_string(),
+            event,
+        });
+    }
+
+    fn get_live_worker(&self, worker_id: &str) -> Result<Arc<dyn AgentSession>> {
+        self.live_workers
+            .read()
+            .expect("live_workers lock")
+            .get(worker_id)
+            .cloned()
+            .ok_or_else(|| anyhow!("worker '{worker_id}' is not currently running"))
+    }
+
+    fn broadcast(&self, msg: ServerMessage) {
+        if self.events_tx.send(msg).is_err() {
+            debug!("no active websocket subscribers for broadcast event");
+        }
+    }
+}
+
+fn default_worker_label(profile_name: &str, task: &str) -> String {
+    let first_line = task.lines().find(|l| !l.trim().is_empty()).unwrap_or(task);
+    let trimmed = first_line.trim();
+    let short: String = trimmed.chars().take(48).collect();
+    if trimmed.chars().count() > 48 {
+        format!("{profile_name}: {short}…")
+    } else if short.is_empty() {
+        profile_name.to_string()
+    } else {
+        format!("{profile_name}: {short}")
+    }
+}
+
+fn build_worker_prompt(task: &str, context: Option<&str>) -> String {
+    match context.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(ctx) => format!("{task}\n\nAdditional context:\n{ctx}"),
+        None => task.to_string(),
+    }
+}
+
+/// Condenses free-form text into a bounded 1–3 line progress summary (<= 240 chars).
+pub fn summarize_concisely(text: &str) -> String {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .take(SUMMARY_MAX_LINES)
+        .collect();
+    let joined = lines.join(" | ");
+    let mut chars = joined.chars();
+    let head: String = chars.by_ref().take(SUMMARY_MAX_CHARS - 1).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
