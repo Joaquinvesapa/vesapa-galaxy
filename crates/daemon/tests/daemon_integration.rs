@@ -1,0 +1,1164 @@
+use std::collections::HashMap;
+use std::future::Future;
+use std::path::Path;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::Result;
+use futures_util::{SinkExt, StreamExt};
+use orchestrator_core::manager::{OrchestratorConfig, OrchestratorManager};
+use orchestrator_core::profiles::ProfileRegistry;
+use orchestrator_core::rotation::RotationLimits;
+use orchestrator_core::runtime::{
+    AgentRuntime, AgentSession, PromptDisposition, SessionState, SpawnSpec,
+};
+use orchestrator_core::store::StateStore;
+use orchestrator_daemon::auth::{constant_time_eq, is_allowed_origin, load_or_create_token};
+use orchestrator_daemon::server::{DaemonState, build_router};
+use orchestrator_protocol::{
+    AgentStreamEvent, ChatRole, ClientMessage, DeliveryMode, ImageAttachment, InputResponse,
+    PendingInputKind, ServerMessage, WorkerStatus,
+};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+use tokio::sync::broadcast;
+use tokio_tungstenite::tungstenite::{Message as WsMessage, client::IntoClientRequest};
+
+struct StubSession {
+    tx: broadcast::Sender<AgentStreamEvent>,
+    ui_responses: Mutex<Vec<(String, InputResponse)>>,
+    sent_messages: Mutex<Vec<(String, DeliveryMode)>>,
+    aborts: Mutex<usize>,
+}
+
+impl StubSession {
+    fn new() -> Arc<Self> {
+        let (tx, _) = broadcast::channel(64);
+        Arc::new(Self {
+            tx,
+            ui_responses: Mutex::new(Vec::new()),
+            sent_messages: Mutex::new(Vec::new()),
+            aborts: Mutex::new(0),
+        })
+    }
+}
+
+impl AgentSession for StubSession {
+    fn send<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        message: &'life1 str,
+        _images: &'life2 [ImageAttachment],
+        mode: DeliveryMode,
+    ) -> Pin<Box<dyn Future<Output = Result<PromptDisposition>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.sent_messages
+            .lock()
+            .unwrap()
+            .push((message.to_string(), mode));
+        let tx = self.tx.clone();
+        let reply = format!("echo: {message}");
+        Box::pin(async move {
+            tokio::spawn(async move {
+                let _ = tx.send(AgentStreamEvent::RunStart);
+                let _ = tx.send(AgentStreamEvent::TextDelta {
+                    delta: reply.clone(),
+                });
+                let _ = tx.send(AgentStreamEvent::MessageEnd {
+                    role: ChatRole::Assistant,
+                    text: reply,
+                });
+                let _ = tx.send(AgentStreamEvent::TurnSettled { aborted: false });
+            });
+            Ok(PromptDisposition::Started)
+        })
+    }
+
+    fn abort<'life0, 'async_trait>(
+        &'life0 self,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        *self.aborts.lock().unwrap() += 1;
+        Box::pin(async { Ok(()) })
+    }
+
+    fn get_state<'life0, 'async_trait>(
+        &'life0 self,
+    ) -> Pin<Box<dyn Future<Output = Result<SessionState>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async { Ok(SessionState::default()) })
+    }
+
+    fn switch_session<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        _session_path: &'life1 Path,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn new_session<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        _parent_session: Option<&'life1 Path>,
+    ) -> Pin<Box<dyn Future<Output = Result<SessionState>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async { Ok(SessionState::default()) })
+    }
+
+    fn set_model<'life0, 'life1, 'life2, 'life3, 'async_trait>(
+        &'life0 self,
+        _provider: &'life1 str,
+        _model_id: &'life2 str,
+        _thinking: Option<&'life3 str>,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        'life3: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn respond_ui_request<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        request_id: &'life1 str,
+        response: InputResponse,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.ui_responses
+            .lock()
+            .unwrap()
+            .push((request_id.to_string(), response));
+        Box::pin(async { Ok(()) })
+    }
+
+    fn subscribe(&self) -> broadcast::Receiver<AgentStreamEvent> {
+        self.tx.subscribe()
+    }
+
+    fn shutdown<'life0, 'async_trait>(
+        &'life0 self,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        let _ = self.tx.send(AgentStreamEvent::Exited { code: Some(0) });
+        Box::pin(async { Ok(()) })
+    }
+}
+
+struct StubRuntime {
+    sessions: Mutex<Vec<Arc<StubSession>>>,
+}
+
+impl StubRuntime {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            sessions: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn latest(&self) -> Arc<StubSession> {
+        self.sessions.lock().unwrap().last().cloned().unwrap()
+    }
+}
+
+impl AgentRuntime for StubRuntime {
+    fn id(&self) -> &str {
+        "gentle-shell"
+    }
+
+    fn spawn<'life0, 'async_trait>(
+        &'life0 self,
+        _spec: SpawnSpec,
+    ) -> Pin<Box<dyn Future<Output = Result<Arc<dyn AgentSession>>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        let s = StubSession::new();
+        self.sessions.lock().unwrap().push(Arc::clone(&s));
+        Box::pin(async move { Ok(s as Arc<dyn AgentSession>) })
+    }
+}
+
+async fn start_test_server() -> (TempDir, String, String, String, Arc<StubRuntime>) {
+    let dir = TempDir::new().unwrap();
+    let store = StateStore::open_in_memory().unwrap();
+    let runtime = StubRuntime::new();
+    let mut runtimes: HashMap<String, Arc<dyn AgentRuntime>> = HashMap::new();
+    runtimes.insert("gentle-shell".into(), runtime.clone());
+
+    let manager = OrchestratorManager::new(
+        store,
+        ProfileRegistry::built_in(),
+        runtimes,
+        OrchestratorConfig {
+            data_dir: dir.path().to_path_buf(),
+            default_runtime: "gentle-shell".into(),
+            central_cwd: Some(dir.path().to_path_buf()),
+            central_system_prompt: "test".into(),
+            central_mcp_servers: vec![],
+            rotation_limits: RotationLimits::default(),
+        },
+    )
+    .unwrap();
+
+    let ws_token = load_or_create_token(&dir.path().join("token")).unwrap();
+    let mcp_token = "mcp-secret-token-for-tests".to_string();
+    let state = Arc::new(DaemonState {
+        daemon_id: "daemon-test-1".into(),
+        ws_token: ws_token.clone(),
+        mcp_token: mcp_token.clone(),
+        manager,
+    });
+
+    let app = build_router(state);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    (
+        dir,
+        format!("127.0.0.1:{}", addr.port()),
+        ws_token,
+        mcp_token,
+        runtime,
+    )
+}
+
+#[test]
+fn token_file_is_created_with_0600_and_origin_guard_rejects_external_hosts() {
+    let dir = TempDir::new().unwrap();
+    let token_path = dir.path().join("nested").join("token");
+    let t1 = load_or_create_token(&token_path).unwrap();
+    let t2 = load_or_create_token(&token_path).unwrap();
+    assert_eq!(t1.len(), 64);
+    assert_eq!(t1, t2);
+    assert!(constant_time_eq(t1.as_bytes(), t2.as_bytes()));
+    assert!(!constant_time_eq(t1.as_bytes(), b"wrong"));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&token_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    assert!(is_allowed_origin(None));
+    assert!(is_allowed_origin(Some("http://127.0.0.1:4390")));
+    assert!(is_allowed_origin(Some("http://localhost:3000")));
+    assert!(is_allowed_origin(Some("http://[::1]:4390")));
+    assert!(!is_allowed_origin(Some("https://evil.example")));
+    assert!(!is_allowed_origin(Some("http://localhost.evil.example")));
+    assert!(!is_allowed_origin(Some("http://127.0.0.1.evil.example")));
+}
+
+#[tokio::test]
+async fn websocket_enforces_origin_and_first_frame_auth_and_streams_chat_and_workers() {
+    let (_dir, host, ws_token, mcp_token, runtime) = start_test_server().await;
+
+    // 1. Non-local Origin must be rejected before WS upgrade (403).
+    let mut bad_req = format!("ws://{host}/ws").into_client_request().unwrap();
+    bad_req
+        .headers_mut()
+        .insert("Origin", "https://attacker.example".parse().unwrap());
+    let err = tokio_tungstenite::connect_async(bad_req).await.unwrap_err();
+    assert!(format!("{err}").contains("403"), "expected 403, got: {err}");
+
+    // 2. Wrong token on first frame -> AuthError + close.
+    let (mut bad_ws, _) = tokio_tungstenite::connect_async(format!("ws://{host}/ws"))
+        .await
+        .unwrap();
+    bad_ws
+        .send(WsMessage::Text(
+            serde_json::to_string(&ClientMessage::Auth {
+                token: "wrong-token".into(),
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let frame = bad_ws.next().await.unwrap().unwrap();
+    let msg: ServerMessage = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+    assert!(matches!(msg, ServerMessage::AuthError { .. }));
+
+    // 3. Valid token -> AuthOk + chat roundtrip + worker subscribe + needs_input response.
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{host}/ws"))
+        .await
+        .unwrap();
+    ws.send(WsMessage::Text(
+        serde_json::to_string(&ClientMessage::Auth { token: ws_token })
+            .unwrap()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let auth_frame = ws.next().await.unwrap().unwrap();
+    let auth_msg: ServerMessage = serde_json::from_str(auth_frame.to_text().unwrap()).unwrap();
+    assert!(matches!(auth_msg, ServerMessage::AuthOk { .. }));
+
+    // Send chat message and wait for TurnSettled.
+    ws.send(WsMessage::Text(
+        serde_json::to_string(&ClientMessage::ChatSend {
+            text: "ping orchestrator".into(),
+            images: vec![],
+            delivery_mode: DeliveryMode::Default,
+        })
+        .unwrap()
+        .into(),
+    ))
+    .await
+    .unwrap();
+
+    let mut saw_delta = false;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(Ok(frame)) = ws.next().await {
+            if let Ok(ServerMessage::ChatEvent { event }) =
+                serde_json::from_str::<ServerMessage>(frame.to_text().unwrap_or(""))
+            {
+                if matches!(event, AgentStreamEvent::TextDelta { .. }) {
+                    saw_delta = true;
+                }
+                if matches!(event, AgentStreamEvent::TurnSettled { .. }) {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("chat TurnSettled");
+    assert!(saw_delta);
+
+    // Spawn a worker via local MCP endpoint, subscribe over WS, trigger NeedsInput, answer over WS.
+    let http = reqwest::Client::new();
+    let spawn_resp: Value = http
+        .post(format!("http://{host}/mcp"))
+        .bearer_auth(&mcp_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "agent_spawn",
+                "arguments": {
+                    "profile": "coder",
+                    "task": "Write docs"
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let text = spawn_resp["result"]["content"][0]["text"].as_str().unwrap();
+    let worker: Value = serde_json::from_str(text).unwrap();
+    let worker_id = worker["id"].as_str().unwrap().to_string();
+
+    ws.send(WsMessage::Text(
+        serde_json::to_string(&ClientMessage::WorkerSubscribe {
+            worker_id: worker_id.clone(),
+        })
+        .unwrap()
+        .into(),
+    ))
+    .await
+    .unwrap();
+
+    // Emit NeedsInput from the worker session and answer via WS.
+    let worker_session = runtime.latest();
+    let _ = worker_session.tx.send(AgentStreamEvent::NeedsInput {
+        request_id: "req-ws-1".into(),
+        input_kind: PendingInputKind::Confirm,
+        prompt: "Apply change?".into(),
+        options: None,
+    });
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(Ok(frame)) = ws.next().await {
+            if let Ok(ServerMessage::WorkerNeedsInput { input }) =
+                serde_json::from_str::<ServerMessage>(frame.to_text().unwrap_or(""))
+            {
+                if input.id == "req-ws-1" {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("WorkerNeedsInput over WS");
+
+    ws.send(WsMessage::Text(
+        serde_json::to_string(&ClientMessage::WorkerRespondInput {
+            worker_id: worker_id.clone(),
+            request_id: "req-ws-1".into(),
+            response: InputResponse::Confirmed { confirmed: true },
+        })
+        .unwrap()
+        .into(),
+    ))
+    .await
+    .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(Ok(frame)) = ws.next().await {
+            if let Ok(ServerMessage::WorkerInputResolved { request_id, .. }) =
+                serde_json::from_str::<ServerMessage>(frame.to_text().unwrap_or(""))
+            {
+                if request_id == "req-ws-1" {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("WorkerInputResolved over WS");
+    assert_eq!(worker_session.ui_responses.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn mcp_endpoint_requires_bearer_rejects_origin_and_exposes_all_orchestrator_tools() {
+    let (_dir, host, _ws_token, mcp_token, _runtime) = start_test_server().await;
+    let http = reqwest::Client::new();
+
+    // Missing auth -> 401
+    let unauth = http
+        .post(format!("http://{host}/mcp"))
+        .json(&json!({"jsonrpc":"2.0","id":1,"method":"ping"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), 401);
+
+    // Any Origin header on /mcp -> 403
+    let origin_resp = http
+        .post(format!("http://{host}/mcp"))
+        .bearer_auth(&mcp_token)
+        .header("Origin", "http://127.0.0.1:4390")
+        .json(&json!({"jsonrpc":"2.0","id":1,"method":"ping"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(origin_resp.status(), 403);
+
+    // GET /mcp -> 405
+    let get_resp = http
+        .get(format!("http://{host}/mcp"))
+        .bearer_auth(&mcp_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get_resp.status(), 405);
+
+    // tools/list returns all 7 tools
+    let list_resp: Value = http
+        .post(format!("http://{host}/mcp"))
+        .bearer_auth(&mcp_token)
+        .json(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let names: Vec<&str> = list_resp["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    for expected in [
+        "profile_list",
+        "agent_spawn",
+        "agent_list",
+        "agent_status",
+        "agent_message",
+        "agent_stop",
+        "agent_output",
+    ] {
+        assert!(names.contains(&expected), "missing tool {expected}");
+    }
+
+    // Spawn -> list -> status -> output -> stop lifecycle via MCP
+    let spawn: Value = http
+        .post(format!("http://{host}/mcp"))
+        .bearer_auth(&mcp_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "agent_spawn",
+                "arguments": { "profile": "researcher", "task": "Inspect API" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let worker_val: Value =
+        serde_json::from_str(spawn["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let worker_id = worker_val["id"].as_str().unwrap();
+
+    let status: Value = http
+        .post(format!("http://{host}/mcp"))
+        .bearer_auth(&mcp_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "agent_status",
+                "arguments": { "worker_id": worker_id }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let snap: Value =
+        serde_json::from_str(status["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(snap["worker"]["id"], worker_id);
+
+    let stop: Value = http
+        .post(format!("http://{host}/mcp"))
+        .bearer_auth(&mcp_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "agent_stop",
+                "arguments": { "worker_id": worker_id }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let stopped: Value =
+        serde_json::from_str(stop["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(stopped["status"], WorkerStatus::Stopped.as_str());
+}
+
+#[tokio::test]
+async fn health_endpoint_leaks_no_secrets() {
+    let (_dir, host, ws_token, mcp_token, _runtime) = start_test_server().await;
+    let http = reqwest::Client::new();
+
+    let resp = http
+        .get(format!("http://{host}/health"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body = resp.text().await.unwrap();
+    assert!(!body.contains(&ws_token), "health response leaked ws_token");
+    assert!(
+        !body.contains(&mcp_token),
+        "health response leaked mcp_token"
+    );
+
+    let json_body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(json_body["status"], "ok");
+    assert_eq!(json_body["daemon_id"], "daemon-test-1");
+    assert_eq!(json_body["version"], orchestrator_protocol::PROTOCOL_VERSION);
+}
+
+#[tokio::test]
+async fn mcp_protocol_and_agent_message_answers_needs_input_and_sends_followup() {
+    let (_dir, host, _ws_token, mcp_token, runtime) = start_test_server().await;
+    let http = reqwest::Client::new();
+
+    // Mismatched bearer token -> 401
+    let bad_auth = http
+        .post(format!("http://{host}/mcp"))
+        .bearer_auth("wrong-mcp-token")
+        .json(&json!({"jsonrpc":"2.0","id":1,"method":"ping"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_auth.status(), 401);
+
+    // initialize
+    let init: Value = http
+        .post(format!("http://{host}/mcp"))
+        .bearer_auth(&mcp_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-03-26" }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
+    assert_eq!(init["result"]["serverInfo"]["name"], "vesapa-orchestrator");
+
+    // notifications/initialized -> 202
+    let notif = http
+        .post(format!("http://{host}/mcp"))
+        .bearer_auth(&mcp_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(notif.status(), 202);
+
+    // ping
+    let ping: Value = http
+        .post(format!("http://{host}/mcp"))
+        .bearer_auth(&mcp_token)
+        .json(&json!({"jsonrpc":"2.0","id":11,"method":"ping"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(ping["result"].is_object());
+
+    // profile_list
+    let profiles_resp: Value = http
+        .post(format!("http://{host}/mcp"))
+        .bearer_auth(&mcp_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": { "name": "profile_list", "arguments": {} }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(profiles_resp["result"]["isError"], false);
+    let profiles_payload: Value = serde_json::from_str(
+        profiles_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(profiles_payload["profiles"].as_array().unwrap().len() >= 3);
+
+    // Spawn worker, wait briefly for initial echo turn, trigger NeedsInput, answer via agent_message.
+    let spawn: Value = http
+        .post(format!("http://{host}/mcp"))
+        .bearer_auth(&mcp_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "tools/call",
+            "params": {
+                "name": "agent_spawn",
+                "arguments": { "profile": "coder", "task": "Refactor auth" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let worker: Value =
+        serde_json::from_str(spawn["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let worker_id = worker["id"].as_str().unwrap().to_string();
+    let session = runtime.latest();
+
+    // Emit NeedsInput and wait until manager records it in state.
+    let _ = session.tx.send(AgentStreamEvent::NeedsInput {
+        request_id: "req-mcp-1".into(),
+        input_kind: PendingInputKind::Select,
+        prompt: "Choose strategy".into(),
+        options: Some(vec!["fast".into(), "safe".into()]),
+    });
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let status: Value = http
+                .post(format!("http://{host}/mcp"))
+                .bearer_auth(&mcp_token)
+                .json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 14,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "agent_status",
+                        "arguments": { "worker_id": worker_id }
+                    }
+                }))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let snap: Value = serde_json::from_str(
+                status["result"]["content"][0]["text"].as_str().unwrap(),
+            )
+            .unwrap();
+            if snap["open_inputs"].as_array().unwrap().len() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("NeedsInput persisted");
+
+    // Answer NeedsInput via agent_message
+    let answer: Value = http
+        .post(format!("http://{host}/mcp"))
+        .bearer_auth(&mcp_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 15,
+            "method": "tools/call",
+            "params": {
+                "name": "agent_message",
+                "arguments": {
+                    "worker_id": worker_id,
+                    "request_id": "req-mcp-1",
+                    "selected": "safe"
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(answer["result"]["isError"], false);
+    assert_eq!(
+        session.ui_responses.lock().unwrap().as_slice(),
+        &[(
+            "req-mcp-1".to_string(),
+            InputResponse::Selected {
+                value: "safe".to_string()
+            }
+        )]
+    );
+
+    // Send steer follow-up via agent_message
+    let steer: Value = http
+        .post(format!("http://{host}/mcp"))
+        .bearer_auth(&mcp_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 16,
+            "method": "tools/call",
+            "params": {
+                "name": "agent_message",
+                "arguments": {
+                    "worker_id": worker_id,
+                    "text": "Run tests after editing",
+                    "delivery_mode": "steer"
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(steer["result"]["isError"], false);
+    assert!(
+        session
+            .sent_messages
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(txt, mode)| txt == "Run tests after editing" && *mode == DeliveryMode::Steer)
+    );
+
+    // agent_list & agent_output
+    let list: Value = http
+        .post(format!("http://{host}/mcp"))
+        .bearer_auth(&mcp_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 17,
+            "method": "tools/call",
+            "params": { "name": "agent_list", "arguments": {} }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let list_val: Value =
+        serde_json::from_str(list["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(list_val["workers"].as_array().unwrap().len(), 1);
+
+    let output: Value = http
+        .post(format!("http://{host}/mcp"))
+        .bearer_auth(&mcp_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 18,
+            "method": "tools/call",
+            "params": {
+                "name": "agent_output",
+                "arguments": { "worker_id": worker_id, "limit": 5 }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(output["result"]["isError"], false);
+    let out_val: Value =
+        serde_json::from_str(output["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(out_val["worker_id"], worker_id);
+    assert!(!out_val["events"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn websocket_worker_subscribe_returns_history_and_filters_worker_events() {
+    let (_dir, host, ws_token, mcp_token, runtime) = start_test_server().await;
+
+    // Non-auth first frame must return AuthError and close.
+    let (mut non_auth_ws, _) = tokio_tungstenite::connect_async(format!("ws://{host}/ws"))
+        .await
+        .unwrap();
+    non_auth_ws
+        .send(WsMessage::Text(
+            serde_json::to_string(&ClientMessage::WorkerList)
+                .unwrap()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let err_frame = non_auth_ws.next().await.unwrap().unwrap();
+    let err_msg: ServerMessage = serde_json::from_str(err_frame.to_text().unwrap()).unwrap();
+    assert!(matches!(err_msg, ServerMessage::AuthError { .. }));
+
+    // Connect two authenticated WS clients.
+    let (mut ws_sub, _) = tokio_tungstenite::connect_async(format!("ws://{host}/ws"))
+        .await
+        .unwrap();
+    let (mut ws_other, _) = tokio_tungstenite::connect_async(format!("ws://{host}/ws"))
+        .await
+        .unwrap();
+
+    for ws in [&mut ws_sub, &mut ws_other] {
+        ws.send(WsMessage::Text(
+            serde_json::to_string(&ClientMessage::Auth {
+                token: ws_token.clone(),
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        let frame = ws.next().await.unwrap().unwrap();
+        let msg: ServerMessage = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+        assert!(matches!(msg, ServerMessage::AuthOk { .. }));
+    }
+
+    // Spawn a worker via MCP.
+    let http = reqwest::Client::new();
+    let spawn: Value = http
+        .post(format!("http://{host}/mcp"))
+        .bearer_auth(&mcp_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "agent_spawn",
+                "arguments": { "profile": "coder", "task": "Stream check" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let worker_val: Value =
+        serde_json::from_str(spawn["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let worker_id = worker_val["id"].as_str().unwrap().to_string();
+    let session = runtime.latest();
+
+    // Only ws_sub subscribes to the worker and must receive WorkerHistory.
+    ws_sub
+        .send(WsMessage::Text(
+            serde_json::to_string(&ClientMessage::WorkerSubscribe {
+                worker_id: worker_id.clone(),
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+    let mut saw_history = false;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(Ok(frame)) = ws_sub.next().await {
+            if let Ok(ServerMessage::WorkerHistory {
+                worker_id: wid,
+                events,
+            }) = serde_json::from_str::<ServerMessage>(frame.to_text().unwrap_or(""))
+            {
+                if wid == worker_id && !events.is_empty() {
+                    saw_history = true;
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("WorkerHistory on subscribe");
+    assert!(saw_history);
+
+    // Emit a live WorkerEvent delta: ws_sub must receive it, ws_other must NOT.
+    let _ = session.tx.send(AgentStreamEvent::TextDelta {
+        delta: "subscriber-only-token".into(),
+    });
+
+    let mut sub_saw_delta = false;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(Ok(frame)) = ws_sub.next().await {
+            if let Ok(ServerMessage::WorkerEvent {
+                worker_id: wid,
+                event: AgentStreamEvent::TextDelta { delta },
+            }) = serde_json::from_str::<ServerMessage>(frame.to_text().unwrap_or(""))
+            {
+                if wid == worker_id && delta == "subscriber-only-token" {
+                    sub_saw_delta = true;
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("subscribed client receives WorkerEvent");
+    assert!(sub_saw_delta);
+
+    // Trigger ProfileList on ws_other as a synchronization fence: any WorkerEvent that would have
+    // been sent before ProfileSnapshot must not appear.
+    ws_other
+        .send(WsMessage::Text(
+            serde_json::to_string(&ClientMessage::ProfileList)
+                .unwrap()
+                .into(),
+        ))
+        .await
+        .unwrap();
+
+    let mut other_saw_worker_event = false;
+    let mut other_saw_profiles = false;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(Ok(frame)) = ws_other.next().await {
+            match serde_json::from_str::<ServerMessage>(frame.to_text().unwrap_or("")) {
+                Ok(ServerMessage::WorkerEvent { .. }) => {
+                    other_saw_worker_event = true;
+                }
+                Ok(ServerMessage::ProfileSnapshot { profiles }) => {
+                    assert!(!profiles.is_empty());
+                    other_saw_profiles = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("unsubscribed client reaches ProfileSnapshot fence");
+    assert!(other_saw_profiles);
+    assert!(
+        !other_saw_worker_event,
+        "unsubscribed client must not receive WorkerEvent"
+    );
+
+    // Unsubscribe ws_sub, then emit another WorkerEvent and fence with WorkerList.
+    ws_sub
+        .send(WsMessage::Text(
+            serde_json::to_string(&ClientMessage::WorkerUnsubscribe {
+                worker_id: worker_id.clone(),
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    // Send ChatHistory to confirm unsubscribe was processed before emitting the delta.
+    ws_sub
+        .send(WsMessage::Text(
+            serde_json::to_string(&ClientMessage::ChatHistory {
+                cursor: None,
+                limit: Some(10),
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(Ok(frame)) = ws_sub.next().await {
+            if matches!(
+                serde_json::from_str::<ServerMessage>(frame.to_text().unwrap_or("")),
+                Ok(ServerMessage::ChatSnapshot { .. })
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("ChatSnapshot fence");
+
+    let _ = session.tx.send(AgentStreamEvent::TextDelta {
+        delta: "after-unsubscribe-token".into(),
+    });
+    ws_sub
+        .send(WsMessage::Text(
+            serde_json::to_string(&ClientMessage::WorkerList)
+                .unwrap()
+                .into(),
+        ))
+        .await
+        .unwrap();
+
+    let mut saw_after_unsub = false;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(Ok(frame)) = ws_sub.next().await {
+            match serde_json::from_str::<ServerMessage>(frame.to_text().unwrap_or("")) {
+                Ok(ServerMessage::WorkerEvent {
+                    event: AgentStreamEvent::TextDelta { delta },
+                    ..
+                }) if delta == "after-unsubscribe-token" => {
+                    saw_after_unsub = true;
+                }
+                Ok(ServerMessage::WorkerSnapshot { workers, .. }) => {
+                    assert_eq!(workers.len(), 1);
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("WorkerSnapshot fence");
+    assert!(
+        !saw_after_unsub,
+        "unsubscribed client should no longer receive WorkerEvent"
+    );
+
+    // Exercise WorkerSend, WorkerAbort, WorkerStop, and ChatAbort over WS.
+    ws_sub
+        .send(WsMessage::Text(
+            serde_json::to_string(&ClientMessage::WorkerSend {
+                worker_id: worker_id.clone(),
+                text: "direct message".into(),
+                delivery_mode: DeliveryMode::FollowUp,
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    ws_sub
+        .send(WsMessage::Text(
+            serde_json::to_string(&ClientMessage::WorkerAbort {
+                worker_id: worker_id.clone(),
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    ws_sub
+        .send(WsMessage::Text(
+            serde_json::to_string(&ClientMessage::ChatAbort)
+                .unwrap()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    ws_sub
+        .send(WsMessage::Text(
+            serde_json::to_string(&ClientMessage::WorkerStop {
+                worker_id: worker_id.clone(),
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(Ok(frame)) = ws_sub.next().await {
+            if let Ok(ServerMessage::WorkerUpdated { worker }) =
+                serde_json::from_str::<ServerMessage>(frame.to_text().unwrap_or(""))
+            {
+                if worker.id == worker_id && worker.status == WorkerStatus::Stopped {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("WorkerUpdated(Stopped)");
+    assert!(*session.aborts.lock().unwrap() >= 1);
+    assert!(
+        session
+            .sent_messages
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(txt, mode)| txt == "direct message" && *mode == DeliveryMode::FollowUp)
+    );
+}
