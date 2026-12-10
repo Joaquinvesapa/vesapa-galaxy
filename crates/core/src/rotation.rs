@@ -269,11 +269,10 @@ fn count_compactions(file: &Path) -> Result<usize> {
         if !line.contains("\"compaction\"") {
             continue;
         }
-        if let Ok(val) = serde_json::from_str::<Value>(line) {
-            if val.get("type").and_then(Value::as_str) == Some("compaction") {
+        if let Ok(val) = serde_json::from_str::<Value>(line)
+            && val.get("type").and_then(Value::as_str) == Some("compaction") {
                 count += 1;
             }
-        }
     }
     Ok(count)
 }
@@ -284,13 +283,11 @@ fn read_session_cwd(file: &Path) -> Option<String> {
         if !line.contains("\"session\"") {
             continue;
         }
-        if let Ok(val) = serde_json::from_str::<Value>(line) {
-            if val.get("type").and_then(Value::as_str) == Some("session") {
-                if let Some(cwd) = val.get("cwd").and_then(Value::as_str) {
+        if let Ok(val) = serde_json::from_str::<Value>(line)
+            && val.get("type").and_then(Value::as_str) == Some("session")
+                && let Some(cwd) = val.get("cwd").and_then(Value::as_str) {
                     return Some(cwd.to_string());
                 }
-            }
-        }
     }
     None
 }

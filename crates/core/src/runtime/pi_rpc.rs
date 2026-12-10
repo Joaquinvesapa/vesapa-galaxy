@@ -178,15 +178,14 @@ impl PiRpcRuntime {
                 .as_deref()
                 .map(|cur| Path::new(cur) != target_session.as_path())
                 .unwrap_or(true);
-            if needs_switch {
-                if let Err(err) = session.switch_session(target_session).await {
+            if needs_switch
+                && let Err(err) = session.switch_session(target_session).await {
                     let _ = session.shutdown().await;
                     return Err(err.context(format!(
                         "failed to switch to initial session `{}`",
                         target_session.display()
                     )));
                 }
-            }
         }
 
         Ok(session)
@@ -240,11 +239,10 @@ pub struct PiRpcSession {
 
 impl Drop for PiRpcSession {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.kill_tx.lock() {
-            if let Some(tx) = guard.take() {
+        if let Ok(mut guard) = self.kill_tx.lock()
+            && let Some(tx) = guard.take() {
                 let _ = tx.send(());
             }
-        }
     }
 }
 
@@ -626,11 +624,10 @@ impl AgentSession for PiRpcSession {
         }
 
         // 3. Force kill child after timeout.
-        if let Ok(mut guard) = self.kill_tx.lock() {
-            if let Some(tx) = guard.take() {
+        if let Ok(mut guard) = self.kill_tx.lock()
+            && let Some(tx) = guard.take() {
                 let _ = tx.send(());
             }
-        }
 
         let _ = timeout(Duration::from_secs(5), async {
             loop {
@@ -829,11 +826,10 @@ fn write_mcp_json_sync(home_dir: &Path, bytes: &[u8]) -> Result<()> {
             .with_context(|| format!("failed to flush `{}`", tmp_path.display()))?;
         drop(file);
 
-        if let Ok(meta) = std::fs::symlink_metadata(&path) {
-            if meta.file_type().is_symlink() {
+        if let Ok(meta) = std::fs::symlink_metadata(&path)
+            && meta.file_type().is_symlink() {
                 bail!("refusing to follow symlink at `{}`", path.display());
             }
-        }
 
         std::fs::rename(&tmp_path, &path).with_context(|| {
             format!("failed to atomically replace `{}`", path.display())
@@ -1152,13 +1148,12 @@ fn map_pi_event(record: &Value) -> Vec<AgentStreamEvent> {
                 .and_then(Value::as_str)
                 .map(str::to_string);
             let mut out = vec![AgentStreamEvent::CompactionEnd { summary }];
-            if let Some(err_msg) = record.get("errorMessage").and_then(Value::as_str) {
-                if !err_msg.is_empty() {
+            if let Some(err_msg) = record.get("errorMessage").and_then(Value::as_str)
+                && !err_msg.is_empty() {
                     out.push(AgentStreamEvent::Error {
                         message: err_msg.to_string(),
                     });
                 }
-            }
             out
         }
         "extension_ui_request" => map_extension_ui_request(record).into_iter().collect(),
@@ -1242,15 +1237,12 @@ fn map_message_end(record: &Value) -> Vec<AgentStreamEvent> {
 
     if role == ChatRole::Assistant
         && msg.get("stopReason").and_then(Value::as_str) == Some("error")
-    {
-        if let Some(err_msg) = msg.get("errorMessage").and_then(Value::as_str) {
-            if !err_msg.is_empty() {
+        && let Some(err_msg) = msg.get("errorMessage").and_then(Value::as_str)
+            && !err_msg.is_empty() {
                 out.push(AgentStreamEvent::Error {
                     message: err_msg.to_string(),
                 });
             }
-        }
-    }
 
     out
 }
@@ -1322,11 +1314,10 @@ fn extract_message_text(content: Option<&Value>) -> String {
     if let Some(blocks) = content.as_array() {
         let mut out = String::new();
         for block in blocks {
-            if block.get("type").and_then(Value::as_str) == Some("text") {
-                if let Some(text) = block.get("text").and_then(Value::as_str) {
+            if block.get("type").and_then(Value::as_str) == Some("text")
+                && let Some(text) = block.get("text").and_then(Value::as_str) {
                     out.push_str(text);
                 }
-            }
         }
         return out;
     }

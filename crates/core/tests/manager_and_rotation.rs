@@ -384,11 +384,10 @@ async fn orchestrator_manager_spawns_workers_isolates_transcripts_and_handles_ne
     // Wait briefly for the worker event pump to process and broadcast.
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
-            if let Ok(ServerMessage::WorkerNeedsInput { input }) = rx.recv().await {
-                if input.id == "req-42" {
+            if let Ok(ServerMessage::WorkerNeedsInput { input }) = rx.recv().await
+                && input.id == "req-42" {
                     break;
                 }
-            }
         }
     })
     .await
@@ -434,11 +433,10 @@ async fn orchestrator_manager_spawns_workers_isolates_transcripts_and_handles_ne
     worker_session.emit(AgentStreamEvent::TurnSettled { aborted: false });
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
-            if let Ok(ServerMessage::WorkerUpdated { worker: w }) = rx.recv().await {
-                if w.id == worker.id && w.status == WorkerStatus::Idle {
+            if let Ok(ServerMessage::WorkerUpdated { worker: w }) = rx.recv().await
+                && w.id == worker.id && w.status == WorkerStatus::Idle {
                     break;
                 }
-            }
         }
     })
     .await
@@ -932,11 +930,10 @@ async fn manager_emits_bounded_central_notices_for_worker_milestones_without_lea
     worker3_session.emit(AgentStreamEvent::Exited { code: Some(0) });
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
-            if let Ok(ServerMessage::WorkerUpdated { worker: w }) = rx.recv().await {
-                if w.id == worker3.id && w.status == WorkerStatus::Completed {
+            if let Ok(ServerMessage::WorkerUpdated { worker: w }) = rx.recv().await
+                && w.id == worker3.id && w.status == WorkerStatus::Completed {
                     break;
                 }
-            }
         }
     })
     .await

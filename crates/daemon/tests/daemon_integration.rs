@@ -410,11 +410,9 @@ async fn websocket_enforces_origin_and_first_frame_auth_and_streams_chat_and_wor
         while let Some(Ok(frame)) = ws.next().await {
             if let Ok(ServerMessage::WorkerNeedsInput { input }) =
                 serde_json::from_str::<ServerMessage>(frame.to_text().unwrap_or(""))
-            {
-                if input.id == "req-ws-1" {
+                && input.id == "req-ws-1" {
                     break;
                 }
-            }
         }
     })
     .await
@@ -436,11 +434,9 @@ async fn websocket_enforces_origin_and_first_frame_auth_and_streams_chat_and_wor
         while let Some(Ok(frame)) = ws.next().await {
             if let Ok(ServerMessage::WorkerInputResolved { request_id, .. }) =
                 serde_json::from_str::<ServerMessage>(frame.to_text().unwrap_or(""))
-            {
-                if request_id == "req-ws-1" {
+                && request_id == "req-ws-1" {
                     break;
                 }
-            }
         }
     })
     .await
@@ -952,12 +948,10 @@ async fn websocket_worker_subscribe_returns_history_and_filters_worker_events() 
                 worker_id: wid,
                 events,
             }) = serde_json::from_str::<ServerMessage>(frame.to_text().unwrap_or(""))
-            {
-                if wid == worker_id && !events.is_empty() {
+                && wid == worker_id && !events.is_empty() {
                     saw_history = true;
                     break;
                 }
-            }
         }
     })
     .await
@@ -976,12 +970,10 @@ async fn websocket_worker_subscribe_returns_history_and_filters_worker_events() 
                 worker_id: wid,
                 event: AgentStreamEvent::TextDelta { delta },
             }) = serde_json::from_str::<ServerMessage>(frame.to_text().unwrap_or(""))
-            {
-                if wid == worker_id && delta == "subscriber-only-token" {
+                && wid == worker_id && delta == "subscriber-only-token" {
                     sub_saw_delta = true;
                     break;
                 }
-            }
         }
     })
     .await
@@ -1143,11 +1135,9 @@ async fn websocket_worker_subscribe_returns_history_and_filters_worker_events() 
         while let Some(Ok(frame)) = ws_sub.next().await {
             if let Ok(ServerMessage::WorkerUpdated { worker }) =
                 serde_json::from_str::<ServerMessage>(frame.to_text().unwrap_or(""))
-            {
-                if worker.id == worker_id && worker.status == WorkerStatus::Stopped {
+                && worker.id == worker_id && worker.status == WorkerStatus::Stopped {
                     break;
                 }
-            }
         }
     })
     .await

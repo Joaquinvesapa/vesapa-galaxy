@@ -271,13 +271,12 @@ impl OrchestratorManager {
             }
         };
 
-        if let Ok(state) = session.get_state().await {
-            if let Some(session_file) = state.session_file.as_deref() {
+        if let Ok(state) = session.get_state().await
+            && let Some(session_file) = state.session_file.as_deref() {
                 let _ = self
                     .store
                     .update_worker_session_ref(&worker_id, Some(session_file));
             }
-        }
 
         {
             let mut map = self.live_workers.write().expect("live_workers lock");
@@ -379,14 +378,13 @@ impl OrchestratorManager {
             &json!({ "role": "user", "text": text }),
         );
         let disposition = session.send(text, &[], mode).await?;
-        if disposition != PromptDisposition::Handled {
-            if let Ok(updated) =
+        if disposition != PromptDisposition::Handled
+            && let Ok(updated) =
                 self.store
                     .update_worker_status_and_summary(worker_id, WorkerStatus::Running, None)
             {
                 self.broadcast(ServerMessage::WorkerUpdated { worker: updated });
             }
-        }
         Ok(disposition)
     }
 
@@ -438,15 +436,14 @@ impl OrchestratorManager {
         });
 
         let remaining = self.store.list_open_pending_inputs(Some(worker_id))?;
-        if remaining.is_empty() {
-            if let Ok(updated) = self.store.update_worker_status_and_summary(
+        if remaining.is_empty()
+            && let Ok(updated) = self.store.update_worker_status_and_summary(
                 worker_id,
                 WorkerStatus::Running,
                 Some("Input received; resuming."),
             ) {
                 self.broadcast(ServerMessage::WorkerUpdated { worker: updated });
             }
-        }
 
         Ok(resolved)
     }
@@ -645,13 +642,12 @@ impl OrchestratorManager {
         };
 
         let session = runtime.spawn(spec).await?;
-        if let Ok(state) = session.get_state().await {
-            if let Some(session_file) = state.session_file.as_deref() {
+        if let Ok(state) = session.get_state().await
+            && let Some(session_file) = state.session_file.as_deref() {
                 let _ = self
                     .store
                     .update_chat_session_ref(&active.id, Some(session_file));
             }
-        }
 
         self.spawn_central_event_pump(Arc::clone(&session));
         *guard = Some(Arc::clone(&session));
@@ -797,14 +793,13 @@ impl OrchestratorManager {
                         .flatten()
                         .map(|w| w.status)
                         .unwrap_or(WorkerStatus::Running);
-                    if !status.is_terminal() {
-                        if let Ok(updated) =
+                    if !status.is_terminal()
+                        && let Ok(updated) =
                             self.store
                                 .update_worker_status_and_summary(worker_id, status, Some(&summary))
                         {
                             self.broadcast(ServerMessage::WorkerUpdated { worker: updated });
                         }
-                    }
                 }
             }
             AgentStreamEvent::ToolStart {
@@ -845,17 +840,15 @@ impl OrchestratorManager {
                 if *is_error {
                     let summary =
                         summarize_concisely(&format!("Tool '{tool_name}' failed: {output}"));
-                    if let Ok(Some(current)) = self.store.get_worker(worker_id) {
-                        if !current.status.is_terminal() {
-                            if let Ok(updated) = self.store.update_worker_status_and_summary(
+                    if let Ok(Some(current)) = self.store.get_worker(worker_id)
+                        && !current.status.is_terminal()
+                            && let Ok(updated) = self.store.update_worker_status_and_summary(
                                 worker_id,
                                 current.status,
                                 Some(&summary),
                             ) {
                                 self.broadcast(ServerMessage::WorkerUpdated { worker: updated });
                             }
-                        }
-                    }
                 }
             }
             AgentStreamEvent::NeedsInput {
@@ -917,9 +910,9 @@ impl OrchestratorManager {
                     .store
                     .list_open_pending_inputs(Some(worker_id))
                     .unwrap_or_default();
-                if open_inputs.is_empty() {
-                    if let Ok(Some(current)) = self.store.get_worker(worker_id) {
-                        if !current.status.is_terminal()
+                if open_inputs.is_empty()
+                    && let Ok(Some(current)) = self.store.get_worker(worker_id)
+                        && !current.status.is_terminal()
                             && current.status != WorkerStatus::WaitingInput
                         {
                             let transitioned_from_active = current.status != WorkerStatus::Idle;
@@ -960,8 +953,6 @@ impl OrchestratorManager {
                                 }
                             }
                         }
-                    }
-                }
             }
             AgentStreamEvent::Error { message } => {
                 let _ = self.store.append_worker_event(
@@ -970,17 +961,15 @@ impl OrchestratorManager {
                     &json!({ "message": message }),
                 );
                 let summary = summarize_concisely(&format!("Error: {message}"));
-                if let Ok(Some(current)) = self.store.get_worker(worker_id) {
-                    if !current.status.is_terminal() {
-                        if let Ok(updated) = self.store.update_worker_status_and_summary(
+                if let Ok(Some(current)) = self.store.get_worker(worker_id)
+                    && !current.status.is_terminal()
+                        && let Ok(updated) = self.store.update_worker_status_and_summary(
                             worker_id,
                             current.status,
                             Some(&summary),
                         ) {
                             self.broadcast(ServerMessage::WorkerUpdated { worker: updated });
                         }
-                    }
-                }
             }
             AgentStreamEvent::Exited { code } => {
                 {
@@ -994,8 +983,8 @@ impl OrchestratorManager {
                     WorkerEventKind::State,
                     &json!({ "event": "exited", "code": code }),
                 );
-                if let Ok(Some(current)) = self.store.get_worker(worker_id) {
-                    if !current.status.is_terminal() {
+                if let Ok(Some(current)) = self.store.get_worker(worker_id)
+                    && !current.status.is_terminal() {
                         let next_status = if *code == Some(0) {
                             WorkerStatus::Completed
                         } else {
@@ -1037,7 +1026,6 @@ impl OrchestratorManager {
                             }
                         }
                     }
-                }
             }
             AgentStreamEvent::RunStart
             | AgentStreamEvent::TextDelta { .. }
