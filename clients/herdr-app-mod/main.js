@@ -12,10 +12,16 @@ import {
 import {
   checking,
   closeOverlay,
+  exec,
   home,
+  layout,
   nextCommand,
+  notify,
+  playSound,
   props,
   readTextFile,
+  setShared,
+  shared,
   window,
 } from "herdr";
 import { WebSocket } from "websocket";
@@ -176,6 +182,34 @@ function resolveDaemonUrl(cfg, modProps) {
   return DEFAULT_WS_URL;
 }
 
+function findLayoutNode(node, id) {
+  if (!node || typeof node !== "object") return null;
+  if (node.id === id) return node;
+  if (Array.isArray(node.children)) {
+    for (const child of node.children) {
+      const found = findLayoutNode(child, id);
+      if (found) return found;
+    }
+  }
+  return null;
+}
+
+function findStageActive() {
+  if (checking()) return null;
+  try {
+    const stage = findLayoutNode(layout(), "stage");
+    if (stage && typeof stage.active === "string") {
+      return stage.active;
+    }
+  } catch {}
+  try {
+    const fallback = shared("noir.central");
+    if (fallback === true) return "central";
+    if (fallback === false) return "work";
+  } catch {}
+  return null;
+}
+
 function createEmptyWorkerStream() {
   return {
     history: [],
@@ -185,6 +219,7 @@ function createEmptyWorkerStream() {
     thinkingText: "",
     liveTools: [],
     notice: null,
+    backgroundActivity: null,
   };
 }
 
@@ -270,12 +305,29 @@ function buildWorkerHistoryItems(events) {
       continue;
     }
 
+    if (ev?.kind === "background_activity") {
+      continue;
+    }
+
     if (ev?.kind === "message") {
+      const role = payload.role ?? "assistant";
+      const text = extractText(payload);
+      if (role === "user") {
+        const prev = items[items.length - 1];
+        if (
+          prev &&
+          prev.kind === "message" &&
+          prev.role === "user" &&
+          prev.text.trim() === text.trim()
+        ) {
+          continue;
+        }
+      }
       items.push({
         kind: "message",
         id: `ev-${ev.id}`,
-        role: payload.role ?? "assistant",
-        text: extractText(payload),
+        role,
+        text,
         created_at: ev.created_at,
       });
       continue;
@@ -343,6 +395,9 @@ export default class VesapaOrchestrator extends View {
     this.activeWorkerId = null;
     this.subscribedWorkerId = null;
     this.workerDrawerOpen = false;
+    this.pinned = true;
+    this.wasCentralActive = true;
+    this.repinTask = null;
 
     // Central chat state
     this.chatSessionId = null;
@@ -358,11 +413,14 @@ export default class VesapaOrchestrator extends View {
 
     // Workers, profiles, and pending inputs
     this.workers = new Map();
+    this.prevWorkerStatus = new Map();
     this.profiles = [];
     this.pendingInputs = new Map(); // request_id -> PendingInputRecord
+    this.notifiedInputIds = new Set();
     this.inputStates = new Map(); // request_id -> InputState (for kind === "input")
     this.workerStreams = new Map(); // worker_id -> stream state
     this.expandedTools = new Set();
+    this.lastPublishedStatusJson = null;
 
     // Connection / task handles
     this.socket = null;
@@ -430,6 +488,16 @@ export default class VesapaOrchestrator extends View {
     if (this.cmdTask) {
       this.cmdTask.cancel();
       this.cmdTask = null;
+    }
+    if (this.repinTask) {
+      this.repinTask.cancel();
+      this.repinTask = null;
+    }
+
+    if (!checking()) {
+      this.connState = "offline";
+      this.chatStreaming = false;
+      this.publishSharedStatus();
     }
 
     for (const state of this.inputStates.values()) {
@@ -567,6 +635,7 @@ export default class VesapaOrchestrator extends View {
 
     this.connState = "connecting";
     this.connError = null;
+    this.publishSharedStatus();
     cx.notify();
 
     this.connectTask = cx.spawn(async (tcx) => {
@@ -607,6 +676,7 @@ export default class VesapaOrchestrator extends View {
         this.connState = "offline";
         this.connError = `Token no encontrado en ${tokenPath}. Iniciá orchestrator-daemon primero.`;
         this.connectTask = null;
+        this.publishSharedStatus();
         tcx.notify();
         this.scheduleReconnect(tcx);
         return;
@@ -620,6 +690,7 @@ export default class VesapaOrchestrator extends View {
         this.connState = "offline";
         this.connError = `No se pudo conectar a ${this.daemonUrl}: ${err?.message ?? String(err)}`;
         this.connectTask = null;
+        this.publishSharedStatus();
         tcx.notify();
         this.scheduleReconnect(tcx);
         return;
@@ -635,6 +706,7 @@ export default class VesapaOrchestrator extends View {
       this.socket = sock;
       this.writeChain = Promise.resolve();
       this.connState = "authenticating";
+      this.publishSharedStatus();
       tcx.notify();
 
       try {
@@ -648,6 +720,7 @@ export default class VesapaOrchestrator extends View {
         this.connState = "offline";
         this.connError = `Falló el handshake: ${err?.message ?? String(err)}`;
         this.connectTask = null;
+        this.publishSharedStatus();
         tcx.notify();
         this.scheduleReconnect(tcx);
         return;
@@ -689,6 +762,7 @@ export default class VesapaOrchestrator extends View {
           }
           this.subscribedWorkerId = null;
           this.connectTask = null;
+          this.publishSharedStatus();
           tcx.notify();
           if (this.connState !== "error") {
             this.scheduleReconnect(tcx);
@@ -737,12 +811,14 @@ export default class VesapaOrchestrator extends View {
           this.subscribedWorkerId = this.activeWorkerId;
           this.sendFrame({ type: "worker.subscribe", worker_id: this.activeWorkerId }, cx);
         }
+        this.publishSharedStatus();
         break;
       }
 
       case "auth.error": {
         this.connState = "error";
         this.connError = `Error de autenticación: ${msg.message ?? "token inválido"}`;
+        this.publishSharedStatus();
         break;
       }
 
@@ -762,36 +838,50 @@ export default class VesapaOrchestrator extends View {
         }
         this.chatHasMore = Boolean(msg.has_more);
         this.chatNextCursor = msg.next_cursor ?? null;
-        if (!this.activeWorkerId && !wasLoadingOlder) {
-          this.scrollFeedToEnd();
+        if (!this.activeWorkerId) {
+          this.pinned = !wasLoadingOlder;
         }
         break;
       }
 
       case "chat.event": {
         this.applyChatEvent(msg.event);
-        if (!this.activeWorkerId) {
-          this.scrollFeedToEnd();
-        }
+        this.publishSharedStatus();
         break;
       }
 
       case "worker.snapshot": {
         this.workers.clear();
+        this.prevWorkerStatus.clear();
         for (const w of msg.workers ?? []) {
-          if (w && w.id) this.workers.set(w.id, w);
+          if (w && w.id) {
+            this.workers.set(w.id, w);
+            this.prevWorkerStatus.set(w.id, w.status);
+          }
         }
         if (this.activeWorkerId && !this.workers.has(this.activeWorkerId)) {
           this.activeWorkerId = null;
           this.subscribedWorkerId = null;
+          this.pinned = true;
+        }
+        this.notifiedInputIds.clear();
+        for (const rec of msg.pending_inputs ?? []) {
+          if (rec && rec.id && rec.status === "open") {
+            this.notifiedInputIds.add(rec.id);
+          }
         }
         this.syncPendingInputs(msg.pending_inputs ?? []);
+        this.publishSharedStatus();
         break;
       }
 
       case "worker.updated": {
         if (msg.worker && msg.worker.id) {
+          const prevStatus = this.prevWorkerStatus.get(msg.worker.id);
           this.workers.set(msg.worker.id, msg.worker);
+          this.prevWorkerStatus.set(msg.worker.id, msg.worker.status);
+          this.handleWorkerStatusTransition(prevStatus, msg.worker);
+          this.publishSharedStatus();
         }
         break;
       }
@@ -802,7 +892,7 @@ export default class VesapaOrchestrator extends View {
         st.history = Array.isArray(msg.events) ? msg.events : [];
         st.liveItems = [];
         if (this.activeWorkerId === msg.worker_id) {
-          this.scrollFeedToEnd();
+          this.pinned = true;
         }
         break;
       }
@@ -810,22 +900,26 @@ export default class VesapaOrchestrator extends View {
       case "worker.event": {
         if (!msg.worker_id || !msg.event) break;
         this.applyWorkerEvent(msg.worker_id, msg.event);
-        if (this.activeWorkerId === msg.worker_id) {
-          this.scrollFeedToEnd();
-        }
+        this.publishSharedStatus();
         break;
       }
 
       case "worker.needs_input": {
         if (msg.input && msg.input.id) {
           if (msg.input.status === "open") {
+            const isNew = !this.notifiedInputIds.has(msg.input.id);
             this.pendingInputs.set(msg.input.id, msg.input);
+            this.notifiedInputIds.add(msg.input.id);
             this.ensureInputState(msg.input);
-            this.scrollFeedToEnd();
+            if (isNew) {
+              this.notifyNeedsInput(msg.input);
+            }
           } else {
             this.pendingInputs.delete(msg.input.id);
+            this.notifiedInputIds.delete(msg.input.id);
             this.releaseInputState(msg.input.id);
           }
+          this.publishSharedStatus();
         }
         break;
       }
@@ -833,7 +927,9 @@ export default class VesapaOrchestrator extends View {
       case "worker.input_resolved": {
         if (msg.request_id) {
           this.pendingInputs.delete(msg.request_id);
+          this.notifiedInputIds.delete(msg.request_id);
           this.releaseInputState(msg.request_id);
+          this.publishSharedStatus();
         }
         break;
       }
@@ -975,6 +1071,9 @@ export default class VesapaOrchestrator extends View {
         }
         break;
 
+      case "background_activity":
+        break;
+
       case "error":
         this.chatStreaming = false;
         this.lastError = { code: "chat_error", message: event.message ?? "Error del orquestador" };
@@ -1094,6 +1193,7 @@ export default class VesapaOrchestrator extends View {
 
       case "turn_settled": {
         st.streaming = false;
+        st.backgroundActivity = null;
         if (st.streamText.trim() || st.liveTools.length > 0) {
           const finalText = event.aborted
             ? `${st.streamText}${st.streamText ? "\n\n" : ""}_(abortado)_`
@@ -1126,9 +1226,22 @@ export default class VesapaOrchestrator extends View {
             created_at: Math.floor(Date.now() / 1000),
             resolved_at: null,
           };
+          const isNew = !this.notifiedInputIds.has(rec.id);
           this.pendingInputs.set(rec.id, rec);
+          this.notifiedInputIds.add(rec.id);
           this.ensureInputState(rec);
+          if (isNew) {
+            this.notifyNeedsInput(rec);
+          }
         }
+        break;
+      }
+
+      case "background_activity": {
+        const hint = extractText(
+          event.summary ?? event.activity ?? event.message ?? event.text ?? event.label,
+        );
+        st.backgroundActivity = hint.trim() || null;
         break;
       }
 
@@ -1152,6 +1265,7 @@ export default class VesapaOrchestrator extends View {
 
       case "exited":
         st.streaming = false;
+        st.backgroundActivity = null;
         st.liveItems.push({
           id: `wexit-${this.nextLocalId++}`,
           kind: "notice",
@@ -1189,14 +1303,118 @@ export default class VesapaOrchestrator extends View {
     }
   }
 
-  scrollFeedToEnd() {
+  publishSharedStatus() {
+    if (checking()) return;
+    const counts = this.workerCounts();
+    const payload = {
+      connected: this.connState === "connected",
+      centralBusy: Boolean(this.chatStreaming),
+      working: counts.working,
+      needsInput: counts.needsInput,
+      done: counts.done,
+      failed: counts.failed,
+      total: counts.total,
+    };
+    const serialized = JSON.stringify(payload);
+    if (serialized === this.lastPublishedStatusJson) return;
+    this.lastPublishedStatusJson = serialized;
+    try {
+      setShared("vesapa.orchestrator.status", payload);
+    } catch {}
+  }
+
+  isUserLookingAtCentral() {
+    if (checking()) return true;
+    return (
+      window()?.active !== false &&
+      (findStageActive() === "central" || Boolean(props()?.overlay))
+    );
+  }
+
+  isUserLookingDirectlyAtWorker(workerId) {
+    return this.isUserLookingAtCentral() && this.activeWorkerId === workerId;
+  }
+
+  emitAttention({ title, body, level, sound }) {
     if (checking()) return;
     try {
-      const count = this.currentFeedItemCount();
-      if (count > 0) {
-        this.scroll.scroll_to_item(count - 1);
-      }
+      notify({
+        title,
+        body,
+        level,
+        action: { name: "layout.select", args: { stack: "stage", child: "central" } },
+      });
     } catch {}
+    if (sound) {
+      try {
+        playSound(sound);
+      } catch {}
+    }
+    if (window()?.active === false) {
+      try {
+        exec("notify-send", ["-a", "Central", title, body]).catch(() => {});
+      } catch {}
+    }
+  }
+
+  notifyNeedsInput(record) {
+    if (checking() || !record) return;
+    if (this.isUserLookingDirectlyAtWorker(record.worker_id)) return;
+    const worker = this.workers.get(record.worker_id);
+    const label = worker?.label || record.worker_id || "worker";
+    const title = `Worker necesita input · ${label}`;
+    const body =
+      (record.prompt ?? "").trim() || "El worker espera tu respuesta para continuar.";
+    this.emitAttention({
+      title,
+      body,
+      level: "warning",
+      sound: "blocked",
+    });
+  }
+
+  handleWorkerStatusTransition(prevStatus, worker) {
+    if (checking() || !worker) return;
+    const nextStatus = worker.status;
+    if (prevStatus === nextStatus) return;
+
+    const label = worker.label || worker.id;
+    const summary = (worker.latest_summary ?? "").trim();
+
+    if (prevStatus === "running" && nextStatus === "failed") {
+      this.emitAttention({
+        title: `Worker falló · ${label}`,
+        body: summary || "El worker terminó con error.",
+        level: "error",
+        sound: "blocked",
+      });
+      return;
+    }
+
+    if (prevStatus === "running" && (nextStatus === "idle" || nextStatus === "completed")) {
+      if (!this.isUserLookingAtCentral()) {
+        const isCompleted = nextStatus === "completed";
+        this.emitAttention({
+          title: isCompleted ? `Worker completado · ${label}` : `Worker listo · ${label}`,
+          body: summary || (isCompleted ? "Finalizó su tarea." : "Completó el turno actual."),
+          level: isCompleted ? "success" : "info",
+          sound: "done",
+        });
+      }
+    }
+  }
+
+  scheduleRepin(cx) {
+    if (this.closed || checking()) return;
+    if (this.repinTask) {
+      this.repinTask.cancel();
+      this.repinTask = null;
+    }
+    this.repinTask = cx.timer.after(16, (tcx) => {
+      this.repinTask = null;
+      if (this.closed || !this.pinned) return;
+      tcx.notify();
+    });
   }
 
   visiblePendingInputsForCurrentView() {
@@ -1207,38 +1425,24 @@ export default class VesapaOrchestrator extends View {
     });
   }
 
-  currentFeedItemCount() {
-    const pendingCount = this.visiblePendingInputsForCurrentView().length;
+  hasFeedMessages() {
     if (!this.activeWorkerId) {
-      let n = 1; // context hairline
-      if (this.chatHasMore) n += 1;
-      if (this.chatMessages.length === 0 && !this.chatStreaming && !this.chatStreamText) n += 1;
-      n += this.chatMessages.length;
-      if (this.chatThinkingText) n += 1;
-      if (this.chatLiveTools.length > 0) n += 1;
-      if (this.chatStreaming || this.chatStreamText) n += 1;
-      n += pendingCount;
-      return n;
+      return (
+        this.chatMessages.length > 0 ||
+        this.chatStreaming ||
+        Boolean(this.chatStreamText) ||
+        this.chatLiveTools.length > 0
+      );
     }
     const st = this.workerStreams.get(this.activeWorkerId);
-    if (!st) return 1 + pendingCount;
-    const historyItems = buildWorkerHistoryItems(st.history);
-    let n = 1; // context hairline
-    if (
-      historyItems.length === 0 &&
-      st.liveItems.length === 0 &&
-      !st.streaming &&
-      !st.streamText &&
-      st.liveTools.length === 0
-    ) {
-      n += 1;
-    }
-    n += historyItems.length + st.liveItems.length;
-    if (st.thinkingText) n += 1;
-    if (st.liveTools.length > 0) n += 1;
-    if (st.streaming || st.streamText) n += 1;
-    n += pendingCount;
-    return n;
+    if (!st) return false;
+    return (
+      st.history.length > 0 ||
+      st.liveItems.length > 0 ||
+      st.streaming ||
+      Boolean(st.streamText) ||
+      st.liveTools.length > 0
+    );
   }
 
   selectCentralChat(cx) {
@@ -1249,8 +1453,8 @@ export default class VesapaOrchestrator extends View {
     this.activeWorkerId = null;
     this.workerDrawerOpen = false;
     this.lastError = null;
+    this.pinned = true;
     cx.notify();
-    this.scrollFeedToEnd();
   }
 
   selectWorker(workerId, cx) {
@@ -1268,6 +1472,7 @@ export default class VesapaOrchestrator extends View {
     }
     this.activeWorkerId = workerId;
     this.lastError = null;
+    this.pinned = true;
     this.getWorkerStream(workerId);
     if (this.connState === "connected") {
       this.subscribedWorkerId = workerId;
@@ -1276,7 +1481,6 @@ export default class VesapaOrchestrator extends View {
       this.subscribedWorkerId = null;
     }
     cx.notify();
-    this.scrollFeedToEnd();
   }
 
   sendComposer(cx) {
@@ -1287,6 +1491,7 @@ export default class VesapaOrchestrator extends View {
 
     this.composerState.set_value("");
     this.lastError = null;
+    this.pinned = true;
 
     if (!this.activeWorkerId) {
       this.chatMessages.push({
@@ -1318,7 +1523,6 @@ export default class VesapaOrchestrator extends View {
       );
     }
     cx.notify();
-    this.scrollFeedToEnd();
   }
 
   abortActive(cx) {
@@ -1347,7 +1551,9 @@ export default class VesapaOrchestrator extends View {
       cx,
     );
     this.pendingInputs.delete(requestId);
+    this.notifiedInputIds.delete(requestId);
     this.releaseInputState(requestId);
+    this.publishSharedStatus();
     cx.notify();
   }
 
@@ -1360,6 +1566,7 @@ export default class VesapaOrchestrator extends View {
     ) {
       return;
     }
+    this.pinned = false;
     this.loadingOlderChat = true;
     this.sendFrame({ type: "chat.history", cursor: this.chatNextCursor, limit: 100 }, cx);
   }
@@ -2230,6 +2437,8 @@ export default class VesapaOrchestrator extends View {
               timestamp: formatTime(item.created_at),
             }),
           );
+        } else if (item.role === "system_notice") {
+          nodes.push(this.renderNoticeLine(`whist-${worker.id}-${item.id}`, item.text, false));
         } else {
           nodes.push(
             this.renderAssistantTurn({
@@ -2258,6 +2467,8 @@ export default class VesapaOrchestrator extends View {
             timestamp: formatTime(item.created_at),
           }),
         );
+      } else if (item.role === "system_notice") {
+        nodes.push(this.renderNoticeLine(`${worker.id}-${item.id}`, item.text, false));
       } else {
         nodes.push(
           this.renderAssistantTurn({
@@ -2628,6 +2839,26 @@ export default class VesapaOrchestrator extends View {
           .flex_none()
           .items_center()
           .gap(12)
+          .when(!this.pinned && this.hasFeedMessages(), (el) =>
+            el.child(
+              div()
+                .id("strip-scroll-bottom")
+                .px(7)
+                .py(2)
+                .rounded(2)
+                .bg(NOIR.surface)
+                .border(1)
+                .border_color(NOIR.border)
+                .text_color(NOIR.rose)
+                .cursor_pointer()
+                .hover((s) => s.bg(NOIR.overlay).border_color(NOIR.rose).text_color(NOIR.text))
+                .on_click((_e, cx) => {
+                  this.pinned = true;
+                  cx.notify();
+                })
+                .child("↓ Ir al final"),
+            ),
+          )
           .child(
             div()
               .id("strip-toggle-drawer")
@@ -2784,6 +3015,15 @@ export default class VesapaOrchestrator extends View {
     }
 
     const overlayId = props()?.overlay;
+    const stageActive = findStageActive();
+    const nowCentralActive =
+      Boolean(overlayId) || stageActive === null || stageActive === "central";
+    const returnedToCentral = this.wasCentralActive === false && nowCentralActive === true;
+    this.wasCentralActive = nowCentralActive;
+    if (!checking() && returnedToCentral && this.pinned) {
+      this.scheduleRepin(cx);
+    }
+
     const activeWorker = this.activeWorkerId
       ? this.workers.get(this.activeWorkerId) ?? null
       : null;
@@ -2798,6 +3038,22 @@ export default class VesapaOrchestrator extends View {
     const feedNodes = activeWorker
       ? this.renderWorkerFeed(activeWorker)
       : this.renderCentralFeed();
+
+    if (feedNodes.length > 0) {
+      feedNodes[feedNodes.length - 1].on_size_change((_size, scx) => {
+        if (!checking() && this.pinned) {
+          scx.notify();
+        }
+      });
+    }
+
+    const sentinelIndex = feedNodes.length;
+    if (!checking() && this.pinned && sentinelIndex > 0) {
+      try {
+        this.scroll.scroll_to_item(sentinelIndex);
+      } catch {}
+    }
+    feedNodes.push(div().id("feed-end").flex_none().w_full().h(1));
 
     return v_flex()
       .id("vesapa-orchestrator-root")
@@ -2925,6 +3181,30 @@ export default class VesapaOrchestrator extends View {
           .gap(20)
           .overflow_y_scrollbar()
           .track_scroll(this.scroll)
+          .on_scroll_wheel((e, scx) => {
+            const dy = e?.delta?.y ?? 0;
+            if (dy > 0) {
+              if (this.pinned) {
+                this.pinned = false;
+                scx.notify();
+              }
+            } else if (dy < 0 && !this.pinned) {
+              try {
+                const off = this.scroll.offset();
+                const vp = this.scroll.viewport_size();
+                const cs = this.scroll.content_size();
+                if (cs.height > 0 && off.y + vp.height >= cs.height - 4) {
+                  this.pinned = true;
+                  scx.notify();
+                }
+              } catch {}
+            }
+          })
+          .on_size_change((_size, scx) => {
+            if (!checking() && this.pinned) {
+              scx.notify();
+            }
+          })
           .children(feedNodes),
       )
       .when(this.workerDrawerOpen, (el) => el.child(this.renderWorkerDrawer()))
