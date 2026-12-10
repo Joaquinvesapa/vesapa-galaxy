@@ -30,6 +30,7 @@ struct StubSession {
     tx: broadcast::Sender<AgentStreamEvent>,
     ui_responses: Mutex<Vec<(String, InputResponse)>>,
     sent_messages: Mutex<Vec<(String, DeliveryMode)>>,
+    sent_images: Mutex<Vec<Vec<ImageAttachment>>>,
     aborts: Mutex<usize>,
 }
 
@@ -40,6 +41,7 @@ impl StubSession {
             tx,
             ui_responses: Mutex::new(Vec::new()),
             sent_messages: Mutex::new(Vec::new()),
+            sent_images: Mutex::new(Vec::new()),
             aborts: Mutex::new(0),
         })
     }
@@ -49,7 +51,7 @@ impl AgentSession for StubSession {
     fn send<'life0, 'life1, 'life2, 'async_trait>(
         &'life0 self,
         message: &'life1 str,
-        _images: &'life2 [ImageAttachment],
+        images: &'life2 [ImageAttachment],
         mode: DeliveryMode,
     ) -> Pin<Box<dyn Future<Output = Result<PromptDisposition>> + Send + 'async_trait>>
     where
@@ -62,6 +64,7 @@ impl AgentSession for StubSession {
             .lock()
             .unwrap()
             .push((message.to_string(), mode));
+        self.sent_images.lock().unwrap().push(images.to_vec());
         let tx = self.tx.clone();
         let reply = format!("echo: {message}");
         Box::pin(async move {
@@ -1095,6 +1098,7 @@ async fn websocket_worker_subscribe_returns_history_and_filters_worker_events() 
             serde_json::to_string(&ClientMessage::WorkerSend {
                 worker_id: worker_id.clone(),
                 text: "direct message".into(),
+                images: vec![],
                 delivery_mode: DeliveryMode::FollowUp,
             })
             .unwrap()
@@ -1555,4 +1559,144 @@ async fn websocket_worker_dismiss_rejects_active_and_deletes_stopped_with_broadc
     })
     .await
     .expect("WorkerSnapshot after dismiss");
+}
+
+#[tokio::test]
+async fn websocket_worker_send_forwards_images_and_accepts_minimal_json() {
+    let (_dir, host, ws_token, mcp_token, runtime) = start_test_server().await;
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{host}/ws"))
+        .await
+        .unwrap();
+    ws.send(WsMessage::Text(
+        serde_json::to_string(&ClientMessage::Auth { token: ws_token })
+            .unwrap()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let frame = ws.next().await.unwrap().unwrap();
+    assert!(matches!(
+        serde_json::from_str::<ServerMessage>(frame.to_text().unwrap()).unwrap(),
+        ServerMessage::AuthOk { .. }
+    ));
+
+    // Spawn worker via MCP.
+    let http = reqwest::Client::new();
+    let spawn: Value = http
+        .post(format!("http://{host}/mcp"))
+        .bearer_auth(&mcp_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "agent_spawn",
+                "arguments": { "profile": "coder", "task": "Image task" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let worker_val: Value =
+        serde_json::from_str(spawn["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let worker_id = worker_val["id"].as_str().unwrap().to_string();
+    let session = runtime.latest();
+
+    let expected_img = ImageAttachment {
+        mime_type: "image/png".into(),
+        data_base64: "iVBORw0KGgo=".into(),
+    };
+
+    // 1. Send worker.send with images over raw WS JSON.
+    let raw_with_images = json!({
+        "type": "worker.send",
+        "worker_id": worker_id,
+        "text": "check screenshot",
+        "images": [expected_img],
+        "delivery_mode": "follow_up"
+    });
+    ws.send(WsMessage::Text(raw_with_images.to_string().into()))
+        .await
+        .unwrap();
+
+    // 2. Send minimal worker.send without images or delivery_mode (backward compatibility).
+    let raw_minimal = json!({
+        "type": "worker.send",
+        "worker_id": worker_id,
+        "text": "plain follow-up"
+    });
+    ws.send(WsMessage::Text(raw_minimal.to_string().into()))
+        .await
+        .unwrap();
+
+    // Fence via WorkerList so both WS frames have been handled.
+    ws.send(WsMessage::Text(
+        serde_json::to_string(&ClientMessage::WorkerList)
+            .unwrap()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(Ok(frame)) = ws.next().await {
+            if matches!(
+                serde_json::from_str::<ServerMessage>(frame.to_text().unwrap_or("")),
+                Ok(ServerMessage::WorkerSnapshot { .. })
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("WorkerSnapshot fence");
+
+    let sent_msgs = session.sent_messages.lock().unwrap().clone();
+    let sent_imgs = session.sent_images.lock().unwrap().clone();
+    assert!(
+        sent_msgs
+            .iter()
+            .any(|(txt, mode)| txt == "plain follow-up" && *mode == DeliveryMode::Default),
+        "minimal worker.send must still work: {sent_msgs:?}"
+    );
+    let idx = sent_msgs
+        .iter()
+        .position(|(txt, mode)| txt == "check screenshot" && *mode == DeliveryMode::FollowUp)
+        .expect("worker.send with images delivered");
+    assert_eq!(
+        sent_imgs[idx],
+        vec![expected_img],
+        "images must be forwarded to worker session"
+    );
+
+    // Check persisted worker_events contains image_count = 1 for the image message.
+    let output: Value = http
+        .post(format!("http://{host}/mcp"))
+        .bearer_auth(&mcp_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "agent_output",
+                "arguments": { "worker_id": worker_id, "limit": 20 }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let out_val: Value =
+        serde_json::from_str(output["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let events = out_val["events"].as_array().unwrap();
+    let img_event = events
+        .iter()
+        .find(|e| e["payload"]["text"] == "check screenshot")
+        .expect("persisted worker event for image message");
+    assert_eq!(img_event["payload"]["image_count"], 1);
 }

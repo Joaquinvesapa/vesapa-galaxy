@@ -1,7 +1,7 @@
 use orchestrator_protocol::{
-    AgentStreamEvent, ChatMessage, ChatRole, ClientMessage, DeliveryMode, InputResponse,
-    PendingInputKind, PendingInputRecord, PendingInputStatus, ProfileSummary, ServerMessage,
-    WorkerEventKind, WorkerEventRecord, WorkerRecord, WorkerStatus,
+    AgentStreamEvent, ChatMessage, ChatRole, ClientMessage, DeliveryMode, ImageAttachment,
+    InputResponse, PendingInputKind, PendingInputRecord, PendingInputStatus, ProfileSummary,
+    ServerMessage, WorkerEventKind, WorkerEventRecord, WorkerRecord, WorkerStatus,
 };
 use serde_json::json;
 
@@ -47,6 +47,7 @@ fn client_message_wire_tags_match_architecture() {
             ClientMessage::WorkerSend {
                 worker_id: "w-1".into(),
                 text: "continue".into(),
+                images: vec![],
                 delivery_mode: DeliveryMode::Steer,
             },
             "worker.send",
@@ -104,6 +105,44 @@ fn client_chat_send_defaults_optional_fields() {
             delivery_mode: DeliveryMode::Default,
         }
     );
+}
+
+#[test]
+fn client_worker_send_preserves_images_and_defaults_optional_fields() {
+    // Backward compatibility: minimal JSON without `images` or `delivery_mode` still parses.
+    let minimal = json!({
+        "type": "worker.send",
+        "worker_id": "w-1",
+        "text": "continue"
+    });
+    let parsed_min: ClientMessage =
+        serde_json::from_value(minimal).expect("parse minimal worker.send");
+    assert_eq!(
+        parsed_min,
+        ClientMessage::WorkerSend {
+            worker_id: "w-1".into(),
+            text: "continue".into(),
+            images: vec![],
+            delivery_mode: DeliveryMode::Default,
+        }
+    );
+
+    // With images: deserializing and re-serializing must preserve the image attachments.
+    let attachment = ImageAttachment {
+        mime_type: "image/png".into(),
+        data_base64: "iVBORw0KGgo=".into(),
+    };
+    let with_images = json!({
+        "type": "worker.send",
+        "worker_id": "w-1",
+        "text": "inspect screenshot",
+        "images": [attachment],
+        "delivery_mode": "follow_up"
+    });
+    let parsed: ClientMessage =
+        serde_json::from_value(with_images.clone()).expect("parse worker.send with images");
+    let reencoded = serde_json::to_value(&parsed).expect("serialize worker.send with images");
+    assert_eq!(reencoded, with_images);
 }
 
 #[test]

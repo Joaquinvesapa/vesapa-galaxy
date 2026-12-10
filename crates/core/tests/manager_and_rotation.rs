@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
-use orchestrator_core::manager::{OrchestratorConfig, OrchestratorManager, SpawnWorkerRequest};
+use orchestrator_core::manager::{
+    DEFAULT_BACKGROUND_IDLE_DEBOUNCE, OrchestratorConfig, OrchestratorManager, SpawnWorkerRequest,
+};
 use orchestrator_core::profiles::ProfileRegistry;
 use orchestrator_core::rotation::{
     HANDOFF_TYPE, RotationLimits, SessionRotator, handoff_text, write_handoff_session,
@@ -25,6 +27,7 @@ use tokio::sync::broadcast;
 #[derive(Debug, Default)]
 struct MockSessionState {
     sent_prompts: Vec<(String, DeliveryMode)>,
+    sent_images: Vec<Vec<ImageAttachment>>,
     ui_responses: Vec<(String, InputResponse)>,
     switched_sessions: Vec<PathBuf>,
     session_file: Option<String>,
@@ -65,7 +68,7 @@ impl AgentSession for MockSession {
     async fn send(
         &self,
         message: &str,
-        _images: &[ImageAttachment],
+        images: &[ImageAttachment],
         mode: DeliveryMode,
     ) -> Result<PromptDisposition> {
         let mut st = self.state.lock().unwrap();
@@ -73,6 +76,7 @@ impl AgentSession for MockSession {
             return Err(anyhow!("simulated send failure"));
         }
         st.sent_prompts.push((message.to_string(), mode));
+        st.sent_images.push(images.to_vec());
         Ok(PromptDisposition::Started)
     }
 
@@ -1037,7 +1041,7 @@ async fn worker_user_prompts_are_not_duplicated_when_runtime_echoes_message_end(
 
     // Follow-up message via send_worker_message, also echoed back by Pi RPC.
     manager
-        .send_worker_message(&worker.id, "Follow-up instruction", DeliveryMode::Default)
+        .send_worker_message(&worker.id, "Follow-up instruction", &[], DeliveryMode::Default)
         .await
         .unwrap();
     session.emit(AgentStreamEvent::MessageEnd {
@@ -1119,6 +1123,8 @@ async fn worker_run_start_flips_idle_to_running_and_background_activity_prevents
         },
     )
     .unwrap();
+    assert_eq!(manager.background_idle_debounce(), DEFAULT_BACKGROUND_IDLE_DEBOUNCE);
+    manager.set_background_idle_debounce(Duration::from_millis(50));
 
     let mut rx = manager.subscribe();
 
@@ -1263,6 +1269,14 @@ async fn worker_run_start_flips_idle_to_running_and_background_activity_prevents
     assert!(
         notice.starts_with("✓ Worker 'Async worker' (coder) terminó turno"),
         "unexpected notice: {notice}"
+    );
+    assert!(
+        notice.contains("Dispatched subagent and background job."),
+        "debounced idle notice should restore last assistant summary, got: {notice}"
+    );
+    assert!(
+        !notice.contains("Working in background"),
+        "debounced idle notice must not leak background summary, got: {notice}"
     );
 
     // 4. Worker is now Idle; a self-triggered RunStart must flip it back to Running.
@@ -1652,6 +1666,708 @@ async fn dismiss_worker_rejects_active_deletes_terminal_and_broadcasts_dismissed
     let (workers, _) = manager.list_workers().unwrap();
     assert_eq!(workers.len(), 1);
     assert_eq!(workers[0].id, w_idle.id);
+
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn background_activity_zero_followed_by_run_start_does_not_falsely_settle_or_leak_bg_summary() {
+    let dir = TempDir::new().unwrap();
+    let store = StateStore::open_in_memory().unwrap();
+    let mock_runtime = MockRuntime::new("gentle-shell");
+    let mut runtimes: HashMap<String, Arc<dyn AgentRuntime>> = HashMap::new();
+    runtimes.insert("gentle-shell".into(), mock_runtime.clone());
+
+    let manager = OrchestratorManager::new(
+        store,
+        ProfileRegistry::built_in(),
+        runtimes,
+        OrchestratorConfig {
+            data_dir: dir.path().to_path_buf(),
+            default_runtime: "gentle-shell".into(),
+            central_cwd: Some(dir.path().to_path_buf()),
+            central_system_prompt: "Central".into(),
+            central_mcp_servers: vec![],
+            rotation_limits: RotationLimits::default(),
+        },
+    )
+    .unwrap();
+    manager.set_background_idle_debounce(Duration::from_millis(80));
+
+    let mut rx = manager.subscribe();
+
+    // Activate Central and let it settle to idle so we can verify proactive wake-up after debounce.
+    manager
+        .send_chat("Watch the worker", &[], DeliveryMode::Default)
+        .await
+        .unwrap();
+    let central_session = mock_runtime.latest_session();
+    central_session.emit(AgentStreamEvent::MessageEnd {
+        role: ChatRole::Assistant,
+        text: "Watching.".into(),
+    });
+    central_session.emit(AgentStreamEvent::TurnSettled { aborted: false });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(ServerMessage::ChatEvent {
+                event: AgentStreamEvent::TurnSettled { .. },
+            }) = rx.recv().await
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("central settled");
+
+    let worker = manager
+        .spawn_worker(SpawnWorkerRequest {
+            profile: "coder".into(),
+            task: "Investigate flaky test".into(),
+            cwd: Some(dir.path().to_string_lossy().into_owned()),
+            label: Some("Subagent race".into()),
+            runtime: None,
+            model: None,
+            context: None,
+        })
+        .await
+        .unwrap();
+    let session = mock_runtime.latest_session();
+
+    // Active turn emits a real summary, spawns 1 subagent, and settles main turn.
+    session.emit(AgentStreamEvent::RunStart);
+    session.emit(AgentStreamEvent::MessageEnd {
+        role: ChatRole::Assistant,
+        text: "Spawned helper subagent to scan logs.".into(),
+    });
+    session.emit(AgentStreamEvent::BackgroundActivity {
+        active_subagents: 1,
+        active_jobs: 0,
+        summary: Some("Waiting on 1 subagent".into()),
+    });
+    session.emit(AgentStreamEvent::TurnSettled { aborted: false });
+
+    // Wait until TurnSettled is processed and summary becomes "Working in background: 1 subagent".
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(ServerMessage::WorkerEvent {
+                worker_id,
+                event: AgentStreamEvent::TurnSettled { .. },
+            }) = rx.recv().await
+                && worker_id == worker.id
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("TurnSettled processed");
+
+    // Subagent finishes -> BackgroundActivity(0, 0), followed quickly (10ms) by RunStart
+    // as the parent worker starts its follow-up turn to synthesize subagent results.
+    session.emit(AgentStreamEvent::BackgroundActivity {
+        active_subagents: 0,
+        active_jobs: 0,
+        summary: None,
+    });
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    session.emit(AgentStreamEvent::RunStart);
+
+    // Wait past the debounce window (120ms > 80ms) while RunStart is active;
+    // verify no false Idle, no premature notice, and no premature Central wake.
+    let mut saw_false_idle = false;
+    let mut saw_false_notice = false;
+    let _ = tokio::time::timeout(Duration::from_millis(120), async {
+        loop {
+            match rx.recv().await {
+                Ok(ServerMessage::WorkerUpdated { worker: w })
+                    if w.id == worker.id && w.status == WorkerStatus::Idle =>
+                {
+                    saw_false_idle = true;
+                }
+                Ok(ServerMessage::ChatEvent {
+                    event:
+                        AgentStreamEvent::MessageEnd {
+                            role: ChatRole::SystemNotice,
+                            ..
+                        },
+                }) => {
+                    saw_false_notice = true;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await;
+
+    assert!(
+        !saw_false_idle,
+        "BackgroundActivity(0,0) followed quickly by RunStart must NOT falsely mark Idle"
+    );
+    assert!(
+        !saw_false_notice,
+        "BackgroundActivity(0,0) followed quickly by RunStart must NOT emit 'terminó turno: Working in background'"
+    );
+    assert_eq!(
+        central_session.state.lock().unwrap().sent_prompts.len(),
+        1,
+        "cancelled debounce must not wake Central"
+    );
+
+    // Now the follow-up turn produces the real final assistant summary, runs one more subagent,
+    // settles the main turn, and then goes genuinely quiet past the 80ms debounce window.
+    session.emit(AgentStreamEvent::MessageEnd {
+        role: ChatRole::Assistant,
+        text: "Root cause found: missing mutex guard.".into(),
+    });
+    session.emit(AgentStreamEvent::BackgroundActivity {
+        active_subagents: 1,
+        active_jobs: 0,
+        summary: Some("Waiting on 1 subagent".into()),
+    });
+    session.emit(AgentStreamEvent::TurnSettled { aborted: false });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(ServerMessage::WorkerEvent {
+                worker_id,
+                event: AgentStreamEvent::TurnSettled { .. },
+            }) = rx.recv().await
+                && worker_id == worker.id
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("second TurnSettled processed");
+
+    assert_eq!(
+        manager
+            .get_worker_status(&worker.id, 5)
+            .unwrap()
+            .worker
+            .latest_summary,
+        "Working in background: 1 subagent"
+    );
+
+    session.emit(AgentStreamEvent::BackgroundActivity {
+        active_subagents: 0,
+        active_jobs: 0,
+        summary: None,
+    });
+
+    // Wait for debounced Idle transition and SystemNotice.
+    let mut settled_worker = None;
+    let mut settled_notice = None;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while settled_worker.is_none() || settled_notice.is_none() {
+            match rx.recv().await {
+                Ok(ServerMessage::WorkerUpdated { worker: w })
+                    if w.id == worker.id && w.status == WorkerStatus::Idle =>
+                {
+                    settled_worker = Some(w);
+                }
+                Ok(ServerMessage::ChatEvent {
+                    event:
+                        AgentStreamEvent::MessageEnd {
+                            role: ChatRole::SystemNotice,
+                            text,
+                        },
+                }) => {
+                    settled_notice = Some(text);
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("debounced Idle + SystemNotice");
+
+    let settled_worker = settled_worker.unwrap();
+    assert_eq!(
+        settled_worker.latest_summary,
+        "Root cause found: missing mutex guard."
+    );
+    let notice = settled_notice.unwrap();
+    assert!(
+        notice.contains("Root cause found: missing mutex guard."),
+        "notice should contain restored assistant summary, got: {notice}"
+    );
+    assert!(
+        !notice.contains("Working in background"),
+        "notice must not contain stale background summary, got: {notice}"
+    );
+
+    // Central must also be proactively woken with the restored summary.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if central_session.state.lock().unwrap().sent_prompts.len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("Central woken after debounced background-to-idle completion");
+
+    {
+        let st = central_session.state.lock().unwrap();
+        let (prompt, mode) = &st.sent_prompts[1];
+        assert_eq!(*mode, DeliveryMode::Default);
+        assert!(
+            prompt.contains("Root cause found: missing mutex guard."),
+            "wake prompt should contain restored summary, got: {prompt}"
+        );
+        assert!(
+            !prompt.contains("Working in background"),
+            "wake prompt must not contain stale background summary, got: {prompt}"
+        );
+    }
+
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn worker_completion_and_failure_proactively_wake_active_central_without_fake_user_row() {
+    let dir = TempDir::new().unwrap();
+    let store = StateStore::open_in_memory().unwrap();
+    let mock_runtime = MockRuntime::new("gentle-shell");
+    let mut runtimes: HashMap<String, Arc<dyn AgentRuntime>> = HashMap::new();
+    runtimes.insert("gentle-shell".into(), mock_runtime.clone());
+
+    let manager = OrchestratorManager::new(
+        store,
+        ProfileRegistry::built_in(),
+        runtimes,
+        OrchestratorConfig {
+            data_dir: dir.path().to_path_buf(),
+            default_runtime: "gentle-shell".into(),
+            central_cwd: Some(dir.path().to_path_buf()),
+            central_system_prompt: "Central".into(),
+            central_mcp_servers: vec![],
+            rotation_limits: RotationLimits::default(),
+        },
+    )
+    .unwrap();
+
+    let mut rx = manager.subscribe();
+
+    // Activate Central via a normal user message and let Central settle to idle.
+    manager
+        .send_chat("Please coordinate workers", &[], DeliveryMode::Default)
+        .await
+        .unwrap();
+    let central_session = mock_runtime.latest_session();
+    central_session.emit(AgentStreamEvent::MessageEnd {
+        role: ChatRole::Assistant,
+        text: "On it.".into(),
+    });
+    central_session.emit(AgentStreamEvent::TurnSettled { aborted: false });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(ServerMessage::ChatEvent {
+                event: AgentStreamEvent::TurnSettled { .. },
+            }) = rx.recv().await
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("central settled");
+
+    // 1. Spawn a worker and complete its turn while Central is IDLE -> DeliveryMode::Default.
+    let w1 = manager
+        .spawn_worker(SpawnWorkerRequest {
+            profile: "coder".into(),
+            task: "Fix auth bug".into(),
+            cwd: Some(dir.path().to_string_lossy().into_owned()),
+            label: Some("Auth fix".into()),
+            runtime: None,
+            model: None,
+            context: None,
+        })
+        .await
+        .unwrap();
+    let s1 = mock_runtime.latest_session();
+    s1.emit(AgentStreamEvent::MessageEnd {
+        role: ChatRole::Assistant,
+        text: "Auth bug fixed and verified.".into(),
+    });
+    s1.emit(AgentStreamEvent::TurnSettled { aborted: false });
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if central_session.state.lock().unwrap().sent_prompts.len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("Central should be woken when worker finishes turn");
+
+    {
+        let st = central_session.state.lock().unwrap();
+        let (prompt, mode) = &st.sent_prompts[1];
+        assert_eq!(*mode, DeliveryMode::Default);
+        assert!(prompt.starts_with("[Worker update] Worker 'Auth fix'"), "prompt: {prompt}");
+        assert!(prompt.contains(&format!("id={}", w1.id)), "prompt: {prompt}");
+        assert!(prompt.contains("profile=coder"), "prompt: {prompt}");
+        assert!(prompt.contains("status=idle"), "prompt: {prompt}");
+        assert!(prompt.contains("Auth bug fixed and verified."), "prompt: {prompt}");
+    }
+
+    // 2. While Central is now BUSY (hasn't settled the previous wake), a second worker fails -> DeliveryMode::FollowUp.
+    let w2 = manager
+        .spawn_worker(SpawnWorkerRequest {
+            profile: "reviewer".into(),
+            task: "Audit diff".into(),
+            cwd: Some(dir.path().to_string_lossy().into_owned()),
+            label: Some("Diff audit".into()),
+            runtime: None,
+            model: None,
+            context: None,
+        })
+        .await
+        .unwrap();
+    let s2 = mock_runtime.latest_session();
+    s2.emit(AgentStreamEvent::Exited { code: Some(1) });
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if central_session.state.lock().unwrap().sent_prompts.len() >= 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("Central should be woken with FollowUp when worker fails while Central is busy");
+
+    {
+        let st = central_session.state.lock().unwrap();
+        let (prompt, mode) = &st.sent_prompts[2];
+        assert_eq!(*mode, DeliveryMode::FollowUp);
+        assert!(prompt.starts_with("[Worker update] Worker 'Diff audit'"), "prompt: {prompt}");
+        assert!(prompt.contains(&format!("id={}", w2.id)), "prompt: {prompt}");
+        assert!(prompt.contains("status=failed"), "prompt: {prompt}");
+    }
+
+    // 3. Spawn failure also wakes Central.
+    *mock_runtime.fail_next_spawn.lock().unwrap() = true;
+    let spawn_err = manager
+        .spawn_worker(SpawnWorkerRequest {
+            profile: "coder".into(),
+            task: "Broken start".into(),
+            cwd: Some(dir.path().to_string_lossy().into_owned()),
+            label: Some("Broken start".into()),
+            runtime: None,
+            model: None,
+            context: None,
+        })
+        .await;
+    assert!(spawn_err.is_err());
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if central_session.state.lock().unwrap().sent_prompts.len() >= 4 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("Central woken on spawn_worker failure");
+
+    {
+        let st = central_session.state.lock().unwrap();
+        let (prompt, mode) = &st.sent_prompts[3];
+        assert_eq!(*mode, DeliveryMode::FollowUp);
+        assert!(prompt.contains("Worker 'Broken start'"), "prompt: {prompt}");
+        assert!(prompt.contains("status=failed"), "prompt: {prompt}");
+        assert!(prompt.contains("failed to start"), "prompt: {prompt}");
+    }
+
+    // 4. Direct Exited(0) from active state -> Completed also wakes Central.
+    let w3 = manager
+        .spawn_worker(SpawnWorkerRequest {
+            profile: "reviewer".into(),
+            task: "Quick pass".into(),
+            cwd: Some(dir.path().to_string_lossy().into_owned()),
+            label: Some("Direct complete".into()),
+            runtime: None,
+            model: None,
+            context: None,
+        })
+        .await
+        .unwrap();
+    let s3 = mock_runtime.latest_session();
+    s3.emit(AgentStreamEvent::MessageEnd {
+        role: ChatRole::Assistant,
+        text: "All checks green.".into(),
+    });
+    s3.emit(AgentStreamEvent::Exited { code: Some(0) });
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if central_session.state.lock().unwrap().sent_prompts.len() >= 5 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("Central woken on direct Exited(0) Completed");
+
+    {
+        let st = central_session.state.lock().unwrap();
+        let (prompt, mode) = &st.sent_prompts[4];
+        assert_eq!(*mode, DeliveryMode::FollowUp);
+        assert!(prompt.contains(&format!("id={}", w3.id)), "prompt: {prompt}");
+        assert!(prompt.contains("status=completed"), "prompt: {prompt}");
+        assert!(prompt.contains("All checks green."), "prompt: {prompt}");
+    }
+
+    // 5. Verify NO fake ChatRole::User rows were persisted for the wake prompts.
+    let (_sid, chat_msgs, _, _) = manager.chat_history(None, 50).unwrap();
+    let user_msgs: Vec<&str> = chat_msgs
+        .iter()
+        .filter(|m| m.role == ChatRole::User)
+        .filter_map(|m| m.content["text"].as_str())
+        .collect();
+    assert_eq!(
+        user_msgs,
+        vec!["Please coordinate workers"],
+        "wake prompts must never be persisted as ChatRole::User messages"
+    );
+
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn empty_assistant_message_end_is_broadcast_but_not_persisted() {
+    let dir = TempDir::new().unwrap();
+    let store = StateStore::open_in_memory().unwrap();
+    let mock_runtime = MockRuntime::new("gentle-shell");
+    let mut runtimes: HashMap<String, Arc<dyn AgentRuntime>> = HashMap::new();
+    runtimes.insert("gentle-shell".into(), mock_runtime.clone());
+
+    let manager = OrchestratorManager::new(
+        store,
+        ProfileRegistry::built_in(),
+        runtimes,
+        OrchestratorConfig {
+            data_dir: dir.path().to_path_buf(),
+            default_runtime: "gentle-shell".into(),
+            central_cwd: Some(dir.path().to_path_buf()),
+            central_system_prompt: "Central".into(),
+            central_mcp_servers: vec![],
+            rotation_limits: RotationLimits::default(),
+        },
+    )
+    .unwrap();
+
+    let mut rx = manager.subscribe();
+
+    // 1. Central emits empty and whitespace-only Assistant MessageEnd, then a real reply.
+    manager
+        .send_chat("Hi", &[], DeliveryMode::Default)
+        .await
+        .unwrap();
+    let central = mock_runtime.latest_session();
+    central.emit(AgentStreamEvent::MessageEnd {
+        role: ChatRole::Assistant,
+        text: "".into(),
+    });
+    central.emit(AgentStreamEvent::MessageEnd {
+        role: ChatRole::Assistant,
+        text: "   \n\t ".into(),
+    });
+    central.emit(AgentStreamEvent::MessageEnd {
+        role: ChatRole::Assistant,
+        text: "Hello!".into(),
+    });
+    central.emit(AgentStreamEvent::TurnSettled { aborted: false });
+
+    let mut saw_empty_central_broadcast = false;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match rx.recv().await {
+                Ok(ServerMessage::ChatEvent {
+                    event:
+                        AgentStreamEvent::MessageEnd {
+                            role: ChatRole::Assistant,
+                            text,
+                        },
+                }) if text.is_empty() => {
+                    saw_empty_central_broadcast = true;
+                }
+                Ok(ServerMessage::ChatEvent {
+                    event: AgentStreamEvent::TurnSettled { .. },
+                }) => break,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("central TurnSettled");
+
+    assert!(
+        saw_empty_central_broadcast,
+        "empty central MessageEnd must still be broadcast to reset streaming state"
+    );
+
+    let (_sid, chat_msgs, _, _) = manager.chat_history(None, 50).unwrap();
+    let assistant_msgs: Vec<&str> = chat_msgs
+        .iter()
+        .filter(|m| m.role == ChatRole::Assistant)
+        .filter_map(|m| m.content["text"].as_str())
+        .collect();
+    assert_eq!(
+        assistant_msgs,
+        vec!["Hello!"],
+        "empty/whitespace central assistant messages must not be persisted"
+    );
+
+    // 2. Worker emits empty and whitespace-only Assistant MessageEnd, then a real reply.
+    let worker = manager
+        .spawn_worker(SpawnWorkerRequest {
+            profile: "coder".into(),
+            task: "Check".into(),
+            cwd: Some(dir.path().to_string_lossy().into_owned()),
+            label: Some("Empty filter".into()),
+            runtime: None,
+            model: None,
+            context: None,
+        })
+        .await
+        .unwrap();
+    let wsession = mock_runtime.latest_session();
+    wsession.emit(AgentStreamEvent::MessageEnd {
+        role: ChatRole::Assistant,
+        text: "".into(),
+    });
+    wsession.emit(AgentStreamEvent::MessageEnd {
+        role: ChatRole::Assistant,
+        text: "  \n ".into(),
+    });
+    wsession.emit(AgentStreamEvent::MessageEnd {
+        role: ChatRole::Assistant,
+        text: "Checked.".into(),
+    });
+    wsession.emit(AgentStreamEvent::TurnSettled { aborted: false });
+
+    let mut saw_empty_worker_broadcast = false;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match rx.recv().await {
+                Ok(ServerMessage::WorkerEvent {
+                    worker_id,
+                    event:
+                        AgentStreamEvent::MessageEnd {
+                            role: ChatRole::Assistant,
+                            text,
+                        },
+                }) if worker_id == worker.id && text.is_empty() => {
+                    saw_empty_worker_broadcast = true;
+                }
+                Ok(ServerMessage::WorkerEvent {
+                    worker_id,
+                    event: AgentStreamEvent::TurnSettled { .. },
+                }) if worker_id == worker.id => break,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("worker TurnSettled");
+
+    assert!(
+        saw_empty_worker_broadcast,
+        "empty worker MessageEnd must still be broadcast"
+    );
+
+    let events = manager.list_worker_events(&worker.id, None).unwrap();
+    let worker_assistant_msgs: Vec<&str> = events
+        .iter()
+        .filter(|e| e.kind == WorkerEventKind::Message && e.payload["role"] == "assistant")
+        .filter_map(|e| e.payload["text"].as_str())
+        .collect();
+    assert_eq!(
+        worker_assistant_msgs,
+        vec!["Checked."],
+        "empty/whitespace worker assistant messages must not be persisted"
+    );
+
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn send_worker_message_forwards_images_and_persists_image_count() {
+    let dir = TempDir::new().unwrap();
+    let store = StateStore::open_in_memory().unwrap();
+    let mock_runtime = MockRuntime::new("gentle-shell");
+    let mut runtimes: HashMap<String, Arc<dyn AgentRuntime>> = HashMap::new();
+    runtimes.insert("gentle-shell".into(), mock_runtime.clone());
+
+    let manager = OrchestratorManager::new(
+        store,
+        ProfileRegistry::built_in(),
+        runtimes,
+        OrchestratorConfig {
+            data_dir: dir.path().to_path_buf(),
+            default_runtime: "gentle-shell".into(),
+            central_cwd: Some(dir.path().to_path_buf()),
+            central_system_prompt: "Central".into(),
+            central_mcp_servers: vec![],
+            rotation_limits: RotationLimits::default(),
+        },
+    )
+    .unwrap();
+
+    let worker = manager
+        .spawn_worker(SpawnWorkerRequest {
+            profile: "coder".into(),
+            task: "Inspect UI".into(),
+            cwd: Some(dir.path().to_string_lossy().into_owned()),
+            label: Some("UI worker".into()),
+            runtime: None,
+            model: None,
+            context: None,
+        })
+        .await
+        .unwrap();
+    let session = mock_runtime.latest_session();
+
+    let attachments = vec![
+        ImageAttachment {
+            mime_type: "image/png".into(),
+            data_base64: "AAAA".into(),
+        },
+        ImageAttachment {
+            mime_type: "image/jpeg".into(),
+            data_base64: "BBBB".into(),
+        },
+    ];
+    manager
+        .send_worker_message(&worker.id, "Compare both frames", &attachments, DeliveryMode::Steer)
+        .await
+        .unwrap();
+
+    {
+        let st = session.state.lock().unwrap();
+        assert_eq!(st.sent_prompts.len(), 2);
+        assert_eq!(st.sent_prompts[1], ("Compare both frames".to_string(), DeliveryMode::Steer));
+        assert_eq!(st.sent_images[1], attachments);
+    }
+
+    let events = manager.list_worker_events(&worker.id, None).unwrap();
+    let img_event = events
+        .iter()
+        .find(|e| e.payload["text"] == "Compare both frames")
+        .expect("image message persisted");
+    assert_eq!(img_event.payload["image_count"], 2);
 
     manager.shutdown().await;
 }

@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use chrono::Utc;
@@ -28,6 +29,10 @@ const SUMMARY_MAX_CHARS: usize = 240;
 const SUMMARY_MAX_LINES: usize = 3;
 const NOTICE_MAX_CHARS: usize = 280;
 const BROADCAST_CAPACITY: usize = 512;
+
+/// Default quiet period after background subagents/jobs drop to zero before
+/// finalizing a worker's turn as `Idle`.
+pub const DEFAULT_BACKGROUND_IDLE_DEBOUNCE: Duration = Duration::from_millis(2500);
 
 /// Configuration for [`OrchestratorManager`].
 #[derive(Debug, Clone)]
@@ -65,11 +70,13 @@ pub struct WorkerStatusSnapshot {
     pub recent_events: Vec<WorkerEventRecord>,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 struct WorkerRuntimeActivity {
     turn_active: bool,
     active_subagents: usize,
     active_jobs: usize,
+    idle_debounce_gen: u64,
+    last_assistant_summary: Option<String>,
 }
 
 /// Coordinates the central orchestrator chat and all isolated worker sessions.
@@ -78,6 +85,7 @@ pub struct OrchestratorManager {
     profiles: ProfileRegistry,
     runtimes: HashMap<String, Arc<dyn AgentRuntime>>,
     config: OrchestratorConfig,
+    background_idle_debounce: RwLock<Duration>,
     rotator: SessionRotator,
     central_session: AsyncMutex<Option<Arc<dyn AgentSession>>>,
     central_session_id: RwLock<String>,
@@ -113,6 +121,7 @@ impl OrchestratorManager {
             profiles,
             runtimes,
             config,
+            background_idle_debounce: RwLock::new(DEFAULT_BACKGROUND_IDLE_DEBOUNCE),
             rotator,
             central_session: AsyncMutex::new(None),
             central_session_id: RwLock::new(active_session.id),
@@ -122,6 +131,23 @@ impl OrchestratorManager {
             worker_activity: RwLock::new(HashMap::new()),
             events_tx,
         }))
+    }
+
+    /// Overrides the quiet debounce period between `BackgroundActivity(0, 0)` and
+    /// transitioning a worker to `Idle`.
+    pub fn set_background_idle_debounce(&self, debounce: Duration) {
+        *self
+            .background_idle_debounce
+            .write()
+            .expect("background_idle_debounce lock") = debounce;
+    }
+
+    /// Returns the configured background-to-idle debounce duration.
+    pub fn background_idle_debounce(&self) -> Duration {
+        *self
+            .background_idle_debounce
+            .read()
+            .expect("background_idle_debounce lock")
     }
 
     /// Subscribe to real-time [`ServerMessage`] updates broadcast by the manager.
@@ -282,6 +308,7 @@ impl OrchestratorManager {
                         failed.label, failed.profile_id, summary
                     ),
                 );
+                self.wake_central_for_worker(&failed, "failed to start");
                 return Err(err);
             }
         };
@@ -340,6 +367,7 @@ impl OrchestratorManager {
                     failed.label, failed.profile_id, summary
                 ),
             );
+            self.wake_central_for_worker(&failed, "failed to start");
             return Err(err);
         }
 
@@ -391,14 +419,23 @@ impl OrchestratorManager {
         &self,
         worker_id: &str,
         text: &str,
+        images: &[ImageAttachment],
         mode: DeliveryMode,
     ) -> Result<PromptDisposition> {
         let session = self.get_live_worker(worker_id)?;
-        let _ = self.store.append_worker_event(
-            worker_id,
-            WorkerEventKind::Message,
-            &json!({ "role": "user", "text": text }),
-        );
+        {
+            let mut map = self.worker_activity.write().expect("worker_activity lock");
+            let entry = map.entry(worker_id.to_string()).or_default();
+            entry.idle_debounce_gen = entry.idle_debounce_gen.wrapping_add(1);
+        }
+        let payload = if images.is_empty() {
+            json!({ "role": "user", "text": text })
+        } else {
+            json!({ "role": "user", "text": text, "image_count": images.len() })
+        };
+        let _ = self
+            .store
+            .append_worker_event(worker_id, WorkerEventKind::Message, &payload);
         self.broadcast(ServerMessage::WorkerEvent {
             worker_id: worker_id.to_string(),
             event: AgentStreamEvent::MessageEnd {
@@ -406,14 +443,14 @@ impl OrchestratorManager {
                 text: text.to_string(),
             },
         });
-        let disposition = session.send(text, &[], mode).await?;
+        let disposition = session.send(text, images, mode).await?;
         if disposition != PromptDisposition::Handled
             && let Ok(updated) =
                 self.store
                     .update_worker_status_and_summary(worker_id, WorkerStatus::Running, None)
-            {
-                self.broadcast(ServerMessage::WorkerUpdated { worker: updated });
-            }
+        {
+            self.broadcast(ServerMessage::WorkerUpdated { worker: updated });
+        }
         Ok(disposition)
     }
 
@@ -759,13 +796,15 @@ impl OrchestratorManager {
                 role: ChatRole::Assistant,
                 text,
             } => {
-                let session_id = self.active_chat_session_id();
-                if let Err(err) = self.store.append_chat_message(
-                    &session_id,
-                    ChatRole::Assistant,
-                    &json!({ "text": text }),
-                ) {
-                    warn!(error = %err, "failed to persist central assistant message");
+                if !text.trim().is_empty() {
+                    let session_id = self.active_chat_session_id();
+                    if let Err(err) = self.store.append_chat_message(
+                        &session_id,
+                        ChatRole::Assistant,
+                        &json!({ "text": text }),
+                    ) {
+                        warn!(error = %err, "failed to persist central assistant message");
+                    }
                 }
             }
             AgentStreamEvent::TurnSettled { aborted } => {
@@ -843,7 +882,7 @@ impl OrchestratorManager {
     }
 
     fn handle_worker_event(
-        &self,
+        self: &Arc<Self>,
         worker_id: &str,
         session: &Arc<dyn AgentSession>,
         event: AgentStreamEvent,
@@ -852,7 +891,9 @@ impl OrchestratorManager {
             AgentStreamEvent::RunStart => {
                 {
                     let mut map = self.worker_activity.write().expect("worker_activity lock");
-                    map.entry(worker_id.to_string()).or_default().turn_active = true;
+                    let entry = map.entry(worker_id.to_string()).or_default();
+                    entry.turn_active = true;
+                    entry.idle_debounce_gen = entry.idle_debounce_gen.wrapping_add(1);
                 }
                 if let Ok(Some(current)) = self.store.get_worker(worker_id)
                     && matches!(current.status, WorkerStatus::Idle | WorkerStatus::Starting)
@@ -873,27 +914,38 @@ impl OrchestratorManager {
                 return;
             }
             AgentStreamEvent::MessageEnd { role, text } => {
-                let _ = self.store.append_worker_event(
-                    worker_id,
-                    WorkerEventKind::Message,
-                    &json!({ "role": role.as_str(), "text": text }),
-                );
-                if *role == ChatRole::Assistant && !text.trim().is_empty() {
-                    let summary = summarize_concisely(text);
-                    let status = self
-                        .store
-                        .get_worker(worker_id)
-                        .ok()
-                        .flatten()
-                        .map(|w| w.status)
-                        .unwrap_or(WorkerStatus::Running);
-                    if !status.is_terminal()
-                        && let Ok(updated) =
-                            self.store
-                                .update_worker_status_and_summary(worker_id, status, Some(&summary))
+                if !text.trim().is_empty() {
+                    let _ = self.store.append_worker_event(
+                        worker_id,
+                        WorkerEventKind::Message,
+                        &json!({ "role": role.as_str(), "text": text }),
+                    );
+                    if *role == ChatRole::Assistant {
+                        let summary = summarize_concisely(text);
+                        {
+                            let mut map =
+                                self.worker_activity.write().expect("worker_activity lock");
+                            map.entry(worker_id.to_string())
+                                .or_default()
+                                .last_assistant_summary = Some(summary.clone());
+                        }
+                        let status = self
+                            .store
+                            .get_worker(worker_id)
+                            .ok()
+                            .flatten()
+                            .map(|w| w.status)
+                            .unwrap_or(WorkerStatus::Running);
+                        if !status.is_terminal()
+                            && let Ok(updated) = self.store.update_worker_status_and_summary(
+                                worker_id,
+                                status,
+                                Some(&summary),
+                            )
                         {
                             self.broadcast(ServerMessage::WorkerUpdated { worker: updated });
                         }
+                    }
                 }
             }
             AgentStreamEvent::ToolStart {
@@ -951,6 +1003,11 @@ impl OrchestratorManager {
                 prompt,
                 options,
             } => {
+                {
+                    let mut map = self.worker_activity.write().expect("worker_activity lock");
+                    let entry = map.entry(worker_id.to_string()).or_default();
+                    entry.idle_debounce_gen = entry.idle_debounce_gen.wrapping_add(1);
+                }
                 let record = PendingInputRecord {
                     id: request_id.clone(),
                     worker_id: worker_id.to_string(),
@@ -999,26 +1056,29 @@ impl OrchestratorManager {
                 active_jobs,
                 ..
             } => {
-                let activity = {
+                let (turn_active, bg_total, schedule_debounce_gen) = {
                     let mut map = self.worker_activity.write().expect("worker_activity lock");
                     let entry = map.entry(worker_id.to_string()).or_default();
                     entry.active_subagents = *active_subagents;
                     entry.active_jobs = *active_jobs;
-                    *entry
+                    let bg_total = entry.active_subagents.saturating_add(entry.active_jobs);
+                    if bg_total > 0 {
+                        entry.idle_debounce_gen = entry.idle_debounce_gen.wrapping_add(1);
+                        (entry.turn_active, bg_total, None)
+                    } else if !entry.turn_active && !self.shutting_down.load(Ordering::SeqCst) {
+                        entry.idle_debounce_gen = entry.idle_debounce_gen.wrapping_add(1);
+                        (entry.turn_active, bg_total, Some(entry.idle_debounce_gen))
+                    } else {
+                        (entry.turn_active, bg_total, None)
+                    }
                 };
-                let bg_total = activity
-                    .active_subagents
-                    .saturating_add(activity.active_jobs);
                 if bg_total > 0 {
                     if let Ok(Some(current)) = self.store.get_worker(worker_id)
                         && !current.status.is_terminal()
                         && current.status != WorkerStatus::WaitingInput
                     {
-                        let summary_override = if !activity.turn_active {
-                            Some(format_background_summary(
-                                activity.active_subagents,
-                                activity.active_jobs,
-                            ))
+                        let summary_override = if !turn_active {
+                            Some(format_background_summary(*active_subagents, *active_jobs))
                         } else {
                             None
                         };
@@ -1030,33 +1090,34 @@ impl OrchestratorManager {
                             self.broadcast(ServerMessage::WorkerUpdated { worker: updated });
                         }
                     }
-                } else if !activity.turn_active {
-                    let open_inputs = self
-                        .store
-                        .list_open_pending_inputs(Some(worker_id))
-                        .unwrap_or_default();
-                    if open_inputs.is_empty()
-                        && let Ok(Some(current)) = self.store.get_worker(worker_id)
-                        && current.status == WorkerStatus::Running
-                        && let Ok(updated) = self.store.update_worker_status_and_summary(
-                            worker_id,
-                            WorkerStatus::Idle,
-                            None,
-                        )
-                    {
-                        self.broadcast(ServerMessage::WorkerUpdated {
-                            worker: updated.clone(),
-                        });
-                        self.emit_turn_settled_notice(worker_id, &updated, false);
-                    }
+                } else if let Some(debounce_gen) = schedule_debounce_gen {
+                    let debounce = self.background_idle_debounce();
+                    let manager = Arc::downgrade(self);
+                    let wid = worker_id.to_string();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(debounce).await;
+                        let Some(mgr) = manager.upgrade() else {
+                            return;
+                        };
+                        mgr.finalize_debounced_background_idle(&wid, debounce_gen);
+                    });
                 }
             }
             AgentStreamEvent::TurnSettled { aborted } => {
-                let activity = {
+                let (active_subagents, active_jobs, bg_total, last_assistant_summary) = {
                     let mut map = self.worker_activity.write().expect("worker_activity lock");
                     let entry = map.entry(worker_id.to_string()).or_default();
                     entry.turn_active = false;
-                    *entry
+                    let bg_total = entry.active_subagents.saturating_add(entry.active_jobs);
+                    if *aborted || bg_total == 0 {
+                        entry.idle_debounce_gen = entry.idle_debounce_gen.wrapping_add(1);
+                    }
+                    (
+                        entry.active_subagents,
+                        entry.active_jobs,
+                        bg_total,
+                        entry.last_assistant_summary.clone(),
+                    )
                 };
                 let _ = self.store.append_worker_event(
                     worker_id,
@@ -1067,18 +1128,12 @@ impl OrchestratorManager {
                     .store
                     .list_open_pending_inputs(Some(worker_id))
                     .unwrap_or_default();
-                let bg_total = activity
-                    .active_subagents
-                    .saturating_add(activity.active_jobs);
                 if !*aborted && bg_total > 0 {
                     if let Ok(Some(current)) = self.store.get_worker(worker_id)
                         && !current.status.is_terminal()
                         && current.status != WorkerStatus::WaitingInput
                     {
-                        let bg_summary = format_background_summary(
-                            activity.active_subagents,
-                            activity.active_jobs,
-                        );
+                        let bg_summary = format_background_summary(active_subagents, active_jobs);
                         if let Ok(updated) = self.store.update_worker_status_and_summary(
                             worker_id,
                             WorkerStatus::Running,
@@ -1093,16 +1148,25 @@ impl OrchestratorManager {
                     && current.status != WorkerStatus::WaitingInput
                 {
                     let transitioned_from_active = current.status != WorkerStatus::Idle;
+                    let summary_override =
+                        if current.latest_summary.starts_with("Working in background") {
+                            last_assistant_summary.as_deref()
+                        } else {
+                            None
+                        };
                     if let Ok(updated) = self.store.update_worker_status_and_summary(
                         worker_id,
                         WorkerStatus::Idle,
-                        None,
+                        summary_override,
                     ) {
                         self.broadcast(ServerMessage::WorkerUpdated {
                             worker: updated.clone(),
                         });
                         if transitioned_from_active {
                             self.emit_turn_settled_notice(worker_id, &updated, *aborted);
+                            if !*aborted {
+                                self.wake_central_for_worker(&updated, "finished its turn");
+                            }
                         }
                     }
                 }
@@ -1180,6 +1244,7 @@ impl OrchestratorManager {
                                         updated.label, updated.profile_id, concise
                                     ),
                                 );
+                                self.wake_central_for_worker(&updated, "failed");
                             } else if next_status == WorkerStatus::Completed
                                 && current.status != WorkerStatus::Idle
                             {
@@ -1191,6 +1256,7 @@ impl OrchestratorManager {
                                         updated.label, updated.profile_id, concise
                                     ),
                                 );
+                                self.wake_central_for_worker(&updated, "completed");
                             }
                         }
                     }
@@ -1206,6 +1272,115 @@ impl OrchestratorManager {
         self.broadcast(ServerMessage::WorkerEvent {
             worker_id: worker_id.to_string(),
             event,
+        });
+    }
+
+    fn finalize_debounced_background_idle(
+        self: &Arc<Self>,
+        worker_id: &str,
+        expected_gen: u64,
+    ) {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
+        let last_assistant_summary = {
+            let map = self.worker_activity.read().expect("worker_activity lock");
+            let Some(entry) = map.get(worker_id) else {
+                return;
+            };
+            if entry.idle_debounce_gen != expected_gen
+                || entry.turn_active
+                || entry.active_subagents.saturating_add(entry.active_jobs) > 0
+            {
+                return;
+            }
+            entry.last_assistant_summary.clone()
+        };
+        let open_inputs = self
+            .store
+            .list_open_pending_inputs(Some(worker_id))
+            .unwrap_or_default();
+        if !open_inputs.is_empty() {
+            return;
+        }
+        if let Ok(Some(current)) = self.store.get_worker(worker_id)
+            && current.status == WorkerStatus::Running
+            && let Ok(updated) = self.store.update_worker_status_and_summary(
+                worker_id,
+                WorkerStatus::Idle,
+                last_assistant_summary.as_deref(),
+            )
+        {
+            self.broadcast(ServerMessage::WorkerUpdated {
+                worker: updated.clone(),
+            });
+            self.emit_turn_settled_notice(worker_id, &updated, false);
+            self.wake_central_for_worker(&updated, "finished its turn");
+        }
+    }
+
+    fn wake_central_for_worker(self: &Arc<Self>, worker: &WorkerRecord, outcome: &str) {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
+        let summary = summarize_concisely(&worker.latest_summary);
+        let summary_display = if summary.is_empty() {
+            "none".to_string()
+        } else {
+            summary
+        };
+        let wake_prompt = format!(
+            "[Worker update] Worker '{}' (id={}, profile={}, status={}) {}. Latest summary: {}. Use agent_status or agent_output(limit=2) if you need more detail, then give the user a clear, concise update in their language.",
+            worker.label,
+            worker.id,
+            worker.profile_id,
+            worker.status.as_str(),
+            outcome,
+            summary_display,
+        );
+        let worker_id = worker.id.clone();
+        let manager = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let Some(mgr) = manager.upgrade() else {
+                return;
+            };
+            if mgr.shutting_down.load(Ordering::SeqCst) {
+                return;
+            }
+            let maybe_session = mgr.central_session.lock().await.clone();
+            let Some(central_session) = maybe_session else {
+                return;
+            };
+            if mgr.shutting_down.load(Ordering::SeqCst) {
+                return;
+            }
+            let mode = if mgr
+                .central_busy
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                DeliveryMode::Default
+            } else {
+                DeliveryMode::FollowUp
+            };
+            match central_session.send(&wake_prompt, &[], mode).await {
+                Ok(PromptDisposition::Handled) => {
+                    if mode == DeliveryMode::Default {
+                        mgr.central_busy.store(false, Ordering::SeqCst);
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    if mode == DeliveryMode::Default {
+                        mgr.central_busy.store(false, Ordering::SeqCst);
+                    }
+                    warn!(
+                        worker_id = %worker_id,
+                        error = %err,
+                        "failed to send proactive worker update wake prompt to central session"
+                    );
+                }
+            }
         });
     }
 

@@ -333,11 +333,12 @@ async fn handle_client_message(
         ClientMessage::WorkerSend {
             worker_id,
             text,
+            images,
             delivery_mode,
         } => {
             if let Err(err) = state
                 .manager
-                .send_worker_message(&worker_id, &text, delivery_mode)
+                .send_worker_message(&worker_id, &text, &images, delivery_mode)
                 .await
             {
                 let _ = out_tx

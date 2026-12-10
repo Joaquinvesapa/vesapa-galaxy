@@ -376,6 +376,8 @@ pub enum ClientMessage {
         worker_id: String,
         text: String,
         #[serde(default)]
+        images: Vec<ImageAttachment>,
+        #[serde(default)]
         delivery_mode: DeliveryMode,
     },
     #[serde(rename = "worker.abort")]

@@ -349,7 +349,7 @@ async fn handle_agent_message(state: &DaemonState, args: Value) -> Result<Value>
             let mode = parsed.delivery_mode.unwrap_or(DeliveryMode::FollowUp);
             let disposition = state
                 .manager
-                .send_worker_message(&parsed.worker_id, follow_up, mode)
+                .send_worker_message(&parsed.worker_id, follow_up, &[], mode)
                 .await?;
             return Ok(json!({
                 "kind": "input_resolved_and_message_sent",
@@ -378,7 +378,7 @@ async fn handle_agent_message(state: &DaemonState, args: Value) -> Result<Value>
     let mode = parsed.delivery_mode.unwrap_or_default();
     let disposition = state
         .manager
-        .send_worker_message(&parsed.worker_id, text, mode)
+        .send_worker_message(&parsed.worker_id, text, &[], mode)
         .await?;
 
     Ok(json!({
