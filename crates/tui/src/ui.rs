@@ -9,6 +9,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
 
 use crate::app::{App, ConnectionState};
+use crate::ask::Choice;
 use crate::chat::{ChatEntry, ToolState};
 use crate::markdown;
 
@@ -65,6 +66,10 @@ pub fn status_badge(status: WorkerStatus) -> StatusBadge {
 pub const KEY_HINTS: &str = "Enter send · Shift/Alt+Enter newline · Ctrl+V image · Esc abort · Ctrl+O worker · Wheel/PgUp/PgDn scroll · Shift+drag select · Ctrl-R refresh · Ctrl-C quit";
 /// Key hints while the direct worker view is open.
 pub const WORKER_KEY_HINTS: &str = "Enter send to worker · Esc abort/back · Ctrl+O central · Ctrl+K ×2 stop · Shift/Alt+Enter newline · Ctrl+V image · Wheel/PgUp/PgDn scroll · Ctrl-C quit";
+/// Key hints while the ask box has the keyboard (S7).
+pub const ASK_KEY_HINTS: &str = "↑/↓ j/k choose · Enter answer · Tab/Shift+Tab next question · Esc/Ctrl+] hide · Ctrl+O switch view · Wheel/PgUp/PgDn scroll · Ctrl-C quit";
+/// Shown in an `input` request's empty answer field.
+pub const ANSWER_PLACEHOLDER: &str = "Type your answer…";
 pub const COMPOSER_PLACEHOLDER: &str = "Ask for a task, check status, or direct a worker…";
 /// Shown on the banner of the direct worker view.
 pub const BACK_HINT: &str = "← Central (Esc · Ctrl+O)";
@@ -78,9 +83,12 @@ const TOOL_RUN_TAIL: usize = 3;
 const COMPOSER_MAX_LINES: usize = 5;
 /// Worker rows shown in the open drawer before it scrolls.
 const DRAWER_MAX_ROWS: usize = 8;
+/// Question rows shown in the ask box before the text is cut with `…`.
+const ASK_MAX_PROMPT_LINES: usize = 6;
 
 /// Layout (design 01, terminal stream): header, direct-worker banner (only
-/// while a worker is open), cardless stream, worker drawer (Tab), status
+/// while a worker is open), cardless stream, ask box (while an input request
+/// has the keyboard; it replaces the drawer) or worker drawer (Tab), status
 /// strip, composer, key hints.
 pub fn render(frame: &mut Frame, app: &App) {
     let area = frame.area();
@@ -95,7 +103,10 @@ pub fn render(frame: &mut Frame, app: &App) {
         .split('\n')
         .count()
         .clamp(1, COMPOSER_MAX_LINES);
-    let drawer_height = if app.drawer_open {
+    let ask = ask_lines(app, area.width as usize);
+    let drawer_height = if let Some((lines, _)) = &ask {
+        lines.len() as u16 + 1
+    } else if app.drawer_open {
         app.workers.len().clamp(1, DRAWER_MAX_ROWS) as u16 + 1
     } else {
         0
@@ -116,12 +127,16 @@ pub fn render(frame: &mut Frame, app: &App) {
         render_worker_banner(frame, banner, app);
     }
     render_stream(frame, stream, app);
-    if app.drawer_open {
-        render_workers(frame, drawer, app);
-    }
     render_status_strip(frame, strip, app);
     render_composer(frame, composer, app);
-    let key_hints = if app.worker_view.is_some() {
+    if let Some((lines, cursor)) = ask {
+        render_ask(frame, drawer, lines, cursor);
+    } else if app.drawer_open {
+        render_workers(frame, drawer, app);
+    }
+    let key_hints = if app.ask_open() {
+        ASK_KEY_HINTS
+    } else if app.worker_view.is_some() {
         WORKER_KEY_HINTS
     } else {
         KEY_HINTS
@@ -292,6 +307,13 @@ fn stream_lines(app: &App, width: usize) -> Vec<Line<'static>> {
                 text,
                 width,
                 Span::styled("◇ ", Style::default().fg(noir::MUTED)),
+                Style::default().fg(noir::SUBTLE),
+            ),
+            ChatEntry::Asked(text) => push_prefixed(
+                &mut out,
+                &format!("asked: {text}"),
+                width,
+                Span::styled("▲ ", Style::default().fg(noir::GOLD)),
                 Style::default().fg(noir::SUBTLE),
             ),
             ChatEntry::Error(text) => push_prefixed(
@@ -526,6 +548,141 @@ pub fn wrap(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
+/// The ask box's lines and, when its answer field is highlighted, the
+/// cursor (row, column) inside it.
+type AskRender = (Vec<Line<'static>>, Option<(u16, u16)>);
+
+/// The ask box (design 01 `.inline-ask`): a `gold` edge on a `surface`
+/// band with who asks, the question, and its choices, the highlighted one
+/// marked `›` on `selection`. `None` while no request has the keyboard.
+/// Also returns where the cursor goes when the answer field is highlighted.
+fn ask_lines(app: &App, width: usize) -> Option<AskRender> {
+    if !app.ask_open() {
+        return None;
+    }
+    let prompt = app.focused_prompt()?;
+    let (idx, total) = app.prompt_position()?;
+    let band = Style::default().bg(noir::SURFACE);
+    let edge = || Span::styled("▌ ", band.fg(noir::GOLD));
+    let mut lines = Vec::new();
+
+    let mut header = vec![
+        edge(),
+        Span::styled(
+            format!("▲ NEEDS INPUT · {}", app.prompt_owner(&prompt)),
+            band.fg(noir::GOLD).add_modifier(Modifier::BOLD),
+        ),
+    ];
+    if let Some(worker) = prompt
+        .worker_id
+        .as_ref()
+        .and_then(|id| app.workers.iter().find(|w| &w.id == id))
+    {
+        header.push(Span::styled(
+            format!("  [{}]", worker.profile_id),
+            band.fg(noir::IRIS),
+        ));
+    }
+    if total > 1 {
+        let tag = format!("{}/{total} · Tab next ", idx + 1);
+        let used: usize = header.iter().map(|s| s.content.chars().count()).sum();
+        let pad = width.saturating_sub(used + tag.chars().count()).max(2);
+        header.push(Span::styled(" ".repeat(pad), band));
+        header.push(Span::styled(tag, band.fg(noir::MUTED)));
+    }
+    lines.push(Line::from(header));
+
+    let mut question = wrap(&prompt.prompt, width.saturating_sub(3).max(1));
+    if question.len() > ASK_MAX_PROMPT_LINES {
+        question.truncate(ASK_MAX_PROMPT_LINES);
+        if let Some(last) = question.last_mut() {
+            last.push('…');
+        }
+    }
+    for text in question {
+        lines.push(Line::from(vec![
+            edge(),
+            Span::styled(text, band.fg(noir::TEXT)),
+        ]));
+    }
+
+    let choices = prompt.choices();
+    let focused = app.ask.choice.min(choices.len() - 1);
+    let mut cursor = None;
+    for (i, choice) in choices.iter().enumerate() {
+        let on = i == focused;
+        let lead = if on {
+            Span::styled("› ", band.fg(noir::GOLD).add_modifier(Modifier::BOLD))
+        } else {
+            Span::styled("  ", band)
+        };
+        let label_style = if on {
+            Style::default().bg(noir::SELECTION).fg(noir::TEXT)
+        } else {
+            band.fg(noir::SUBTLE)
+        };
+        // Columns: "▌ " + lead + label.
+        let label = match choice {
+            Choice::Field => {
+                let field = &app.ask.field;
+                if field.text().is_empty() {
+                    if on {
+                        cursor = Some((lines.len() as u16, 4));
+                    }
+                    Span::styled(ANSWER_PLACEHOLDER, label_style.fg(noir::MUTED))
+                } else {
+                    let (_, col) = field.cursor_line_col();
+                    let avail = width.saturating_sub(5).max(1);
+                    let shift = col.saturating_sub(avail - 1);
+                    let shown: String = field
+                        .text()
+                        .replace('\n', " ")
+                        .chars()
+                        .skip(shift)
+                        .take(avail)
+                        .collect();
+                    if on {
+                        cursor = Some((lines.len() as u16, (4 + col - shift) as u16));
+                    }
+                    Span::styled(shown, label_style.fg(noir::TEXT))
+                }
+            }
+            Choice::Cancel => Span::styled(
+                choice.label().to_string(),
+                label_style.fg(if on { noir::TEXT } else { noir::LOVE }),
+            ),
+            other => Span::styled(other.label().to_string(), label_style),
+        };
+        lines.push(Line::from(vec![edge(), lead, label]));
+    }
+    Some((lines, cursor))
+}
+
+fn render_ask(
+    frame: &mut Frame,
+    area: Rect,
+    lines: Vec<Line<'static>>,
+    cursor: Option<(u16, u16)>,
+) {
+    let block = Block::default()
+        .borders(Borders::TOP)
+        .border_style(Style::default().fg(noir::BORDER));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    frame.render_widget(
+        Paragraph::new(lines).style(Style::default().bg(noir::SURFACE)),
+        inner,
+    );
+    if let Some((row, col)) = cursor
+        && row < inner.height
+    {
+        frame.set_cursor_position((
+            inner.x + col.min(inner.width.saturating_sub(1)),
+            inner.y + row,
+        ));
+    }
+}
+
 fn render_workers(frame: &mut Frame, area: Rect, app: &App) {
     let block = Block::default()
         .borders(Borders::TOP)
@@ -613,7 +770,9 @@ fn render_composer(frame: &mut Frame, area: Rect, app: &App) {
             ])),
             inner,
         );
-        frame.set_cursor_position((inner.x + 2, inner.y));
+        if !app.ask_open() {
+            frame.set_cursor_position((inner.x + 2, inner.y));
+        }
         return;
     }
 
@@ -643,10 +802,12 @@ fn render_composer(frame: &mut Frame, area: Rect, app: &App) {
         })
         .collect();
     frame.render_widget(Paragraph::new(lines), inner);
-    frame.set_cursor_position((
-        inner.x + 2 + (cursor_col - shift) as u16,
-        inner.y + (cursor_line - first) as u16,
-    ));
+    if !app.ask_open() {
+        frame.set_cursor_position((
+            inner.x + 2 + (cursor_col - shift) as u16,
+            inner.y + (cursor_line - first) as u16,
+        ));
+    }
 }
 
 fn worker_line(worker: &WorkerRecord, pending: usize, label_width: usize) -> Line<'static> {
@@ -695,7 +856,26 @@ fn render_status_strip(frame: &mut Frame, area: Rect, app: &App) {
             Style::default().fg(noir::MUTED),
         ),
     ];
-    if app.worker_view.as_ref().is_some_and(|view| view.stop_armed) {
+    let stop_armed = app.worker_view.as_ref().is_some_and(|view| view.stop_armed);
+    if !stop_armed && !app.ask_open() {
+        let here = app.visible_prompts().len();
+        let open = app.pending_inputs.len() + app.central_inputs.len();
+        let waiting = open.saturating_sub(app.ask.answering.len());
+        let marker = if here > 0 {
+            Some(format!(" ▲ {here} input pending · Ctrl+] answer "))
+        } else if waiting > 0 && app.worker_view.is_some() {
+            Some(format!(" ▲ {waiting} input pending · Ctrl+O central "))
+        } else {
+            None
+        };
+        if let Some(marker) = marker {
+            spans.push(Span::styled(
+                marker,
+                Style::default().fg(noir::GOLD).add_modifier(Modifier::BOLD),
+            ));
+        }
+    }
+    if stop_armed {
         let label = app
             .viewed_worker()
             .map_or("the worker", |w| w.label.as_str());
@@ -748,15 +928,18 @@ fn render_status_strip(frame: &mut Frame, area: Rect, app: &App) {
             ));
         }
     }
-    let toggle = if app.drawer_open {
-        "Tab collapse · ↑/↓ select"
-    } else {
-        "Tab expand workers"
-    };
-    spans.push(Span::styled(
-        format!("  {toggle}"),
-        Style::default().fg(noir::MUTED),
-    ));
+    // While the ask box has the keyboard, Tab moves between questions.
+    if !app.ask_open() {
+        let toggle = if app.drawer_open {
+            "Tab collapse · ↑/↓ select"
+        } else {
+            "Tab expand workers"
+        };
+        spans.push(Span::styled(
+            format!("  {toggle}"),
+            Style::default().fg(noir::MUTED),
+        ));
+    }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
@@ -792,7 +975,9 @@ mod tests {
     use super::*;
     use crate::app::tests::{pending, worker};
     use crate::client::AuthInfo;
-    use orchestrator_protocol::{AgentStreamEvent, ChatRole, ServerMessage};
+    use orchestrator_protocol::{
+        AgentStreamEvent, ChatRole, PendingInputKind, PendingInputRecord, ServerMessage,
+    };
     use serde_json::json;
 
     fn connected_app() -> App {
@@ -828,6 +1013,8 @@ mod tests {
             ],
             pending_inputs: vec![pending("p1", "w1")],
         });
+        // The open request takes the keyboard; hidden, the drawer shows again.
+        app.on_key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::CONTROL));
         app.drawer_open = true;
 
         let screen = render_to_string(&app, 160, 14);
@@ -846,6 +1033,10 @@ mod tests {
         let row2 = screen.lines().find(|l| l.contains("label-w2")).unwrap();
         assert!(row2.contains("● done"), "{row2}");
         assert!(screen.contains("1 waiting"), "{screen}");
+        assert!(
+            screen.contains("▲ 1 input pending · Ctrl+] answer"),
+            "{screen}"
+        );
         assert!(screen.contains(KEY_HINTS), "{screen}");
     }
 
@@ -1467,5 +1658,209 @@ mod tests {
         ] {
             assert!(WORKER_KEY_HINTS.contains(hint), "{hint}");
         }
+    }
+
+    // --- needs_input ask box (T5, S7) ---
+
+    fn ask_app() -> App {
+        let mut app = connected_app();
+        app.apply(ServerMessage::WorkerSnapshot {
+            workers: vec![
+                worker("w1", WorkerStatus::WaitingInput, 30),
+                worker("w2", WorkerStatus::Running, 20),
+            ],
+            pending_inputs: vec![],
+        });
+        app
+    }
+
+    fn needs(
+        id: &str,
+        worker_id: &str,
+        kind: PendingInputKind,
+        prompt: &str,
+        options: &[&str],
+    ) -> ServerMessage {
+        ServerMessage::WorkerNeedsInput {
+            input: PendingInputRecord {
+                kind,
+                prompt: prompt.into(),
+                options: (!options.is_empty())
+                    .then(|| options.iter().map(|o| o.to_string()).collect()),
+                ..pending(id, worker_id)
+            },
+        }
+    }
+
+    #[test]
+    fn the_ask_box_shows_who_asks_the_question_and_its_choices() {
+        let mut app = ask_app();
+        app.apply(needs(
+            "p1",
+            "w1",
+            PendingInputKind::Confirm,
+            "Isolate SQLite per test?",
+            &[],
+        ));
+        let screen = render_to_string(&app, 160, 30);
+        assert!(
+            screen.contains("▲ NEEDS INPUT · label-w1  [coder]"),
+            "{screen}"
+        );
+        assert!(screen.contains("Isolate SQLite per test?"), "{screen}");
+        let approve = line_with(&screen, "Approve");
+        assert!(approve.contains("› Approve"), "focused row: {approve}");
+        assert!(!line_with(&screen, "Reject").contains('›'), "{screen}");
+        assert!(screen.contains("Cancel request"), "{screen}");
+        assert!(screen.contains(ASK_KEY_HINTS), "{screen}");
+        assert!(!screen.contains(KEY_HINTS), "{screen}");
+        assert!(!screen.contains("Tab expand workers"), "{screen}");
+        // Below it the composer keeps its draft.
+        assert!(screen.contains(COMPOSER_PLACEHOLDER), "{screen}");
+
+        // Down moves the marker; a second request adds a position and Tab hint.
+        app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        app.apply(ServerMessage::ChatNeedsInput {
+            request_id: "c1".into(),
+            kind: PendingInputKind::Confirm,
+            prompt: "Spawn a reviewer?".into(),
+            options: None,
+        });
+        let screen = render_to_string(&app, 160, 30);
+        assert!(
+            line_with(&screen, "Reject").contains("› Reject"),
+            "{screen}"
+        );
+        assert!(
+            line_with(&screen, "NEEDS INPUT").contains("2/2 · Tab next"),
+            "{screen}"
+        );
+        app.on_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        let screen = render_to_string(&app, 160, 30);
+        assert!(screen.contains("▲ NEEDS INPUT · Central"), "{screen}");
+        assert!(
+            line_with(&screen, "NEEDS INPUT").contains("1/2 · Tab next"),
+            "{screen}"
+        );
+        assert!(screen.contains("Spawn a reviewer?"), "{screen}");
+    }
+
+    #[test]
+    fn the_ask_box_sits_on_a_gold_edged_surface_band() {
+        let mut app = ask_app();
+        app.apply(needs("p1", "w1", PendingInputKind::Confirm, "Go?", &[]));
+        let buffer = render_buffer(&app, 120, 24);
+        let (row, text) = row_with(&buffer, "NEEDS INPUT");
+        assert_eq!(buffer[(0, row)].symbol(), "▌");
+        assert_eq!(buffer[(0, row)].fg, noir::GOLD);
+        assert_eq!(buffer[(col_of(&text, "NEEDS"), row)].fg, noir::GOLD);
+        assert_eq!(buffer[(110, row)].bg, noir::SURFACE);
+        let (row, text) = row_with(&buffer, "› Approve");
+        assert_eq!(buffer[(col_of(&text, "Approve"), row)].bg, noir::SELECTION);
+    }
+
+    #[test]
+    fn select_lists_options_and_input_shows_a_field_with_the_cursor() {
+        let mut app = ask_app();
+        app.apply(needs(
+            "p1",
+            "w1",
+            PendingInputKind::Select,
+            "Which database?",
+            &["sqlite", "postgres"],
+        ));
+        let screen = render_to_string(&app, 120, 30);
+        assert!(
+            line_with(&screen, "sqlite").contains("› sqlite"),
+            "{screen}"
+        );
+        assert!(screen.contains("postgres"), "{screen}");
+        assert!(screen.contains("Cancel request"), "{screen}");
+
+        let mut app = ask_app();
+        app.apply(needs(
+            "p1",
+            "w1",
+            PendingInputKind::Input,
+            "Branch name?",
+            &[],
+        ));
+        let screen = render_to_string(&app, 120, 30);
+        assert!(screen.contains("› Type your answer…"), "{screen}");
+        for c in "feat/x".chars() {
+            app.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|frame| render(frame, &app)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let (row, text) = row_with(&buffer, "› feat/x");
+        let cursor = terminal.get_cursor_position().unwrap();
+        assert_eq!(cursor.y, row, "the cursor is in the answer field");
+        assert_eq!(cursor.x, col_of(&text, "feat/x") + 6);
+    }
+
+    #[test]
+    fn hidden_the_box_leaves_the_stream_and_a_marker_in_the_status_strip() {
+        let mut app = ask_app();
+        app.apply(needs("p1", "w1", PendingInputKind::Confirm, "Go on?", &[]));
+        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        let screen = render_to_string(&app, 160, 30);
+        assert!(!screen.contains("NEEDS INPUT"), "{screen}");
+        assert!(
+            screen.contains("▲ 1 input pending · Ctrl+] answer"),
+            "{screen}"
+        );
+        assert!(screen.contains(KEY_HINTS), "{screen}");
+    }
+
+    #[test]
+    fn the_worker_view_points_to_requests_waiting_elsewhere() {
+        let mut app = ask_app();
+        app.apply(ServerMessage::ChatNeedsInput {
+            request_id: "c1".into(),
+            kind: PendingInputKind::Confirm,
+            prompt: "Spawn?".into(),
+            options: None,
+        });
+        // Opens w1 (selected), which has no request of its own.
+        app.on_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        let screen = render_to_string(&app, 160, 30);
+        assert!(!screen.contains("NEEDS INPUT"), "{screen}");
+        assert!(
+            screen.contains("▲ 1 input pending · Ctrl+O central"),
+            "{screen}"
+        );
+        assert!(screen.contains(WORKER_KEY_HINTS), "{screen}");
+    }
+
+    #[test]
+    fn asked_entries_mark_where_a_request_happened() {
+        let mut app = connected_app();
+        app.apply(ServerMessage::ChatEvent {
+            event: AgentStreamEvent::NeedsInput {
+                request_id: "c1".into(),
+                input_kind: PendingInputKind::Confirm,
+                prompt: "Spawn a reviewer?".into(),
+                options: None,
+            },
+        });
+        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        let screen = render_to_string(&app, 120, 20);
+        assert!(screen.contains("▲ asked: Spawn a reviewer?"), "{screen}");
+        assert!(!screen.contains("input requested"), "{screen}");
+    }
+
+    #[test]
+    fn ask_key_hints_name_the_ask_box_keys() {
+        for hint in [
+            "↑/↓ j/k choose",
+            "Enter answer",
+            "Tab/Shift+Tab next question",
+            "Esc/Ctrl+] hide",
+        ] {
+            assert!(ASK_KEY_HINTS.contains(hint), "{hint}");
+        }
+        assert!(ASK_KEY_HINTS.chars().count() < 159);
     }
 }

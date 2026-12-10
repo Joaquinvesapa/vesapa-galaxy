@@ -41,6 +41,8 @@ pub enum ChatEntry {
     },
     /// `system_notice` messages and daemon-side lifecycle notes.
     Notice(String),
+    /// A `needs_input` request, where it happened; the ask box answers it.
+    Asked(String),
     Error(String),
 }
 
@@ -168,13 +170,13 @@ impl ChatStream {
                 "" => {}
                 other => self.entries.push(ChatEntry::Notice(other.to_string())),
             },
-            WorkerEventKind::InputRequest => self.entries.push(ChatEntry::Notice(format!(
-                "input requested: {}",
-                field("prompt")
-            ))),
+            WorkerEventKind::InputRequest => {
+                self.entries
+                    .push(ChatEntry::Asked(field("prompt").to_string()));
+            }
             WorkerEventKind::InputResponse => self
                 .entries
-                .push(ChatEntry::Notice(format!("input {}", field("status")))),
+                .push(ChatEntry::Notice(crate::ask::describe_stored(payload))),
         }
     }
 
@@ -283,11 +285,12 @@ impl ChatStream {
                 self.close_segments();
                 self.push_exited(code.map(i64::from));
             }
-            // Tool progress, background activity and needs_input are shown
-            // elsewhere (or in later sub-phases).
-            AgentStreamEvent::ToolUpdate { .. }
-            | AgentStreamEvent::BackgroundActivity { .. }
-            | AgentStreamEvent::NeedsInput { .. } => {}
+            AgentStreamEvent::NeedsInput { prompt, .. } => {
+                self.close_segments();
+                self.entries.push(ChatEntry::Asked(prompt));
+            }
+            // Tool progress and background activity are shown elsewhere.
+            AgentStreamEvent::ToolUpdate { .. } | AgentStreamEvent::BackgroundActivity { .. } => {}
         }
     }
 
@@ -439,7 +442,7 @@ pub fn args_preview(args: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use orchestrator_protocol::{WorkerEventKind, WorkerEventRecord};
+    use orchestrator_protocol::{PendingInputKind, WorkerEventKind, WorkerEventRecord};
     use serde_json::json;
 
     fn message(id: i64, role: ChatRole, content: Value) -> ChatMessage {
@@ -785,12 +788,50 @@ mod tests {
                     },
                 },
                 ChatEntry::Assistant("Two tests fail.".into()),
-                ChatEntry::Notice("input requested: Edit common.rs?".into()),
+                ChatEntry::Asked("Edit common.rs?".into()),
                 ChatEntry::Notice("input answered".into()),
                 ChatEntry::Error("rate limited".into()),
                 ChatEntry::Notice("turn aborted".into()),
                 ChatEntry::Notice("worker runtime exited (code 1)".into()),
                 ChatEntry::Notice("session resumed".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn input_requests_show_where_they_happened_and_stored_answers_say_what_was_chosen() {
+        let mut stream = ChatStream::default();
+        stream.apply_event(AgentStreamEvent::NeedsInput {
+            request_id: "r1".into(),
+            input_kind: PendingInputKind::Select,
+            prompt: "Which database?\nPick one.".into(),
+            options: Some(vec!["sqlite".into()]),
+        });
+        assert_eq!(
+            stream.entries,
+            [ChatEntry::Asked("Which database?\nPick one.".into())]
+        );
+
+        let mut worker = ChatStream::worker();
+        worker.load_worker_history(vec![
+            event(
+                1,
+                WorkerEventKind::InputRequest,
+                json!({"request_id": "r1", "kind": "select", "prompt": "Which?",
+                       "options": ["a", "b"]}),
+            ),
+            event(
+                2,
+                WorkerEventKind::InputResponse,
+                json!({"request_id": "r1", "status": "answered",
+                       "response": {"kind": "selected", "value": "b"}}),
+            ),
+        ]);
+        assert_eq!(
+            worker.entries,
+            [
+                ChatEntry::Asked("Which?".into()),
+                ChatEntry::Notice("input answered: b".into()),
             ]
         );
     }
