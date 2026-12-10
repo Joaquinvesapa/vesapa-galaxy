@@ -334,6 +334,9 @@ function formatStateEventText(payload) {
     if (typeof code === "number") return `Proceso finalizado (código ${code}).`;
     return "Proceso finalizado.";
   }
+  if (payload?.event === "resumed") {
+    return "Sesión retomada.";
+  }
   if (typeof payload?.message === "string" && payload.message.trim()) {
     return payload.message.replace(/\s+/g, " ").trim();
   }
@@ -567,6 +570,7 @@ export default class VesapaOrchestrator extends View {
     this.prevWorkerStatus = new Map();
     this.profiles = [];
     this.pendingInputs = new Map(); // request_id -> PendingInputRecord
+    this.centralPendingInputs = new Map(); // request_id -> { id, worker_id: null, kind, prompt, options, status: "open" }
     this.notifiedInputIds = new Set();
     this.inputStates = new Map(); // request_id -> InputState (for kind === "input")
     this.workerStreams = new Map(); // worker_id -> stream state
@@ -664,6 +668,7 @@ export default class VesapaOrchestrator extends View {
       } catch {}
     }
     this.inputStates.clear();
+    this.centralPendingInputs.clear();
 
     try {
       this.composerState?.release();
@@ -690,6 +695,15 @@ export default class VesapaOrchestrator extends View {
     return st;
   }
 
+  resetWorkerLiveBuffers(st) {
+    if (!st) return;
+    st.streaming = false;
+    st.streamText = "";
+    st.thinkingText = "";
+    st.liveTools = [];
+    st.backgroundActivity = null;
+  }
+
   ensureInputState(record) {
     if (!record || record.kind !== "input" || record.status !== "open") return;
     if (this.inputStates.has(record.id)) return;
@@ -701,7 +715,11 @@ export default class VesapaOrchestrator extends View {
     state.on("submit", (_ev, icx) => {
       const val = state.value().trim();
       if (!val) return;
-      this.respondInput(workerId, reqId, { kind: "text", value: val }, icx);
+      if (workerId == null) {
+        this.respondCentralInput(reqId, { kind: "text", value: val }, icx);
+      } else {
+        this.respondInput(workerId, reqId, { kind: "text", value: val }, icx);
+      }
     });
     this.inputStates.set(record.id, state);
   }
@@ -716,6 +734,13 @@ export default class VesapaOrchestrator extends View {
     }
   }
 
+  clearCentralPendingInputs() {
+    for (const reqId of Array.from(this.centralPendingInputs.keys())) {
+      this.releaseInputState(reqId);
+    }
+    this.centralPendingInputs.clear();
+  }
+
   syncPendingInputs(records) {
     const nextOpenIds = new Set();
     this.pendingInputs.clear();
@@ -727,7 +752,7 @@ export default class VesapaOrchestrator extends View {
       }
     }
     for (const existingId of Array.from(this.inputStates.keys())) {
-      if (!nextOpenIds.has(existingId)) {
+      if (!nextOpenIds.has(existingId) && !this.centralPendingInputs.has(existingId)) {
         this.releaseInputState(existingId);
       }
     }
@@ -774,6 +799,7 @@ export default class VesapaOrchestrator extends View {
     this.reconnectDelayMs = INITIAL_RECONNECT_MS;
     this.connError = null;
     this.lastError = null;
+    this.clearCentralPendingInputs();
 
     const oldSock = this.socket;
     this.socket = null;
@@ -919,6 +945,7 @@ export default class VesapaOrchestrator extends View {
             this.connError = "Conexión con el daemon cerrada.";
           }
           this.subscribedWorkerId = null;
+          this.clearCentralPendingInputs();
           this.connectTask = null;
           this.publishSharedStatus();
           tcx.notify();
@@ -981,14 +1008,19 @@ export default class VesapaOrchestrator extends View {
       }
 
       case "chat.snapshot": {
+        const prevSessionId = this.chatSessionId;
         const sessionSwitched =
-          msg.session_id != null && msg.session_id !== this.chatSessionId;
+          msg.session_id != null && msg.session_id !== prevSessionId;
         this.chatSessionId = msg.session_id ?? this.chatSessionId;
         if (sessionSwitched) {
           this.chatStreaming = false;
           this.chatStreamText = "";
           this.chatThinkingText = "";
           this.chatLiveTools = [];
+          if (prevSessionId != null) {
+            this.clearCentralPendingInputs();
+            this.publishSharedStatus();
+          }
           this.pinned = true;
           this.loadingOlderChat = false;
           this.chatMessages = [];
@@ -1019,6 +1051,42 @@ export default class VesapaOrchestrator extends View {
         break;
       }
 
+      case "chat.needs_input": {
+        if (!msg.request_id) break;
+        const isNew = !this.centralPendingInputs.has(msg.request_id);
+        const record = {
+          id: msg.request_id,
+          worker_id: null,
+          kind: msg.kind ?? "input",
+          prompt: msg.prompt ?? "Central necesita una confirmación para continuar.",
+          options: msg.options ?? null,
+          status: "open",
+        };
+        this.centralPendingInputs.set(msg.request_id, record);
+        this.ensureInputState(record);
+        if (isNew && !this.isUserLookingAtCentral()) {
+          this.emitAttention({
+            title: "Central necesita confirmación",
+            body:
+              (record.prompt ?? "").trim() ||
+              "El Orquestador Central espera tu respuesta para continuar.",
+            level: "warning",
+            sound: "blocked",
+          });
+        }
+        this.publishSharedStatus();
+        break;
+      }
+
+      case "chat.input_resolved": {
+        if (msg.request_id) {
+          this.centralPendingInputs.delete(msg.request_id);
+          this.releaseInputState(msg.request_id);
+          this.publishSharedStatus();
+        }
+        break;
+      }
+
       case "worker.snapshot": {
         this.workers.clear();
         this.prevWorkerStatus.clear();
@@ -1026,6 +1094,9 @@ export default class VesapaOrchestrator extends View {
           if (w && w.id) {
             this.workers.set(w.id, w);
             this.prevWorkerStatus.set(w.id, w.status);
+            if (isTerminalStatus(w.status)) {
+              this.resetWorkerLiveBuffers(this.workerStreams.get(w.id));
+            }
           }
         }
         if (this.activeWorkerId && !this.workers.has(this.activeWorkerId)) {
@@ -1049,6 +1120,9 @@ export default class VesapaOrchestrator extends View {
           const prevStatus = this.prevWorkerStatus.get(msg.worker.id);
           this.workers.set(msg.worker.id, msg.worker);
           this.prevWorkerStatus.set(msg.worker.id, msg.worker.status);
+          if (isTerminalStatus(msg.worker.status)) {
+            this.resetWorkerLiveBuffers(this.workerStreams.get(msg.worker.id));
+          }
           this.handleWorkerStatusTransition(prevStatus, msg.worker);
           this.publishSharedStatus();
         }
@@ -1084,6 +1158,9 @@ export default class VesapaOrchestrator extends View {
         const st = this.getWorkerStream(msg.worker_id);
         st.history = Array.isArray(msg.events) ? msg.events : [];
         st.liveItems = [];
+        if (this.workers.get(msg.worker_id)?.status !== "running") {
+          this.resetWorkerLiveBuffers(st);
+        }
         if (this.activeWorkerId === msg.worker_id) {
           this.pinned = true;
         }
@@ -1473,8 +1550,7 @@ export default class VesapaOrchestrator extends View {
         break;
 
       case "exited":
-        st.streaming = false;
-        st.backgroundActivity = null;
+        this.resetWorkerLiveBuffers(st);
         st.liveItems.push({
           id: `wexit-${this.nextLocalId++}`,
           kind: "system_notice",
@@ -1640,7 +1716,8 @@ export default class VesapaOrchestrator extends View {
         this.chatMessages.length > 0 ||
         this.chatStreaming ||
         Boolean(this.chatStreamText) ||
-        this.chatLiveTools.length > 0
+        this.chatLiveTools.length > 0 ||
+        this.centralPendingInputs.size > 0
       );
     }
     const st = this.workerStreams.get(this.activeWorkerId);
@@ -2003,9 +2080,30 @@ export default class VesapaOrchestrator extends View {
     this.sendFrame({ type: "worker.stop", worker_id: workerId }, cx);
   }
 
+  resumeWorker(workerId, cx) {
+    if (this.connState !== "connected") return;
+    this.sendFrame({ type: "worker.resume", worker_id: workerId }, cx);
+  }
+
   dismissWorker(workerId, cx) {
     if (this.connState !== "connected") return;
     this.sendFrame({ type: "worker.dismiss", worker_id: workerId }, cx);
+  }
+
+  respondCentralInput(requestId, response, cx) {
+    if (this.connState !== "connected") return;
+    this.sendFrame(
+      {
+        type: "chat.respond_input",
+        request_id: requestId,
+        response,
+      },
+      cx,
+    );
+    this.centralPendingInputs.delete(requestId);
+    this.releaseInputState(requestId);
+    this.publishSharedStatus();
+    cx.notify();
   }
 
   respondInput(workerId, requestId, response, cx) {
@@ -2083,7 +2181,7 @@ export default class VesapaOrchestrator extends View {
     return {
       total: this.workers.size,
       working,
-      needsInput: needsSet.size,
+      needsInput: needsSet.size + this.centralPendingInputs.size,
       done,
       failed,
     };
@@ -2574,17 +2672,32 @@ export default class VesapaOrchestrator extends View {
       );
   }
 
-  renderNeedsInputInline(record) {
-    const worker = this.workers.get(record.worker_id);
+  renderNeedsInputInline(record, { isCentral = false } = {}) {
+    const worker = !isCentral && record.worker_id ? this.workers.get(record.worker_id) : null;
     const workerLabel = worker?.label ?? record.worker_id;
     const profileSuffix = worker?.profile_id ? ` (${worker.profile_id})` : "";
-    const isCurrentWorker = this.activeWorkerId === record.worker_id;
+    const isCurrentWorker = !isCentral && this.activeWorkerId === record.worker_id;
+    const showOpenDirect = !isCentral && !isCurrentWorker && Boolean(record.worker_id);
     const kind = record.kind ?? "input";
     const inputState = kind === "input" ? this.inputStates.get(record.id) : null;
     const isConnected = this.connState === "connected";
+    const idPrefix = isCentral ? "cni" : "ni";
+    const headerText = isCentral
+      ? "◆ CONFIRMACIÓN · Central"
+      : `◆ NEEDS INPUT · ${workerLabel}${profileSuffix}`;
+    const defaultPrompt = isCentral
+      ? "Central necesita una confirmación para continuar."
+      : "El worker necesita una confirmación para continuar.";
+    const sendResponse = (response, cx) => {
+      if (isCentral) {
+        this.respondCentralInput(record.id, response, cx);
+      } else {
+        this.respondInput(record.worker_id, record.id, response, cx);
+      }
+    };
 
     return div()
-      .id(`needs-input-${record.id}`)
+      .id(`${isCentral ? "central-" : ""}needs-input-${record.id}`)
       .w_full()
       .max_w(STREAM_MAX_WIDTH)
       .pl(isCurrentWorker ? 0 : 26)
@@ -2611,7 +2724,7 @@ export default class VesapaOrchestrator extends View {
                   .font_family(FONTS.mono)
                   .text_size(12)
                   .text_color(NOIR.gold)
-                  .child(`◆ NEEDS INPUT · ${workerLabel}${profileSuffix}`),
+                  .child(headerText),
               )
               .child(
                 div()
@@ -2619,7 +2732,7 @@ export default class VesapaOrchestrator extends View {
                   .font_family(FONTS.sans)
                   .text_size(14)
                   .text_color(NOIR.text)
-                  .child(record.prompt ?? "El worker necesita una confirmación para continuar."),
+                  .child(record.prompt ?? defaultPrompt),
               )
               .when(kind === "confirm", (el) =>
                 el.child(
@@ -2629,23 +2742,18 @@ export default class VesapaOrchestrator extends View {
                     .flex_wrap()
                     .child(
                       this.renderButton(
-                        `ni-yes-${record.id}`,
+                        `${idPrefix}-yes-${record.id}`,
                         "Aprobar",
                         (_e, cx) =>
-                          this.respondInput(
-                            record.worker_id,
-                            record.id,
-                            { kind: "confirmed", confirmed: true },
-                            cx,
-                          ),
+                          sendResponse({ kind: "confirmed", confirmed: true }, cx),
                         "primary",
                         !isConnected,
                       ),
                     )
-                    .when(!isCurrentWorker, (row) =>
+                    .when(showOpenDirect, (row) =>
                       row.child(
                         this.renderButton(
-                          `ni-open-${record.id}`,
+                          `${idPrefix}-open-${record.id}`,
                           "Abrir vista directa",
                           (_e, cx) => this.selectWorker(record.worker_id, cx),
                           "ghost",
@@ -2654,15 +2762,10 @@ export default class VesapaOrchestrator extends View {
                     )
                     .child(
                       this.renderButton(
-                        `ni-no-${record.id}`,
+                        `${idPrefix}-no-${record.id}`,
                         "Rechazar",
                         (_e, cx) =>
-                          this.respondInput(
-                            record.worker_id,
-                            record.id,
-                            { kind: "confirmed", confirmed: false },
-                            cx,
-                          ),
+                          sendResponse({ kind: "confirmed", confirmed: false }, cx),
                         "danger",
                         !isConnected,
                       ),
@@ -2678,24 +2781,19 @@ export default class VesapaOrchestrator extends View {
                     .children(
                       (record.options ?? []).map((opt, idx) =>
                         this.renderButton(
-                          `ni-opt-${record.id}-${idx}`,
+                          `${idPrefix}-opt-${record.id}-${idx}`,
                           String(opt),
                           (_e, cx) =>
-                            this.respondInput(
-                              record.worker_id,
-                              record.id,
-                              { kind: "selected", value: String(opt) },
-                              cx,
-                            ),
+                            sendResponse({ kind: "selected", value: String(opt) }, cx),
                           idx === 0 ? "primary" : "ghost",
                           !isConnected,
                         ),
                       ),
                     )
-                    .when(!isCurrentWorker, (row) =>
+                    .when(showOpenDirect, (row) =>
                       row.child(
                         this.renderButton(
-                          `ni-sel-open-${record.id}`,
+                          `${idPrefix}-sel-open-${record.id}`,
                           "Abrir vista directa",
                           (_e, cx) => this.selectWorker(record.worker_id, cx),
                           "ghost",
@@ -2704,15 +2802,9 @@ export default class VesapaOrchestrator extends View {
                     )
                     .child(
                       this.renderButton(
-                        `ni-sel-cancel-${record.id}`,
+                        `${idPrefix}-sel-cancel-${record.id}`,
                         "Cancelar",
-                        (_e, cx) =>
-                          this.respondInput(
-                            record.worker_id,
-                            record.id,
-                            { kind: "cancelled" },
-                            cx,
-                          ),
+                        (_e, cx) => sendResponse({ kind: "cancelled" }, cx),
                         "danger",
                         !isConnected,
                       ),
@@ -2747,26 +2839,21 @@ export default class VesapaOrchestrator extends View {
                         .flex_wrap()
                         .child(
                           this.renderButton(
-                            `ni-submit-${record.id}`,
+                            `${idPrefix}-submit-${record.id}`,
                             "Enviar",
                             (_e, cx) => {
                               const val = inputState?.value()?.trim() ?? "";
                               if (!val) return;
-                              this.respondInput(
-                                record.worker_id,
-                                record.id,
-                                { kind: "text", value: val },
-                                cx,
-                              );
+                              sendResponse({ kind: "text", value: val }, cx);
                             },
                             "primary",
                             !isConnected,
                           ),
                         )
-                        .when(!isCurrentWorker, (row) =>
+                        .when(showOpenDirect, (row) =>
                           row.child(
                             this.renderButton(
-                              `ni-in-open-${record.id}`,
+                              `${idPrefix}-in-open-${record.id}`,
                               "Abrir vista directa",
                               (_e, cx) => this.selectWorker(record.worker_id, cx),
                               "ghost",
@@ -2775,15 +2862,9 @@ export default class VesapaOrchestrator extends View {
                         )
                         .child(
                           this.renderButton(
-                            `ni-in-cancel-${record.id}`,
+                            `${idPrefix}-in-cancel-${record.id}`,
                             "Cancelar",
-                            (_e, cx) =>
-                              this.respondInput(
-                                record.worker_id,
-                                record.id,
-                                { kind: "cancelled" },
-                                cx,
-                              ),
+                            (_e, cx) => sendResponse({ kind: "cancelled" }, cx),
                             "danger",
                             !isConnected,
                           ),
@@ -2965,6 +3046,12 @@ export default class VesapaOrchestrator extends View {
 
     if (this.chatStreaming || this.chatStreamText) {
       nodes.push(this.renderStreamingTurn("chat-stream-live", this.chatStreamText));
+    }
+
+    for (const inp of this.centralPendingInputs.values()) {
+      if (inp && inp.status === "open") {
+        nodes.push(this.renderNeedsInputInline(inp, { isCentral: true }));
+      }
     }
 
     for (const inp of this.visiblePendingInputsForCurrentView()) {
@@ -3213,6 +3300,7 @@ export default class VesapaOrchestrator extends View {
   renderDirectWorkerBanner(activeWorker, isStreaming) {
     const meta = statusMeta(activeWorker.status);
     const connected = this.connState === "connected";
+    const isTerminal = isTerminalStatus(activeWorker.status);
 
     return h_flex()
       .id("direct-worker-banner")
@@ -3295,7 +3383,7 @@ export default class VesapaOrchestrator extends View {
           .flex_none()
           .items_center()
           .gap(8)
-          .when(isStreaming && connected, (el) =>
+          .when(isStreaming && !isTerminal && connected, (el) =>
             el.child(
               this.renderButton(
                 "worker-abort-btn",
@@ -3305,7 +3393,7 @@ export default class VesapaOrchestrator extends View {
               ),
             ),
           )
-          .when(!isTerminalStatus(activeWorker.status) && connected, (el) =>
+          .when(!isTerminal && connected, (el) =>
             el.child(
               this.renderButton(
                 "worker-stop-btn",
@@ -3315,15 +3403,24 @@ export default class VesapaOrchestrator extends View {
               ),
             ),
           )
-          .when(isTerminalStatus(activeWorker.status) && connected, (el) =>
-            el.child(
-              this.renderButton(
-                "worker-dismiss-btn",
-                "Descartar",
-                (_e, cx) => this.dismissWorker(activeWorker.id, cx),
-                "danger",
+          .when(isTerminal && connected, (el) =>
+            el
+              .child(
+                this.renderButton(
+                  "worker-resume-btn",
+                  "Retomar",
+                  (_e, cx) => this.resumeWorker(activeWorker.id, cx),
+                  "primary",
+                ),
+              )
+              .child(
+                this.renderButton(
+                  "worker-dismiss-btn",
+                  "Descartar",
+                  (_e, cx) => this.dismissWorker(activeWorker.id, cx),
+                  "danger",
+                ),
               ),
-            ),
           ),
       );
   }
@@ -3708,6 +3805,8 @@ export default class VesapaOrchestrator extends View {
 
   renderComposer(activeWorker, isStreaming) {
     const connected = this.connState === "connected";
+    const isTerminalWorker = Boolean(activeWorker && isTerminalStatus(activeWorker.status));
+    const canStop = isStreaming && connected && !isTerminalWorker;
     const rightMeta = activeWorker
       ? `vista directa · ${activeWorker.label || activeWorker.id}`
       : `central${this.profiles.length > 0 ? ` · ${this.profiles.length} perfiles` : ""}${
@@ -3774,7 +3873,7 @@ export default class VesapaOrchestrator extends View {
                   this.pendingImages.length >= MAX_PENDING_IMAGES,
                 ),
               )
-              .when(isStreaming && connected, (el) =>
+              .when(canStop, (el) =>
                 el.child(
                   this.renderButton(
                     "composer-stop-btn",
@@ -3784,7 +3883,7 @@ export default class VesapaOrchestrator extends View {
                   ),
                 ),
               )
-              .when(!(isStreaming && connected), (el) =>
+              .when(!canStop, (el) =>
                 el.child(
                   this.renderButton(
                     "composer-send-btn",
@@ -3805,7 +3904,11 @@ export default class VesapaOrchestrator extends View {
               .font_family(FONTS.mono)
               .text_size(11)
               .text_color(NOIR.muted)
-              .child("Enter enviar · Shift+Enter nueva línea · Ctrl+V / arrastrar imagen")
+              .child(
+                isTerminalWorker
+                  ? "escribile para retomar este worker · Enter enviar · Shift+Enter nueva línea"
+                  : "Enter enviar · Shift+Enter nueva línea · Ctrl+V / arrastrar imagen",
+              )
               .child(div().truncate().child(rightMeta)),
           ),
       );
@@ -3833,7 +3936,8 @@ export default class VesapaOrchestrator extends View {
       : null;
     const workerStream = activeWorker ? this.workerStreams.get(activeWorker.id) : null;
     const isStreaming = activeWorker
-      ? Boolean(workerStream?.streaming) || activeWorker.status === "running"
+      ? !isTerminalStatus(activeWorker.status) &&
+        (Boolean(workerStream?.streaming) || activeWorker.status === "running")
       : this.chatStreaming;
 
     const noticeText = activeWorker ? workerStream?.notice : this.chatNotice;
