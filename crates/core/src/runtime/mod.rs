@@ -1,0 +1,226 @@
+//! Runtime-agnostic agent adapter traits and Phase 1 Pi RPC implementation.
+
+pub mod pi_rpc;
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::Arc;
+
+use anyhow::Result;
+use async_trait::async_trait;
+use orchestrator_protocol::{AgentStreamEvent, DeliveryMode, ImageAttachment, InputResponse};
+use serde::{Deserialize, Serialize};
+use tokio::sync::broadcast;
+
+pub use pi_rpc::{PiRpcRuntime, PiRpcSession};
+
+/// Transport configuration for a single MCP server written to an agent's isolated `mcp.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "transport", rename_all = "snake_case")]
+pub enum McpTransport {
+    Http {
+        url: String,
+        #[serde(default)]
+        headers: HashMap<String, String>,
+    },
+    Stdio {
+        command: String,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default)]
+        env: HashMap<String, String>,
+        #[serde(default)]
+        cwd: Option<PathBuf>,
+    },
+}
+
+/// Declarative MCP server entry attached to a spawned agent session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpServerConfig {
+    pub name: String,
+    #[serde(flatten)]
+    pub transport: McpTransport,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub exposure: Option<String>,
+}
+
+impl McpServerConfig {
+    /// Create a streamable HTTP MCP server entry without auth headers.
+    pub fn http(name: impl Into<String>, url: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            transport: McpTransport::Http {
+                url: url.into(),
+                headers: HashMap::new(),
+            },
+            description: None,
+            exposure: None,
+        }
+    }
+
+    /// Create a streamable HTTP MCP server entry authenticated with a bearer token.
+    pub fn http_bearer(
+        name: impl Into<String>,
+        url: impl Into<String>,
+        bearer_token: impl AsRef<str>,
+    ) -> Self {
+        let mut headers = HashMap::new();
+        headers.insert(
+            "Authorization".to_string(),
+            format!("Bearer {}", bearer_token.as_ref()),
+        );
+        Self {
+            name: name.into(),
+            transport: McpTransport::Http {
+                url: url.into(),
+                headers,
+            },
+            description: None,
+            exposure: None,
+        }
+    }
+
+    /// Create a stdio MCP server entry.
+    pub fn stdio(
+        name: impl Into<String>,
+        command: impl Into<String>,
+        args: Vec<String>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            transport: McpTransport::Stdio {
+                command: command.into(),
+                args,
+                env: HashMap::new(),
+                cwd: None,
+            },
+            description: None,
+            exposure: None,
+        }
+    }
+}
+
+/// Disposition reported by the runtime when accepting a prompt submission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptDisposition {
+    Started,
+    Queued,
+    Handled,
+}
+
+impl FromStr for PromptDisposition {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s {
+            "started" => Ok(Self::Started),
+            "queued" => Ok(Self::Queued),
+            "handled" => Ok(Self::Handled),
+            other => Err(format!("unknown prompt disposition: {other}")),
+        }
+    }
+}
+
+/// Runtime-agnostic specification for spawning or resuming an agent session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpawnSpec {
+    pub runtime_id: String,
+    pub binary: Option<String>,
+    pub extra_args: Vec<String>,
+    pub cwd: Option<PathBuf>,
+    pub home_dir: Option<PathBuf>,
+    pub session_dir: Option<PathBuf>,
+    pub session_file: Option<PathBuf>,
+    pub system_prompt: Option<String>,
+    pub append_system_prompt: Vec<String>,
+    pub model: Option<String>,
+    pub thinking: Option<String>,
+    pub read_only: bool,
+    pub load_context_files: bool,
+    pub mcp_servers: Vec<McpServerConfig>,
+    pub env: HashMap<String, String>,
+}
+
+impl Default for SpawnSpec {
+    fn default() -> Self {
+        Self {
+            runtime_id: "gentle-shell".to_string(),
+            binary: None,
+            extra_args: Vec::new(),
+            cwd: None,
+            home_dir: None,
+            session_dir: None,
+            session_file: None,
+            system_prompt: None,
+            append_system_prompt: Vec::new(),
+            model: None,
+            thinking: None,
+            read_only: false,
+            load_context_files: true,
+            mcp_servers: Vec::new(),
+            env: HashMap::new(),
+        }
+    }
+}
+
+/// Snapshot of a live agent session's state.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionState {
+    pub session_id: Option<String>,
+    pub session_file: Option<String>,
+    pub is_streaming: bool,
+    pub is_compacting: bool,
+    pub model: Option<String>,
+}
+
+/// Handle to a live agent runtime session.
+#[async_trait]
+pub trait AgentSession: Send + Sync {
+    async fn send(
+        &self,
+        message: &str,
+        images: &[ImageAttachment],
+        mode: DeliveryMode,
+    ) -> Result<PromptDisposition>;
+
+    /// Clear queued steering/follow-up messages, abort any active run, and wait
+    /// for `agent_settled` when busy.
+    async fn abort(&self) -> Result<()>;
+
+    /// Query the runtime for its authoritative state (also acts as a disk flush barrier).
+    async fn get_state(&self) -> Result<SessionState>;
+
+    /// Safely switch to another session file (`clear_queue` + `abort` + wait settled if busy).
+    async fn switch_session(&self, session_path: &Path) -> Result<()>;
+
+    /// Create a fresh session, optionally linked to `parent_session`, and return its state.
+    async fn new_session(&self, parent_session: Option<&Path>) -> Result<SessionState>;
+
+    /// Switch the active provider/model and optional thinking level.
+    async fn set_model(
+        &self,
+        provider: &str,
+        model_id: &str,
+        thinking: Option<&str>,
+    ) -> Result<()>;
+
+    /// Respond to an interactive UI dialog (`NeedsInput`) emitted by the agent.
+    async fn respond_ui_request(&self, request_id: &str, response: InputResponse) -> Result<()>;
+
+    /// Subscribe to the normalized stream of agent events.
+    fn subscribe(&self) -> broadcast::Receiver<AgentStreamEvent>;
+
+    /// Gracefully shut down the underlying agent process.
+    async fn shutdown(&self) -> Result<()>;
+}
+
+/// Factory for spawning sessions on a concrete agent runtime backend.
+#[async_trait]
+pub trait AgentRuntime: Send + Sync {
+    fn id(&self) -> &str;
+    async fn spawn(&self, spec: SpawnSpec) -> Result<Arc<dyn AgentSession>>;
+}

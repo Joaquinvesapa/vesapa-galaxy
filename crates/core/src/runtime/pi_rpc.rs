@@ -1,0 +1,1280 @@
+//! Pi RPC (`gentle-shell --mode rpc`) runtime adapter.
+//!
+//! Implements strict LF (`0x0a`) byte-delimited JSONL framing, async `id`-correlated
+//! request/response RPC, background stderr draining, `agent_settled` run tracking,
+//! safe `clear_queue` + `abort` before session switches, isolated `mcp.json` generation,
+//! and `extension_ui_request`/`extension_ui_response` bridging.
+
+use std::collections::{HashMap, VecDeque};
+use std::path::Path;
+use std::process::Stdio;
+use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail};
+use async_trait::async_trait;
+use orchestrator_protocol::{
+    AgentStreamEvent, ChatRole, DeliveryMode, ImageAttachment, InputResponse, PendingInputKind,
+};
+use serde_json::{Map, Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
+use tokio::sync::{Mutex, broadcast, oneshot, watch};
+use tokio::time::{Instant, timeout};
+use tracing::{debug, warn};
+
+use crate::runtime::{
+    AgentRuntime, AgentSession, McpServerConfig, McpTransport, PromptDisposition, SessionState,
+    SpawnSpec,
+};
+
+const DEFAULT_RUNTIME_ID: &str = "gentle-shell";
+const DEFAULT_BINARY: &str = "gentle-shell";
+const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
+const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+const DEFAULT_SETTLE_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_EVENT_CHANNEL_CAPACITY: usize = 512;
+const MAX_STDERR_LINES: usize = 32;
+
+/// Pi RPC runtime factory (`gentle-shell --mode rpc` or compatible binaries).
+#[derive(Debug, Clone)]
+pub struct PiRpcRuntime {
+    runtime_id: String,
+    default_binary: String,
+    startup_timeout: Duration,
+    request_timeout: Duration,
+    settle_timeout: Duration,
+    shutdown_timeout: Duration,
+    event_channel_capacity: usize,
+}
+
+impl Default for PiRpcRuntime {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PiRpcRuntime {
+    pub fn new() -> Self {
+        Self {
+            runtime_id: DEFAULT_RUNTIME_ID.to_string(),
+            default_binary: DEFAULT_BINARY.to_string(),
+            startup_timeout: DEFAULT_STARTUP_TIMEOUT,
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            settle_timeout: DEFAULT_SETTLE_TIMEOUT,
+            shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
+            event_channel_capacity: DEFAULT_EVENT_CHANNEL_CAPACITY,
+        }
+    }
+
+    pub fn with_id(mut self, runtime_id: impl Into<String>) -> Self {
+        self.runtime_id = runtime_id.into();
+        self
+    }
+
+    pub fn with_default_binary(mut self, binary: impl Into<String>) -> Self {
+        self.default_binary = binary.into();
+        self
+    }
+
+    pub fn with_startup_timeout(mut self, duration: Duration) -> Self {
+        self.startup_timeout = duration;
+        self
+    }
+
+    pub fn with_request_timeout(mut self, duration: Duration) -> Self {
+        self.request_timeout = duration;
+        self
+    }
+
+    pub fn with_settle_timeout(mut self, duration: Duration) -> Self {
+        self.settle_timeout = duration;
+        self
+    }
+
+    pub fn with_shutdown_timeout(mut self, duration: Duration) -> Self {
+        self.shutdown_timeout = duration;
+        self
+    }
+
+    /// Spawn a concrete [`PiRpcSession`] (useful when callers need Pi-specific helpers
+    /// such as `settled_runs()` or `wait_for_settled()`).
+    pub async fn spawn_typed(&self, spec: SpawnSpec) -> Result<Arc<PiRpcSession>> {
+        prepare_isolation_dirs_and_mcp(&spec).await?;
+
+        let binary = spec
+            .binary
+            .as_deref()
+            .unwrap_or(&self.default_binary)
+            .to_string();
+        let args = build_cli_args(&spec);
+
+        let mut cmd = Command::new(&binary);
+        cmd.args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        if let Some(cwd) = &spec.cwd {
+            cmd.current_dir(cwd);
+        }
+        if !spec.env.is_empty() {
+            cmd.envs(&spec.env);
+        }
+
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("failed to spawn Pi RPC process `{binary}`"))?;
+
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| anyhow!("spawned child missing piped stdin"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow!("spawned child missing piped stdout"))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| anyhow!("spawned child missing piped stderr"))?;
+
+        let session = Arc::new(PiRpcSession::from_parts(
+            child,
+            stdin,
+            stdout,
+            stderr,
+            self.request_timeout,
+            self.settle_timeout,
+            self.shutdown_timeout,
+            self.event_channel_capacity,
+        ));
+
+        // Startup readiness handshake via get_state with startup_timeout.
+        let initial_state = match session.get_state_with_timeout(self.startup_timeout).await {
+            Ok(state) => state,
+            Err(err) => {
+                let diag = session.stderr_summary();
+                let _ = session.shutdown().await;
+                if diag.is_empty() {
+                    return Err(err.context("Pi RPC startup readiness handshake (get_state) failed"));
+                }
+                return Err(err.context(format!(
+                    "Pi RPC startup readiness handshake (get_state) failed; stderr:\n{diag}"
+                )));
+            }
+        };
+
+        // Switch session on startup if spec.session_file is provided and differs.
+        if let Some(target_session) = &spec.session_file {
+            let needs_switch = initial_state
+                .session_file
+                .as_deref()
+                .map(|cur| Path::new(cur) != target_session.as_path())
+                .unwrap_or(true);
+            if needs_switch {
+                if let Err(err) = session.switch_session(target_session).await {
+                    let _ = session.shutdown().await;
+                    return Err(err.context(format!(
+                        "failed to switch to initial session `{}`",
+                        target_session.display()
+                    )));
+                }
+            }
+        }
+
+        Ok(session)
+    }
+}
+
+#[async_trait]
+impl AgentRuntime for PiRpcRuntime {
+    fn id(&self) -> &str {
+        &self.runtime_id
+    }
+
+    async fn spawn(&self, spec: SpawnSpec) -> Result<Arc<dyn AgentSession>> {
+        let session = self.spawn_typed(spec).await?;
+        Ok(session)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct LifecycleState {
+    settled_runs: u64,
+    last_settled_aborted: bool,
+    active_run: bool,
+    exited: bool,
+    exit_code: Option<i32>,
+}
+
+#[derive(Debug)]
+struct RpcResponse {
+    command: String,
+    success: bool,
+    data: Option<Value>,
+    error: Option<String>,
+}
+
+type PendingMap = StdMutex<HashMap<String, oneshot::Sender<Result<RpcResponse>>>>;
+
+/// Live handle to a `gentle-shell --mode rpc` subprocess.
+pub struct PiRpcSession {
+    stdin: Mutex<Option<ChildStdin>>,
+    pending: Arc<PendingMap>,
+    next_id: AtomicU64,
+    events_tx: broadcast::Sender<AgentStreamEvent>,
+    lifecycle_tx: watch::Sender<LifecycleState>,
+    stderr_tail: Arc<StdMutex<VecDeque<String>>>,
+    kill_tx: StdMutex<Option<oneshot::Sender<()>>>,
+    request_timeout: Duration,
+    settle_timeout: Duration,
+    shutdown_timeout: Duration,
+}
+
+impl Drop for PiRpcSession {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.kill_tx.lock() {
+            if let Some(tx) = guard.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+}
+
+impl PiRpcSession {
+    #[allow(clippy::too_many_arguments)]
+    fn from_parts(
+        child: Child,
+        stdin: ChildStdin,
+        stdout: ChildStdout,
+        stderr: ChildStderr,
+        request_timeout: Duration,
+        settle_timeout: Duration,
+        shutdown_timeout: Duration,
+        event_channel_capacity: usize,
+    ) -> Self {
+        let (events_tx, _) = broadcast::channel(event_channel_capacity);
+        let (lifecycle_tx, _) = watch::channel(LifecycleState::default());
+        let pending: Arc<PendingMap> = Arc::new(StdMutex::new(HashMap::new()));
+        let stderr_tail: Arc<StdMutex<VecDeque<String>>> =
+            Arc::new(StdMutex::new(VecDeque::with_capacity(MAX_STDERR_LINES)));
+        let (kill_tx, kill_rx) = oneshot::channel();
+        let (stdout_done_tx, stdout_done_rx) = oneshot::channel();
+
+        // Spawn stderr drainer so child never blocks on a full stderr pipe.
+        tokio::spawn(drain_stderr(stderr, Arc::clone(&stderr_tail)));
+
+        // Spawn strict-LF stdout JSONL reader.
+        tokio::spawn(read_stdout_loop(
+            stdout,
+            Arc::clone(&pending),
+            events_tx.clone(),
+            lifecycle_tx.clone(),
+            stdout_done_tx,
+        ));
+
+        // Spawn dedicated child reaper: ensures all stdout events drain before Exited.
+        tokio::spawn(reap_child(
+            child,
+            kill_rx,
+            stdout_done_rx,
+            events_tx.clone(),
+            lifecycle_tx.clone(),
+        ));
+
+        Self {
+            stdin: Mutex::new(Some(stdin)),
+            pending,
+            next_id: AtomicU64::new(1),
+            events_tx,
+            lifecycle_tx,
+            stderr_tail,
+            kill_tx: StdMutex::new(Some(kill_tx)),
+            request_timeout,
+            settle_timeout,
+            shutdown_timeout,
+        }
+    }
+
+    /// Number of `agent_settled` events observed on this session so far.
+    pub fn settled_runs(&self) -> u64 {
+        self.lifecycle_tx.borrow().settled_runs
+    }
+
+    /// Wait until `settled_runs()` advances strictly past `previous_settled_runs`.
+    /// Returns the `aborted` flag of the settled run.
+    pub async fn wait_for_settled(&self, previous_settled_runs: u64) -> Result<bool> {
+        self.wait_for_settled_with_timeout(previous_settled_runs, self.settle_timeout)
+            .await
+    }
+
+    async fn wait_for_settled_with_timeout(
+        &self,
+        previous_settled_runs: u64,
+        wait_timeout: Duration,
+    ) -> Result<bool> {
+        let mut rx = self.lifecycle_tx.subscribe();
+        let deadline = Instant::now() + wait_timeout;
+
+        loop {
+            {
+                let state = *rx.borrow_and_update();
+                if state.settled_runs > previous_settled_runs {
+                    return Ok(state.last_settled_aborted);
+                }
+                if state.exited {
+                    bail!(
+                        "Pi RPC process exited (code={:?}) while waiting for agent_settled",
+                        state.exit_code
+                    );
+                }
+            }
+
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                bail!("timed out waiting for agent_settled after {wait_timeout:?}");
+            }
+
+            match timeout(remaining, rx.changed()).await {
+                Ok(Ok(())) => continue,
+                Ok(Err(_)) => bail!("lifecycle channel closed while waiting for agent_settled"),
+                Err(_) => bail!("timed out waiting for agent_settled after {wait_timeout:?}"),
+            }
+        }
+    }
+
+    fn stderr_summary(&self) -> String {
+        self.stderr_tail
+            .lock()
+            .map(|buf| buf.iter().cloned().collect::<Vec<_>>().join("\n"))
+            .unwrap_or_default()
+    }
+
+    async fn write_frame(&self, payload: &Value) -> Result<()> {
+        let mut bytes = serde_json::to_vec(payload).context("failed to serialize RPC command")?;
+        bytes.push(b'\n');
+
+        let mut guard = self.stdin.lock().await;
+        let stdin = guard
+            .as_mut()
+            .ok_or_else(|| anyhow!("cannot write RPC command: stdin is closed"))?;
+        stdin
+            .write_all(&bytes)
+            .await
+            .context("failed to write RPC command to stdin")?;
+        stdin
+            .flush()
+            .await
+            .context("failed to flush RPC command to stdin")?;
+        Ok(())
+    }
+
+    async fn send_command(&self, command_type: &str, mut body: Map<String, Value>) -> Result<Value> {
+        self.send_command_with_timeout(command_type, &mut body, self.request_timeout)
+            .await
+    }
+
+    async fn send_command_with_timeout(
+        &self,
+        command_type: &str,
+        body: &mut Map<String, Value>,
+        cmd_timeout: Duration,
+    ) -> Result<Value> {
+        let req_id = format!("req-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
+        body.insert("id".to_string(), Value::String(req_id.clone()));
+        body.insert("type".to_string(), Value::String(command_type.to_string()));
+
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut map = self
+                .pending
+                .lock()
+                .map_err(|_| anyhow!("pending RPC request map poisoned"))?;
+            map.insert(req_id.clone(), tx);
+        }
+
+        let payload = Value::Object(body.clone());
+        if let Err(err) = self.write_frame(&payload).await {
+            if let Ok(mut map) = self.pending.lock() {
+                map.remove(&req_id);
+            }
+            return Err(err);
+        }
+
+        let resp = match timeout(cmd_timeout, rx).await {
+            Ok(Ok(Ok(resp))) => resp,
+            Ok(Ok(Err(err))) => return Err(err),
+            Ok(Err(_)) => {
+                bail!("Pi RPC process terminated before responding to `{command_type}` ({req_id})")
+            }
+            Err(_) => {
+                if let Ok(mut map) = self.pending.lock() {
+                    map.remove(&req_id);
+                }
+                bail!("timed out after {cmd_timeout:?} waiting for `{command_type}` ({req_id})");
+            }
+        };
+
+        if !resp.success {
+            let msg = resp
+                .error
+                .unwrap_or_else(|| format!("RPC command `{}` failed", resp.command));
+            bail!("{msg}");
+        }
+
+        Ok(resp.data.unwrap_or(Value::Null))
+    }
+
+    async fn get_state_with_timeout(&self, cmd_timeout: Duration) -> Result<SessionState> {
+        let mut body = Map::new();
+        let data = self
+            .send_command_with_timeout("get_state", &mut body, cmd_timeout)
+            .await?;
+        Ok(parse_session_state(&data))
+    }
+
+    async fn ensure_idle_before_session_change(&self) -> Result<()> {
+        let settled_before = self.settled_runs();
+        let state = self.get_state().await?;
+        if state.is_streaming {
+            self.send_command("clear_queue", Map::new()).await?;
+            self.send_command("abort", Map::new()).await?;
+            self.wait_for_settled(settled_before).await?;
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl AgentSession for PiRpcSession {
+    async fn send(
+        &self,
+        message: &str,
+        images: &[ImageAttachment],
+        mode: DeliveryMode,
+    ) -> Result<PromptDisposition> {
+        let mut body = Map::new();
+        body.insert("message".to_string(), Value::String(message.to_string()));
+
+        if !images.is_empty() {
+            let encoded: Vec<Value> = images
+                .iter()
+                .map(|img| {
+                    json!({
+                        "type": "image",
+                        "data": img.data_base64,
+                        "mimeType": img.mime_type,
+                    })
+                })
+                .collect();
+            body.insert("images".to_string(), Value::Array(encoded));
+        }
+
+        match mode {
+            DeliveryMode::Default => {}
+            DeliveryMode::Steer => {
+                body.insert(
+                    "streamingBehavior".to_string(),
+                    Value::String("steer".to_string()),
+                );
+            }
+            DeliveryMode::FollowUp => {
+                body.insert(
+                    "streamingBehavior".to_string(),
+                    Value::String("followUp".to_string()),
+                );
+            }
+        }
+
+        let data = self.send_command("prompt", body).await?;
+        if let Some(disp) = data.get("disposition").and_then(Value::as_str) {
+            PromptDisposition::from_str(disp).map_err(|e| anyhow!(e))
+        } else {
+            Ok(PromptDisposition::Started)
+        }
+    }
+
+    async fn abort(&self) -> Result<()> {
+        let settled_before = self.settled_runs();
+        let state = self.get_state().await?;
+        let was_busy = state.is_streaming || self.lifecycle_tx.borrow().active_run;
+
+        self.send_command("clear_queue", Map::new()).await?;
+        self.send_command("abort", Map::new()).await?;
+
+        if was_busy {
+            self.wait_for_settled(settled_before).await?;
+        }
+        Ok(())
+    }
+
+    async fn get_state(&self) -> Result<SessionState> {
+        self.get_state_with_timeout(self.request_timeout).await
+    }
+
+    async fn switch_session(&self, session_path: &Path) -> Result<()> {
+        self.ensure_idle_before_session_change().await?;
+
+        let mut body = Map::new();
+        body.insert(
+            "sessionPath".to_string(),
+            Value::String(session_path.to_string_lossy().into_owned()),
+        );
+        let data = self.send_command("switch_session", body).await?;
+        if data.get("cancelled").and_then(Value::as_bool) == Some(true) {
+            bail!(
+                "switch_session to `{}` was cancelled by an extension",
+                session_path.display()
+            );
+        }
+        Ok(())
+    }
+
+    async fn new_session(&self, parent_session: Option<&Path>) -> Result<SessionState> {
+        self.ensure_idle_before_session_change().await?;
+
+        let mut body = Map::new();
+        if let Some(parent) = parent_session {
+            body.insert(
+                "parentSession".to_string(),
+                Value::String(parent.to_string_lossy().into_owned()),
+            );
+        }
+        let data = self.send_command("new_session", body).await?;
+        if data.get("cancelled").and_then(Value::as_bool) == Some(true) {
+            bail!("new_session was cancelled by an extension");
+        }
+        self.get_state().await
+    }
+
+    async fn set_model(
+        &self,
+        provider: &str,
+        model_id: &str,
+        thinking: Option<&str>,
+    ) -> Result<()> {
+        let mut body = Map::new();
+        body.insert("provider".to_string(), Value::String(provider.to_string()));
+        body.insert("modelId".to_string(), Value::String(model_id.to_string()));
+        self.send_command("set_model", body).await?;
+
+        if let Some(level) = thinking {
+            let mut thinking_body = Map::new();
+            thinking_body.insert("level".to_string(), Value::String(level.to_string()));
+            self.send_command("set_thinking_level", thinking_body)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn respond_ui_request(&self, request_id: &str, response: InputResponse) -> Result<()> {
+        let payload = match response {
+            InputResponse::Confirmed { confirmed } => json!({
+                "type": "extension_ui_response",
+                "id": request_id,
+                "confirmed": confirmed,
+            }),
+            InputResponse::Selected { value } | InputResponse::Text { value } => json!({
+                "type": "extension_ui_response",
+                "id": request_id,
+                "value": value,
+            }),
+            InputResponse::Cancelled => json!({
+                "type": "extension_ui_response",
+                "id": request_id,
+                "cancelled": true,
+            }),
+        };
+        // Pi's extension_ui_response produces no command response.
+        self.write_frame(&payload).await
+    }
+
+    fn subscribe(&self) -> broadcast::Receiver<AgentStreamEvent> {
+        self.events_tx.subscribe()
+    }
+
+    async fn shutdown(&self) -> Result<()> {
+        // 1. Close stdin to initiate orderly shutdown.
+        drop(self.stdin.lock().await.take());
+
+        // 2. Wait up to shutdown_timeout for graceful exit.
+        let mut rx = self.lifecycle_tx.subscribe();
+        if rx.borrow().exited {
+            return Ok(());
+        }
+
+        let wait_exit = async {
+            loop {
+                if rx.borrow_and_update().exited {
+                    return;
+                }
+                if rx.changed().await.is_err() {
+                    return;
+                }
+            }
+        };
+
+        if timeout(self.shutdown_timeout, wait_exit).await.is_ok() {
+            return Ok(());
+        }
+
+        // 3. Force kill child after timeout.
+        if let Ok(mut guard) = self.kill_tx.lock() {
+            if let Some(tx) = guard.take() {
+                let _ = tx.send(());
+            }
+        }
+
+        let _ = timeout(Duration::from_secs(5), async {
+            loop {
+                if rx.borrow_and_update().exited {
+                    return;
+                }
+                if rx.changed().await.is_err() {
+                    return;
+                }
+            }
+        })
+        .await;
+
+        Ok(())
+    }
+}
+
+async fn prepare_isolation_dirs_and_mcp(spec: &SpawnSpec) -> Result<()> {
+    if let Some(home_dir) = &spec.home_dir {
+        tokio::fs::create_dir_all(home_dir)
+            .await
+            .with_context(|| format!("failed to create home_dir `{}`", home_dir.display()))?;
+    }
+    if let Some(session_dir) = &spec.session_dir {
+        tokio::fs::create_dir_all(session_dir).await.with_context(|| {
+            format!("failed to create session_dir `{}`", session_dir.display())
+        })?;
+    }
+
+    if !spec.mcp_servers.is_empty() {
+        let home_dir = spec.home_dir.as_ref().ok_or_else(|| {
+            anyhow!("mcp_servers requires an isolated SpawnSpec::home_dir to write mcp.json")
+        })?;
+        write_mcp_json(home_dir, &spec.mcp_servers).await?;
+    }
+
+    Ok(())
+}
+
+async fn write_mcp_json(home_dir: &Path, servers: &[McpServerConfig]) -> Result<()> {
+    let mut mcp_servers = Map::new();
+    for server in servers {
+        let mut entry = Map::new();
+        match &server.transport {
+            McpTransport::Http { url, headers } => {
+                entry.insert("url".to_string(), Value::String(url.clone()));
+                if !headers.is_empty() {
+                    let headers_obj: Map<String, Value> = headers
+                        .iter()
+                        .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+                        .collect();
+                    entry.insert("headers".to_string(), Value::Object(headers_obj));
+                }
+            }
+            McpTransport::Stdio {
+                command,
+                args,
+                env,
+                cwd,
+            } => {
+                entry.insert("command".to_string(), Value::String(command.clone()));
+                if !args.is_empty() {
+                    entry.insert(
+                        "args".to_string(),
+                        Value::Array(args.iter().cloned().map(Value::String).collect()),
+                    );
+                }
+                if !env.is_empty() {
+                    let env_obj: Map<String, Value> = env
+                        .iter()
+                        .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+                        .collect();
+                    entry.insert("env".to_string(), Value::Object(env_obj));
+                }
+                if let Some(dir) = cwd {
+                    entry.insert(
+                        "cwd".to_string(),
+                        Value::String(dir.to_string_lossy().into_owned()),
+                    );
+                }
+            }
+        }
+        if let Some(desc) = &server.description {
+            entry.insert("description".to_string(), Value::String(desc.clone()));
+        }
+        if let Some(exposure) = &server.exposure {
+            entry.insert("exposure".to_string(), Value::String(exposure.clone()));
+        }
+        mcp_servers.insert(server.name.clone(), Value::Object(entry));
+    }
+
+    let doc = json!({ "mcpServers": mcp_servers });
+    let bytes = serde_json::to_vec_pretty(&doc).context("failed to serialize mcp.json")?;
+    let path = home_dir.join("mcp.json");
+    tokio::fs::write(&path, bytes)
+        .await
+        .with_context(|| format!("failed to write `{}`", path.display()))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let perms = std::fs::Permissions::from_mode(0o600);
+        let _ = tokio::fs::set_permissions(&path, perms).await;
+    }
+
+    Ok(())
+}
+
+fn build_cli_args(spec: &SpawnSpec) -> Vec<String> {
+    let mut args = vec!["--mode".to_string(), "rpc".to_string()];
+
+    if let Some(home_dir) = &spec.home_dir {
+        args.push("--home".to_string());
+        args.push(home_dir.to_string_lossy().into_owned());
+    }
+    if let Some(session_dir) = &spec.session_dir {
+        args.push("--session-dir".to_string());
+        args.push(session_dir.to_string_lossy().into_owned());
+    }
+    if let Some(system_prompt) = &spec.system_prompt {
+        args.push("--system-prompt".to_string());
+        args.push(system_prompt.clone());
+    }
+    for append in &spec.append_system_prompt {
+        args.push("--append-system-prompt".to_string());
+        args.push(append.clone());
+    }
+    if !spec.load_context_files {
+        args.push("--no-context-files".to_string());
+    }
+    if let Some(model) = &spec.model {
+        args.push("--model".to_string());
+        args.push(model.clone());
+    }
+    if let Some(thinking) = &spec.thinking {
+        args.push("--thinking".to_string());
+        args.push(thinking.clone());
+    }
+    if spec.read_only {
+        args.push("--tools".to_string());
+        args.push("read,grep,find,ls".to_string());
+    }
+    args.extend(spec.extra_args.iter().cloned());
+    args
+}
+
+async fn drain_stderr(stderr: ChildStderr, tail: Arc<StdMutex<VecDeque<String>>>) {
+    let mut reader = BufReader::new(stderr);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf).await {
+            Ok(0) => break,
+            Ok(_) => {
+                let line = trim_crlf(&buf);
+                let text = String::from_utf8_lossy(line).into_owned();
+                if !text.is_empty() {
+                    debug!(target: "pi_rpc::stderr", "{text}");
+                    if let Ok(mut guard) = tail.lock() {
+                        if guard.len() >= MAX_STDERR_LINES {
+                            guard.pop_front();
+                        }
+                        guard.push_back(text);
+                    }
+                }
+            }
+            Err(err) => {
+                debug!(target: "pi_rpc::stderr", "stderr read error: {err}");
+                break;
+            }
+        }
+    }
+}
+
+/// Strict LF (`0x0a`) byte-delimited JSONL stdout loop.
+/// Never splits on Unicode U+2028/U+2029; strips only a single trailing `\n` and optional `\r`.
+async fn read_stdout_loop(
+    stdout: ChildStdout,
+    pending: Arc<PendingMap>,
+    events_tx: broadcast::Sender<AgentStreamEvent>,
+    lifecycle_tx: watch::Sender<LifecycleState>,
+    stdout_done_tx: oneshot::Sender<()>,
+) {
+    let mut reader = BufReader::new(stdout);
+    let mut buf = Vec::with_capacity(4096);
+
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf).await {
+            Ok(0) => break,
+            Ok(_) => {
+                let slice = trim_crlf(&buf);
+                if slice.is_empty() {
+                    continue;
+                }
+                let record: Value = match serde_json::from_slice(slice) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        let preview = String::from_utf8_lossy(slice);
+                        warn!(target: "pi_rpc::stdout", "invalid JSONL record: {err}; line={preview}");
+                        let _ = events_tx.send(AgentStreamEvent::Error {
+                            message: format!("malformed RPC JSONL record: {err}"),
+                        });
+                        continue;
+                    }
+                };
+                dispatch_record(record, &pending, &events_tx, &lifecycle_tx);
+            }
+            Err(err) => {
+                warn!(target: "pi_rpc::stdout", "stdout read error: {err}");
+                let _ = events_tx.send(AgentStreamEvent::Error {
+                    message: format!("RPC stdout read error: {err}"),
+                });
+                break;
+            }
+        }
+    }
+
+    // Fail any in-flight RPC requests immediately on EOF.
+    if let Ok(mut map) = pending.lock() {
+        for (_, tx) in map.drain() {
+            let _ = tx.send(Err(anyhow!("Pi RPC stdout closed before response arrived")));
+        }
+    }
+
+    let _ = stdout_done_tx.send(());
+}
+
+async fn reap_child(
+    mut child: Child,
+    kill_rx: oneshot::Receiver<()>,
+    stdout_done_rx: oneshot::Receiver<()>,
+    events_tx: broadcast::Sender<AgentStreamEvent>,
+    lifecycle_tx: watch::Sender<LifecycleState>,
+) {
+    let status = tokio::select! {
+        res = child.wait() => res.ok(),
+        _ = kill_rx => {
+            let _ = child.kill().await;
+            child.wait().await.ok()
+        }
+    };
+
+    // Wait for stdout reader to finish flushing buffered events before emitting Exited.
+    // Bounded so an inherited grandchild FD can never stall Exited indefinitely.
+    let _ = timeout(Duration::from_secs(2), stdout_done_rx).await;
+
+    let code = status.and_then(|s| s.code());
+    lifecycle_tx.send_modify(|st| {
+        st.active_run = false;
+        st.exited = true;
+        st.exit_code = code;
+    });
+    let _ = events_tx.send(AgentStreamEvent::Exited { code });
+}
+
+fn trim_crlf(bytes: &[u8]) -> &[u8] {
+    let bytes = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+    bytes.strip_suffix(b"\r").unwrap_or(bytes)
+}
+
+fn dispatch_record(
+    record: Value,
+    pending: &PendingMap,
+    events_tx: &broadcast::Sender<AgentStreamEvent>,
+    lifecycle_tx: &watch::Sender<LifecycleState>,
+) {
+    let Some(record_type) = record.get("type").and_then(Value::as_str) else {
+        return;
+    };
+
+    if record_type == "response" {
+        let resp = RpcResponse {
+            command: record
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_string(),
+            success: record
+                .get("success")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            data: record.get("data").cloned(),
+            error: record
+                .get("error")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+        };
+
+        if let Some(id) = record.get("id").and_then(Value::as_str) {
+            let waiter = pending.lock().ok().and_then(|mut map| map.remove(id));
+            if let Some(tx) = waiter {
+                let _ = tx.send(Ok(resp));
+            } else {
+                debug!(target: "pi_rpc", "received response for unknown/expired id `{id}`");
+            }
+        } else if !resp.success {
+            let _ = events_tx.send(AgentStreamEvent::Error {
+                message: resp
+                    .error
+                    .unwrap_or_else(|| format!("RPC error for `{}`", resp.command)),
+            });
+        }
+        return;
+    }
+
+    // Update lifecycle state BEFORE broadcasting events so waiters see updated counters.
+    match record_type {
+        "agent_start" => {
+            lifecycle_tx.send_modify(|st| st.active_run = true);
+            let _ = events_tx.send(AgentStreamEvent::RunStart);
+        }
+        "agent_end" => {
+            // Intentionally do NOT increment settled_runs or emit TurnSettled:
+            // retries, overflow compaction, or queued turns may still follow.
+        }
+        "agent_settled" => {
+            let aborted = record
+                .get("aborted")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            lifecycle_tx.send_modify(|st| {
+                st.settled_runs = st.settled_runs.saturating_add(1);
+                st.last_settled_aborted = aborted;
+                st.active_run = false;
+            });
+            let _ = events_tx.send(AgentStreamEvent::TurnSettled { aborted });
+        }
+        _ => {
+            for event in map_pi_event(&record) {
+                let _ = events_tx.send(event);
+            }
+        }
+    }
+}
+
+fn map_pi_event(record: &Value) -> Vec<AgentStreamEvent> {
+    let Some(event_type) = record.get("type").and_then(Value::as_str) else {
+        return Vec::new();
+    };
+
+    match event_type {
+        "message_update" => map_message_update(record),
+        "tool_execution_start" => {
+            let call_id = record
+                .get("toolCallId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let tool_name = record
+                .get("toolName")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let args = record.get("args").cloned().unwrap_or(Value::Null);
+            vec![AgentStreamEvent::ToolStart {
+                call_id,
+                tool_name,
+                args,
+            }]
+        }
+        "tool_execution_update" => {
+            let call_id = record
+                .get("toolCallId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let tool_name = record
+                .get("toolName")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let content = extract_tool_result_text(record.get("partialResult"));
+            vec![AgentStreamEvent::ToolUpdate {
+                call_id,
+                tool_name,
+                content,
+            }]
+        }
+        "tool_execution_end" => {
+            let call_id = record
+                .get("toolCallId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let tool_name = record
+                .get("toolName")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let is_error = record
+                .get("isError")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let output = extract_tool_result_text(record.get("result"));
+            let duration_ms = record.get("durationMs").and_then(Value::as_u64);
+            vec![AgentStreamEvent::ToolEnd {
+                call_id,
+                tool_name,
+                is_error,
+                output,
+                duration_ms,
+            }]
+        }
+        "message_end" => map_message_end(record),
+        "compaction_start" => vec![AgentStreamEvent::CompactionStart],
+        "compaction_end" => {
+            let summary = record
+                .get("result")
+                .and_then(|r| r.get("summary"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let mut out = vec![AgentStreamEvent::CompactionEnd { summary }];
+            if let Some(err_msg) = record.get("errorMessage").and_then(Value::as_str) {
+                if !err_msg.is_empty() {
+                    out.push(AgentStreamEvent::Error {
+                        message: err_msg.to_string(),
+                    });
+                }
+            }
+            out
+        }
+        "extension_ui_request" => map_extension_ui_request(record).into_iter().collect(),
+        "extension_error" => {
+            let message = record
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("extension error")
+                .to_string();
+            vec![AgentStreamEvent::Error { message }]
+        }
+        "auto_retry_end" => {
+            if record.get("success").and_then(Value::as_bool) == Some(false) {
+                let message = record
+                    .get("finalError")
+                    .and_then(Value::as_str)
+                    .unwrap_or("auto-retry failed")
+                    .to_string();
+                vec![AgentStreamEvent::Error { message }]
+            } else {
+                Vec::new()
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn map_message_update(record: &Value) -> Vec<AgentStreamEvent> {
+    let Some(evt) = record.get("assistantMessageEvent") else {
+        return Vec::new();
+    };
+    let Some(kind) = evt.get("type").and_then(Value::as_str) else {
+        return Vec::new();
+    };
+    match kind {
+        "text_delta" => evt
+            .get("delta")
+            .and_then(Value::as_str)
+            .map(|d| AgentStreamEvent::TextDelta {
+                delta: d.to_string(),
+            })
+            .into_iter()
+            .collect(),
+        "thinking_delta" => evt
+            .get("delta")
+            .and_then(Value::as_str)
+            .map(|d| AgentStreamEvent::ThinkingDelta {
+                delta: d.to_string(),
+            })
+            .into_iter()
+            .collect(),
+        "error" => {
+            let message = evt
+                .get("error")
+                .and_then(|e| e.get("errorMessage").or(Some(e)))
+                .and_then(Value::as_str)
+                .or_else(|| evt.get("reason").and_then(Value::as_str))
+                .unwrap_or("assistant stream error")
+                .to_string();
+            vec![AgentStreamEvent::Error { message }]
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn map_message_end(record: &Value) -> Vec<AgentStreamEvent> {
+    let Some(msg) = record.get("message") else {
+        return Vec::new();
+    };
+    let role_str = msg.get("role").and_then(Value::as_str).unwrap_or_default();
+    let role = match role_str {
+        "user" => ChatRole::User,
+        "assistant" => ChatRole::Assistant,
+        "custom" | "system" => ChatRole::SystemNotice,
+        // toolResult / bashExecution are represented via ToolEnd events.
+        _ => return Vec::new(),
+    };
+
+    let text = extract_message_text(msg.get("content"));
+    let mut out = vec![AgentStreamEvent::MessageEnd { role, text }];
+
+    if role == ChatRole::Assistant
+        && msg.get("stopReason").and_then(Value::as_str) == Some("error")
+    {
+        if let Some(err_msg) = msg.get("errorMessage").and_then(Value::as_str) {
+            if !err_msg.is_empty() {
+                out.push(AgentStreamEvent::Error {
+                    message: err_msg.to_string(),
+                });
+            }
+        }
+    }
+
+    out
+}
+
+fn map_extension_ui_request(record: &Value) -> Option<AgentStreamEvent> {
+    let request_id = record.get("id").and_then(Value::as_str)?.to_string();
+    let method = record.get("method").and_then(Value::as_str)?;
+
+    let (input_kind, prompt, options) = match method {
+        "confirm" => {
+            let title = record.get("title").and_then(Value::as_str).unwrap_or("");
+            let message = record.get("message").and_then(Value::as_str).unwrap_or("");
+            let prompt = match (title.is_empty(), message.is_empty()) {
+                (false, false) => format!("{title}: {message}"),
+                (false, true) => title.to_string(),
+                (true, false) => message.to_string(),
+                (true, true) => "Confirm action?".to_string(),
+            };
+            (PendingInputKind::Confirm, prompt, None)
+        }
+        "select" => {
+            let prompt = record
+                .get("title")
+                .or_else(|| record.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or("Select an option")
+                .to_string();
+            let options = record
+                .get("options")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                });
+            (PendingInputKind::Select, prompt, options)
+        }
+        "input" | "editor" => {
+            let prompt = record
+                .get("title")
+                .or_else(|| record.get("message"))
+                .or_else(|| record.get("placeholder"))
+                .and_then(Value::as_str)
+                .unwrap_or("Enter input")
+                .to_string();
+            (PendingInputKind::Input, prompt, None)
+        }
+        // Fire-and-forget methods (notify, setStatus, setWidget, setTitle, set_editor_text)
+        // do not expect an extension_ui_response.
+        _ => return None,
+    };
+
+    Some(AgentStreamEvent::NeedsInput {
+        request_id,
+        input_kind,
+        prompt,
+        options,
+    })
+}
+
+fn extract_message_text(content: Option<&Value>) -> String {
+    let Some(content) = content else {
+        return String::new();
+    };
+    if let Some(s) = content.as_str() {
+        return s.to_string();
+    }
+    if let Some(blocks) = content.as_array() {
+        let mut out = String::new();
+        for block in blocks {
+            if block.get("type").and_then(Value::as_str) == Some("text") {
+                if let Some(text) = block.get("text").and_then(Value::as_str) {
+                    out.push_str(text);
+                }
+            }
+        }
+        return out;
+    }
+    String::new()
+}
+
+fn extract_tool_result_text(result: Option<&Value>) -> String {
+    let Some(result) = result else {
+        return String::new();
+    };
+    if let Some(s) = result.as_str() {
+        return s.to_string();
+    }
+    if let Some(content) = result.get("content") {
+        let extracted = extract_message_text(Some(content));
+        if !extracted.is_empty() {
+            return extracted;
+        }
+    }
+    if result.is_null() {
+        String::new()
+    } else {
+        result.to_string()
+    }
+}
+
+fn parse_session_state(data: &Value) -> SessionState {
+    let model = match data.get("model") {
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(Value::Object(obj)) => {
+            let id = obj.get("id").and_then(Value::as_str);
+            let provider = obj.get("provider").and_then(Value::as_str);
+            match (provider, id) {
+                (Some(p), Some(i)) if !p.is_empty() => Some(format!("{p}/{i}")),
+                (_, Some(i)) => Some(i.to_string()),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+
+    SessionState {
+        session_id: data
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        session_file: data
+            .get("sessionFile")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        is_streaming: data
+            .get("isStreaming")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        is_compacting: data
+            .get("isCompacting")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        model,
+    }
+}
