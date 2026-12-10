@@ -1,6 +1,6 @@
 {
   "place": "none",
-  "title": "Vesapa Orchestrator",
+  "title": "Central",
   "focusable": true,
   "overlay": {
     "kind": "dialog",
@@ -9,23 +9,23 @@
   },
   "palette": [
     {
-      "title": "Vesapa Orchestrator (Overlay)",
+      "title": "Central — Vesapa Orchestrator (Tab)",
+      "command": "tab.new",
+      "args": {
+        "name": "Central",
+        "mod": "vesapa-orchestrator"
+      },
+      "group": "Orchestrator",
+      "words": "central vesapa orchestrator agents workers chat galaxy tab"
+    },
+    {
+      "title": "Central — Vesapa Orchestrator (Overlay)",
       "command": "mod.open",
       "args": {
         "name": "vesapa-orchestrator"
       },
       "group": "Orchestrator",
-      "words": "vesapa orchestrator agents workers chat galaxy overlay"
-    },
-    {
-      "title": "Vesapa Orchestrator (Tab)",
-      "command": "tab.new",
-      "args": {
-        "name": "Orchestrator",
-        "mod": "vesapa-orchestrator"
-      },
-      "group": "Orchestrator",
-      "words": "vesapa orchestrator agents workers chat galaxy tab"
+      "words": "central vesapa orchestrator agents workers chat galaxy overlay"
     }
   ]
 }

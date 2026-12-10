@@ -1,7 +1,18 @@
 # Vesapa Orchestrator (`herdr-app` Mod)
 
-Thin native GPUI frontend for the `vesapa-galaxy` Rust orchestrator daemon (`orchestrator-daemon`).
+Native GPUI frontend for the `vesapa-galaxy` Rust orchestrator daemon (`orchestrator-daemon`), implementing **Direction 01 — Terminal Stream** (`design/orchestrator-workspace/01-terminal-stream.html`) with the **Noir Design System** (`design/system.md`: Rose Pine Noir palette + IBM Plex Serif / Sans / Mono typography).
+
 All orchestration state, worker lifecycles, context rotation, and persistence live in the standalone daemon; this mod connects over localhost WebSocket (`ws://127.0.0.1:4390/ws`) using first-frame token authentication.
+
+## Layout & UI Highlights
+
+- **Single-pane, no internal worker sidebar**: Fills the full workspace pane on `base` (`#07040e`). Designed to embed cleanly as a primary workspace block (where `noir-tabs` renders the outer tab bar) or open via Command Palette.
+- **Cardless `gentle-shell` chat stream** (`max_w(840)`):
+  - User turns: `surface` (`#0f0a17`) strip with `2px` `rose` (`#ea9a97`) left bar, `›` prompt glyph, and `IBM Plex Mono`.
+  - Assistant turns: open cardless `IBM Plex Sans` prose (`TextView.markdown`) with inline live streaming.
+  - Tool calls: compact inline `IBM Plex Mono` traces (`▸ <tool> <args> ok · 120ms`) clickable to expand output in `crust` (`#020106`), with `start`/`end` events merged per `call_id` on history replay.
+  - Inline `needs_input` prompt bars (`◆ NEEDS INPUT`, `3px` `gold` left bar) supporting `confirm`, `select`, and `input`.
+- **Collapsible Worker Drawer above the composer**: Status strip with shape+color counts (`○ N working`, `◆ N needs you`, `● N done`) expands a hairline worker list; clicking a worker enters Direct Worker View (`← Volver a Central`, `Abort`, `Stop`).
 
 ## Install into `herdr-app`
 
@@ -15,51 +26,15 @@ ln -s /home/joaquinvesapa/work/vesapa-galaxy/clients/herdr-app-mod \
 Validate the mod before opening it:
 
 ```sh
-herdr-app check ~/.config/herdr-app/mods/vesapa-orchestrator
+herdr-app check /home/joaquinvesapa/work/vesapa-galaxy/clients/herdr-app-mod
 ```
 
-## Opening the Orchestrator
+## Opening & Embedding
 
-Once linked, `mod.json` registers two Command Palette entries (`Ctrl+Shift+P` / `Cmd+Shift+P`):
+`mod.json` (`"place": "none"`) works both as an embedded layout block (e.g. referenced from a `herdr-app` layout JSON) and via Command Palette (`Ctrl+Shift+P` / `Cmd+Shift+P`):
 
-- **Vesapa Orchestrator (Overlay)** — runs `mod.open` (`{ "name": "vesapa-orchestrator" }`) as a centered 86% dialog.
-- **Vesapa Orchestrator (Tab)** — runs `tab.new` (`{ "name": "Orchestrator", "mod": "vesapa-orchestrator" }`) as a full tab pane.
-
-### Optional Keybind (`~/.config/herdr-app/keys.json`)
-
-Add a global shortcut under `"global"`:
-
-```json
-{
-  "global": {
-    "ctrl-shift-g": {
-      "command": "mod.open",
-      "args": { "name": "vesapa-orchestrator" }
-    }
-  }
-}
-```
-
-Or open it in a dedicated tab instead:
-
-```json
-{
-  "global": {
-    "ctrl-shift-g": {
-      "command": "tab.new",
-      "args": { "name": "Orchestrator", "mod": "vesapa-orchestrator" }
-    }
-  }
-}
-```
-
-### Optional Launcher Button (Custom Tab Bar / Chrome)
-
-In a personal tab bar or chrome mod (e.g. a cloned `vesapa-tabs`), add a button calling:
-
-```js
-run("mod.open", { name: "vesapa-orchestrator" });
-```
+- **Central — Vesapa Orchestrator (Tab)** — runs `tab.new` (`{ "name": "Central", "mod": "vesapa-orchestrator" }`).
+- **Central — Vesapa Orchestrator (Overlay)** — runs `mod.open` (`{ "name": "vesapa-orchestrator" }`) with an overlay header and `Esc` close handling.
 
 ## Configuration
 

@@ -16,7 +16,6 @@ import {
   nextCommand,
   props,
   readTextFile,
-  theme,
   window,
 } from "herdr";
 import { WebSocket } from "websocket";
@@ -25,6 +24,35 @@ const DEFAULT_WS_URL = "ws://127.0.0.1:4390/ws";
 const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const MAX_RECONNECT_MS = 10000;
 const INITIAL_RECONNECT_MS = 1000;
+const STREAM_MAX_WIDTH = 840;
+
+// Strictly Noir Design System tokens (design/system.md)
+const NOIR = Object.freeze({
+  crust: "#020106",
+  base: "#07040e",
+  surface: "#0f0a17",
+  overlay: "#1a1523",
+  border: "#25202e",
+  selection: "#382f48",
+  text: "#e0def4",
+  subtle: "#908caa",
+  muted: "#7a7694",
+  rose: "#ea9a97",
+  primaryHover: "#f1b2b0",
+  love: "#eb6f92",
+  gold: "#f6c177",
+  blue: "#8eb1f1",
+  green: "#8ecfa4",
+  foam: "#9ccfd8",
+  iris: "#c4a7e7",
+});
+
+const FONTS = Object.freeze({
+  serif: "IBM Plex Serif",
+  sans: "IBM Plex Sans",
+  mono: "IBM Plex Mono",
+});
+
 const STATUS_PRIORITY = {
   waiting_input: 0,
   running: 1,
@@ -37,54 +65,26 @@ const STATUS_PRIORITY = {
   stopped: 8,
 };
 
-function palette(t) {
-  const src = t ?? {};
-  return {
-    bg: src.background ?? "#232136",
-    chrome: src.chrome ?? "#1f1d2e",
-    surface: src.surface ?? "#2a273f",
-    raised: src.raised ?? "#393552",
-    hover: src.hover ?? "#312e48",
-    selected: src.selected ?? "#44415a",
-    border: src.border ?? "#44415a",
-    input: src.input ?? "#56526e",
-    fg: src.foreground ?? "#e0def4",
-    muted: src.muted ?? "#908caa",
-    dim: src.dim ?? "#6e6a86",
-    accent: src.accent ?? "#c4a7e7",
-    accentFg: src.accent_foreground ?? "#191724",
-    solid: src.solid ?? "#e0def4",
-    solidFg: src.solid_foreground ?? "#191724",
-    working: src.working ?? src.ansi4 ?? "#9ccfd8",
-    blocked: src.blocked ?? src.ansi3 ?? "#f6c177",
-    done: src.done ?? src.ansi2 ?? "#3e8fb0",
-    idle: src.idle ?? src.muted ?? "#908caa",
-    error: src.ansi1 ?? "#eb6f92",
-    iris: src.ansi5 ?? "#c4a7e7",
-    ink: "#13111e",
-  };
-}
-
-function statusStyle(status, p) {
+function statusMeta(status) {
   switch (status) {
     case "running":
     case "starting":
-      return { color: p.working, label: status, active: true };
+      return { color: NOIR.blue, glyph: "○", label: "working", active: true };
     case "waiting_input":
-      return { color: p.blocked, label: "waiting_input", active: false };
+      return { color: NOIR.gold, glyph: "◆", label: "needs you", active: false };
     case "completed":
-      return { color: p.done, label: "completed", active: false };
+      return { color: NOIR.green, glyph: "●", label: "done", active: false };
     case "failed":
-      return { color: p.error, label: "failed", active: false };
+      return { color: NOIR.love, glyph: "■", label: "failed", active: false };
     case "stopped":
-      return { color: p.dim, label: "stopped", active: false };
+      return { color: NOIR.subtle, glyph: "◌", label: "stopped", active: false };
     case "paused":
-      return { color: p.muted, label: "paused", active: false };
+      return { color: NOIR.subtle, glyph: "◌", label: "paused", active: false };
     case "handed_off":
-      return { color: p.iris, label: "handed_off", active: false };
+      return { color: NOIR.iris, glyph: "◇", label: "handed off", active: false };
     case "idle":
     default:
-      return { color: p.idle, label: status ?? "idle", active: false };
+      return { color: NOIR.subtle, glyph: "◌", label: status ?? "idle", active: false };
   }
 }
 
@@ -109,11 +109,26 @@ function extractText(value) {
   }
 }
 
-function formatCompactJson(value, maxLen = 140) {
+function formatCompactJson(value, maxLen = 110) {
   if (value == null) return "";
   let s;
   if (typeof value === "string") {
     s = value;
+  } else if (typeof value === "object" && !Array.isArray(value)) {
+    const pairs = [];
+    for (const [k, v] of Object.entries(value)) {
+      if (v === undefined || v === null) continue;
+      const rendered =
+        typeof v === "string"
+          ? v.includes(" ")
+            ? `"${v}"`
+            : v
+          : typeof v === "number" || typeof v === "boolean"
+            ? String(v)
+            : JSON.stringify(v);
+      pairs.push(`${k}=${rendered}`);
+    }
+    s = pairs.join(" ");
   } else {
     try {
       s = JSON.stringify(value);
@@ -124,6 +139,12 @@ function formatCompactJson(value, maxLen = 140) {
   const single = s.replace(/\s+/g, " ").trim();
   if (single.length <= maxLen) return single;
   return `${single.slice(0, maxLen - 1)}…`;
+}
+
+function formatDuration(ms) {
+  if (typeof ms !== "number" || Number.isNaN(ms)) return "";
+  if (ms >= 1000) return `${(ms / 1000).toFixed(1)}s`;
+  return `${Math.round(ms)}ms`;
 }
 
 function formatTime(ts) {
@@ -167,6 +188,147 @@ function createEmptyWorkerStream() {
   };
 }
 
+// Merge start + end tool events sharing the same call_id in replayed worker.history
+// and group consecutive tool calls into a single inline trace block.
+function buildWorkerHistoryItems(events) {
+  const items = [];
+  const toolsByCallId = new Map();
+
+  for (const ev of events ?? []) {
+    const payload = ev?.payload ?? {};
+    if (ev?.kind === "tool") {
+      const callId =
+        typeof payload.call_id === "string" && payload.call_id.length > 0
+          ? payload.call_id
+          : `ev-${ev.id}`;
+      const phase = payload.phase;
+      const existing = toolsByCallId.get(callId);
+
+      if (existing) {
+        if (payload.tool_name) existing.tool_name = payload.tool_name;
+        if (payload.args !== undefined && existing.args === undefined) {
+          existing.args = payload.args;
+        }
+        if (payload.output !== undefined) {
+          existing.output = payload.output;
+        } else if (payload.content !== undefined) {
+          existing.output = existing.output
+            ? `${existing.output}${payload.content}`
+            : String(payload.content);
+        }
+        if (payload.is_error !== undefined) {
+          existing.is_error = Boolean(payload.is_error);
+        }
+        if (typeof payload.duration_ms === "number") {
+          existing.duration_ms = payload.duration_ms;
+        }
+        if (phase === "end" || payload.output !== undefined || payload.is_error !== undefined) {
+          existing.status = existing.is_error ? "error" : "done";
+        }
+      } else {
+        const isError = Boolean(payload.is_error);
+        const tool = {
+          call_id: callId,
+          tool_name: payload.tool_name ?? "tool",
+          args: payload.args,
+          output: payload.output ?? payload.content ?? "",
+          status: phase === "start" ? "running" : isError ? "error" : "done",
+          is_error: isError,
+          duration_ms: typeof payload.duration_ms === "number" ? payload.duration_ms : null,
+        };
+        toolsByCallId.set(callId, tool);
+        const prev = items[items.length - 1];
+        if (prev && prev.kind === "tool_group") {
+          prev.tools.push(tool);
+        } else {
+          items.push({
+            kind: "tool_group",
+            id: `tg-${ev.id}`,
+            tools: [tool],
+          });
+        }
+      }
+      continue;
+    }
+
+    if (ev?.kind === "milestone") {
+      if (payload.kind === "turn_settled" && !payload.aborted) {
+        continue;
+      }
+      const text =
+        payload.kind === "turn_settled" && payload.aborted
+          ? "Turno abortado."
+          : extractText(payload);
+      if (text.trim()) {
+        items.push({
+          kind: "notice",
+          id: `ev-${ev.id}`,
+          text,
+          created_at: ev.created_at,
+        });
+      }
+      continue;
+    }
+
+    if (ev?.kind === "message") {
+      items.push({
+        kind: "message",
+        id: `ev-${ev.id}`,
+        role: payload.role ?? "assistant",
+        text: extractText(payload),
+        created_at: ev.created_at,
+      });
+      continue;
+    }
+
+    if (ev?.kind === "error") {
+      items.push({
+        kind: "error",
+        id: `ev-${ev.id}`,
+        text: extractText(payload),
+        created_at: ev.created_at,
+      });
+      continue;
+    }
+
+    if (ev?.kind === "input_request") {
+      const promptText = payload.prompt ?? extractText(payload);
+      items.push({
+        kind: "notice",
+        id: `ev-${ev.id}`,
+        text: `Solicitó input (${payload.kind ?? "input"}): ${promptText}`,
+        created_at: ev.created_at,
+      });
+      continue;
+    }
+
+    if (ev?.kind === "input_response") {
+      items.push({
+        kind: "notice",
+        id: `ev-${ev.id}`,
+        text: `Respuesta enviada: ${formatCompactJson(payload.response ?? payload, 120)}`,
+        created_at: ev.created_at,
+      });
+      continue;
+    }
+
+    const stateText =
+      typeof payload.status === "string"
+        ? `Estado: ${payload.status}${payload.reason ? ` — ${payload.reason}` : ""}`
+        : extractText(payload);
+    if (stateText.trim()) {
+      items.push({
+        kind: "notice",
+        id: `ev-${ev.id}`,
+        text: stateText,
+        created_at: ev.created_at,
+      });
+    }
+  }
+
+  return items;
+}
+
 export default class VesapaOrchestrator extends View {
   init(_initProps, cx) {
     this.closed = false;
@@ -177,9 +339,10 @@ export default class VesapaOrchestrator extends View {
     this.lastError = null;
     this.chatNotice = null;
 
-    // Navigation: null means Central Orchestrator Chat; string means Direct Worker View
+    // Navigation: null = Central Orchestrator Chat; string = Direct Worker View
     this.activeWorkerId = null;
     this.subscribedWorkerId = null;
+    this.workerDrawerOpen = false;
 
     // Central chat state
     this.chatSessionId = null;
@@ -210,14 +373,14 @@ export default class VesapaOrchestrator extends View {
     this.reconnectPaused = false;
     this.cmdTask = null;
 
-    // Retained UI handles (needed during initial render and herdr-app check)
+    // Retained UI handles (created outside render)
     this.focusHandle = cx.focus_handle();
-    this.feedScroll = ScrollHandle.new();
+    this.scroll = ScrollHandle.new();
     this.composerState = TextareaState.new({
-      placeholder: "Message central orchestrator...",
-      rows: 2,
+      placeholder: "Pedile una tarea, consultá estado o dirigí un worker...",
+      rows: 1,
     });
-    this.composerState.set_auto_grow(2, 6);
+    this.composerState.set_auto_grow(1, 6);
     this.composerState.set_soft_wrap(true);
     this.composerState.on("submit", (ev, scx) => {
       if (!ev?.shift) {
@@ -243,6 +406,8 @@ export default class VesapaOrchestrator extends View {
           this.manualReconnect(tcx);
         } else if (cmd === "chat") {
           this.selectCentralChat(tcx);
+        } else if (cmd === "toggle_workers") {
+          this.workerDrawerOpen = !this.workerDrawerOpen;
         }
         tcx.notify();
       }
@@ -278,7 +443,7 @@ export default class VesapaOrchestrator extends View {
       this.composerState?.release();
     } catch {}
     try {
-      this.feedScroll?.release();
+      this.scroll?.release();
     } catch {}
 
     const sock = this.socket;
@@ -303,7 +468,7 @@ export default class VesapaOrchestrator extends View {
     if (!record || record.kind !== "input" || record.status !== "open") return;
     if (this.inputStates.has(record.id)) return;
     const state = InputState.new({
-      placeholder: "Type response and press Enter...",
+      placeholder: "Escribí tu respuesta y presioná Enter...",
     });
     const reqId = record.id;
     const workerId = record.worker_id;
@@ -344,7 +509,11 @@ export default class VesapaOrchestrator extends View {
 
   scheduleReconnect(cx, explicitDelayMs) {
     if (this.closed) return;
-    if (this.connState === "connected" || this.connState === "connecting" || this.connState === "authenticating") {
+    if (
+      this.connState === "connected" ||
+      this.connState === "connecting" ||
+      this.connState === "authenticating"
+    ) {
       return;
     }
     if (this.reconnectTask) return;
@@ -436,7 +605,7 @@ export default class VesapaOrchestrator extends View {
 
       if (!token) {
         this.connState = "offline";
-        this.connError = `Token not found at ${tokenPath}. Start orchestrator-daemon first.`;
+        this.connError = `Token no encontrado en ${tokenPath}. Iniciá orchestrator-daemon primero.`;
         this.connectTask = null;
         tcx.notify();
         this.scheduleReconnect(tcx);
@@ -449,7 +618,7 @@ export default class VesapaOrchestrator extends View {
       } catch (err) {
         if (this.closed) return;
         this.connState = "offline";
-        this.connError = `Cannot connect to ${this.daemonUrl}: ${err?.message ?? String(err)}`;
+        this.connError = `No se pudo conectar a ${this.daemonUrl}: ${err?.message ?? String(err)}`;
         this.connectTask = null;
         tcx.notify();
         this.scheduleReconnect(tcx);
@@ -477,7 +646,7 @@ export default class VesapaOrchestrator extends View {
         } catch {}
         if (this.closed) return;
         this.connState = "offline";
-        this.connError = `Handshake failed: ${err?.message ?? String(err)}`;
+        this.connError = `Falló el handshake: ${err?.message ?? String(err)}`;
         this.connectTask = null;
         tcx.notify();
         this.scheduleReconnect(tcx);
@@ -503,7 +672,7 @@ export default class VesapaOrchestrator extends View {
         if (!this.closed && this.socket === sock) {
           if (this.connState !== "error") {
             this.connState = "offline";
-            this.connError = `Disconnected from daemon (${err?.message ?? "connection closed"})`;
+            this.connError = `Desconectado del daemon (${err?.message ?? "conexión cerrada"})`;
           }
         }
       } finally {
@@ -516,7 +685,7 @@ export default class VesapaOrchestrator extends View {
         if (!this.closed) {
           if (this.connState === "connected" || this.connState === "authenticating") {
             this.connState = "offline";
-            this.connError = "Daemon connection closed.";
+            this.connError = "Conexión con el daemon cerrada.";
           }
           this.subscribedWorkerId = null;
           this.connectTask = null;
@@ -573,7 +742,7 @@ export default class VesapaOrchestrator extends View {
 
       case "auth.error": {
         this.connState = "error";
-        this.connError = `Authentication failed: ${msg.message ?? "invalid token"}`;
+        this.connError = `Error de autenticación: ${msg.message ?? "token inválido"}`;
         break;
       }
 
@@ -652,6 +821,7 @@ export default class VesapaOrchestrator extends View {
           if (msg.input.status === "open") {
             this.pendingInputs.set(msg.input.id, msg.input);
             this.ensureInputState(msg.input);
+            this.scrollFeedToEnd();
           } else {
             this.pendingInputs.delete(msg.input.id);
             this.releaseInputState(msg.input.id);
@@ -676,7 +846,7 @@ export default class VesapaOrchestrator extends View {
       case "error": {
         this.lastError = {
           code: msg.code ?? "error",
-          message: msg.message ?? "Unknown daemon error",
+          message: msg.message ?? "Error desconocido del daemon",
         };
         break;
       }
@@ -752,7 +922,10 @@ export default class VesapaOrchestrator extends View {
             session_id: this.chatSessionId ?? "",
             role,
             content: { text },
-            tools: role === "assistant" && this.chatLiveTools.length > 0 ? [...this.chatLiveTools] : undefined,
+            tools:
+              role === "assistant" && this.chatLiveTools.length > 0
+                ? [...this.chatLiveTools]
+                : undefined,
             created_at: Math.floor(Date.now() / 1000),
           });
         }
@@ -768,7 +941,7 @@ export default class VesapaOrchestrator extends View {
         this.chatStreaming = false;
         if (this.chatStreamText.trim() || this.chatLiveTools.length > 0) {
           const finalText = event.aborted
-            ? `${this.chatStreamText}${this.chatStreamText ? "\n\n" : ""}_(aborted)_`
+            ? `${this.chatStreamText}${this.chatStreamText ? "\n\n" : ""}_(abortado)_`
             : this.chatStreamText;
           this.chatMessages.push({
             id: `settled-${this.nextLocalId++}`,
@@ -786,7 +959,7 @@ export default class VesapaOrchestrator extends View {
       }
 
       case "compaction_start":
-        this.chatNotice = "Compacting central session context…";
+        this.chatNotice = "Compactando contexto de la sesión central…";
         break;
 
       case "compaction_end":
@@ -796,7 +969,7 @@ export default class VesapaOrchestrator extends View {
             id: `compact-${this.nextLocalId++}`,
             session_id: this.chatSessionId ?? "",
             role: "system_notice",
-            content: { text: `Context compacted: ${event.summary}` },
+            content: { text: `Contexto compactado: ${event.summary}` },
             created_at: Math.floor(Date.now() / 1000),
           });
         }
@@ -804,13 +977,13 @@ export default class VesapaOrchestrator extends View {
 
       case "error":
         this.chatStreaming = false;
-        this.lastError = { code: "chat_error", message: event.message ?? "Orchestrator error" };
+        this.lastError = { code: "chat_error", message: event.message ?? "Error del orquestador" };
         break;
 
       case "exited":
         this.chatStreaming = false;
         if (event.code != null && event.code !== 0) {
-          this.chatNotice = `Orchestrator runtime exited with code ${event.code}`;
+          this.chatNotice = `El runtime del orquestador finalizó con código ${event.code}`;
         }
         break;
     }
@@ -864,6 +1037,27 @@ export default class VesapaOrchestrator extends View {
         break;
 
       case "tool_end":
+        if (
+          event.call_id &&
+          !st.liveTools.some((t) => t.call_id === event.call_id) &&
+          st.history.some(
+            (ev) => ev?.kind === "tool" && ev?.payload?.call_id === event.call_id,
+          )
+        ) {
+          st.history.push({
+            id: `hist-end-${this.nextLocalId++}`,
+            kind: "tool",
+            payload: {
+              phase: "end",
+              call_id: event.call_id,
+              tool_name: event.tool_name ?? "tool",
+              is_error: Boolean(event.is_error),
+              output: event.output ?? "",
+              duration_ms: event.duration_ms ?? null,
+            },
+          });
+          break;
+        }
         this.upsertTool(st.liveTools, {
           call_id: event.call_id,
           tool_name: event.tool_name ?? "tool",
@@ -902,7 +1096,7 @@ export default class VesapaOrchestrator extends View {
         st.streaming = false;
         if (st.streamText.trim() || st.liveTools.length > 0) {
           const finalText = event.aborted
-            ? `${st.streamText}${st.streamText ? "\n\n" : ""}_(aborted)_`
+            ? `${st.streamText}${st.streamText ? "\n\n" : ""}_(abortado)_`
             : st.streamText;
           st.liveItems.push({
             id: `wsettled-${this.nextLocalId++}`,
@@ -925,7 +1119,7 @@ export default class VesapaOrchestrator extends View {
             id: event.request_id,
             worker_id: workerId,
             kind: event.input_kind ?? "input",
-            prompt: event.prompt ?? "Worker requires input",
+            prompt: event.prompt ?? "El worker requiere input",
             options: event.options ?? null,
             status: "open",
             answer: null,
@@ -939,7 +1133,7 @@ export default class VesapaOrchestrator extends View {
       }
 
       case "compaction_start":
-        st.notice = "Worker compacting context…";
+        st.notice = "Compactando contexto del worker…";
         break;
 
       case "compaction_end":
@@ -951,7 +1145,7 @@ export default class VesapaOrchestrator extends View {
         st.liveItems.push({
           id: `werr-${this.nextLocalId++}`,
           kind: "error",
-          text: event.message ?? "Worker error",
+          text: event.message ?? "Error del worker",
           created_at: Math.floor(Date.now() / 1000),
         });
         break;
@@ -960,8 +1154,8 @@ export default class VesapaOrchestrator extends View {
         st.streaming = false;
         st.liveItems.push({
           id: `wexit-${this.nextLocalId++}`,
-          kind: "state",
-          text: `Worker process exited${event.code != null ? ` (code ${event.code})` : ""}.`,
+          kind: "notice",
+          text: `Proceso del worker finalizado${event.code != null ? ` (código ${event.code})` : ""}.`,
           created_at: Math.floor(Date.now() / 1000),
         });
         break;
@@ -1000,25 +1194,50 @@ export default class VesapaOrchestrator extends View {
     try {
       const count = this.currentFeedItemCount();
       if (count > 0) {
-        this.feedScroll.scroll_to_item(count - 1);
+        this.scroll.scroll_to_item(count - 1);
       }
     } catch {}
   }
 
+  visiblePendingInputsForCurrentView() {
+    return Array.from(this.pendingInputs.values()).filter((inp) => {
+      if (inp.status !== "open") return false;
+      if (this.activeWorkerId) return inp.worker_id === this.activeWorkerId;
+      return true;
+    });
+  }
+
   currentFeedItemCount() {
+    const pendingCount = this.visiblePendingInputsForCurrentView().length;
     if (!this.activeWorkerId) {
-      let n = this.chatMessages.length + (this.chatHasMore ? 1 : 0);
+      let n = 1; // context hairline
+      if (this.chatHasMore) n += 1;
+      if (this.chatMessages.length === 0 && !this.chatStreaming && !this.chatStreamText) n += 1;
+      n += this.chatMessages.length;
       if (this.chatThinkingText) n += 1;
       if (this.chatLiveTools.length > 0) n += 1;
       if (this.chatStreaming || this.chatStreamText) n += 1;
+      n += pendingCount;
       return n;
     }
     const st = this.workerStreams.get(this.activeWorkerId);
-    if (!st) return 0;
-    let n = st.history.length + st.liveItems.length;
+    if (!st) return 1 + pendingCount;
+    const historyItems = buildWorkerHistoryItems(st.history);
+    let n = 1; // context hairline
+    if (
+      historyItems.length === 0 &&
+      st.liveItems.length === 0 &&
+      !st.streaming &&
+      !st.streamText &&
+      st.liveTools.length === 0
+    ) {
+      n += 1;
+    }
+    n += historyItems.length + st.liveItems.length;
     if (st.thinkingText) n += 1;
     if (st.liveTools.length > 0) n += 1;
     if (st.streaming || st.streamText) n += 1;
+    n += pendingCount;
     return n;
   }
 
@@ -1028,14 +1247,23 @@ export default class VesapaOrchestrator extends View {
     }
     this.subscribedWorkerId = null;
     this.activeWorkerId = null;
+    this.workerDrawerOpen = false;
     this.lastError = null;
     cx.notify();
     this.scrollFeedToEnd();
   }
 
   selectWorker(workerId, cx) {
-    if (this.activeWorkerId === workerId) return;
-    if (this.subscribedWorkerId && this.subscribedWorkerId !== workerId && this.connState === "connected") {
+    this.workerDrawerOpen = false;
+    if (this.activeWorkerId === workerId) {
+      cx.notify();
+      return;
+    }
+    if (
+      this.subscribedWorkerId &&
+      this.subscribedWorkerId !== workerId &&
+      this.connState === "connected"
+    ) {
       this.sendFrame({ type: "worker.unsubscribe", worker_id: this.subscribedWorkerId }, cx);
     }
     this.activeWorkerId = workerId;
@@ -1153,784 +1381,659 @@ export default class VesapaOrchestrator extends View {
       });
   }
 
-  renderToolCard(tool, keyPrefix, p) {
-    const key = `${keyPrefix}-${tool.call_id}`;
-    const expanded = this.expandedTools.has(key);
-    const isRunning = tool.status === "running";
-    const badgeColor = isRunning ? p.working : tool.is_error ? p.error : p.done;
-    const badgeText = isRunning ? "running" : tool.is_error ? "error" : "done";
-    const previewArgs = formatCompactJson(tool.args, 96);
-    const previewOut = formatCompactJson(tool.output, 120);
+  workerCounts() {
+    let working = 0;
+    let done = 0;
+    let failed = 0;
+    const needsSet = new Set();
+
+    for (const w of this.workers.values()) {
+      if (w.status === "running" || w.status === "starting") working += 1;
+      else if (w.status === "waiting_input") needsSet.add(w.id);
+      else if (w.status === "completed") done += 1;
+      else if (w.status === "failed") failed += 1;
+    }
+    for (const inp of this.pendingInputs.values()) {
+      if (inp.status === "open" && inp.worker_id) {
+        needsSet.add(inp.worker_id);
+      }
+    }
+
+    return {
+      total: this.workers.size,
+      working,
+      needsInput: needsSet.size,
+      done,
+      failed,
+    };
+  }
+
+  renderButton(id, label, onClick, variant = "ghost", disabled = false) {
+    const isPrimary = variant === "primary";
+    const isDanger = variant === "danger";
+
+    let el = div()
+      .id(id)
+      .h(30)
+      .px(12)
+      .rounded(2)
+      .flex()
+      .items_center()
+      .justify_center()
+      .font_family(FONTS.sans)
+      .text_size(12.5)
+      .font_medium()
+      .whitespace_nowrap();
+
+    if (disabled) {
+      return el
+        .bg(NOIR.surface)
+        .border(1)
+        .border_color(NOIR.border)
+        .text_color(NOIR.subtle)
+        .child(label);
+    }
+
+    if (isPrimary) {
+      return el
+        .bg(NOIR.rose)
+        .text_color(NOIR.base)
+        .cursor_pointer()
+        .hover((s) => s.bg(NOIR.primaryHover))
+        .on_click(onClick)
+        .child(label);
+    }
+
+    if (isDanger) {
+      return el
+        .border(1)
+        .border_color(NOIR.love)
+        .text_color(NOIR.love)
+        .cursor_pointer()
+        .hover((s) => s.bg(NOIR.love).text_color(NOIR.base))
+        .on_click(onClick)
+        .child(label);
+    }
+
+    return el
+      .border(1)
+      .border_color(NOIR.border)
+      .text_color(NOIR.subtle)
+      .cursor_pointer()
+      .hover((s) => s.bg(NOIR.overlay).text_color(NOIR.text))
+      .on_click(onClick)
+      .child(label);
+  }
+
+  renderUserTurn({ id, text, timestamp }) {
+    return h_flex()
+      .id(`turn-user-${id}`)
+      .w_full()
+      .max_w(STREAM_MAX_WIDTH)
+      .items_start()
+      .gap(10)
+      .bg(NOIR.surface)
+      .border_l(2)
+      .border_color(NOIR.rose)
+      .rounded_r(2)
+      .pl(12)
+      .pr(14)
+      .py(10)
+      .child(
+        div()
+          .flex_none()
+          .font_family(FONTS.mono)
+          .text_size(15)
+          .font_semibold()
+          .text_color(NOIR.rose)
+          .child("›"),
+      )
+      .child(
+        div()
+          .flex_1()
+          .min_w(0)
+          .font_family(FONTS.mono)
+          .text_size(13.5)
+          .text_color(NOIR.text)
+          .child((text ?? "").trim()),
+      )
+      .when(Boolean(timestamp), (el) =>
+        el.child(
+          div()
+            .flex_none()
+            .font_family(FONTS.mono)
+            .text_size(11)
+            .text_color(NOIR.subtle)
+            .child(timestamp),
+        ),
+      );
+  }
+
+  renderToolTraceBlock(tools, keyPrefix) {
+    if (!Array.isArray(tools) || tools.length === 0) return null;
 
     return v_flex()
-      .id(key)
+      .id(`tools-${keyPrefix}`)
       .w_full()
-      .bg(p.surface)
-      .border(1)
-      .border_color(tool.is_error ? p.error : p.border)
-      .rounded(4)
-      .px(10)
-      .py(6)
+      .border_l(1)
+      .border_color(NOIR.border)
+      .pl(12)
+      .py(2)
       .gap(4)
-      .child(
-        h_flex()
-          .id(`${key}-hdr`)
-          .w_full()
-          .items_center()
-          .justify_between()
-          .gap(8)
-          .cursor_pointer()
-          .on_click((_e, cx) => {
-            if (this.expandedTools.has(key)) this.expandedTools.delete(key);
-            else this.expandedTools.add(key);
-            cx.notify();
-          })
-          .child(
-            h_flex()
-              .flex_1()
-              .min_w(0)
-              .items_center()
-              .gap(6)
-              .when(isRunning, (el) =>
-                el.child(
+      .children(
+        tools.map((tool, idx) => {
+          const key = `${keyPrefix}-${tool.call_id ?? idx}`;
+          const expanded = this.expandedTools.has(key);
+          const isRunning = tool.status === "running";
+          const compactArgs = formatCompactJson(tool.args, 100);
+          const dur = formatDuration(tool.duration_ms);
+          const outcomeText = isRunning
+            ? "running…"
+            : tool.is_error
+              ? dur
+                ? `error · ${dur}`
+                : "error"
+              : dur
+                ? `ok · ${dur}`
+                : "ok";
+          const outcomeColor = isRunning
+            ? NOIR.blue
+            : tool.is_error
+              ? NOIR.love
+              : NOIR.green;
+          const hasDetails =
+            (tool.args !== undefined && tool.args !== null) || Boolean(tool.output);
+
+          return v_flex()
+            .id(key)
+            .w_full()
+            .gap(4)
+            .child(
+              h_flex()
+                .id(`${key}-row`)
+                .w_full()
+                .items_center()
+                .gap(8)
+                .px(4)
+                .py(1)
+                .rounded(2)
+                .font_family(FONTS.mono)
+                .text_size(12)
+                .when(hasDetails, (row) =>
+                  row
+                    .cursor_pointer()
+                    .hover((s) => s.bg(NOIR.overlay))
+                    .on_click((_e, cx) => {
+                      if (this.expandedTools.has(key)) this.expandedTools.delete(key);
+                      else this.expandedTools.add(key);
+                      cx.notify();
+                    }),
+                )
+                .child(
                   div()
-                    .text_size(11)
-                    .text_color(p.working)
-                    .frames(SPINNER_FRAMES, 90),
-                ),
-              )
-              .when(!isRunning, (el) =>
-                el.child(div().size(6).rounded(3).flex_none().bg(badgeColor)),
-              )
-              .child(
-                div()
-                  .text_size(12)
-                  .font_semibold()
-                  .text_color(p.fg)
-                  .whitespace_nowrap()
-                  .child(tool.tool_name ?? "tool"),
-              )
-              .when(Boolean(previewArgs), (el) =>
-                el.child(
+                    .flex_none()
+                    .text_color(NOIR.subtle)
+                    .child(expanded ? "▾" : "▸"),
+                )
+                .child(
                   div()
-                    .flex_1()
-                    .min_w(0)
-                    .truncate()
-                    .text_size(11)
-                    .text_color(p.dim)
-                    .child(previewArgs),
+                    .flex_none()
+                    .text_color(NOIR.iris)
+                    .whitespace_nowrap()
+                    .child(tool.tool_name ?? "tool"),
+                )
+                .when(Boolean(compactArgs), (row) =>
+                  row.child(
+                    div()
+                      .flex_1()
+                      .min_w(0)
+                      .truncate()
+                      .text_color(NOIR.subtle)
+                      .child(compactArgs),
+                  ),
+                )
+                .when(!compactArgs, (row) => row.child(div().flex_1()))
+                .child(
+                  h_flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(5)
+                    .when(isRunning, (right) =>
+                      right.child(
+                        div()
+                          .text_size(11.5)
+                          .text_color(NOIR.blue)
+                          .frames(SPINNER_FRAMES, 90),
+                      ),
+                    )
+                    .child(
+                      div()
+                        .text_color(outcomeColor)
+                        .whitespace_nowrap()
+                        .child(outcomeText),
+                    ),
                 ),
+            )
+            .when(expanded && hasDetails, (el) =>
+              el.child(
+                v_flex()
+                  .w_full()
+                  .bg(NOIR.crust)
+                  .border(1)
+                  .border_color(NOIR.border)
+                  .rounded(4)
+                  .px(10)
+                  .py(8)
+                  .gap(6)
+                  .font_family(FONTS.mono)
+                  .when(tool.args !== undefined && tool.args !== null, (inner) =>
+                    inner.child(
+                      div()
+                        .w_full()
+                        .text_size(11.5)
+                        .text_color(NOIR.subtle)
+                        .child(`args: ${extractText(tool.args)}`),
+                    ),
+                  )
+                  .when(Boolean(tool.output), (inner) =>
+                    inner.child(
+                      div()
+                        .w_full()
+                        .text_size(12)
+                        .text_color(tool.is_error ? NOIR.love : NOIR.text)
+                        .child(String(tool.output)),
+                    ),
+                  ),
               ),
-          )
-          .child(
-            h_flex()
-              .flex_none()
-              .items_center()
-              .gap(6)
-              .when(typeof tool.duration_ms === "number", (el) =>
-                el.child(
-                  div()
-                    .text_size(10.5)
-                    .text_color(p.dim)
-                    .child(`${tool.duration_ms}ms`),
-                ),
-              )
-              .child(
-                div()
-                  .text_size(10.5)
-                  .font_medium()
-                  .text_color(badgeColor)
-                  .child(badgeText),
-              )
-              .child(
-                div()
-                  .text_size(10.5)
-                  .text_color(p.muted)
-                  .child(expanded ? "▾" : "▸"),
-              ),
-          ),
-      )
-      .when(!expanded && Boolean(previewOut), (el) =>
+            );
+        }),
+      );
+  }
+
+  renderAssistantTurn({ id, text, tools }) {
+    const bodyText = (text ?? "").trim();
+    const hasTools = Array.isArray(tools) && tools.length > 0;
+
+    return v_flex()
+      .id(`turn-assistant-${id}`)
+      .w_full()
+      .max_w(STREAM_MAX_WIDTH)
+      .pl(26)
+      .gap(10)
+      .when(hasTools, (el) => el.child(this.renderToolTraceBlock(tools, `msgtool-${id}`)))
+      .when(Boolean(bodyText), (el) =>
         el.child(
           div()
             .w_full()
-            .truncate()
-            .text_size(11.5)
-            .text_color(tool.is_error ? p.error : p.muted)
-            .child(previewOut),
+            .font_family(FONTS.sans)
+            .text_size(14.5)
+            .text_color(NOIR.text)
+            .child(
+              TextView.markdown(`md-${id}`, bodyText)
+                .raw_html(false)
+                .selectable(true)
+                .scrollable(false),
+            ),
         ),
-      )
-      .when(expanded, (el) =>
-        el
-          .when(tool.args !== undefined && tool.args !== null, (inner) =>
-            inner.child(
-              div()
-                .w_full()
-                .bg(p.bg)
-                .rounded(3)
-                .px(8)
-                .py(5)
-                .text_size(11)
-                .text_color(p.muted)
-                .child(`args: ${extractText(tool.args)}`),
-            ),
-          )
-          .when(Boolean(tool.output), (inner) =>
-            inner.child(
-              div()
-                .w_full()
-                .bg(p.bg)
-                .rounded(3)
-                .px(8)
-                .py(5)
-                .text_size(11.5)
-                .text_color(tool.is_error ? p.error : p.fg)
-                .child(String(tool.output)),
-            ),
-          ),
       );
   }
 
-  renderNeedsInputCard(record, p) {
+  renderNoticeLine(id, text, isError = false) {
+    return div()
+      .id(`notice-${id}`)
+      .w_full()
+      .max_w(STREAM_MAX_WIDTH)
+      .pl(26)
+      .child(
+        div()
+          .w_full()
+          .border_l(isError ? 2 : 1)
+          .border_color(isError ? NOIR.love : NOIR.border)
+          .pl(12)
+          .py(2)
+          .font_family(FONTS.mono)
+          .text_size(12)
+          .text_color(isError ? NOIR.love : NOIR.muted)
+          .child(text),
+      );
+  }
+
+  renderThinkingTrace(id, thinkingText) {
+    return div()
+      .id(id)
+      .w_full()
+      .max_w(STREAM_MAX_WIDTH)
+      .pl(26)
+      .child(
+        div()
+          .w_full()
+          .border_l(1)
+          .border_color(NOIR.border)
+          .pl(12)
+          .py(2)
+          .font_family(FONTS.mono)
+          .text_size(12)
+          .italic()
+          .text_color(NOIR.muted)
+          .child(formatCompactJson(thinkingText, 240)),
+      );
+  }
+
+  renderStreamingTurn(id, streamText) {
+    const trimmed = (streamText ?? "").trim();
+    return v_flex()
+      .id(id)
+      .w_full()
+      .max_w(STREAM_MAX_WIDTH)
+      .pl(26)
+      .gap(8)
+      .when(Boolean(trimmed), (el) =>
+        el.child(
+          div()
+            .w_full()
+            .font_family(FONTS.sans)
+            .text_size(14.5)
+            .text_color(NOIR.text)
+            .child(
+              TextView.markdown(`md-${id}`, streamText)
+                .raw_html(false)
+                .selectable(true)
+                .scrollable(false),
+            ),
+        ),
+      )
+      .child(
+        h_flex()
+          .items_center()
+          .gap(6)
+          .font_family(FONTS.mono)
+          .text_size(11.5)
+          .child(div().text_color(NOIR.blue).frames(SPINNER_FRAMES, 90))
+          .child(div().text_color(NOIR.muted).child("escribiendo…")),
+      );
+  }
+
+  renderNeedsInputInline(record) {
     const worker = this.workers.get(record.worker_id);
     const workerLabel = worker?.label ?? record.worker_id;
+    const profileSuffix = worker?.profile_id ? ` (${worker.profile_id})` : "";
     const isCurrentWorker = this.activeWorkerId === record.worker_id;
     const kind = record.kind ?? "input";
-
-    const actionButton = (id, label, onClick, variant = "default") => {
-      const isPrimary = variant === "primary";
-      const isDanger = variant === "danger";
-      return div()
-        .id(id)
-        .px(10)
-        .py(5)
-        .rounded(4)
-        .border(1)
-        .border_color(isPrimary ? p.blocked : isDanger ? p.error : p.border)
-        .bg(isPrimary ? p.blocked : p.surface)
-        .text_size(12)
-        .font_medium()
-        .text_color(isPrimary ? p.ink : isDanger ? p.error : p.fg)
-        .cursor_pointer()
-        .hover((s) => s.bg(isPrimary ? p.solid : p.hover))
-        .on_click(onClick)
-        .child(label);
-    };
-
     const inputState = kind === "input" ? this.inputStates.get(record.id) : null;
+    const isConnected = this.connState === "connected";
 
-    return v_flex()
+    return div()
       .id(`needs-input-${record.id}`)
       .w_full()
-      .flex_none()
-      .bg(p.surface)
-      .border(1)
-      .border_color(p.blocked)
-      .rounded(5)
-      .px(12)
-      .py(9)
-      .gap(7)
-      .child(
-        h_flex()
-          .w_full()
-          .items_center()
-          .justify_between()
-          .gap(8)
-          .child(
-            h_flex()
-              .items_center()
-              .gap(7)
-              .min_w(0)
-              .child(
-                div()
-                  .px(6)
-                  .py(1)
-                  .rounded(3)
-                  .bg(p.blocked)
-                  .text_size(10.5)
-                  .font_bold()
-                  .text_color(p.ink)
-                  .child("NEEDS INPUT"),
-              )
-              .child(
-                div()
-                  .text_size(12)
-                  .font_semibold()
-                  .text_color(p.fg)
-                  .truncate()
-                  .child(workerLabel),
-              )
-              .child(
-                div()
-                  .text_size(11)
-                  .text_color(p.dim)
-                  .child(`[${kind}]`),
-              ),
-          )
-          .when(!isCurrentWorker, (el) =>
-            el.child(
-              div()
-                .id(`ni-open-${record.id}`)
-                .px(7)
-                .py(2)
-                .rounded(3)
-                .border(1)
-                .border_color(p.border)
-                .text_size(11)
-                .text_color(p.muted)
-                .cursor_pointer()
-                .hover((s) => s.bg(p.hover).text_color(p.fg))
-                .on_click((_e, cx) => this.selectWorker(record.worker_id, cx))
-                .child("Inspect worker →"),
-            ),
-          ),
-      )
+      .max_w(STREAM_MAX_WIDTH)
+      .pl(isCurrentWorker ? 0 : 26)
       .child(
         div()
           .w_full()
-          .text_size(12.5)
-          .text_color(p.fg)
-          .child(record.prompt ?? "Worker is waiting for input."),
-      )
-      .when(kind === "confirm", (el) =>
-        el.child(
-          h_flex()
-            .gap(8)
-            .flex_wrap()
-            .child(
-              actionButton(
-                `ni-yes-${record.id}`,
-                "Confirm",
-                (_e, cx) =>
-                  this.respondInput(record.worker_id, record.id, { kind: "confirmed", confirmed: true }, cx),
-                "primary",
-              ),
-            )
-            .child(
-              actionButton(
-                `ni-no-${record.id}`,
-                "Deny",
-                (_e, cx) =>
-                  this.respondInput(record.worker_id, record.id, { kind: "confirmed", confirmed: false }, cx),
-                "danger",
-              ),
-            )
-            .child(
-              actionButton(`ni-cancel-${record.id}`, "Cancel", (_e, cx) =>
-                this.respondInput(record.worker_id, record.id, { kind: "cancelled" }, cx),
-              ),
-            ),
-        ),
-      )
-      .when(kind === "select", (el) =>
-        el.child(
-          h_flex()
-            .gap(6)
-            .flex_wrap()
-            .children(
-              (record.options ?? []).map((opt, idx) =>
-                actionButton(
-                  `ni-opt-${record.id}-${idx}`,
-                  String(opt),
-                  (_e, cx) =>
-                    this.respondInput(
-                      record.worker_id,
-                      record.id,
-                      { kind: "selected", value: String(opt) },
-                      cx,
-                    ),
-                  idx === 0 ? "primary" : "default",
-                ),
-              ),
-            )
-            .child(
-              actionButton(`ni-sel-cancel-${record.id}`, "Cancel", (_e, cx) =>
-                this.respondInput(record.worker_id, record.id, { kind: "cancelled" }, cx),
-              ),
-            ),
-        ),
-      )
-      .when(kind === "input", (el) =>
-        el.child(
-          h_flex()
-            .w_full()
-            .gap(6)
-            .items_center()
-            .when(Boolean(inputState), (row) =>
-              row.child(
-                div()
-                  .flex_1()
-                  .min_w(0)
-                  .bg(p.bg)
-                  .border(1)
-                  .border_color(p.input)
-                  .rounded(4)
-                  .px(8)
-                  .py(4)
-                  .text_size(12.5)
-                  .text_color(p.fg)
-                  .child(Input.new(inputState)),
-              ),
-            )
-            .child(
-              actionButton(
-                `ni-submit-${record.id}`,
-                "Send",
-                (_e, cx) => {
-                  const val = inputState?.value()?.trim() ?? "";
-                  if (!val) return;
-                  this.respondInput(record.worker_id, record.id, { kind: "text", value: val }, cx);
-                },
-                "primary",
-              ),
-            )
-            .child(
-              actionButton(`ni-in-cancel-${record.id}`, "Cancel", (_e, cx) =>
-                this.respondInput(record.worker_id, record.id, { kind: "cancelled" }, cx),
-              ),
-            ),
-        ),
-      );
-  }
-
-  renderMessageCard({ id, role, label, text, tools, timestamp, accentColor }, p) {
-    const isUser = role === "user";
-    const isSystem = role === "system_notice" || role === "state" || role === "milestone";
-    const isError = role === "error";
-    const bg = isUser ? p.raised : isError ? p.surface : isSystem ? p.chrome : p.surface;
-    const borderCol = isError ? p.error : isUser ? p.input : p.border;
-    const roleColor =
-      accentColor ?? (isUser ? p.accent : isError ? p.error : isSystem ? p.dim : p.working);
-    const bodyText = (text ?? "").trim();
-
-    return v_flex()
-      .id(`card-${id}`)
-      .w_full()
-      .bg(bg)
-      .border(1)
-      .border_color(borderCol)
-      .rounded(5)
-      .px(12)
-      .py(9)
-      .gap(6)
-      .child(
-        h_flex()
-          .w_full()
-          .items_center()
-          .justify_between()
-          .gap(8)
-          .child(
-            div()
-              .text_size(11)
-              .font_semibold()
-              .text_color(roleColor)
-              .child(label),
-          )
-          .when(Boolean(timestamp), (el) =>
-            el.child(div().text_size(10.5).text_color(p.dim).child(timestamp)),
-          ),
-      )
-      .when(Array.isArray(tools) && tools.length > 0, (el) =>
-        el.child(
-          v_flex()
-            .w_full()
-            .gap(4)
-            .children(tools.map((tool) => this.renderToolCard(tool, `msgtool-${id}`, p))),
-        ),
-      )
-      .when(Boolean(bodyText), (el) =>
-        el.child(
-          TextView.markdown(`md-${id}`, bodyText)
-            .raw_html(false)
-            .selectable(true)
-            .scrollable(false),
-        ),
-      );
-  }
-
-  renderSidebar(p) {
-    const sorted = this.sortedWorkers();
-    const totalPending = Array.from(this.pendingInputs.values()).filter((i) => i.status === "open").length;
-    const inCentral = this.activeWorkerId === null;
-    const overlayId = props()?.overlay;
-
-    const connDotColor =
-      this.connState === "connected"
-        ? p.done
-        : this.connState === "connecting" || this.connState === "authenticating"
-          ? p.blocked
-          : p.error;
-
-    const connLabel =
-      this.connState === "connected"
-        ? "Connected"
-        : this.connState === "connecting"
-          ? "Connecting…"
-          : this.connState === "authenticating"
-            ? "Authenticating…"
-            : this.connState === "error"
-              ? "Auth Error"
-              : "Offline";
-
-    return v_flex()
-      .id("sidebar")
-      .w(268)
-      .flex_none()
-      .h_full()
-      .bg(p.chrome)
-      .border_r(1)
-      .border_color(p.border)
-      .child(
-        // Sidebar header
-        h_flex()
-          .w_full()
-          .h(42)
-          .flex_none()
-          .px(12)
-          .items_center()
-          .justify_between()
+          .bg(NOIR.surface)
+          .border_t(1)
           .border_b(1)
-          .border_color(p.border)
-          .child(
-            h_flex()
-              .items_center()
-              .gap(7)
-              .min_w(0)
-              .child(div().size(8).rounded(4).flex_none().bg(connDotColor))
-              .child(
-                div()
-                  .text_size(12)
-                  .font_bold()
-                  .text_color(p.fg)
-                  .truncate()
-                  .child("VESAPA ORCHESTRATOR"),
-              ),
-          )
-          .when(Boolean(overlayId), (el) =>
-            el.child(
-              div()
-                .id("close-overlay-btn")
-                .px(6)
-                .py(2)
-                .rounded(3)
-                .text_size(12)
-                .text_color(p.muted)
-                .cursor_pointer()
-                .hover((s) => s.bg(p.hover).text_color(p.fg))
-                .on_click(() => closeOverlay(overlayId))
-                .child("✕"),
-            ),
-          ),
-      )
-      .child(
-        // Central Chat button
-        div()
-          .w_full()
-          .flex_none()
-          .p(8)
-          .border_b(1)
-          .border_color(p.border)
+          .border_color(NOIR.border)
           .child(
             v_flex()
-              .id("nav-central-chat")
               .w_full()
-              .px(10)
-              .py(8)
-              .rounded(4)
-              .gap(3)
-              .cursor_pointer()
-              .border(1)
-              .border_color(inCentral ? p.accent : p.border)
-              .bg(inCentral ? p.selected : p.surface)
-              .when(!inCentral, (el) => el.hover((s) => s.bg(p.hover)))
-              .on_click((_e, cx) => this.selectCentralChat(cx))
+              .border_l(3)
+              .border_color(NOIR.gold)
+              .px(14)
+              .py(10)
+              .gap(8)
               .child(
                 h_flex()
                   .w_full()
                   .items_center()
-                  .justify_between()
-                  .gap(6)
-                  .child(
-                    h_flex()
-                      .items_center()
-                      .gap(6)
-                      .child(
-                        div()
-                          .text_size(12.5)
-                          .font_semibold()
-                          .text_color(p.fg)
-                          .child("Central Chat"),
-                      ),
-                  )
-                  .when(this.chatStreaming, (el) =>
-                    el.child(
-                      div()
-                        .text_size(11)
-                        .text_color(p.working)
-                        .frames(SPINNER_FRAMES, 90),
-                    ),
-                  ),
+                  .gap(8)
+                  .font_family(FONTS.mono)
+                  .text_size(12)
+                  .text_color(NOIR.gold)
+                  .child(`◆ NEEDS INPUT · ${workerLabel}${profileSuffix}`),
               )
               .child(
                 div()
-                  .text_size(11)
-                  .text_color(p.muted)
-                  .truncate()
-                  .child(
-                    this.profiles.length > 0
-                      ? `${this.profiles.length} profile${this.profiles.length === 1 ? "" : "s"} available`
-                      : "Orchestrator session",
-                  ),
-              ),
-          ),
-      )
-      .child(
-        // Workers section header
-        h_flex()
-          .w_full()
-          .flex_none()
-          .px(12)
-          .py(7)
-          .items_center()
-          .justify_between()
-          .border_b(1)
-          .border_color(p.border)
-          .child(
-            div()
-              .text_size(10.5)
-              .font_semibold()
-              .text_color(p.muted)
-              .child(`WORKERS (${sorted.length})`),
-          )
-          .when(totalPending > 0, (el) =>
-            el.child(
-              div()
-                .px(6)
-                .py(1)
-                .rounded(3)
-                .bg(p.blocked)
-                .text_size(10.5)
-                .font_bold()
-                .text_color(p.ink)
-                .child(`${totalPending} input`),
-            ),
-          ),
-      )
-      .child(
-        // Scrollable worker list
-        v_flex()
-          .id("worker-list-scroll")
-          .flex_1()
-          .min_h(0)
-          .w_full()
-          .p(8)
-          .gap(6)
-          .overflow_y_scrollbar()
-          .when(sorted.length === 0, (el) =>
-            el.child(
-              v_flex()
-                .w_full()
-                .px(10)
-                .py(14)
-                .rounded(4)
-                .bg(p.surface)
-                .border(1)
-                .border_color(p.border)
-                .gap(4)
-                .child(
-                  div()
-                    .text_size(12)
-                    .font_medium()
-                    .text_color(p.muted)
-                    .child("No active workers"),
-                )
-                .child(
-                  div()
-                    .text_size(11)
-                    .text_color(p.dim)
-                    .child("Ask Central Chat to spawn a worker with any available profile."),
-                ),
-            ),
-          )
-          .children(
-            sorted.map(({ worker, pendingCount }) => {
-              const selected = this.activeWorkerId === worker.id;
-              const st = statusStyle(worker.status, p);
-              const summary = (worker.latest_summary ?? "").trim() || "No updates yet";
-              return v_flex()
-                .id(`worker-item-${worker.id}`)
-                .w_full()
-                .px(9)
-                .py(7)
-                .rounded(4)
-                .gap(4)
-                .cursor_pointer()
-                .border(1)
-                .border_color(selected ? p.accent : pendingCount > 0 ? p.blocked : p.border)
-                .bg(selected ? p.selected : p.surface)
-                .when(!selected, (el) => el.hover((s) => s.bg(p.hover)))
-                .on_click((_e, cx) => this.selectWorker(worker.id, cx))
-                .child(
+                  .w_full()
+                  .font_family(FONTS.sans)
+                  .text_size(14)
+                  .text_color(NOIR.text)
+                  .child(record.prompt ?? "El worker necesita una confirmación para continuar."),
+              )
+              .when(kind === "confirm", (el) =>
+                el.child(
                   h_flex()
-                    .w_full()
                     .items_center()
-                    .justify_between()
-                    .gap(6)
+                    .gap(8)
+                    .flex_wrap()
                     .child(
-                      h_flex()
-                        .flex_1()
-                        .min_w(0)
-                        .items_center()
-                        .gap(6)
-                        .when(st.active, (row) =>
-                          row.child(
-                            div()
-                              .text_size(11)
-                              .text_color(st.color)
-                              .frames(SPINNER_FRAMES, 90),
+                      this.renderButton(
+                        `ni-yes-${record.id}`,
+                        "Aprobar",
+                        (_e, cx) =>
+                          this.respondInput(
+                            record.worker_id,
+                            record.id,
+                            { kind: "confirmed", confirmed: true },
+                            cx,
                           ),
-                        )
-                        .when(!st.active, (row) =>
-                          row.child(div().size(7).rounded(4).flex_none().bg(st.color)),
-                        )
-                        .child(
-                          div()
-                            .flex_1()
-                            .min_w(0)
-                            .truncate()
-                            .text_size(12)
-                            .font_semibold()
-                            .text_color(p.fg)
-                            .child(worker.label || worker.id),
-                        ),
+                        "primary",
+                        !isConnected,
+                      ),
                     )
-                    .when(pendingCount > 0, (row) =>
+                    .when(!isCurrentWorker, (row) =>
                       row.child(
-                        div()
-                          .px(5)
-                          .py(1)
-                          .rounded(3)
-                          .flex_none()
-                          .bg(p.blocked)
-                          .text_size(10)
-                          .font_bold()
-                          .text_color(p.ink)
-                          .child(String(pendingCount)),
+                        this.renderButton(
+                          `ni-open-${record.id}`,
+                          "Abrir vista directa",
+                          (_e, cx) => this.selectWorker(record.worker_id, cx),
+                          "ghost",
+                        ),
+                      ),
+                    )
+                    .child(
+                      this.renderButton(
+                        `ni-no-${record.id}`,
+                        "Rechazar",
+                        (_e, cx) =>
+                          this.respondInput(
+                            record.worker_id,
+                            record.id,
+                            { kind: "confirmed", confirmed: false },
+                            cx,
+                          ),
+                        "danger",
+                        !isConnected,
                       ),
                     ),
-                )
-                .child(
+                ),
+              )
+              .when(kind === "select", (el) =>
+                el.child(
                   h_flex()
-                    .w_full()
                     .items_center()
-                    .gap(5)
-                    .child(
-                      div()
-                        .px(5)
-                        .py(1)
-                        .rounded(3)
-                        .bg(p.bg)
-                        .text_size(10)
-                        .font_medium()
-                        .text_color(st.color)
-                        .child(st.label),
+                    .gap(8)
+                    .flex_wrap()
+                    .children(
+                      (record.options ?? []).map((opt, idx) =>
+                        this.renderButton(
+                          `ni-opt-${record.id}-${idx}`,
+                          String(opt),
+                          (_e, cx) =>
+                            this.respondInput(
+                              record.worker_id,
+                              record.id,
+                              { kind: "selected", value: String(opt) },
+                              cx,
+                            ),
+                          idx === 0 ? "primary" : "ghost",
+                          !isConnected,
+                        ),
+                      ),
+                    )
+                    .when(!isCurrentWorker, (row) =>
+                      row.child(
+                        this.renderButton(
+                          `ni-sel-open-${record.id}`,
+                          "Abrir vista directa",
+                          (_e, cx) => this.selectWorker(record.worker_id, cx),
+                          "ghost",
+                        ),
+                      ),
                     )
                     .child(
-                      div()
-                        .px(5)
-                        .py(1)
-                        .rounded(3)
-                        .bg(p.bg)
-                        .text_size(10)
-                        .text_color(p.iris)
-                        .truncate()
-                        .child(worker.profile_id || "worker"),
+                      this.renderButton(
+                        `ni-sel-cancel-${record.id}`,
+                        "Cancelar",
+                        (_e, cx) =>
+                          this.respondInput(
+                            record.worker_id,
+                            record.id,
+                            { kind: "cancelled" },
+                            cx,
+                          ),
+                        "danger",
+                        !isConnected,
+                      ),
                     ),
-                )
-                .child(
-                  div()
+                ),
+              )
+              .when(kind === "input", (el) =>
+                el.child(
+                  v_flex()
                     .w_full()
-                    .truncate()
-                    .text_size(11)
-                    .text_color(p.muted)
-                    .child(summary),
-                );
-            }),
-          ),
-      )
-      .child(
-        // Sidebar footer: daemon connection pill + reconnect
-        h_flex()
-          .w_full()
-          .flex_none()
-          .px(10)
-          .py(8)
-          .items_center()
-          .justify_between()
-          .gap(6)
-          .border_t(1)
-          .border_color(p.border)
-          .child(
-            h_flex()
-              .flex_1()
-              .min_w(0)
-              .items_center()
-              .gap(6)
-              .child(div().size(7).rounded(4).flex_none().bg(connDotColor))
-              .child(
-                div()
-                  .text_size(11)
-                  .text_color(p.muted)
-                  .truncate()
-                  .child(connLabel),
+                    .gap(8)
+                    .when(Boolean(inputState), (inner) =>
+                      inner.child(
+                        div()
+                          .w_full()
+                          .bg(NOIR.crust)
+                          .border(1)
+                          .border_color(NOIR.border)
+                          .rounded(2)
+                          .px(10)
+                          .py(6)
+                          .font_family(FONTS.mono)
+                          .text_size(13)
+                          .text_color(NOIR.text)
+                          .child(Input.new(inputState)),
+                      ),
+                    )
+                    .child(
+                      h_flex()
+                        .items_center()
+                        .gap(8)
+                        .flex_wrap()
+                        .child(
+                          this.renderButton(
+                            `ni-submit-${record.id}`,
+                            "Enviar",
+                            (_e, cx) => {
+                              const val = inputState?.value()?.trim() ?? "";
+                              if (!val) return;
+                              this.respondInput(
+                                record.worker_id,
+                                record.id,
+                                { kind: "text", value: val },
+                                cx,
+                              );
+                            },
+                            "primary",
+                            !isConnected,
+                          ),
+                        )
+                        .when(!isCurrentWorker, (row) =>
+                          row.child(
+                            this.renderButton(
+                              `ni-in-open-${record.id}`,
+                              "Abrir vista directa",
+                              (_e, cx) => this.selectWorker(record.worker_id, cx),
+                              "ghost",
+                            ),
+                          ),
+                        )
+                        .child(
+                          this.renderButton(
+                            `ni-in-cancel-${record.id}`,
+                            "Cancelar",
+                            (_e, cx) =>
+                              this.respondInput(
+                                record.worker_id,
+                                record.id,
+                                { kind: "cancelled" },
+                                cx,
+                              ),
+                            "danger",
+                            !isConnected,
+                          ),
+                        ),
+                    ),
+                ),
               ),
-          )
-          .when(this.connState !== "connected", (el) =>
-            el.child(
-              div()
-                .id("sidebar-reconnect-btn")
-                .px(7)
-                .py(3)
-                .rounded(3)
-                .bg(p.surface)
-                .border(1)
-                .border_color(p.border)
-                .text_size(11)
-                .text_color(p.fg)
-                .cursor_pointer()
-                .hover((s) => s.bg(p.hover))
-                .on_click((_e, cx) => this.manualReconnect(cx))
-                .child("Reconnect"),
-            ),
           ),
       );
   }
 
-  renderCentralFeed(p) {
+  renderCentralFeed() {
     const nodes = [];
+
+    // Subtle top hairline context line (01-terminal-stream.html .banner-meta)
+    nodes.push(
+      h_flex()
+        .id("central-banner-meta")
+        .w_full()
+        .max_w(STREAM_MAX_WIDTH)
+        .items_center()
+        .justify_between()
+        .gap(12)
+        .pb(12)
+        .border_b(1)
+        .border_color(NOIR.border)
+        .font_family(FONTS.mono)
+        .text_size(12)
+        .child(
+          h_flex()
+            .items_center()
+            .gap(6)
+            .min_w(0)
+            .child(
+              div()
+                .text_color(NOIR.rose)
+                .font_medium()
+                .whitespace_nowrap()
+                .child("Orquestador Central"),
+            )
+            .child(
+              div()
+                .text_color(NOIR.muted)
+                .truncate()
+                .child("· contexto neutral (multi-ubicación)"),
+            ),
+        )
+        .child(
+          div()
+            .flex_none()
+            .text_color(NOIR.muted)
+            .whitespace_nowrap()
+            .child("contexto acotado · workers aislados"),
+        ),
+    );
 
     if (this.chatHasMore) {
       nodes.push(
         h_flex()
           .id("load-older-row")
           .w_full()
+          .max_w(STREAM_MAX_WIDTH)
           .justify_center()
-          .py(2)
           .child(
-            div()
-              .id("load-older-btn")
-              .px(10)
-              .py(4)
-              .rounded(4)
-              .bg(p.surface)
-              .border(1)
-              .border_color(p.border)
-              .text_size(11.5)
-              .text_color(p.muted)
-              .cursor_pointer()
-              .hover((s) => s.bg(p.hover).text_color(p.fg))
-              .on_click((_e, cx) => this.loadOlderChat(cx))
-              .child("Load earlier messages"),
+            this.renderButton(
+              "load-older-btn",
+              this.loadingOlderChat ? "Cargando…" : "Cargar mensajes anteriores",
+              (_e, cx) => this.loadOlderChat(cx),
+              "ghost",
+              this.loadingOlderChat,
+            ),
           ),
       );
     }
@@ -1940,34 +2043,32 @@ export default class VesapaOrchestrator extends View {
         v_flex()
           .id("central-empty-state")
           .w_full()
-          .py(24)
-          .px(16)
-          .bg(p.surface)
-          .border(1)
-          .border_color(p.border)
-          .rounded(6)
-          .gap(6)
+          .max_w(STREAM_MAX_WIDTH)
+          .py(12)
+          .gap(10)
           .child(
             div()
-              .text_size(13.5)
+              .font_family(FONTS.serif)
+              .text_size(20)
               .font_semibold()
-              .text_color(p.fg)
-              .child("Central Orchestrator"),
+              .text_color(NOIR.text)
+              .child("Orquestador Central"),
           )
           .child(
             div()
-              .text_size(12)
-              .text_color(p.muted)
+              .font_family(FONTS.sans)
+              .text_size(14)
+              .text_color(NOIR.subtle)
               .child(
                 this.connState === "connected"
-                  ? "Ask the orchestrator to plan work, spawn role-based workers, or report progress across active agents."
-                  : `Waiting for orchestrator-daemon connection on ${this.daemonUrl}.`,
+                  ? "Pedile una tarea, lanzá workers aislados en cualquier carpeta o consultá el estado de los agentes activos."
+                  : `Esperando conexión con orchestrator-daemon en ${this.daemonUrl}.`,
               ),
           )
           .when(this.profiles.length > 0, (el) =>
             el.child(
               h_flex()
-                .pt(4)
+                .pt(2)
                 .gap(6)
                 .flex_wrap()
                 .children(
@@ -1975,12 +2076,12 @@ export default class VesapaOrchestrator extends View {
                     div()
                       .px(7)
                       .py(2)
-                      .rounded(3)
-                      .bg(p.bg)
+                      .rounded(2)
                       .border(1)
-                      .border_color(p.border)
+                      .border_color(NOIR.border)
+                      .font_family(FONTS.mono)
                       .text_size(11)
-                      .text_color(p.iris)
+                      .text_color(NOIR.iris)
                       .child(`${prof.id} · ${prof.name}`),
                   ),
                 ),
@@ -1990,634 +2091,674 @@ export default class VesapaOrchestrator extends View {
     }
 
     for (const msg of this.chatMessages) {
-      const roleLabel =
-        msg.role === "user"
-          ? "You"
-          : msg.role === "system_notice"
-            ? "System"
-            : "Orchestrator";
-      nodes.push(
-        this.renderMessageCard(
-          {
+      const text = extractText(msg.content);
+      if (msg.role === "user") {
+        nodes.push(
+          this.renderUserTurn({
             id: `chat-${msg.id}`,
-            role: msg.role,
-            label: roleLabel,
-            text: extractText(msg.content),
-            tools: msg.tools,
+            text,
             timestamp: formatTime(msg.created_at),
-          },
-          p,
-        ),
-      );
+          }),
+        );
+      } else if (msg.role === "system_notice") {
+        nodes.push(this.renderNoticeLine(`chat-${msg.id}`, text, false));
+      } else {
+        nodes.push(
+          this.renderAssistantTurn({
+            id: `chat-${msg.id}`,
+            text,
+            tools: msg.tools,
+          }),
+        );
+      }
     }
 
     if (this.chatThinkingText) {
-      nodes.push(
-        v_flex()
-          .id("chat-thinking-card")
-          .w_full()
-          .bg(p.chrome)
-          .border(1)
-          .border_color(p.border)
-          .rounded(5)
-          .px(10)
-          .py(7)
-          .gap(4)
-          .child(
-            div()
-              .text_size(10.5)
-              .font_semibold()
-              .text_color(p.dim)
-              .child("Thinking…"),
-          )
-          .child(
-            div()
-              .text_size(11.5)
-              .text_color(p.muted)
-              .italic()
-              .child(formatCompactJson(this.chatThinkingText, 280)),
-          ),
-      );
+      nodes.push(this.renderThinkingTrace("chat-thinking", this.chatThinkingText));
     }
 
     if (this.chatLiveTools.length > 0) {
       nodes.push(
-        v_flex()
-          .id("chat-live-tools")
+        div()
+          .id("chat-live-tools-wrap")
           .w_full()
-          .gap(4)
-          .children(this.chatLiveTools.map((tool) => this.renderToolCard(tool, "chat-live", p))),
+          .max_w(STREAM_MAX_WIDTH)
+          .pl(26)
+          .child(this.renderToolTraceBlock(this.chatLiveTools, "chat-live")),
       );
     }
 
     if (this.chatStreaming || this.chatStreamText) {
-      nodes.push(
-        v_flex()
-          .id("chat-streaming-card")
-          .w_full()
-          .bg(p.surface)
-          .border(1)
-          .border_color(p.working)
-          .rounded(5)
-          .px(12)
-          .py(9)
-          .gap(6)
-          .child(
-            h_flex()
-              .items_center()
-              .gap(6)
-              .child(
-                div()
-                  .text_size(11)
-                  .text_color(p.working)
-                  .frames(SPINNER_FRAMES, 90),
-              )
-              .child(
-                div()
-                  .text_size(11)
-                  .font_semibold()
-                  .text_color(p.working)
-                  .child("Orchestrator (streaming)"),
-              ),
-          )
-          .when(Boolean(this.chatStreamText.trim()), (el) =>
-            el.child(
-              TextView.markdown("md-chat-stream", this.chatStreamText)
-                .raw_html(false)
-                .selectable(true)
-                .scrollable(false),
-            ),
-          ),
-      );
+      nodes.push(this.renderStreamingTurn("chat-stream-live", this.chatStreamText));
+    }
+
+    for (const inp of this.visiblePendingInputsForCurrentView()) {
+      nodes.push(this.renderNeedsInputInline(inp));
     }
 
     return nodes;
   }
 
-  renderWorkerFeed(worker, p) {
+  renderWorkerFeed(worker) {
     const st = this.getWorkerStream(worker.id);
+    const historyItems = buildWorkerHistoryItems(st.history);
     const nodes = [];
 
+    // Context hairline inside worker stream
+    nodes.push(
+      h_flex()
+        .id(`worker-banner-meta-${worker.id}`)
+        .w_full()
+        .max_w(STREAM_MAX_WIDTH)
+        .items_center()
+        .justify_between()
+        .gap(12)
+        .pb(12)
+        .border_b(1)
+        .border_color(NOIR.border)
+        .font_family(FONTS.mono)
+        .text_size(12)
+        .child(
+          h_flex()
+            .items_center()
+            .gap(6)
+            .min_w(0)
+            .child(
+              div()
+                .text_color(NOIR.rose)
+                .font_medium()
+                .whitespace_nowrap()
+                .child(worker.label || worker.id),
+            )
+            .child(
+              div()
+                .text_color(NOIR.muted)
+                .truncate()
+                .child(
+                  `· perfil ${worker.profile_id || "worker"}${worker.cwd ? ` · ${worker.cwd}` : ""}`,
+                ),
+            ),
+        )
+        .child(
+          div()
+            .flex_none()
+            .text_color(NOIR.muted)
+            .whitespace_nowrap()
+            .child("worker aislado · escribile directo abajo"),
+        ),
+    );
+
     if (
-      st.history.length === 0 &&
+      historyItems.length === 0 &&
       st.liveItems.length === 0 &&
       !st.streaming &&
       !st.streamText &&
       st.liveTools.length === 0
     ) {
       nodes.push(
-        v_flex()
+        div()
           .id(`worker-empty-${worker.id}`)
           .w_full()
-          .py(20)
-          .px(14)
-          .bg(p.surface)
-          .border(1)
-          .border_color(p.border)
-          .rounded(5)
-          .gap(5)
+          .max_w(STREAM_MAX_WIDTH)
+          .py(10)
+          .font_family(FONTS.mono)
+          .text_size(12.5)
+          .text_color(NOIR.muted)
           .child(
-            div()
-              .text_size(12.5)
-              .font_semibold()
-              .text_color(p.fg)
-              .child(worker.label || worker.id),
-          )
-          .child(
-            div()
-              .text_size(12)
-              .text_color(p.muted)
-              .child(worker.latest_summary || "Subscribed to live worker stream. Waiting for events…"),
+            worker.latest_summary ||
+              "Suscripto al stream en vivo del worker. Esperando eventos…",
           ),
       );
     }
 
-    for (const ev of st.history) {
-      const payload = ev.payload ?? {};
-      if (ev.kind === "tool") {
+    for (const item of historyItems) {
+      if (item.kind === "tool_group") {
         nodes.push(
-          this.renderToolCard(
-            {
-              call_id: payload.call_id ?? `ev-${ev.id}`,
-              tool_name: payload.tool_name ?? "tool",
-              args: payload.args,
-              output: payload.output ?? payload.content ?? "",
-              status: payload.is_error ? "error" : "done",
-              is_error: Boolean(payload.is_error),
-              duration_ms: payload.duration_ms ?? null,
-            },
-            `whist-${worker.id}-${ev.id}`,
-            p,
-          ),
+          div()
+            .id(`whist-tg-${worker.id}-${item.id}`)
+            .w_full()
+            .max_w(STREAM_MAX_WIDTH)
+            .pl(26)
+            .child(this.renderToolTraceBlock(item.tools, `whist-${worker.id}-${item.id}`)),
         );
+      } else if (item.kind === "message") {
+        if (item.role === "user") {
+          nodes.push(
+            this.renderUserTurn({
+              id: `whist-${worker.id}-${item.id}`,
+              text: item.text,
+              timestamp: formatTime(item.created_at),
+            }),
+          );
+        } else {
+          nodes.push(
+            this.renderAssistantTurn({
+              id: `whist-${worker.id}-${item.id}`,
+              text: item.text,
+            }),
+          );
+        }
+      } else if (item.kind === "error") {
+        nodes.push(this.renderNoticeLine(`whist-${worker.id}-${item.id}`, item.text, true));
       } else {
-        const role =
-          ev.kind === "message"
-            ? payload.role ?? "assistant"
-            : ev.kind === "error"
-              ? "error"
-              : "system_notice";
-        const label =
-          ev.kind === "message"
-            ? role === "user"
-              ? "You (direct)"
-              : worker.label || "Worker"
-            : ev.kind === "milestone"
-              ? "Milestone"
-              : ev.kind === "input_request"
-                ? "Input Request"
-                : ev.kind === "input_response"
-                  ? "Input Response"
-                  : ev.kind === "error"
-                    ? "Error"
-                    : "State";
-        nodes.push(
-          this.renderMessageCard(
-            {
-              id: `whist-${worker.id}-${ev.id}`,
-              role,
-              label,
-              text: extractText(payload),
-              timestamp: formatTime(ev.created_at),
-            },
-            p,
-          ),
-        );
+        nodes.push(this.renderNoticeLine(`whist-${worker.id}-${item.id}`, item.text, false));
       }
     }
 
     for (const item of st.liveItems) {
-      const role = item.kind === "error" ? "error" : item.kind === "state" ? "state" : item.role;
-      const label =
-        item.kind === "error"
-          ? "Error"
-          : item.kind === "state"
-            ? "State"
-            : item.role === "user"
-              ? "You (direct)"
-              : worker.label || "Worker";
-      nodes.push(
-        this.renderMessageCard(
-          {
+      if (item.kind === "error") {
+        nodes.push(this.renderNoticeLine(`${worker.id}-${item.id}`, item.text, true));
+      } else if (item.kind === "notice" || item.kind === "state") {
+        nodes.push(this.renderNoticeLine(`${worker.id}-${item.id}`, item.text, false));
+      } else if (item.role === "user") {
+        nodes.push(
+          this.renderUserTurn({
             id: `${worker.id}-${item.id}`,
-            role,
-            label,
+            text: item.text,
+            timestamp: formatTime(item.created_at),
+          }),
+        );
+      } else {
+        nodes.push(
+          this.renderAssistantTurn({
+            id: `${worker.id}-${item.id}`,
             text: item.text,
             tools: item.tools,
-            timestamp: formatTime(item.created_at),
-          },
-          p,
-        ),
-      );
+          }),
+        );
+      }
     }
 
     if (st.thinkingText) {
-      nodes.push(
-        v_flex()
-          .id(`worker-thinking-${worker.id}`)
-          .w_full()
-          .bg(p.chrome)
-          .border(1)
-          .border_color(p.border)
-          .rounded(5)
-          .px(10)
-          .py(7)
-          .gap(4)
-          .child(div().text_size(10.5).font_semibold().text_color(p.dim).child("Thinking…"))
-          .child(
-            div()
-              .text_size(11.5)
-              .text_color(p.muted)
-              .italic()
-              .child(formatCompactJson(st.thinkingText, 280)),
-          ),
-      );
+      nodes.push(this.renderThinkingTrace(`worker-thinking-${worker.id}`, st.thinkingText));
     }
 
     if (st.liveTools.length > 0) {
       nodes.push(
-        v_flex()
-          .id(`worker-live-tools-${worker.id}`)
+        div()
+          .id(`worker-live-tools-wrap-${worker.id}`)
           .w_full()
-          .gap(4)
-          .children(
-            st.liveTools.map((tool) => this.renderToolCard(tool, `wlive-${worker.id}`, p)),
-          ),
+          .max_w(STREAM_MAX_WIDTH)
+          .pl(26)
+          .child(this.renderToolTraceBlock(st.liveTools, `wlive-${worker.id}`)),
       );
     }
 
     if (st.streaming || st.streamText) {
-      nodes.push(
-        v_flex()
-          .id(`worker-streaming-${worker.id}`)
-          .w_full()
-          .bg(p.surface)
-          .border(1)
-          .border_color(p.working)
-          .rounded(5)
-          .px(12)
-          .py(9)
-          .gap(6)
-          .child(
-            h_flex()
-              .items_center()
-              .gap(6)
-              .child(div().text_size(11).text_color(p.working).frames(SPINNER_FRAMES, 90))
-              .child(
-                div()
-                  .text_size(11)
-                  .font_semibold()
-                  .text_color(p.working)
-                  .child(`${worker.label || "Worker"} (streaming)`),
-              ),
-          )
-          .when(Boolean(st.streamText.trim()), (el) =>
-            el.child(
-              TextView.markdown(`md-worker-stream-${worker.id}`, st.streamText)
-                .raw_html(false)
-                .selectable(true)
-                .scrollable(false),
-            ),
-          ),
-      );
+      nodes.push(this.renderStreamingTurn(`worker-stream-live-${worker.id}`, st.streamText));
+    }
+
+    for (const inp of this.visiblePendingInputsForCurrentView()) {
+      nodes.push(this.renderNeedsInputInline(inp));
     }
 
     return nodes;
   }
 
-  renderMainPanel(p) {
-    const activeWorker = this.activeWorkerId ? this.workers.get(this.activeWorkerId) ?? null : null;
-    const workerStream = activeWorker ? this.workerStreams.get(activeWorker.id) : null;
-    const isStreaming = activeWorker
-      ? Boolean(workerStream?.streaming) || activeWorker.status === "running"
-      : this.chatStreaming;
-
-    const visiblePendingInputs = Array.from(this.pendingInputs.values()).filter((inp) => {
-      if (inp.status !== "open") return false;
-      if (activeWorker) return inp.worker_id === activeWorker.id;
-      return true;
-    });
-
-    const noticeText = activeWorker ? workerStream?.notice : this.chatNotice;
-    const bannerError = this.lastError?.message ?? this.connError;
-
-    const headerButton = (id, label, onClick, danger = false) =>
-      div()
-        .id(id)
-        .px(9)
-        .py(4)
-        .rounded(4)
-        .bg(p.surface)
-        .border(1)
-        .border_color(danger ? p.error : p.border)
-        .text_size(11.5)
-        .font_medium()
-        .text_color(danger ? p.error : p.fg)
-        .cursor_pointer()
-        .hover((s) => s.bg(p.hover))
-        .on_click(onClick)
-        .child(label);
-
-    const feedNodes = activeWorker
-      ? this.renderWorkerFeed(activeWorker, p)
-      : this.renderCentralFeed(p);
-
-    const wStatus = activeWorker ? statusStyle(activeWorker.status, p) : null;
-    const connPillColor =
-      this.connState === "connected"
-        ? p.done
-        : this.connState === "connecting" || this.connState === "authenticating"
-          ? p.blocked
-          : p.error;
-
-    return v_flex()
-      .id("main-panel")
-      .flex_1()
-      .min_w(0)
-      .h_full()
-      .bg(p.bg)
+  renderOverlayHeader(activeWorker, overlayId) {
+    return h_flex()
+      .id("overlay-header")
+      .w_full()
+      .h(42)
+      .flex_none()
+      .px(20)
+      .items_center()
+      .justify_between()
+      .bg(NOIR.base)
+      .border_b(1)
+      .border_color(NOIR.border)
       .child(
-        // Top header bar
         h_flex()
-          .w_full()
-          .h(42)
-          .flex_none()
-          .px(14)
           .items_center()
-          .justify_between()
           .gap(10)
-          .bg(p.chrome)
-          .border_b(1)
-          .border_color(p.border)
+          .min_w(0)
           .child(
-            h_flex()
-              .flex_1()
-              .min_w(0)
-              .items_center()
-              .gap(8)
-              .when(Boolean(activeWorker), (el) =>
-                el.child(
-                  div()
-                    .id("back-to-central-btn")
-                    .px(7)
-                    .py(2)
-                    .rounded(3)
-                    .bg(p.surface)
-                    .border(1)
-                    .border_color(p.border)
-                    .text_size(11)
-                    .text_color(p.muted)
-                    .cursor_pointer()
-                    .hover((s) => s.bg(p.hover).text_color(p.fg))
-                    .on_click((_e, cx) => this.selectCentralChat(cx))
-                    .child("← Chat"),
-                ),
-              )
-              .child(
-                div()
-                  .text_size(13)
-                  .font_semibold()
-                  .text_color(p.fg)
-                  .truncate()
-                  .child(activeWorker ? activeWorker.label || activeWorker.id : "Central Orchestrator"),
-              )
-              .when(Boolean(activeWorker && wStatus), (el) =>
-                el
-                  .child(
-                    div()
-                      .px(6)
-                      .py(1)
-                      .rounded(3)
-                      .bg(p.surface)
-                      .text_size(10.5)
-                      .font_medium()
-                      .text_color(wStatus.color)
-                      .child(wStatus.label),
-                  )
-                  .child(
-                    div()
-                      .px(6)
-                      .py(1)
-                      .rounded(3)
-                      .bg(p.surface)
-                      .text_size(10.5)
-                      .text_color(p.iris)
-                      .child(activeWorker.profile_id || "worker"),
-                  )
-                  .when(Boolean(activeWorker.cwd), (inner) =>
-                    inner.child(
-                      div()
-                        .text_size(11)
-                        .text_color(p.dim)
-                        .truncate()
-                        .child(activeWorker.cwd),
-                    ),
-                  ),
-              ),
+            div()
+              .font_family(FONTS.serif)
+              .text_size(17)
+              .font_semibold()
+              .text_color(NOIR.text)
+              .truncate()
+              .child(activeWorker ? activeWorker.label || activeWorker.id : "Central"),
           )
           .child(
-            h_flex()
-              .flex_none()
-              .items_center()
-              .gap(6)
-              .when(isStreaming && this.connState === "connected", (el) =>
-                el.child(
-                  headerButton("hdr-abort-btn", "Abort", (_e, cx) => this.abortActive(cx), true),
-                ),
-              )
-              .when(
-                Boolean(activeWorker && !isTerminalStatus(activeWorker.status) && this.connState === "connected"),
-                (el) =>
-                  el.child(
-                    headerButton(
-                      "hdr-stop-worker-btn",
-                      "Stop Worker",
-                      (_e, cx) => this.stopWorker(activeWorker.id, cx),
-                      true,
-                    ),
-                  ),
-              ),
+            div()
+              .px(6)
+              .py(1)
+              .rounded(2)
+              .border(1)
+              .border_color(NOIR.border)
+              .font_family(FONTS.mono)
+              .text_size(11)
+              .text_color(NOIR.muted)
+              .child(activeWorker ? activeWorker.profile_id || "worker" : "sin workspace fijo"),
           ),
       )
-      .when(Boolean(bannerError), (el) =>
-        el.child(
-          h_flex()
-            .id("error-banner")
-            .w_full()
-            .flex_none()
-            .px(14)
-            .py(7)
-            .items_center()
-            .justify_between()
-            .gap(8)
-            .bg(p.surface)
-            .border_b(1)
-            .border_color(p.error)
-            .child(
+      .child(
+        div()
+          .id("close-overlay-btn")
+          .px(8)
+          .py(3)
+          .rounded(2)
+          .font_family(FONTS.mono)
+          .text_size(12)
+          .text_color(NOIR.subtle)
+          .cursor_pointer()
+          .hover((s) => s.bg(NOIR.overlay).text_color(NOIR.text))
+          .on_click(() => closeOverlay(overlayId))
+          .child("✕"),
+      );
+  }
+
+  renderDirectWorkerBanner(activeWorker, isStreaming) {
+    const meta = statusMeta(activeWorker.status);
+    const connected = this.connState === "connected";
+
+    return h_flex()
+      .id("direct-worker-banner")
+      .w_full()
+      .flex_none()
+      .px(20)
+      .py(8)
+      .items_center()
+      .justify_between()
+      .gap(12)
+      .bg(NOIR.surface)
+      .border_b(1)
+      .border_color(NOIR.border)
+      .font_family(FONTS.mono)
+      .text_size(12)
+      .child(
+        h_flex()
+          .flex_1()
+          .min_w(0)
+          .items_center()
+          .gap(10)
+          .child(
+            this.renderButton(
+              "back-to-central-btn",
+              "← Volver a Central",
+              (_e, cx) => this.selectCentralChat(cx),
+              "ghost",
+            ),
+          )
+          .child(
+            div()
+              .flex_none()
+              .text_color(meta.color)
+              .child(meta.glyph),
+          )
+          .child(
+            div()
+              .text_color(NOIR.text)
+              .font_medium()
+              .whitespace_nowrap()
+              .child(activeWorker.label || activeWorker.id),
+          )
+          .child(
+            div()
+              .px(6)
+              .py(1)
+              .rounded(2)
+              .border(1)
+              .border_color(NOIR.border)
+              .text_size(11)
+              .text_color(NOIR.iris)
+              .whitespace_nowrap()
+              .child(activeWorker.profile_id || "worker"),
+          )
+          .when(Boolean(activeWorker.cwd), (el) =>
+            el.child(
               div()
                 .flex_1()
                 .min_w(0)
-                .text_size(11.5)
-                .text_color(p.error)
                 .truncate()
-                .child(bannerError),
-            )
-            .child(
-              h_flex()
-                .flex_none()
-                .items_center()
-                .gap(6)
-                .when(this.connState !== "connected", (row) =>
-                  row.child(
-                    div()
-                      .id("banner-reconnect-btn")
-                      .px(8)
-                      .py(2)
-                      .rounded(3)
-                      .bg(p.bg)
-                      .border(1)
-                      .border_color(p.border)
-                      .text_size(11)
-                      .text_color(p.fg)
-                      .cursor_pointer()
-                      .hover((s) => s.bg(p.hover))
-                      .on_click((_e, cx) => this.manualReconnect(cx))
-                      .child("Reconnect"),
-                  ),
-                )
-                .when(Boolean(this.lastError), (row) =>
-                  row.child(
-                    div()
-                      .id("dismiss-error-btn")
-                      .px(5)
-                      .py(1)
-                      .rounded(3)
-                      .text_size(11)
-                      .text_color(p.muted)
-                      .cursor_pointer()
-                      .hover((s) => s.bg(p.hover))
-                      .on_click((_e, cx) => {
-                        this.lastError = null;
-                        cx.notify();
-                      })
-                      .child("✕"),
-                  ),
-                ),
+                .text_size(11.5)
+                .text_color(NOIR.subtle)
+                .child(activeWorker.cwd),
             ),
-        ),
-      )
-      .when(Boolean(noticeText), (el) =>
-        el.child(
-          h_flex()
-            .w_full()
-            .flex_none()
-            .px(14)
-            .py(5)
-            .items_center()
-            .gap(7)
-            .bg(p.chrome)
-            .border_b(1)
-            .border_color(p.border)
-            .child(div().text_size(11).text_color(p.working).frames(SPINNER_FRAMES, 90))
-            .child(div().text_size(11.5).text_color(p.muted).child(noticeText)),
-        ),
-      )
-      .when(visiblePendingInputs.length > 0, (el) =>
-        el.child(
-          v_flex()
-            .id("pending-inputs-bar")
-            .w_full()
-            .flex_none()
-            .px(14)
-            .py(8)
-            .gap(6)
-            .bg(p.chrome)
-            .border_b(1)
-            .border_color(p.border)
-            .children(visiblePendingInputs.map((inp) => this.renderNeedsInputCard(inp, p))),
-        ),
+          ),
       )
       .child(
-        // Main scrollable message/event feed
-        v_flex()
-          .id("feed-scroll")
-          .flex_1()
-          .min_h(0)
-          .w_full()
-          .px(14)
-          .py(12)
-          .gap(8)
-          .overflow_y_scrollbar()
-          .track_scroll(this.feedScroll)
-          .children(feedNodes),
-      )
-      .child(
-        // Bottom composer & connection bar
-        v_flex()
-          .id("composer-area")
-          .w_full()
+        h_flex()
           .flex_none()
-          .px(14)
-          .py(10)
-          .gap(7)
-          .bg(p.chrome)
-          .border_t(1)
-          .border_color(p.border)
+          .items_center()
+          .gap(8)
+          .when(isStreaming && connected, (el) =>
+            el.child(
+              this.renderButton(
+                "worker-abort-btn",
+                "Abort",
+                (_e, cx) => this.abortActive(cx),
+                "danger",
+              ),
+            ),
+          )
+          .when(!isTerminalStatus(activeWorker.status) && connected, (el) =>
+            el.child(
+              this.renderButton(
+                "worker-stop-btn",
+                "Stop",
+                (_e, cx) => this.stopWorker(activeWorker.id, cx),
+                "danger",
+              ),
+            ),
+          ),
+      );
+  }
+
+  renderWorkerDrawer() {
+    const sorted = this.sortedWorkers();
+
+    return v_flex()
+      .id("worker-drawer")
+      .w_full()
+      .flex_none()
+      .bg(NOIR.surface)
+      .border_t(1)
+      .border_color(NOIR.border)
+      .px(28)
+      .py(8)
+      .items_center()
+      .child(
+        v_flex()
+          .w_full()
+          .max_w(STREAM_MAX_WIDTH)
+          .when(sorted.length === 0, (el) =>
+            el.child(
+              div()
+                .py(6)
+                .font_family(FONTS.mono)
+                .text_size(12)
+                .text_color(NOIR.subtle)
+                .child("0 workers activos — pedile al Orquestador Central que lance uno."),
+            ),
+          )
+          .children(
+            sorted.map(({ worker, pendingCount }, idx) => {
+              const meta = statusMeta(worker.status);
+              const isSelected = this.activeWorkerId === worker.id;
+              const isLast = idx === sorted.length - 1;
+              const summary = (worker.latest_summary ?? "").trim() || "Sin novedades aún";
+              const stateColor = pendingCount > 0 ? NOIR.gold : meta.color;
+              const stateText = pendingCount > 0 ? "needs you" : meta.label;
+              const glyph = pendingCount > 0 ? "◆" : meta.glyph;
+
+              return h_flex()
+                .id(`drawer-worker-${worker.id}`)
+                .w_full()
+                .items_center()
+                .gap(12)
+                .px(8)
+                .py(7)
+                .cursor_pointer()
+                .when(!isLast, (row) => row.border_b(1).border_color(NOIR.border))
+                .when(isSelected, (row) => row.bg(NOIR.selection))
+                .when(!isSelected, (row) => row.hover((s) => s.bg(NOIR.overlay)))
+                .on_click((_e, cx) => this.selectWorker(worker.id, cx))
+                .child(
+                  div()
+                    .w(14)
+                    .flex_none()
+                    .font_family(FONTS.mono)
+                    .text_size(12)
+                    .text_color(stateColor)
+                    .child(glyph),
+                )
+                .child(
+                  div()
+                    .w(168)
+                    .flex_none()
+                    .truncate()
+                    .font_family(FONTS.sans)
+                    .text_size(13)
+                    .font_medium()
+                    .text_color(NOIR.text)
+                    .child(worker.label || worker.id),
+                )
+                .child(
+                  div()
+                    .w(88)
+                    .flex_none()
+                    .truncate()
+                    .font_family(FONTS.mono)
+                    .text_size(11)
+                    .text_color(NOIR.subtle)
+                    .child(worker.profile_id || "worker"),
+                )
+                .child(
+                  div()
+                    .flex_1()
+                    .min_w(0)
+                    .truncate()
+                    .font_family(FONTS.sans)
+                    .text_size(12.5)
+                    .text_color(NOIR.subtle)
+                    .child(summary),
+                )
+                .child(
+                  div()
+                    .flex_none()
+                    .font_family(FONTS.mono)
+                    .text_size(11)
+                    .text_color(stateColor)
+                    .whitespace_nowrap()
+                    .child(stateText),
+                );
+            }),
+          ),
+      );
+  }
+
+  renderStatusStrip() {
+    const counts = this.workerCounts();
+    const toggleDrawer = (_e, cx) => {
+      this.workerDrawerOpen = !this.workerDrawerOpen;
+      cx.notify();
+    };
+
+    const pill = (id, glyph, text, glyphColor, textColor = NOIR.subtle) =>
+      h_flex()
+        .id(id)
+        .items_center()
+        .gap(5)
+        .px(5)
+        .py(2)
+        .rounded(2)
+        .cursor_pointer()
+        .hover((s) => s.bg(NOIR.overlay).text_color(NOIR.text))
+        .on_click(toggleDrawer)
+        .child(div().text_color(glyphColor).child(glyph))
+        .child(div().text_color(textColor).child(text));
+
+    const hasAnyTyped =
+      counts.working > 0 || counts.needsInput > 0 || counts.done > 0 || counts.failed > 0;
+
+    return h_flex()
+      .id("worker-status-strip")
+      .w_full()
+      .items_center()
+      .justify_between()
+      .gap(12)
+      .font_family(FONTS.mono)
+      .text_size(12)
+      .child(
+        h_flex()
+          .items_center()
+          .gap(10)
+          .flex_wrap()
+          .when(counts.total === 0, (el) =>
+            el.child(
+              div()
+                .id("strip-empty-workers")
+                .px(4)
+                .py(2)
+                .rounded(2)
+                .text_color(NOIR.muted)
+                .cursor_pointer()
+                .hover((s) => s.bg(NOIR.overlay).text_color(NOIR.subtle))
+                .on_click(toggleDrawer)
+                .child("0 workers activos"),
+            ),
+          )
+          .when(counts.working > 0, (el) =>
+            el.child(
+              pill("strip-working", "○", `${counts.working} working`, NOIR.blue, NOIR.subtle),
+            ),
+          )
+          .when(counts.needsInput > 0, (el) =>
+            el.child(
+              pill("strip-needs", "◆", `${counts.needsInput} needs you`, NOIR.gold, NOIR.gold),
+            ),
+          )
+          .when(counts.done > 0, (el) =>
+            el.child(pill("strip-done", "●", `${counts.done} done`, NOIR.green, NOIR.subtle)),
+          )
+          .when(counts.failed > 0, (el) =>
+            el.child(pill("strip-failed", "■", `${counts.failed} failed`, NOIR.love, NOIR.love)),
+          )
+          .when(counts.total > 0 && !hasAnyTyped, (el) =>
+            el.child(
+              pill("strip-idle", "◌", `${counts.total} idle`, NOIR.subtle, NOIR.subtle),
+            ),
+          ),
+      )
+      .child(
+        h_flex()
+          .flex_none()
+          .items_center()
+          .gap(12)
+          .child(
+            div()
+              .id("strip-toggle-drawer")
+              .px(5)
+              .py(2)
+              .rounded(2)
+              .text_color(NOIR.subtle)
+              .cursor_pointer()
+              .hover((s) => s.bg(NOIR.overlay).text_color(NOIR.text))
+              .on_click(toggleDrawer)
+              .child(this.workerDrawerOpen ? "Workers ▴" : "Workers ▾"),
+          )
+          .when(this.connState === "connected", (el) =>
+            el.child(
+              h_flex()
+                .items_center()
+                .gap(5)
+                .child(div().text_color(NOIR.green).child("●"))
+                .child(div().text_color(NOIR.muted).child("conectado")),
+            ),
+          )
+          .when(
+            this.connState === "connecting" || this.connState === "authenticating",
+            (el) =>
+              el.child(
+                h_flex()
+                  .items_center()
+                  .gap(5)
+                  .child(div().text_color(NOIR.gold).child("○"))
+                  .child(div().text_color(NOIR.muted).child("conectando…")),
+              ),
+          )
+          .when(
+            this.connState !== "connected" &&
+              this.connState !== "connecting" &&
+              this.connState !== "authenticating",
+            (el) =>
+              el.child(
+                h_flex()
+                  .id("strip-retry-btn")
+                  .items_center()
+                  .gap(5)
+                  .px(5)
+                  .py(2)
+                  .rounded(2)
+                  .cursor_pointer()
+                  .hover((s) => s.bg(NOIR.overlay))
+                  .on_click((_e, cx) => this.manualReconnect(cx))
+                  .child(div().text_color(NOIR.love).child("■"))
+                  .child(div().text_color(NOIR.subtle).child("Reintentar")),
+              ),
+          ),
+      );
+  }
+
+  renderComposer(activeWorker, isStreaming) {
+    const connected = this.connState === "connected";
+    const rightMeta = activeWorker
+      ? `vista directa · ${activeWorker.label || activeWorker.id}`
+      : `central${this.profiles.length > 0 ? ` · ${this.profiles.length} perfiles` : ""}${
+          this.daemonInfo?.version ? ` · v${this.daemonInfo.version}` : ""
+        }`;
+
+    return v_flex()
+      .id("composer-area")
+      .w_full()
+      .flex_none()
+      .bg(NOIR.base)
+      .border_t(1)
+      .border_color(NOIR.border)
+      .px(28)
+      .pt(10)
+      .pb(14)
+      .items_center()
+      .child(
+        v_flex()
+          .w_full()
+          .max_w(STREAM_MAX_WIDTH)
+          .gap(8)
+          .child(this.renderStatusStrip())
           .child(
             h_flex()
+              .id("prompt-box")
               .w_full()
-              .items_end()
-              .gap(8)
+              .items_start()
+              .gap(10)
+              .px(12)
+              .py(9)
+              .bg(NOIR.crust)
+              .border(1)
+              .border_color(NOIR.border)
+              .rounded(2)
+              .child(
+                div()
+                  .flex_none()
+                  .pt(2)
+                  .font_family(FONTS.mono)
+                  .text_size(15)
+                  .font_semibold()
+                  .text_color(NOIR.rose)
+                  .child("›"),
+              )
               .child(
                 div()
                   .flex_1()
                   .min_w(0)
-                  .bg(p.surface)
-                  .border(1)
-                  .border_color(p.input)
-                  .rounded(5)
-                  .px(10)
-                  .py(6)
-                  .text_size(13)
-                  .text_color(p.fg)
+                  .font_family(FONTS.mono)
+                  .text_size(13.5)
+                  .text_color(NOIR.text)
                   .child(Textarea.new(this.composerState)),
               )
-              .when(isStreaming && this.connState === "connected", (el) =>
+              .when(isStreaming && connected, (el) =>
                 el.child(
-                  div()
-                    .id("composer-stop-btn")
-                    .px(12)
-                    .py(8)
-                    .rounded(5)
-                    .bg(p.surface)
-                    .border(1)
-                    .border_color(p.error)
-                    .text_size(12)
-                    .font_semibold()
-                    .text_color(p.error)
-                    .cursor_pointer()
-                    .hover((s) => s.bg(p.hover))
-                    .on_click((_e, cx) => this.abortActive(cx))
-                    .child("Stop"),
+                  this.renderButton(
+                    "composer-stop-btn",
+                    "Detener",
+                    (_e, cx) => this.abortActive(cx),
+                    "danger",
+                  ),
                 ),
               )
-              .child(
-                div()
-                  .id("composer-send-btn")
-                  .px(14)
-                  .py(8)
-                  .rounded(5)
-                  .bg(this.connState === "connected" ? p.accent : p.raised)
-                  .text_size(12)
-                  .font_semibold()
-                  .text_color(this.connState === "connected" ? p.accentFg : p.dim)
-                  .when(this.connState === "connected", (btn) =>
-                    btn
-                      .cursor_pointer()
-                      .hover((s) => s.bg(p.solid).text_color(p.solidFg))
-                      .on_click((_e, cx) => this.sendComposer(cx)),
-                  )
-                  .child("Send"),
+              .when(!(isStreaming && connected), (el) =>
+                el.child(
+                  this.renderButton(
+                    "composer-send-btn",
+                    "Enviar",
+                    (_e, cx) => this.sendComposer(cx),
+                    "primary",
+                    !connected,
+                  ),
+                ),
               ),
           )
           .child(
@@ -2625,66 +2766,12 @@ export default class VesapaOrchestrator extends View {
               .w_full()
               .items_center()
               .justify_between()
-              .gap(8)
-              .child(
-                div()
-                  .text_size(11)
-                  .text_color(p.dim)
-                  .truncate()
-                  .child(
-                    activeWorker
-                      ? `Direct to worker: ${activeWorker.label || activeWorker.id} · Enter to send`
-                      : "Central Orchestrator · Enter to send · Shift+Enter newline",
-                  ),
-              )
-              .child(
-                h_flex()
-                  .flex_none()
-                  .items_center()
-                  .gap(6)
-                  .child(
-                    h_flex()
-                      .items_center()
-                      .gap(5)
-                      .px(7)
-                      .py(2)
-                      .rounded(3)
-                      .bg(p.surface)
-                      .border(1)
-                      .border_color(p.border)
-                      .child(div().size(6).rounded(3).bg(connPillColor))
-                      .child(
-                        div()
-                          .text_size(10.5)
-                          .text_color(p.muted)
-                          .child(
-                            this.connState === "connected"
-                              ? `daemon v${this.daemonInfo?.version ?? "1"}`
-                              : this.connState === "connecting"
-                                ? "connecting"
-                                : "offline",
-                          ),
-                      ),
-                  )
-                  .when(this.connState !== "connected", (el) =>
-                    el.child(
-                      div()
-                        .id("footer-reconnect-btn")
-                        .px(7)
-                        .py(2)
-                        .rounded(3)
-                        .bg(p.surface)
-                        .border(1)
-                        .border_color(p.border)
-                        .text_size(10.5)
-                        .text_color(p.fg)
-                        .cursor_pointer()
-                        .hover((s) => s.bg(p.hover))
-                        .on_click((_e, cx) => this.manualReconnect(cx))
-                        .child("Reconnect"),
-                    ),
-                  ),
-              ),
+              .gap(12)
+              .font_family(FONTS.mono)
+              .text_size(11)
+              .text_color(NOIR.muted)
+              .child("Enter enviar · Shift+Enter nueva línea")
+              .child(div().truncate().child(rightMeta)),
           ),
       );
   }
@@ -2696,23 +2783,151 @@ export default class VesapaOrchestrator extends View {
       this.scheduleReconnect(cx, 150);
     }
 
-    const p = palette(theme());
+    const overlayId = props()?.overlay;
+    const activeWorker = this.activeWorkerId
+      ? this.workers.get(this.activeWorkerId) ?? null
+      : null;
+    const workerStream = activeWorker ? this.workerStreams.get(activeWorker.id) : null;
+    const isStreaming = activeWorker
+      ? Boolean(workerStream?.streaming) || activeWorker.status === "running"
+      : this.chatStreaming;
 
-    return h_flex()
+    const noticeText = activeWorker ? workerStream?.notice : this.chatNotice;
+    const bannerError = this.lastError?.message ?? this.connError;
+
+    const feedNodes = activeWorker
+      ? this.renderWorkerFeed(activeWorker)
+      : this.renderCentralFeed();
+
+    return v_flex()
       .id("vesapa-orchestrator-root")
       .size_full()
       .min_w(0)
       .min_h(0)
-      .bg(p.bg)
-      .text_color(p.fg)
+      .bg(NOIR.base)
+      .text_color(NOIR.text)
+      .font_family(FONTS.sans)
       .track_focus(this.focusHandle)
       .on_key_down((e, kcx) => {
-        if (e.keystroke === "escape" && props()?.overlay) {
-          closeOverlay(props().overlay);
-          kcx.stop_propagation();
+        if (e.keystroke === "escape") {
+          if (this.workerDrawerOpen) {
+            this.workerDrawerOpen = false;
+            kcx.stop_propagation();
+            kcx.notify();
+            return;
+          }
+          if (overlayId) {
+            closeOverlay(overlayId);
+            kcx.stop_propagation();
+          }
         }
       })
-      .child(this.renderSidebar(p))
-      .child(this.renderMainPanel(p));
+      .when(Boolean(overlayId), (el) =>
+        el.child(this.renderOverlayHeader(activeWorker, overlayId)),
+      )
+      .when(Boolean(activeWorker), (el) =>
+        el.child(this.renderDirectWorkerBanner(activeWorker, isStreaming)),
+      )
+      .when(Boolean(bannerError), (el) =>
+        el.child(
+          div()
+            .id("error-banner")
+            .w_full()
+            .flex_none()
+            .bg(NOIR.surface)
+            .border_b(1)
+            .border_color(NOIR.border)
+            .child(
+              h_flex()
+                .w_full()
+                .border_l(3)
+                .border_color(NOIR.love)
+                .px(16)
+                .py(7)
+                .items_center()
+                .justify_between()
+                .gap(10)
+                .font_family(FONTS.mono)
+                .text_size(12)
+                .child(
+                  div()
+                    .flex_1()
+                    .min_w(0)
+                    .truncate()
+                    .text_color(NOIR.love)
+                    .child(bannerError),
+                )
+                .child(
+                  h_flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(8)
+                    .when(this.connState !== "connected", (row) =>
+                      row.child(
+                        this.renderButton(
+                          "banner-reconnect-btn",
+                          "Reintentar",
+                          (_e, rcx) => this.manualReconnect(rcx),
+                          "ghost",
+                        ),
+                      ),
+                    )
+                    .when(Boolean(this.lastError), (row) =>
+                      row.child(
+                        div()
+                          .id("dismiss-error-btn")
+                          .px(6)
+                          .py(2)
+                          .rounded(2)
+                          .text_color(NOIR.subtle)
+                          .cursor_pointer()
+                          .hover((s) => s.bg(NOIR.overlay).text_color(NOIR.text))
+                          .on_click((_e, dcx) => {
+                            this.lastError = null;
+                            dcx.notify();
+                          })
+                          .child("✕"),
+                      ),
+                    ),
+                ),
+            ),
+        ),
+      )
+      .when(Boolean(noticeText), (el) =>
+        el.child(
+          h_flex()
+            .id("notice-banner")
+            .w_full()
+            .flex_none()
+            .px(20)
+            .py(6)
+            .items_center()
+            .gap(8)
+            .bg(NOIR.surface)
+            .border_b(1)
+            .border_color(NOIR.border)
+            .font_family(FONTS.mono)
+            .text_size(12)
+            .child(div().text_color(NOIR.blue).frames(SPINNER_FRAMES, 90))
+            .child(div().text_color(NOIR.subtle).child(noticeText)),
+        ),
+      )
+      .child(
+        // Cardless gentle-shell / Claude Code chat stream
+        v_flex()
+          .id("feed-scroll")
+          .flex_1()
+          .min_h(0)
+          .w_full()
+          .items_center()
+          .px(28)
+          .py(24)
+          .gap(20)
+          .overflow_y_scrollbar()
+          .track_scroll(this.scroll)
+          .children(feedNodes),
+      )
+      .when(this.workerDrawerOpen, (el) => el.child(this.renderWorkerDrawer()))
+      .child(this.renderComposer(activeWorker, isStreaming));
   }
 }
