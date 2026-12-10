@@ -257,6 +257,50 @@ function formatDuration(ms) {
   return `${Math.round(ms)}ms`;
 }
 
+function formatTokensCompact(n) {
+  if (n == null || typeof n !== "number" || Number.isNaN(n)) return "—";
+  if (n >= 1_000_000) {
+    return `${(n / 1_000_000).toFixed(n % 1_000_000 === 0 ? 0 : 1)}M`;
+  }
+  if (n >= 10_000) return `${Math.round(n / 1_000)}k`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
+  return `${Math.round(n)}`;
+}
+
+function formatModelShort(model) {
+  if (typeof model !== "string") return "";
+  const trimmed = model.trim();
+  if (!trimmed) return "";
+  const slashIdx = trimmed.lastIndexOf("/");
+  if (slashIdx >= 0 && slashIdx < trimmed.length - 1) {
+    return trimmed.slice(slashIdx + 1);
+  }
+  return trimmed;
+}
+
+function formatContextLabel(usage) {
+  if (!usage || !usage.context_window) return null;
+  const used = formatTokensCompact(usage.tokens);
+  const max = formatTokensCompact(usage.context_window);
+  const pct =
+    typeof usage.percent === "number" && !Number.isNaN(usage.percent)
+      ? Math.round(usage.percent)
+      : typeof usage.tokens === "number" &&
+          !Number.isNaN(usage.tokens) &&
+          usage.context_window > 0
+        ? Math.round((usage.tokens / usage.context_window) * 100)
+        : null;
+  const text = pct !== null ? `ctx ${used} / ${max} (${pct}%)` : `ctx ${used} / ${max}`;
+  const shortText = pct !== null ? `${used}/${max} · ${pct}%` : `${used}/${max}`;
+  const color =
+    pct !== null && pct >= 85
+      ? NOIR.love
+      : pct !== null && pct >= 65
+        ? NOIR.gold
+        : NOIR.subtle;
+  return { text, shortText, color };
+}
+
 function formatTime(ts) {
   if (!ts || typeof ts !== "number") return "";
   const ms = ts > 1e12 ? ts : ts * 1000;
@@ -560,6 +604,7 @@ export default class VesapaOrchestrator extends View {
     this.chatStreamText = "";
     this.chatThinkingText = "";
     this.chatLiveTools = [];
+    this.centralContextUsage = null;
     this.nextLocalId = 1;
     this.nextClipboardImageSeq = 1;
     this.pendingImages = [];
@@ -567,6 +612,7 @@ export default class VesapaOrchestrator extends View {
 
     // Workers, profiles, and pending inputs
     this.workers = new Map();
+    this.workerContextUsage = new Map();
     this.prevWorkerStatus = new Map();
     this.profiles = [];
     this.pendingInputs = new Map(); // request_id -> PendingInputRecord
@@ -1018,6 +1064,7 @@ export default class VesapaOrchestrator extends View {
           this.chatThinkingText = "";
           this.chatLiveTools = [];
           if (prevSessionId != null) {
+            this.centralContextUsage = null;
             this.clearCentralPendingInputs();
             this.publishSharedStatus();
           }
@@ -1048,6 +1095,11 @@ export default class VesapaOrchestrator extends View {
       case "chat.event": {
         this.applyChatEvent(msg.event);
         this.publishSharedStatus();
+        break;
+      }
+
+      case "chat.context_usage": {
+        this.centralContextUsage = msg.usage ?? null;
         break;
       }
 
@@ -1099,6 +1151,11 @@ export default class VesapaOrchestrator extends View {
             }
           }
         }
+        for (const wid of Array.from(this.workerContextUsage.keys())) {
+          if (!this.workers.has(wid)) {
+            this.workerContextUsage.delete(wid);
+          }
+        }
         if (this.activeWorkerId && !this.workers.has(this.activeWorkerId)) {
           this.activeWorkerId = null;
           this.subscribedWorkerId = null;
@@ -1133,6 +1190,7 @@ export default class VesapaOrchestrator extends View {
         if (!msg.worker_id) break;
         this.workers.delete(msg.worker_id);
         this.workerStreams.delete(msg.worker_id);
+        this.workerContextUsage.delete(msg.worker_id);
         this.prevWorkerStatus.delete(msg.worker_id);
         for (const [reqId, inp] of Array.from(this.pendingInputs.entries())) {
           if (inp?.worker_id === msg.worker_id) {
@@ -1171,6 +1229,13 @@ export default class VesapaOrchestrator extends View {
         if (!msg.worker_id || !msg.event) break;
         this.applyWorkerEvent(msg.worker_id, msg.event);
         this.publishSharedStatus();
+        break;
+      }
+
+      case "worker.context_usage": {
+        if (msg.worker_id && msg.usage) {
+          this.workerContextUsage.set(msg.worker_id, msg.usage);
+        }
         break;
       }
 
@@ -2060,6 +2125,7 @@ export default class VesapaOrchestrator extends View {
     this.chatStreamText = "";
     this.chatThinkingText = "";
     this.chatLiveTools = [];
+    this.centralContextUsage = null;
     this.pinned = true;
     this.lastError = null;
     this.sendFrame({ type: "chat.new_session" }, cx);
@@ -3301,6 +3367,9 @@ export default class VesapaOrchestrator extends View {
     const meta = statusMeta(activeWorker.status);
     const connected = this.connState === "connected";
     const isTerminal = isTerminalStatus(activeWorker.status);
+    const workerUsage = this.workerContextUsage.get(activeWorker.id) ?? null;
+    const contextLabel = formatContextLabel(workerUsage);
+    const modelShort = formatModelShort(workerUsage?.model || activeWorker.model);
 
     return h_flex()
       .id("direct-worker-banner")
@@ -3354,6 +3423,40 @@ export default class VesapaOrchestrator extends View {
               .text_color(NOIR.iris)
               .whitespace_nowrap()
               .child(activeWorker.profile_id || "worker"),
+          )
+          .when(Boolean(modelShort), (el) =>
+            el.child(
+              div()
+                .id(`worker-banner-model-${activeWorker.id}`)
+                .flex_none()
+                .px(6)
+                .py(1)
+                .rounded(2)
+                .border(1)
+                .border_color(NOIR.border)
+                .font_family(FONTS.mono)
+                .text_size(11)
+                .text_color(NOIR.subtle)
+                .whitespace_nowrap()
+                .child(modelShort),
+            ),
+          )
+          .when(Boolean(contextLabel), (el) =>
+            el.child(
+              div()
+                .id(`worker-banner-context-${activeWorker.id}`)
+                .flex_none()
+                .px(6)
+                .py(1)
+                .rounded(2)
+                .border(1)
+                .border_color(NOIR.border)
+                .font_family(FONTS.mono)
+                .text_size(11)
+                .text_color(contextLabel.color)
+                .whitespace_nowrap()
+                .child(contextLabel.text),
+            ),
           )
           .when(activeWorker.status === "idle", (el) =>
             el.child(
@@ -3461,6 +3564,9 @@ export default class VesapaOrchestrator extends View {
               const stateColor = pendingCount > 0 ? NOIR.gold : meta.color;
               const stateText = pendingCount > 0 ? "needs you" : meta.label;
               const glyph = pendingCount > 0 ? "◆" : meta.glyph;
+              const workerUsage = this.workerContextUsage.get(worker.id) ?? null;
+              const contextLabel = formatContextLabel(workerUsage);
+              const modelShort = formatModelShort(workerUsage?.model || worker.model);
 
               return h_flex()
                 .id(`drawer-worker-${worker.id}`)
@@ -3484,15 +3590,32 @@ export default class VesapaOrchestrator extends View {
                     .child(glyph),
                 )
                 .child(
-                  div()
+                  v_flex()
                     .w(168)
                     .flex_none()
-                    .truncate()
-                    .font_family(FONTS.sans)
-                    .text_size(13)
-                    .font_medium()
-                    .text_color(NOIR.text)
-                    .child(worker.label || worker.id),
+                    .min_w(0)
+                    .gap(1)
+                    .child(
+                      div()
+                        .w_full()
+                        .truncate()
+                        .font_family(FONTS.sans)
+                        .text_size(13)
+                        .font_medium()
+                        .text_color(NOIR.text)
+                        .child(worker.label || worker.id),
+                    )
+                    .when(Boolean(modelShort), (col) =>
+                      col.child(
+                        div()
+                          .w_full()
+                          .truncate()
+                          .font_family(FONTS.mono)
+                          .text_size(10.5)
+                          .text_color(NOIR.subtle)
+                          .child(modelShort),
+                      ),
+                    ),
                 )
                 .child(
                   div()
@@ -3513,6 +3636,18 @@ export default class VesapaOrchestrator extends View {
                     .text_size(12.5)
                     .text_color(NOIR.subtle)
                     .child(summary),
+                )
+                .when(Boolean(contextLabel), (row) =>
+                  row.child(
+                    div()
+                      .id(`drawer-worker-ctx-${worker.id}`)
+                      .flex_none()
+                      .font_family(FONTS.mono)
+                      .text_size(11)
+                      .text_color(contextLabel.color)
+                      .whitespace_nowrap()
+                      .child(contextLabel.shortText),
+                  ),
                 )
                 .child(
                   div()
@@ -3812,6 +3947,15 @@ export default class VesapaOrchestrator extends View {
       : `central${this.profiles.length > 0 ? ` · ${this.profiles.length} perfiles` : ""}${
           this.daemonInfo?.version ? ` · v${this.daemonInfo.version}` : ""
         }`;
+    const activeContextUsage = activeWorker
+      ? this.workerContextUsage.get(activeWorker.id) ?? null
+      : this.centralContextUsage;
+    const contextLabel = formatContextLabel(activeContextUsage);
+    const activeModel = formatModelShort(
+      activeWorker
+        ? activeContextUsage?.model || activeWorker.model
+        : this.centralContextUsage?.model,
+    );
 
     return v_flex()
       .id("composer-area")
@@ -3905,11 +4049,51 @@ export default class VesapaOrchestrator extends View {
               .text_size(11)
               .text_color(NOIR.muted)
               .child(
-                isTerminalWorker
-                  ? "escribile para retomar este worker · Enter enviar · Shift+Enter nueva línea"
-                  : "Enter enviar · Shift+Enter nueva línea · Ctrl+V / arrastrar imagen",
+                div()
+                  .min_w(0)
+                  .truncate()
+                  .child(
+                    isTerminalWorker
+                      ? "escribile para retomar este worker · Enter enviar · Shift+Enter nueva línea"
+                      : "Enter enviar · Shift+Enter nueva línea · Ctrl+V / arrastrar imagen",
+                  ),
               )
-              .child(div().truncate().child(rightMeta)),
+              .child(
+                h_flex()
+                  .flex_none()
+                  .min_w(0)
+                  .items_center()
+                  .gap(6)
+                  .child(div().min_w(0).truncate().child(rightMeta))
+                  .when(Boolean(activeModel), (el) =>
+                    el
+                      .child(div().flex_none().text_color(NOIR.muted).child("·"))
+                      .child(
+                        div()
+                          .id("composer-active-model")
+                          .flex_none()
+                          .font_family(FONTS.mono)
+                          .text_size(11)
+                          .text_color(NOIR.subtle)
+                          .whitespace_nowrap()
+                          .child(activeModel),
+                      ),
+                  )
+                  .when(Boolean(contextLabel), (el) =>
+                    el
+                      .child(div().flex_none().text_color(NOIR.muted).child("·"))
+                      .child(
+                        div()
+                          .id("composer-context-usage")
+                          .flex_none()
+                          .font_family(FONTS.mono)
+                          .text_size(11)
+                          .text_color(contextLabel.color)
+                          .whitespace_nowrap()
+                          .child(contextLabel.text),
+                      ),
+                  ),
+              ),
           ),
       );
   }
