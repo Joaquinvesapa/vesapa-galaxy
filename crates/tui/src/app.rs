@@ -6,11 +6,16 @@ use orchestrator_protocol::{
     WorkerRecord,
 };
 use std::cell::Cell;
+use std::fmt;
+use std::sync::Arc;
 
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind,
 };
 
+use crate::attach::{
+    self, AttachError, Attachment, Clipboard, ClipboardContent, MAX_ATTACHMENTS, WlPaste,
+};
 use crate::chat::{ChatEntry, ChatStream};
 use crate::client::{AuthInfo, ServerEvent};
 use crate::composer::Composer;
@@ -39,6 +44,23 @@ pub enum ConnectionState {
     Disconnected { reason: String },
 }
 
+/// Shared clipboard behind [`Clipboard`]; equal only to clones of itself, so
+/// `App` keeps comparing as plain view state.
+#[derive(Clone)]
+pub struct ClipboardHandle(pub Arc<dyn Clipboard>);
+
+impl fmt::Debug for ClipboardHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ClipboardHandle")
+    }
+}
+
+impl PartialEq for ClipboardHandle {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct App {
     pub connection: ConnectionState,
@@ -49,6 +71,12 @@ pub struct App {
     pub selected_worker_id: Option<String>,
     pub chat: ChatStream,
     pub composer: Composer,
+    /// Images to send with the next message (chips above the composer).
+    pub attachments: Vec<Attachment>,
+    /// Read on Ctrl+V; `wl-paste` unless replaced with [`App::with_clipboard`].
+    pub clipboard: ClipboardHandle,
+    /// Images pasted from the clipboard so far, for their `pasted-N` names.
+    pasted_images: usize,
     /// The worker drawer above the composer (Tab).
     pub drawer_open: bool,
     /// Lines scrolled up from the newest chat output; 0 follows the stream.
@@ -69,12 +97,21 @@ impl App {
             selected_worker_id: None,
             chat: ChatStream::default(),
             composer: Composer::default(),
+            attachments: Vec::new(),
+            clipboard: ClipboardHandle(Arc::new(WlPaste)),
+            pasted_images: 0,
             drawer_open: false,
             stream_scroll: 0,
             stream_max_scroll: Cell::new(u16::MAX),
             last_error: None,
             should_quit: false,
         }
+    }
+
+    /// Replaces the clipboard read by Ctrl+V (tests use a fake).
+    pub fn with_clipboard(mut self, clipboard: Arc<dyn Clipboard>) -> Self {
+        self.clipboard = ClipboardHandle(clipboard);
+        self
     }
 
     pub fn on_connected(&mut self, auth: AuthInfo) {
@@ -181,7 +218,9 @@ impl App {
     ///
     /// The composer always has focus: printable keys are typed, Enter sends,
     /// Shift/Alt+Enter insert a newline, Tab toggles the worker drawer,
-    /// Esc aborts a running turn (else clears the composer), Ctrl-C quits.
+    /// Esc aborts a running turn (else clears the composer), Ctrl-C quits,
+    /// Ctrl+V pastes from the clipboard (images become attachments), Ctrl+X
+    /// or Backspace on an empty composer drops the last attachment.
     pub fn on_key(&mut self, key: KeyEvent) -> Vec<ClientMessage> {
         if key.kind != KeyEventKind::Press {
             return Vec::new();
@@ -192,6 +231,13 @@ impl App {
             .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT);
         match key.code {
             KeyCode::Char('c') if ctrl => self.should_quit = true,
+            KeyCode::Char('v') if ctrl => self.paste_clipboard(),
+            KeyCode::Char('x') if ctrl => {
+                self.attachments.pop();
+            }
+            KeyCode::Backspace if self.composer.text().is_empty() => {
+                self.attachments.pop();
+            }
             KeyCode::Char('r') if ctrl => {
                 if self.is_connected() {
                     return refresh_requests();
@@ -247,9 +293,71 @@ impl App {
         self.stream_scroll = self.stream_scroll.saturating_sub(lines);
     }
 
-    /// Bracketed paste goes into the composer verbatim (newlines included).
+    /// Bracketed paste goes into the composer verbatim (newlines included),
+    /// unless it names image files: those are attached instead.
     pub fn on_paste(&mut self, text: &str) {
-        self.composer.insert_str(text);
+        let Some(paths) = attach::image_paths(text) else {
+            self.composer.insert_str(text);
+            return;
+        };
+        for path in paths {
+            let name = path.file_name().map_or_else(
+                || path.display().to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            );
+            let result = std::fs::read(&path)
+                .map_err(|err| AttachError::Io(format!("{name}: {err}")))
+                .and_then(|raw| attach::prepare(name, &raw));
+            if !self.attach(result) {
+                break;
+            }
+        }
+    }
+
+    /// Ctrl+V: terminals only paste text, so the clipboard is read directly.
+    /// This blocks the UI for at most the `wl-paste` timeout.
+    fn paste_clipboard(&mut self) {
+        match attach::read_clipboard(self.clipboard.0.as_ref()) {
+            Ok(ClipboardContent::Image { mime_type, bytes }) => {
+                let extension = mime_type.strip_prefix("image/").unwrap_or("png");
+                let extension = if extension == "jpeg" {
+                    "jpg"
+                } else {
+                    extension
+                };
+                let name = format!("pasted-{}.{extension}", self.pasted_images + 1);
+                if self.attach(attach::prepare(name, &bytes)) {
+                    self.pasted_images += 1;
+                }
+            }
+            Ok(ClipboardContent::Text(text)) => self.on_paste(&text),
+            Ok(ClipboardContent::Empty) => {
+                self.last_error = Some("clipboard is empty".into());
+            }
+            Err(err) => self.last_error = Some(format!("clipboard: {err}")),
+        }
+    }
+
+    /// Adds a prepared image, or reports why it was not attached.
+    fn attach(&mut self, result: Result<Attachment, AttachError>) -> bool {
+        let result = result.and_then(|attachment| {
+            if self.attachments.len() >= MAX_ATTACHMENTS {
+                Err(AttachError::TooMany)
+            } else {
+                Ok(attachment)
+            }
+        });
+        match result {
+            Ok(attachment) => {
+                self.attachments.push(attachment);
+                self.last_error = None;
+                true
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+                false
+            }
+        }
     }
 
     pub fn is_connected(&self) -> bool {
@@ -257,16 +365,20 @@ impl App {
     }
 
     fn send_composer(&mut self) -> Vec<ClientMessage> {
-        if self.composer.is_blank() || !self.is_connected() {
+        if (self.composer.is_blank() && self.attachments.is_empty()) || !self.is_connected() {
             return Vec::new();
         }
         let text = self.composer.take();
-        self.chat.push_user(text.clone());
+        let attachments = std::mem::take(&mut self.attachments);
+        self.chat.push_user_with_images(
+            text.clone(),
+            attachments.iter().map(Attachment::label).collect(),
+        );
         self.stream_scroll = 0;
         self.last_error = None;
         vec![ClientMessage::ChatSend {
             text,
-            images: Vec::new(),
+            images: attachments.iter().map(Attachment::to_protocol).collect(),
             delivery_mode: DeliveryMode::Default,
         }]
     }
@@ -525,7 +637,7 @@ pub(crate) mod tests {
             }]
         );
         assert_eq!(app.composer.text(), "");
-        assert_eq!(app.chat.entries, [ChatEntry::User("spawn a coder".into())]);
+        assert_eq!(app.chat.entries, [ChatEntry::user("spawn a coder")]);
         assert_eq!(app.last_error, None);
         assert_eq!(
             app.stream_scroll, 0,
@@ -625,6 +737,173 @@ pub(crate) mod tests {
         assert_eq!(app.composer.text(), "one\ntwoell");
     }
 
+    use crate::attach::tests::{FakeClipboard, png};
+    use crate::attach::{Attachment, MAX_ATTACHMENTS};
+    use base64::Engine;
+    use std::sync::Arc;
+
+    fn with_clipboard(clipboard: FakeClipboard) -> App {
+        connected().with_clipboard(Arc::new(clipboard))
+    }
+
+    fn image(name: &str) -> Attachment {
+        Attachment {
+            name: name.into(),
+            mime_type: "image/png".into(),
+            bytes: png(2, 2),
+        }
+    }
+
+    #[test]
+    fn ctrl_v_attaches_a_clipboard_image_without_typing() {
+        let raw = png(4, 4);
+        let mut app = with_clipboard(FakeClipboard::with("image/png", &raw));
+        type_text(&mut app, "see");
+        assert_eq!(app.on_key(ctrl('v')), vec![]);
+        assert_eq!(app.composer.text(), "see");
+        assert_eq!(
+            app.attachments,
+            [Attachment {
+                name: "pasted-1.png".into(),
+                mime_type: "image/png".into(),
+                bytes: raw,
+            }]
+        );
+        assert_eq!(app.last_error, None);
+    }
+
+    #[test]
+    fn ctrl_v_pastes_clipboard_text_and_image_paths() {
+        let mut app = with_clipboard(FakeClipboard::with("text/plain", b"hello"));
+        app.on_key(ctrl('v'));
+        assert_eq!(app.composer.text(), "hello");
+        assert!(app.attachments.is_empty());
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shot.png");
+        std::fs::write(&path, png(3, 3)).unwrap();
+        let uri = format!("file://{}\n", path.display());
+        let mut app = with_clipboard(FakeClipboard::with("text/uri-list", uri.as_bytes()));
+        app.on_key(ctrl('v'));
+        assert_eq!(app.composer.text(), "");
+        assert_eq!(app.attachments.len(), 1);
+        assert_eq!(app.attachments[0].name, "shot.png");
+    }
+
+    #[test]
+    fn ctrl_v_with_an_empty_or_broken_clipboard_only_reports_it() {
+        let mut app = with_clipboard(FakeClipboard::default());
+        type_text(&mut app, "draft");
+        app.on_key(ctrl('v'));
+        assert_eq!(app.last_error.as_deref(), Some("clipboard is empty"));
+        assert_eq!(app.composer.text(), "draft");
+        assert!(app.attachments.is_empty());
+
+        let mut app = with_clipboard(FakeClipboard {
+            fail: Some("wl-paste not found".into()),
+            ..FakeClipboard::default()
+        });
+        app.on_key(ctrl('v'));
+        assert_eq!(
+            app.last_error.as_deref(),
+            Some("clipboard: wl-paste not found")
+        );
+        assert!(app.attachments.is_empty());
+    }
+
+    #[test]
+    fn pasting_an_image_path_attaches_it_and_bad_images_are_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shot.png");
+        std::fs::write(&path, png(3, 3)).unwrap();
+        let mut app = connected();
+        app.on_paste(&path.display().to_string());
+        assert_eq!(app.composer.text(), "");
+        assert_eq!(app.attachments.len(), 1);
+
+        let fake = dir.path().join("fake.png");
+        std::fs::write(&fake, b"not an image").unwrap();
+        app.on_paste(&fake.display().to_string());
+        assert_eq!(app.attachments.len(), 1);
+        assert_eq!(
+            app.last_error.as_deref(),
+            Some("fake.png is not a png, jpeg or webp image")
+        );
+        assert_eq!(app.composer.text(), "");
+    }
+
+    #[test]
+    fn ctrl_x_and_backspace_on_an_empty_composer_remove_the_last_attachment() {
+        let mut app = connected();
+        app.attachments = vec![image("a.png"), image("b.png"), image("c.png")];
+        app.on_key(ctrl('x'));
+        assert_eq!(app.attachments, [image("a.png"), image("b.png")]);
+
+        type_text(&mut app, "hi");
+        app.on_key(press(KeyCode::Backspace));
+        assert_eq!(app.composer.text(), "h", "Backspace still edits text");
+        assert_eq!(app.attachments.len(), 2);
+        app.on_key(press(KeyCode::Backspace));
+        app.on_key(press(KeyCode::Backspace));
+        assert_eq!(app.attachments, [image("a.png")]);
+        assert_eq!(app.composer.text(), "");
+    }
+
+    #[test]
+    fn attachments_are_capped_per_message() {
+        let mut app = with_clipboard(FakeClipboard::with("image/png", &png(2, 2)));
+        for _ in 0..MAX_ATTACHMENTS + 1 {
+            app.on_key(ctrl('v'));
+        }
+        assert_eq!(app.attachments.len(), MAX_ATTACHMENTS);
+        assert_eq!(
+            app.last_error.as_deref(),
+            Some("at most 4 images per message")
+        );
+    }
+
+    #[test]
+    fn enter_sends_images_with_the_text_and_clears_attachments() {
+        let mut app = connected();
+        app.attachments = vec![image("a.png")];
+        type_text(&mut app, "look");
+        let sent = app.on_key(press(KeyCode::Enter));
+        let [ClientMessage::ChatSend { text, images, .. }] = &sent[..] else {
+            panic!("{sent:?}");
+        };
+        assert_eq!(text, "look");
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].mime_type, "image/png");
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(&images[0].data_base64)
+                .unwrap(),
+            png(2, 2)
+        );
+        assert!(app.attachments.is_empty());
+        assert_eq!(
+            app.chat.entries,
+            [ChatEntry::User {
+                text: "look".into(),
+                images: vec![image("a.png").label()],
+            }]
+        );
+
+        // Images alone are enough to send.
+        app.attachments = vec![image("b.png")];
+        let sent = app.on_key(press(KeyCode::Enter));
+        assert!(
+            matches!(&sent[..], [ClientMessage::ChatSend { text, images, .. }]
+            if text.is_empty() && images.len() == 1)
+        );
+
+        // Disconnected: nothing is sent and the attachments stay.
+        let mut app = App::new("ws://127.0.0.1:4390/ws");
+        app.attachments = vec![image("c.png")];
+        assert_eq!(app.on_key(press(KeyCode::Enter)), vec![]);
+        assert_eq!(app.attachments.len(), 1);
+    }
+
     #[test]
     fn page_keys_scroll_the_stream_and_clamp_at_the_bottom() {
         let mut app = connected();
@@ -720,10 +999,7 @@ pub(crate) mod tests {
         assert!(app.chat.busy);
         assert_eq!(
             app.chat.entries,
-            [
-                ChatEntry::User("hi".into()),
-                ChatEntry::Assistant("hello".into()),
-            ]
+            [ChatEntry::user("hi"), ChatEntry::Assistant("hello".into()),]
         );
     }
 

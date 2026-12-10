@@ -21,7 +21,11 @@ pub enum ToolState {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChatEntry {
-    User(String),
+    /// A user turn; `images` are chip labels (history only knows a count).
+    User {
+        text: String,
+        images: Vec<String>,
+    },
     Assistant(String),
     Thinking(String),
     Tool {
@@ -33,6 +37,16 @@ pub enum ChatEntry {
     /// `system_notice` messages and daemon-side lifecycle notes.
     Notice(String),
     Error(String),
+}
+
+impl ChatEntry {
+    /// A user turn without images.
+    pub fn user(text: impl Into<String>) -> Self {
+        Self::User {
+            text: text.into(),
+            images: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -66,7 +80,10 @@ impl ChatStream {
             .map(|message| {
                 let text = content_text(&message.content);
                 match message.role {
-                    ChatRole::User => ChatEntry::User(text),
+                    ChatRole::User => ChatEntry::User {
+                        text,
+                        images: image_labels(&message.content),
+                    },
                     ChatRole::Assistant => ChatEntry::Assistant(text),
                     ChatRole::SystemNotice => ChatEntry::Notice(text),
                 }
@@ -76,8 +93,16 @@ impl ChatStream {
 
     /// Echoes a message the user just sent with `chat.send`.
     pub fn push_user(&mut self, text: impl Into<String>) {
+        self.push_user_with_images(text, Vec::new());
+    }
+
+    /// Echoes a sent message together with its image chip labels.
+    pub fn push_user_with_images(&mut self, text: impl Into<String>, images: Vec<String>) {
         self.close_segments();
-        self.entries.push(ChatEntry::User(text.into()));
+        self.entries.push(ChatEntry::User {
+            text: text.into(),
+            images,
+        });
     }
 
     /// Applies one streamed `chat.event`.
@@ -195,12 +220,12 @@ impl ChatStream {
             ChatRole::User => {
                 // The runtime may echo the prompt we already showed locally.
                 let last_user = self.entries.iter().rev().find_map(|entry| match entry {
-                    ChatEntry::User(text) => Some(text.as_str()),
+                    ChatEntry::User { text, .. } => Some(text.as_str()),
                     _ => None,
                 });
                 if last_user != Some(text.as_str()) {
                     self.close_segments();
-                    self.entries.push(ChatEntry::User(text));
+                    self.entries.push(ChatEntry::user(text));
                 }
             }
         }
@@ -226,6 +251,16 @@ fn append_delta(
     }
     entries.push(make(delta));
     *open = Some(entries.len() - 1);
+}
+
+/// The daemon stores only how many images a user message had
+/// (`image_count`), so history chips are numbered.
+fn image_labels(content: &Value) -> Vec<String> {
+    let count = content
+        .get("image_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    (1..=count).map(|n| format!("image {n}")).collect()
 }
 
 /// Stored chat content is `{"text": ...}`; anything else is shown as JSON.
@@ -307,11 +342,47 @@ mod tests {
         assert_eq!(
             chat.entries,
             [
-                ChatEntry::User("spawn a coder".into()),
+                ChatEntry::user("spawn a coder"),
                 ChatEntry::Assistant("Spawned w1.".into()),
                 ChatEntry::Notice("w1 finished".into()),
             ]
         );
+    }
+
+    #[test]
+    fn user_turns_keep_their_image_labels_from_snapshots_and_local_echo() {
+        let mut chat = ChatStream::default();
+        chat.load_snapshot(
+            "s1".into(),
+            vec![message(
+                1,
+                ChatRole::User,
+                json!({"text": "look", "image_count": 2}),
+            )],
+            false,
+        );
+        assert_eq!(
+            chat.entries,
+            [ChatEntry::User {
+                text: "look".into(),
+                images: vec!["image 1".into(), "image 2".into()],
+            }]
+        );
+
+        chat.push_user_with_images("and this", vec!["shot.png · 12 KB".into()]);
+        assert_eq!(
+            chat.entries[1],
+            ChatEntry::User {
+                text: "and this".into(),
+                images: vec!["shot.png · 12 KB".into()],
+            }
+        );
+        // The runtime echo of the text is still recognized.
+        chat.apply_event(AgentStreamEvent::MessageEnd {
+            role: ChatRole::User,
+            text: "and this".into(),
+        });
+        assert_eq!(chat.entries.len(), 2);
     }
 
     #[test]
@@ -332,7 +403,7 @@ mod tests {
         assert_eq!(
             chat.entries,
             [
-                ChatEntry::User("hi".into()),
+                ChatEntry::user("hi"),
                 ChatEntry::Thinking("let me think".into()),
                 ChatEntry::Assistant("Hello".into()),
             ]
@@ -474,8 +545,8 @@ mod tests {
         assert_eq!(
             chat.entries,
             [
-                ChatEntry::User("ping".into()),
-                ChatEntry::User("from another client".into()),
+                ChatEntry::user("ping"),
+                ChatEntry::user("from another client"),
             ]
         );
     }

@@ -125,7 +125,7 @@ async fn composer_sends_chat_and_renders_the_streamed_reply() {
     assert_eq!(
         app.chat.entries,
         [
-            ChatEntry::User("ping orchestrator".into()),
+            ChatEntry::user("ping orchestrator"),
             ChatEntry::Assistant("echo: ping orchestrator".into()),
         ]
     );
@@ -147,6 +147,63 @@ async fn composer_sends_chat_and_renders_the_streamed_reply() {
     })
     .await;
     assert_eq!(app.chat.entries.len(), 2, "{:?}", app.chat.entries);
+}
+
+#[tokio::test]
+async fn pasted_image_path_is_sent_with_chat_send_and_kept_in_history() {
+    let runtime = StubRuntime::new();
+    let daemon = start_daemon(Seed {
+        runtime: Some(runtime.clone()),
+        ..Seed::default()
+    })
+    .await;
+    let (mut connection, mut app) = connect(&daemon).await;
+
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbImage::from_pixel(3, 2, image::Rgb([200, 10, 30]))
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let png = png.into_inner();
+    let path = daemon.dir.path().join("captura.png");
+    std::fs::write(&path, &png).unwrap();
+    app.on_paste(&path.display().to_string());
+    assert_eq!(app.attachments.len(), 1);
+    assert_eq!(app.composer.text(), "");
+
+    submit(&mut app, &connection, "what is this");
+    apply_until(&mut app, &mut connection, is_settled).await;
+
+    let session = runtime.latest();
+    assert_eq!(*session.sent.lock().unwrap(), ["what is this"]);
+    let images = session.images.lock().unwrap().clone();
+    assert_eq!(images.len(), 1);
+    assert_eq!(images[0].len(), 1);
+    assert_eq!(images[0][0].mime_type, "image/png");
+    use base64::Engine;
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(&images[0][0].data_base64)
+            .unwrap(),
+        png
+    );
+    assert!(app.attachments.is_empty());
+    let screen = ui::render_to_string(&app, 100, 14);
+    assert!(screen.contains("▣ captura.png ·"), "{screen}");
+
+    connection
+        .outgoing
+        .send(orchestrator_protocol::ClientMessage::ChatHistory {
+            cursor: None,
+            limit: None,
+        })
+        .unwrap();
+    apply_until(&mut app, &mut connection, |m| {
+        matches!(m, ServerMessage::ChatSnapshot { .. })
+    })
+    .await;
+    let screen = ui::render_to_string(&app, 100, 14);
+    assert!(screen.contains("› what is this"), "{screen}");
+    assert!(screen.contains("▣ image 1"), "{screen}");
 }
 
 #[tokio::test]

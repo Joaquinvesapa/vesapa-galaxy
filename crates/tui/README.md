@@ -5,8 +5,9 @@ same loopback WebSocket protocol as the herdr-app mod and holds no
 orchestration state of its own.
 
 Phase 2 is delivered in sub-phases (`odd/tasks/phase-2-tui.md`). This crate
-currently implements **2.1: connection + live worker list** and **2.2: the
-central orchestrator chat** (stream + composer, worker list in a drawer).
+currently implements **2.1: connection + live worker list**, **2.2: the
+central orchestrator chat** (stream + composer, worker list in a drawer) and
+**2.3: markdown replies + image attachments**.
 
 ## Layout
 
@@ -23,10 +24,13 @@ Top to bottom, following design `01-terminal-stream`:
    with `…` when too wide), `┃` blockquotes, links followed by their URL, and
    fenced code blocks on a framed slab with the language label and Noir
    syntax highlighting. While a reply streams, an unclosed fence already
-   renders as code. Your own messages stay plain text.
+   renders as code. Your own messages stay plain text; images you sent show
+   as `▣ name · size` chips on your message band (`▣ image N` after a reload,
+   since the daemon only stores the count).
 3. Worker drawer (collapsed by default, `Tab` toggles it).
 4. Status strip: worker count and per-status totals, or the last daemon error.
-5. Composer and key hints.
+5. Composer (with a row of `▣` attachment chips when images are attached)
+   and key hints.
 
 ## Run
 
@@ -57,6 +61,8 @@ The composer always has focus: every printable key is typed into it.
 | --- | --- |
 | `Enter` | Send the message (`chat.send`) |
 | `Shift+Enter` / `Alt+Enter` | New line (`Shift+Enter` needs a terminal with the kitty keyboard protocol, e.g. Ghostty or kitty) |
+| `Ctrl+V` | Paste from the clipboard: a png/jpeg/webp image is attached, anything else is pasted as text |
+| `Ctrl+X` | Remove the last attached image (so does `Backspace` while the composer is empty) |
 | `Esc` | Abort the running turn (`chat.abort`); when idle, clear the composer |
 | `Tab` | Expand / collapse the worker drawer |
 | `↑` / `↓` | Select a worker while the drawer is open |
@@ -67,6 +73,21 @@ The composer always has focus: every printable key is typed into it.
 | `Ctrl-C` | Quit |
 
 Pasted text (bracketed paste) goes into the composer as-is, newlines included.
+
+### Images
+
+Terminals only paste text, so `Ctrl+V` reads the clipboard itself through
+`wl-paste` (package `wl-clipboard`, Wayland only; X11 is not supported yet).
+Pasting or dropping the path of an existing `.png`/`.jpg`/`.jpeg`/`.webp`
+file (plain, quoted, `file://…` or with escaped spaces) attaches the image
+instead of inserting the path. Attached images appear as chips above the
+composer and are sent with the next message (`chat.send` `images`); `Enter`
+also sends when there are images but no text.
+
+Limits: at most 4 images per message; images over 2048 px on their longest
+side or over 2 MiB are downscaled and re-encoded (PNG, then JPEG); inputs over
+25 MiB are refused. The chat history shows chips only, no inline previews yet
+(kitty graphics are a possible future addition).
 
 Scrolling up stops at the oldest loaded message; scrolling (or sending) back
 to the bottom follows new output again.

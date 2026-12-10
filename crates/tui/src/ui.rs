@@ -62,7 +62,7 @@ pub fn status_badge(status: WorkerStatus) -> StatusBadge {
     }
 }
 
-pub const KEY_HINTS: &str = "Enter send · Shift/Alt+Enter newline · Esc abort · Wheel/PgUp/PgDn scroll · Shift+drag select · Ctrl-R refresh · Ctrl-C quit";
+pub const KEY_HINTS: &str = "Enter send · Shift/Alt+Enter newline · Ctrl+V paste image · Esc abort · Wheel/PgUp/PgDn scroll · Shift+drag select · Ctrl-R refresh · Ctrl-C quit";
 pub const COMPOSER_PLACEHOLDER: &str = "Ask for a task, check status, or direct a worker…";
 
 /// Composer rows shown before it scrolls.
@@ -95,7 +95,7 @@ pub fn render(frame: &mut Frame, app: &App) {
         Constraint::Min(1),
         Constraint::Length(drawer_height),
         Constraint::Length(1),
-        Constraint::Length(composer_lines as u16 + 1),
+        Constraint::Length(composer_lines as u16 + 1 + u16::from(!app.attachments.is_empty())),
         Constraint::Length(1),
     ])
     .areas(area);
@@ -186,7 +186,7 @@ fn stream_lines(app: &App, width: usize) -> Vec<Line<'static>> {
         }
         previous_was_tool = is_tool;
         match entry {
-            ChatEntry::User(text) => push_user_band(&mut out, text, width),
+            ChatEntry::User { text, images } => push_user_band(&mut out, text, images, width),
             ChatEntry::Assistant(text) => push_markdown(&mut out, text, width),
             ChatEntry::Thinking(text) => push_prefixed(
                 &mut out,
@@ -232,28 +232,49 @@ fn stream_lines(app: &App, width: usize) -> Vec<Line<'static>> {
     out
 }
 
+/// Band columns before the text: `▌` + `› `.
+const BAND_LEAD: usize = 3;
+
 /// A user turn (design 01 `.turn-user`): a `rose` edge and `›` prompt on an
 /// `overlay` band that spans the stream width, so your messages never blend
 /// into the assistant's open prose.
-fn push_user_band(out: &mut Vec<Line<'static>>, text: &str, width: usize) {
-    const LEAD: usize = 3; // "▌" + "› "
+/// Image chips (`▣ name · size`) go on one more band row; a message that is
+/// only images puts them on the `›` row.
+fn push_user_band(out: &mut Vec<Line<'static>>, text: &str, images: &[String], width: usize) {
     let band = Style::default().bg(noir::OVERLAY);
-    for (idx, chunk) in wrap(text, width.saturating_sub(LEAD).max(1))
-        .into_iter()
-        .enumerate()
-    {
-        let prompt = if idx == 0 {
+    let images_only = text.is_empty() && !images.is_empty();
+    let mut rows: Vec<Vec<Span<'static>>> = if images_only {
+        Vec::new()
+    } else {
+        wrap(text, width.saturating_sub(BAND_LEAD).max(1))
+            .into_iter()
+            .map(|chunk| vec![Span::styled(chunk, band.fg(noir::TEXT))])
+            .collect()
+    };
+    if !images.is_empty() {
+        let mut chips = Vec::new();
+        for (idx, label) in images.iter().enumerate() {
+            let gap = if idx == 0 { "" } else { "  " };
+            chips.push(Span::styled(format!("{gap}▣ "), band.fg(noir::IRIS)));
+            chips.push(Span::styled(label.clone(), band.fg(noir::SUBTLE)));
+        }
+        rows.push(chips);
+    }
+    for (idx, body) in rows.into_iter().enumerate() {
+        let lead = if idx == 0 {
             Span::styled("› ", band.fg(noir::ROSE).add_modifier(Modifier::BOLD))
         } else {
             Span::styled("  ", band)
         };
-        let pad = width.saturating_sub(LEAD + chunk.chars().count());
-        out.push(Line::from(vec![
-            Span::styled("▌", band.fg(noir::ROSE)),
-            prompt,
-            Span::styled(chunk, band.fg(noir::TEXT)),
-            Span::styled(" ".repeat(pad), band),
-        ]));
+        let used: usize = BAND_LEAD
+            + body
+                .iter()
+                .map(|s| s.content.chars().count())
+                .sum::<usize>();
+        let mut spans = vec![Span::styled("▌", band.fg(noir::ROSE)), lead];
+        spans.extend(body);
+        spans.push(Span::styled(" ".repeat(width.saturating_sub(used)), band));
+        out.push(Line::from(spans));
     }
 }
 
@@ -420,8 +441,28 @@ fn render_composer(frame: &mut Frame, area: Rect, app: &App) {
     let block = Block::default()
         .borders(Borders::TOP)
         .border_style(Style::default().fg(noir::BORDER));
-    let inner = block.inner(area);
+    let mut inner = block.inner(area);
     frame.render_widget(block, area);
+
+    if !app.attachments.is_empty() {
+        let mut spans = vec![Span::raw(" ")];
+        for attachment in &app.attachments {
+            spans.push(Span::styled("▣ ", Style::default().fg(noir::IRIS)));
+            spans.push(Span::styled(
+                attachment.label(),
+                Style::default().fg(noir::TEXT),
+            ));
+            spans.push(Span::raw("   "));
+        }
+        spans.push(Span::styled(
+            "Ctrl+X remove",
+            Style::default().fg(noir::MUTED),
+        ));
+        let chips = Rect { height: 1, ..inner };
+        frame.render_widget(Paragraph::new(Line::from(spans)), chips);
+        inner.y += 1;
+        inner.height = inner.height.saturating_sub(1);
+    }
 
     let prompt = Span::styled("› ", Style::default().fg(noir::ROSE));
     if app.composer.text().is_empty() {
@@ -641,7 +682,7 @@ mod tests {
         });
         app.drawer_open = true;
 
-        let screen = render_to_string(&app, 140, 14);
+        let screen = render_to_string(&app, 160, 14);
 
         assert!(
             screen.contains("daemon daemon-abc · protocol v1"),
@@ -793,7 +834,7 @@ mod tests {
     #[test]
     fn empty_stream_shows_the_orchestrator_banner_and_composer_placeholder() {
         let app = connected_app();
-        let screen = render_to_string(&app, 140, 12);
+        let screen = render_to_string(&app, 160, 12);
         assert!(screen.contains("Central orchestrator"), "{screen}");
         assert!(
             line_with(&screen, COMPOSER_PLACEHOLDER).contains("› "),
@@ -927,6 +968,54 @@ mod tests {
         assert!(text.starts_with("  │ let x = 1;"), "{text}");
         assert_eq!(buffer[(4, code)].bg, noir::SURFACE);
         assert!(row_with(&buffer, "╭─ rust").1.starts_with("  ╭─ rust"));
+    }
+
+    fn image_attachment(name: &str, size: usize) -> crate::attach::Attachment {
+        crate::attach::Attachment {
+            name: name.into(),
+            mime_type: "image/png".into(),
+            bytes: vec![0; size],
+        }
+    }
+
+    #[test]
+    fn composer_shows_attachment_chips_above_the_text() {
+        let mut app = connected_app();
+        app.attachments = vec![
+            image_attachment("captura.png", 1_258_291),
+            image_attachment("b.png", 820),
+        ];
+        app.on_paste("describe these");
+        let buffer = render_buffer(&app, 100, 14);
+        let (chips, text) = row_with(&buffer, "captura.png");
+        assert!(
+            text.contains("▣ captura.png · 1.2 MB") && text.contains("▣ b.png · 820 B"),
+            "{text}"
+        );
+        assert!(text.contains("Ctrl+X remove"), "{text}");
+        assert_eq!(buffer[(col_of(&text, "▣"), chips)].fg, noir::IRIS);
+        let (composer, _) = row_with(&buffer, "› describe these");
+        assert_eq!(composer, chips + 1);
+    }
+
+    #[test]
+    fn user_turns_show_their_image_chips_on_the_band() {
+        let mut app = connected_app();
+        app.chat
+            .push_user_with_images("look", vec!["shot.png · 12 KB".into()]);
+        app.chat.push_user_with_images("", vec!["image 1".into()]);
+        let buffer = render_buffer(&app, 60, 16);
+        let (text_row, _) = row_with(&buffer, "› look");
+        let (chips, text) = row_with(&buffer, "shot.png");
+        assert_eq!(chips, text_row + 1);
+        assert!(text.starts_with("▌  ▣ shot.png · 12 KB"), "{text}");
+        assert_eq!(
+            buffer[(58, chips)].bg,
+            noir::OVERLAY,
+            "the band spans the stream width"
+        );
+        let (_, alone) = row_with(&buffer, "image 1");
+        assert!(alone.starts_with("▌› ▣ image 1"), "{alone}");
     }
 
     #[test]

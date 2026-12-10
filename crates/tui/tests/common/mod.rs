@@ -175,6 +175,7 @@ impl AgentRuntime for StubRuntime {
         let session = Arc::new(StubSession {
             tx,
             sent: Mutex::new(Vec::new()),
+            images: Mutex::new(Vec::new()),
             aborts: Mutex::new(0),
         });
         self.sessions.lock().unwrap().push(Arc::clone(&session));
@@ -185,6 +186,8 @@ impl AgentRuntime for StubRuntime {
 pub struct StubSession {
     tx: broadcast::Sender<AgentStreamEvent>,
     pub sent: Mutex<Vec<String>>,
+    /// Images received with each `send`, in order.
+    pub images: Mutex<Vec<Vec<ImageAttachment>>>,
     pub aborts: Mutex<usize>,
 }
 
@@ -193,10 +196,11 @@ impl AgentSession for StubSession {
     async fn send(
         &self,
         message: &str,
-        _images: &[ImageAttachment],
+        images: &[ImageAttachment],
         _mode: DeliveryMode,
     ) -> Result<PromptDisposition> {
         self.sent.lock().unwrap().push(message.to_string());
+        self.images.lock().unwrap().push(images.to_vec());
         let tx = self.tx.clone();
         let hold = message == "hold";
         let reply = format!("echo: {message}");
