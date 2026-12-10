@@ -110,8 +110,19 @@ fn process_alive(pid: u32) -> bool {
             .unwrap_or(true)
 }
 
+fn wait_until(timeout: Duration, mut done: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if done() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    done()
+}
+
 #[test]
-fn parallel_starts_leave_a_single_daemon() {
+fn parallel_starts_leave_a_single_daemon_and_stop_removes_it() {
     let env = Env::new();
     let children: Vec<_> = (0..2)
         .map(|_| {
@@ -167,6 +178,31 @@ fn parallel_starts_leave_a_single_daemon() {
         "{}",
         text(&second)
     );
+
+    let status = env.run(&["status"]);
+    assert!(status.status.success(), "{}", text(&status));
+    assert!(
+        text(&status).contains(&format!("pid {pid}")),
+        "{}",
+        text(&status)
+    );
+
+    let stop = env.run(&["stop"]);
+    assert!(stop.status.success(), "{}", text(&stop));
+    assert!(wait_until(Duration::from_secs(10), || !process_alive(pid)));
+    assert!(!env.config_dir().join("daemon.json").exists());
+
+    let status = env.run(&["status"]);
+    assert_eq!(status.status.code(), Some(3), "{}", text(&status));
+    assert!(text(&status).contains("not running"), "{}", text(&status));
+
+    let logs = env.run(&["logs", "-n", "50"]);
+    assert!(logs.status.success(), "{}", text(&logs));
+    assert!(
+        text(&logs).contains("orchestrator-daemon listening"),
+        "{}",
+        text(&logs)
+    );
 }
 
 #[test]
@@ -187,4 +223,32 @@ fn start_reports_the_log_when_the_daemon_cannot_start() {
     assert!(started.elapsed() < Duration::from_secs(8));
     let logged = std::fs::read_to_string(&log).unwrap();
     assert!(logged.contains("failed to bind"), "{logged}");
+}
+
+#[test]
+fn stop_never_signals_a_process_that_is_not_our_daemon() {
+    let env = Env::new();
+    std::fs::create_dir_all(env.config_dir()).unwrap();
+    let mut bystander = Command::new("sleep").arg("30").spawn().unwrap();
+    let pid = bystander.id();
+    std::fs::write(
+        env.config_dir().join("daemon.json"),
+        format!(
+            r#"{{"url":"ws://127.0.0.1:{}/ws","port":{},"pid":{pid}}}"#,
+            env.port, env.port
+        ),
+    )
+    .unwrap();
+
+    let stop = env.run(&["stop"]);
+    assert!(stop.status.success(), "{}", text(&stop));
+    assert!(text(&stop).contains("not running"), "{}", text(&stop));
+    assert!(
+        bystander.try_wait().unwrap().is_none(),
+        "bystander was killed"
+    );
+    // The stale metadata is cleaned up since no daemon holds the lock.
+    assert!(!env.config_dir().join("daemon.json").exists());
+    bystander.kill().unwrap();
+    bystander.wait().unwrap();
 }

@@ -1,6 +1,7 @@
 //! `vesapa-galaxy`: starts the orchestrator daemon on demand and opens the
 //! Central in the TUI.
 
+mod control;
 mod ensure;
 mod health;
 mod paths;
@@ -29,6 +30,19 @@ enum Command {
     Daemon,
     /// Start the daemon in the background if it is not running.
     Start,
+    /// Show whether the daemon is running (exit code 3 when it is not).
+    Status,
+    /// Stop the daemon (SIGTERM, only after checking the pid is ours).
+    Stop,
+    /// Show the daemon log.
+    Logs {
+        /// Number of lines to show.
+        #[arg(short = 'n', long, default_value_t = 100)]
+        lines: usize,
+        /// Keep following the log.
+        #[arg(short, long)]
+        follow: bool,
+    },
 }
 
 fn main() -> Result<()> {
@@ -38,7 +52,17 @@ fn main() -> Result<()> {
         None => open_central(&paths),
         Some(Command::Daemon) => run_daemon(&paths),
         Some(Command::Start) => start(&paths),
+        Some(Command::Status) => exit_with(control::status(&paths)?),
+        Some(Command::Stop) => control::stop(&paths),
+        Some(Command::Logs { lines, follow }) => exit_with(control::logs(&paths, lines, follow)?),
     }
+}
+
+fn exit_with(code: i32) -> Result<()> {
+    if code != 0 {
+        std::process::exit(code);
+    }
+    Ok(())
 }
 
 fn runtime() -> Result<tokio::runtime::Runtime> {
