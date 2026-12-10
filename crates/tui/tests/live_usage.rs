@@ -23,6 +23,8 @@ fn usage(tokens: u64, model: Option<&str>) -> ContextUsage {
         context_window: 200_000,
         percent: None,
         model: model.map(str::to_string),
+        thinking_level: None,
+        totals: None,
     }
 }
 
@@ -125,6 +127,7 @@ async fn worker_usage_reaches_the_drawer_and_the_worker_banner() {
             label: Some("auth tests".into()),
             runtime: None,
             model: Some("openai/gpt-5".into()),
+            thinking: None,
             context: None,
         })
         .await

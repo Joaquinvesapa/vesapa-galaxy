@@ -38,6 +38,7 @@ pub fn seeded_worker(id: &str, label: &str, status: WorkerStatus, updated_at: i6
         profile_id: "coder".into(),
         runtime: "gentle-shell".into(),
         model: None,
+        thinking: None,
         cwd: None,
         status,
         session_ref: None,

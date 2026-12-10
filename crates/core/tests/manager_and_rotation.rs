@@ -14,7 +14,9 @@ use orchestrator_core::profiles::ProfileRegistry;
 use orchestrator_core::rotation::{
     HANDOFF_TYPE, RotationLimits, SessionRotator, handoff_text, write_handoff_session,
 };
-use orchestrator_core::runtime::{AgentRuntime, AgentSession, PromptDisposition, SessionState, SpawnSpec};
+use orchestrator_core::runtime::{
+    AgentRole, AgentRuntime, AgentSession, PromptDisposition, SessionState, SpawnSpec,
+};
 use orchestrator_core::store::StateStore;
 use orchestrator_protocol::{
     AgentStreamEvent, ChatRole, ContextUsage, DeliveryMode, ImageAttachment, InputResponse,
@@ -98,6 +100,7 @@ impl AgentSession for MockSession {
             is_streaming: st.is_streaming,
             is_compacting: st.is_compacting,
             model: Some("mock/model".into()),
+            thinking_level: None,
         })
     }
 
@@ -130,6 +133,7 @@ impl AgentSession for MockSession {
             is_streaming: false,
             is_compacting: false,
             model: Some("mock/model".into()),
+            thinking_level: None,
         })
     }
 
@@ -167,6 +171,7 @@ struct MockRuntime {
     sessions: Mutex<Vec<Arc<MockSession>>>,
     next_session_files: Mutex<Vec<Option<PathBuf>>>,
     next_context_usages: Mutex<Vec<Option<ContextUsage>>>,
+    catalog: Mutex<Vec<orchestrator_protocol::ModelInfo>>,
     fail_next_spawn: Mutex<bool>,
     fail_next_send: Mutex<bool>,
 }
@@ -179,6 +184,7 @@ impl MockRuntime {
             sessions: Mutex::new(Vec::new()),
             next_session_files: Mutex::new(Vec::new()),
             next_context_usages: Mutex::new(Vec::new()),
+            catalog: Mutex::new(Vec::new()),
             fail_next_spawn: Mutex::new(false),
             fail_next_send: Mutex::new(false),
         })
@@ -193,6 +199,13 @@ impl MockRuntime {
 impl AgentRuntime for MockRuntime {
     fn id(&self) -> &str {
         &self.id
+    }
+
+    async fn list_models(
+        &self,
+        _home_dir: Option<&Path>,
+    ) -> Result<Vec<orchestrator_protocol::ModelInfo>> {
+        Ok(self.catalog.lock().unwrap().clone())
     }
 
     async fn spawn(&self, spec: SpawnSpec) -> Result<Arc<dyn AgentSession>> {
@@ -318,6 +331,7 @@ async fn rotator_switches_session_when_idle_and_falls_back_to_new_session_on_err
     let rotator = SessionRotator::new(RotationLimits {
         bytes: 10 * 1024 * 1024,
         compactions: 2,
+        ..RotationLimits::default()
     });
 
     // While busy/streaming, rotation must NOT run.
@@ -381,6 +395,7 @@ async fn orchestrator_manager_spawns_workers_isolates_transcripts_and_handles_ne
             label: Some("Auth tests".into()),
             runtime: None,
             model: None,
+            thinking: None,
             context: Some("Keep it minimal.".into()),
         })
         .await
@@ -655,6 +670,7 @@ async fn manager_startup_reconciles_orphaned_workers_and_cancels_open_inputs() {
             profile_id: "coder".into(),
             runtime: "gentle-shell".into(),
             model: None,
+            thinking: None,
             cwd: Some(dir.path().to_string_lossy().into_owned()),
             status,
             session_ref: None,
@@ -799,6 +815,7 @@ async fn manager_emits_bounded_central_notices_for_worker_milestones_without_lea
             label: Some("Auth worker".into()),
             runtime: None,
             model: None,
+            thinking: None,
             context: None,
         })
         .await
@@ -868,6 +885,7 @@ async fn manager_emits_bounded_central_notices_for_worker_milestones_without_lea
             label: Some("Quick check".into()),
             runtime: None,
             model: None,
+            thinking: None,
             context: None,
         })
         .await
@@ -897,6 +915,7 @@ async fn manager_emits_bounded_central_notices_for_worker_milestones_without_lea
             label: Some("Broken spawn".into()),
             runtime: None,
             model: None,
+            thinking: None,
             context: None,
         })
         .await;
@@ -919,6 +938,7 @@ async fn manager_emits_bounded_central_notices_for_worker_milestones_without_lea
             label: Some("Broken send".into()),
             runtime: None,
             model: None,
+            thinking: None,
             context: None,
         })
         .await;
@@ -941,6 +961,7 @@ async fn manager_emits_bounded_central_notices_for_worker_milestones_without_lea
             label: Some("Abortable".into()),
             runtime: None,
             model: None,
+            thinking: None,
             context: None,
         })
         .await
@@ -1034,18 +1055,20 @@ async fn worker_user_prompts_are_not_duplicated_when_runtime_echoes_message_end(
             label: Some("Dedup worker".into()),
             runtime: None,
             model: None,
+            thinking: None,
             context: None,
         })
         .await
         .unwrap();
 
-    // Verify GENTLE_SHELL_INTERACTIVE_HOST=1 is injected into worker SpawnSpec env.
+    // Verify worker uses isolated home + lean semantic ToolPolicy (no runtime-specific env leak).
     {
         let specs = mock_runtime.spawned_specs.lock().unwrap();
-        assert_eq!(
-            specs[0].env.get("GENTLE_SHELL_INTERACTIVE_HOST").map(String::as_str),
-            Some("1")
-        );
+        assert_eq!(specs[0].role, AgentRole::Worker);
+        assert!(specs[0].home_dir.is_some());
+        assert!(!specs[0].tool_policy.allow_nested_subagents);
+        assert!(!specs[0].tool_policy.allow_mcp);
+        assert!(!specs[0].env.contains_key("GENTLE_SHELL_INTERACTIVE_HOST"));
     }
 
     let session = mock_runtime.latest_session();
@@ -1153,6 +1176,7 @@ async fn worker_run_start_flips_idle_to_running_and_background_activity_prevents
             label: Some("Async worker".into()),
             runtime: None,
             model: None,
+            thinking: None,
             context: None,
         })
         .await
@@ -1368,6 +1392,7 @@ async fn shutdown_marks_live_workers_stopped_cancels_inputs_and_ignores_code_130
             label: Some("Runner".into()),
             runtime: None,
             model: None,
+            thinking: None,
             context: None,
         })
         .await
@@ -1384,6 +1409,7 @@ async fn shutdown_marks_live_workers_stopped_cancels_inputs_and_ignores_code_130
             label: Some("Waiter".into()),
             runtime: None,
             model: None,
+            thinking: None,
             context: None,
         })
         .await
@@ -1417,6 +1443,7 @@ async fn shutdown_marks_live_workers_stopped_cancels_inputs_and_ignores_code_130
             label: Some("Finished".into()),
             runtime: None,
             model: None,
+            thinking: None,
             context: None,
         })
         .await
@@ -1533,6 +1560,7 @@ async fn dismiss_worker_rejects_active_deletes_terminal_and_broadcasts_dismissed
             label: Some("Running".into()),
             runtime: None,
             model: None,
+            thinking: None,
             context: None,
         })
         .await
@@ -1553,6 +1581,7 @@ async fn dismiss_worker_rejects_active_deletes_terminal_and_broadcasts_dismissed
             label: Some("Idle".into()),
             runtime: None,
             model: None,
+            thinking: None,
             context: None,
         })
         .await
@@ -1604,6 +1633,7 @@ async fn dismiss_worker_rejects_active_deletes_terminal_and_broadcasts_dismissed
             label: Some("Failed".into()),
             runtime: None,
             model: None,
+            thinking: None,
             context: None,
         })
         .await
@@ -1646,6 +1676,7 @@ async fn dismiss_worker_rejects_active_deletes_terminal_and_broadcasts_dismissed
             label: Some("Completed".into()),
             runtime: None,
             model: None,
+            thinking: None,
             context: None,
         })
         .await
@@ -1745,6 +1776,7 @@ async fn background_activity_zero_followed_by_run_start_does_not_falsely_settle_
             label: Some("Subagent race".into()),
             runtime: None,
             model: None,
+            thinking: None,
             context: None,
         })
         .await
@@ -2002,6 +2034,7 @@ async fn worker_completion_and_failure_proactively_wake_active_central_without_f
             label: Some("Auth fix".into()),
             runtime: None,
             model: None,
+            thinking: None,
             context: None,
         })
         .await
@@ -2044,6 +2077,7 @@ async fn worker_completion_and_failure_proactively_wake_active_central_without_f
             label: Some("Diff audit".into()),
             runtime: None,
             model: None,
+            thinking: None,
             context: None,
         })
         .await
@@ -2071,7 +2105,7 @@ async fn worker_completion_and_failure_proactively_wake_active_central_without_f
         assert!(prompt.contains("status=failed"), "prompt: {prompt}");
     }
 
-    // 3. Spawn failure also wakes Central.
+    // 3. Synchronous spawn failure returns Err to the caller and must NOT queue a duplicate wake.
     *mock_runtime.fail_next_spawn.lock().unwrap() = true;
     let spawn_err = manager
         .spawn_worker(SpawnWorkerRequest {
@@ -2081,30 +2115,18 @@ async fn worker_completion_and_failure_proactively_wake_active_central_without_f
             label: Some("Broken start".into()),
             runtime: None,
             model: None,
+            thinking: None,
             context: None,
         })
         .await;
     assert!(spawn_err.is_err());
 
-    tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            if central_session.state.lock().unwrap().sent_prompts.len() >= 4 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("Central woken on spawn_worker failure");
-
-    {
-        let st = central_session.state.lock().unwrap();
-        let (prompt, mode) = &st.sent_prompts[3];
-        assert_eq!(*mode, DeliveryMode::FollowUp);
-        assert!(prompt.contains("Worker 'Broken start'"), "prompt: {prompt}");
-        assert!(prompt.contains("status=failed"), "prompt: {prompt}");
-        assert!(prompt.contains("failed to start"), "prompt: {prompt}");
-    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        central_session.state.lock().unwrap().sent_prompts.len(),
+        3,
+        "synchronous spawn failure must not queue a redundant Central wake prompt"
+    );
 
     // 4. Direct Exited(0) from active state -> Completed also wakes Central.
     let w3 = manager
@@ -2115,6 +2137,7 @@ async fn worker_completion_and_failure_proactively_wake_active_central_without_f
             label: Some("Direct complete".into()),
             runtime: None,
             model: None,
+            thinking: None,
             context: None,
         })
         .await
@@ -2128,7 +2151,7 @@ async fn worker_completion_and_failure_proactively_wake_active_central_without_f
 
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
-            if central_session.state.lock().unwrap().sent_prompts.len() >= 5 {
+            if central_session.state.lock().unwrap().sent_prompts.len() >= 4 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -2139,11 +2162,15 @@ async fn worker_completion_and_failure_proactively_wake_active_central_without_f
 
     {
         let st = central_session.state.lock().unwrap();
-        let (prompt, mode) = &st.sent_prompts[4];
+        let (prompt, mode) = &st.sent_prompts[3];
         assert_eq!(*mode, DeliveryMode::FollowUp);
         assert!(prompt.contains(&format!("id={}", w3.id)), "prompt: {prompt}");
         assert!(prompt.contains("status=completed"), "prompt: {prompt}");
         assert!(prompt.contains("All checks green."), "prompt: {prompt}");
+        assert!(
+            prompt.contains("without calling agent_status or agent_output"),
+            "wake prompt should discourage unnecessary tool re-fetches: {prompt}"
+        );
     }
 
     // 5. Verify NO fake ChatRole::User rows were persisted for the wake prompts.
@@ -2256,6 +2283,7 @@ async fn empty_assistant_message_end_is_broadcast_but_not_persisted() {
             label: Some("Empty filter".into()),
             runtime: None,
             model: None,
+            thinking: None,
             context: None,
         })
         .await
@@ -2351,6 +2379,7 @@ async fn send_worker_message_forwards_images_and_persists_image_count() {
             label: Some("UI worker".into()),
             runtime: None,
             model: None,
+            thinking: None,
             context: None,
         })
         .await
@@ -2780,6 +2809,7 @@ async fn resume_worker_and_send_worker_message_reopen_stopped_worker_with_saved_
             label: Some("Feature worker".into()),
             runtime: None,
             model: Some("anthropic/claude-sonnet".into()),
+            thinking: None,
             context: None,
         })
         .await
@@ -2812,9 +2842,18 @@ async fn resume_worker_and_send_worker_message_reopen_stopped_worker_with_saved_
             specs[1].session_file.as_deref(),
             Some(saved_session_path.as_path())
         );
-        assert_eq!(
-            specs[1].env.get("GENTLE_SHELL_INTERACTIVE_HOST").map(String::as_str),
-            Some("1")
+        assert_eq!(specs[1].role, AgentRole::Worker);
+        assert!(
+            specs[1].home_dir.is_some(),
+            "worker must run with an isolated home_dir"
+        );
+        assert!(
+            !specs[1].tool_policy.allow_nested_subagents,
+            "worker must not allow nested subagents by default"
+        );
+        assert!(
+            !specs[1].env.contains_key("GENTLE_SHELL_INTERACTIVE_HOST"),
+            "runtime-specific env vars must not leak out of OrchestratorManager"
         );
         assert_eq!(specs[1].cwd.as_deref(), Some(dir.path()));
         assert_eq!(specs[1].model.as_deref(), Some("anthropic/claude-sonnet"));
@@ -2913,6 +2952,8 @@ async fn context_usage_caches_broadcasts_updates_and_clears_for_central_and_work
         context_window: 200_000,
         percent: Some(0.0),
         model: Some("anthropic/claude-sonnet-4".into()),
+        thinking_level: None,
+        totals: None,
     };
     mock_runtime
         .next_context_usages
@@ -2944,6 +2985,8 @@ async fn context_usage_caches_broadcasts_updates_and_clears_for_central_and_work
         context_window: 200_000,
         percent: Some(6.0),
         model: Some("anthropic/claude-sonnet-4".into()),
+        thinking_level: None,
+        totals: None,
     };
     central.state.lock().unwrap().context_usage = Some(central_after_msg.clone());
     central.emit(AgentStreamEvent::MessageEnd {
@@ -2969,6 +3012,8 @@ async fn context_usage_caches_broadcasts_updates_and_clears_for_central_and_work
         context_window: 200_000,
         percent: None,
         model: Some("anthropic/claude-sonnet-4".into()),
+        thinking_level: None,
+        totals: None,
     };
     central.state.lock().unwrap().context_usage = Some(central_compacted.clone());
     central.emit(AgentStreamEvent::CompactionEnd {
@@ -3018,6 +3063,8 @@ async fn context_usage_caches_broadcasts_updates_and_clears_for_central_and_work
         context_window: 128_000,
         percent: Some(3.125),
         model: Some("openai/gpt-5".into()),
+        thinking_level: None,
+        totals: None,
     };
     mock_runtime
         .next_context_usages
@@ -3033,6 +3080,7 @@ async fn context_usage_caches_broadcasts_updates_and_clears_for_central_and_work
             label: Some("Context worker".into()),
             runtime: None,
             model: Some("openai/gpt-5".into()),
+            thinking: None,
             context: None,
         })
         .await
@@ -3066,6 +3114,8 @@ async fn context_usage_caches_broadcasts_updates_and_clears_for_central_and_work
         context_window: 128_000,
         percent: Some(25.0),
         model: Some("openai/gpt-5".into()),
+        thinking_level: None,
+        totals: None,
     };
     wsession.state.lock().unwrap().context_usage = Some(worker_settled.clone());
     wsession.emit(AgentStreamEvent::TurnSettled { aborted: false });
@@ -3092,6 +3142,8 @@ async fn context_usage_caches_broadcasts_updates_and_clears_for_central_and_work
         context_window: 128_000,
         percent: None,
         model: Some("openai/gpt-5".into()),
+        thinking_level: None,
+        totals: None,
     };
     wsession.state.lock().unwrap().context_usage = Some(worker_compacted.clone());
     wsession.emit(AgentStreamEvent::CompactionEnd { summary: None });
@@ -3119,6 +3171,8 @@ async fn context_usage_caches_broadcasts_updates_and_clears_for_central_and_work
         context_window: 128_000,
         percent: Some(6.25),
         model: Some("openai/gpt-5".into()),
+        thinking_level: None,
+        totals: None,
     };
     mock_runtime
         .next_context_usages
@@ -3149,4 +3203,518 @@ async fn context_usage_caches_broadcasts_updates_and_clears_for_central_and_work
     assert!(manager.all_worker_context_usage().is_empty());
 
     manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn wake_coalesces_concurrent_workers_and_skips_direct_user_worker_turns() {
+    let dir = TempDir::new().unwrap();
+    let mock_runtime = MockRuntime::new("gentle-shell");
+    let manager = new_test_manager(&dir, &mock_runtime);
+    manager.set_wake_debounce(Duration::from_millis(80));
+
+    // Start Central and settle it.
+    manager
+        .send_chat("Start", &[], DeliveryMode::Default)
+        .await
+        .unwrap();
+    let central = mock_runtime.latest_session();
+    central.emit(AgentStreamEvent::TurnSettled { aborted: false });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // Spawn 2 workers and settle BOTH within the debounce window -> MUST coalesce into ONE wake!
+    let w1 = manager
+        .spawn_worker(SpawnWorkerRequest {
+            profile: "coder".into(),
+            task: "Task one".into(),
+            cwd: None,
+            label: Some("W1".into()),
+            runtime: None,
+            model: None,
+            thinking: None,
+            context: None,
+        })
+        .await
+        .unwrap();
+    let s1 = mock_runtime.latest_session();
+
+    let w2 = manager
+        .spawn_worker(SpawnWorkerRequest {
+            profile: "researcher".into(),
+            task: "Task two".into(),
+            cwd: None,
+            label: Some("W2".into()),
+            runtime: None,
+            model: None,
+            thinking: None,
+            context: None,
+        })
+        .await
+        .unwrap();
+    let s2 = mock_runtime.latest_session();
+
+    s1.emit(AgentStreamEvent::MessageEnd {
+        role: ChatRole::Assistant,
+        text: "Worker 1 complete with detailed outcome.".into(),
+    });
+    s1.emit(AgentStreamEvent::TurnSettled { aborted: false });
+    s2.emit(AgentStreamEvent::MessageEnd {
+        role: ChatRole::Assistant,
+        text: "Worker 2 complete with detailed outcome.".into(),
+    });
+    s2.emit(AgentStreamEvent::TurnSettled { aborted: false });
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if central.state.lock().unwrap().sent_prompts.len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("batched wake sent");
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    {
+        let st = central.state.lock().unwrap();
+        assert_eq!(
+            st.sent_prompts.len(),
+            2,
+            "two concurrent worker settles must coalesce into a single Central wake"
+        );
+        let (prompt, _) = &st.sent_prompts[1];
+        assert!(prompt.contains(&w1.id), "batched wake missing w1: {prompt}");
+        assert!(prompt.contains(&w2.id), "batched wake missing w2: {prompt}");
+    }
+
+    // Direct user chat with w1 must NOT trigger a Central wake.
+    central.emit(AgentStreamEvent::TurnSettled { aborted: false });
+    manager
+        .send_worker_message(&w1.id, "Direct follow-up", &[], DeliveryMode::Default)
+        .await
+        .unwrap();
+    s1.emit(AgentStreamEvent::RunStart);
+    s1.emit(AgentStreamEvent::MessageEnd {
+        role: ChatRole::Assistant,
+        text: "Direct reply.".into(),
+    });
+    s1.emit(AgentStreamEvent::TurnSettled { aborted: false });
+
+    tokio::time::sleep(Duration::from_millis(180)).await;
+    assert_eq!(
+        central.state.lock().unwrap().sent_prompts.len(),
+        2,
+        "direct user worker turn must not wake Central"
+    );
+
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn token_based_rotation_bounds_central_and_workers_and_preserves_post_compaction_messages() {
+    let dir = TempDir::new().unwrap();
+
+    // 1. handoff_text preserves messages after latest compaction AND bounds snowballing handoffs.
+    let session_file = dir.path().join("compacted_then_chatted.jsonl");
+    let huge_prev = "P".repeat(20_000);
+    let lines = [
+        json!({"type":"session","version":3,"id":"s1","timestamp":"2026-01-01T00:00:00Z","cwd":"/tmp/work"}),
+        json!({"type":"compaction","summary":"Earlier work summarized."}),
+        json!({"type":"message","message":{"role":"user","content":"spawn worker w-42"}}),
+        json!({"type":"message","message":{"role":"assistant","content":"Worker w-42 is running."}}),
+    ];
+    fs::write(
+        &session_file,
+        lines.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("\n") + "\n",
+    )
+    .unwrap();
+    let text = handoff_text(&session_file).unwrap();
+    assert!(text.contains("Earlier work summarized."));
+    assert!(
+        text.contains("Worker w-42 is running."),
+        "messages after last compaction must not be dropped: {text}"
+    );
+
+    let snowball_file = dir.path().join("snowball.jsonl");
+    let snowball_lines = [
+        json!({"type":"session","version":3,"id":"s2","timestamp":"2026-01-01T00:00:00Z","cwd":"/tmp/work"}),
+        json!({"type":"custom_message","customType":HANDOFF_TYPE,"content":huge_prev,"display":false}),
+        json!({"type":"message","message":{"role":"user","content":"latest msg"}}),
+    ];
+    fs::write(
+        &snowball_file,
+        snowball_lines.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("\n") + "\n",
+    )
+    .unwrap();
+    let bounded = handoff_text(&snowball_file).unwrap();
+    assert!(
+        bounded.chars().count() <= 8_050,
+        "handoff must stay bounded, got {} chars",
+        bounded.chars().count()
+    );
+
+    // 2. Worker rotates on TurnSettled when context tokens exceed worker_max_tokens.
+    let worker_file = dir.path().join("worker_big.jsonl");
+    fs::write(
+        &worker_file,
+        format!(
+            "{}\n{}\n",
+            json!({"type":"session","version":3,"id":"w1","timestamp":"2026-01-01T00:00:00Z","cwd":"/tmp/work"}),
+            json!({"type":"message","message":{"role":"assistant","content":"Done step 1"}})
+        ),
+    )
+    .unwrap();
+
+    let store = StateStore::open_in_memory().unwrap();
+    let mock_runtime = MockRuntime::new("gentle-shell");
+    mock_runtime
+        .next_session_files
+        .lock()
+        .unwrap()
+        .push(Some(worker_file.clone()));
+    mock_runtime
+        .next_context_usages
+        .lock()
+        .unwrap()
+        .push(Some(ContextUsage {
+            tokens: Some(95_000),
+            context_window: 200_000,
+            percent: Some(47.5),
+            model: Some("claude-bridge/claude-sonnet-5-5".into()),
+            thinking_level: None,
+            totals: None,
+        }));
+    let mut runtimes: HashMap<String, Arc<dyn AgentRuntime>> = HashMap::new();
+    runtimes.insert("gentle-shell".into(), mock_runtime.clone());
+    let manager = OrchestratorManager::new(
+        store,
+        ProfileRegistry::built_in(),
+        runtimes,
+        OrchestratorConfig {
+            data_dir: dir.path().to_path_buf(),
+            default_runtime: "gentle-shell".into(),
+            central_cwd: Some(dir.path().to_path_buf()),
+            central_system_prompt: "Central".into(),
+            central_mcp_servers: vec![],
+            rotation_limits: RotationLimits {
+                worker_max_tokens: 90_000,
+                ..RotationLimits::default()
+            },
+        },
+    )
+    .unwrap();
+
+    let w = manager
+        .spawn_worker(SpawnWorkerRequest {
+            profile: "coder".into(),
+            task: "Heavy task".into(),
+            cwd: Some(dir.path().to_string_lossy().into_owned()),
+            label: Some("Heavy".into()),
+            runtime: None,
+            model: None,
+            thinking: None,
+            context: None,
+        })
+        .await
+        .unwrap();
+    let ws = mock_runtime.latest_session();
+    ws.emit(AgentStreamEvent::TurnSettled { aborted: false });
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if !ws.state.lock().unwrap().switched_sessions.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("worker session should rotate when over worker_max_tokens");
+
+    let refreshed = manager.get_worker_status(&w.id, 1).unwrap().worker;
+    assert_ne!(
+        refreshed.session_ref.as_deref(),
+        Some(worker_file.to_string_lossy().as_ref()),
+        "worker session_ref should update to rotated handoff file"
+    );
+
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn central_and_worker_model_and_thinking_selection_persists_and_applies() {
+    let dir = TempDir::new().unwrap();
+    let mock_runtime = MockRuntime::new("gentle-shell");
+    let manager = new_test_manager(&dir, &mock_runtime);
+    let mut rx = manager.subscribe();
+
+    // 1. Setting Central model BEFORE Central spawns persists preference and applies on first spawn.
+    let (rt, model, thinking) = manager
+        .set_central_model("claude-bridge/claude-sonnet-5-5", Some("low"))
+        .await
+        .unwrap();
+    assert_eq!(rt, "gentle-shell");
+    assert_eq!(model.as_deref(), Some("claude-bridge/claude-sonnet-5-5"));
+    assert_eq!(thinking.as_deref(), Some("low"));
+
+    manager
+        .send_chat("Hi central", &[], DeliveryMode::Default)
+        .await
+        .unwrap();
+    {
+        let specs = mock_runtime.spawned_specs.lock().unwrap();
+        assert_eq!(
+            specs[0].model.as_deref(),
+            Some("claude-bridge/claude-sonnet-5-5")
+        );
+        assert_eq!(specs[0].thinking.as_deref(), Some("low"));
+    }
+
+    // 2. Default worker model/thinking is inherited by new workers when SpawnWorkerRequest omits them.
+    manager
+        .set_default_worker_model(Some("openai-codex/gpt-6-luna"), Some("medium"))
+        .unwrap();
+    let w = manager
+        .spawn_worker(SpawnWorkerRequest {
+            profile: "coder".into(),
+            task: "Build widget".into(),
+            cwd: None,
+            label: Some("Widget".into()),
+            runtime: None,
+            model: None,
+            thinking: None,
+            context: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(w.model.as_deref(), Some("openai-codex/gpt-6-luna"));
+    assert_eq!(w.thinking.as_deref(), Some("medium"));
+
+    // 3. Per-worker live model/thinking switch updates SQLite and broadcasts WorkerUpdated.
+    let updated = manager
+        .set_worker_model(&w.id, "claude-bridge/claude-fable-5-2", Some("medium"))
+        .await
+        .unwrap();
+    assert_eq!(updated.model.as_deref(), Some("claude-bridge/claude-fable-5-2"));
+    assert_eq!(updated.thinking.as_deref(), Some("medium"));
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(ServerMessage::WorkerUpdated { worker }) = rx.recv().await
+                && worker.id == w.id
+                && worker.model.as_deref() == Some("claude-bridge/claude-fable-5-2")
+                && worker.thinking.as_deref() == Some("medium")
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("WorkerUpdated broadcast after set_worker_model");
+
+    // 4. Stopping and resuming uses the worker's newly selected model + thinking.
+    manager.stop_worker(&w.id).await.unwrap();
+    manager.resume_worker(&w.id).await.unwrap();
+    {
+        let specs = mock_runtime.spawned_specs.lock().unwrap();
+        let last = specs.last().unwrap();
+        assert_eq!(last.model.as_deref(), Some("claude-bridge/claude-fable-5-2"));
+        assert_eq!(last.thinking.as_deref(), Some("medium"));
+    }
+
+    manager.shutdown().await;
+}
+
+#[test]
+fn handoff_preserves_worker_roster_and_newest_messages_despite_huge_summary() {
+    let dir = TempDir::new().unwrap();
+    let session_path = dir.path().join("huge.jsonl");
+    let huge_summary = "S".repeat(12_000);
+    let content = format!(
+        "{}\n{}\n{}\n{}\n",
+        json!({"type":"session","version":3,"id":"s1","timestamp":"2026-01-01T00:00:00Z","cwd":"/tmp"}),
+        json!({"type":"compaction","id":"c1","summary": huge_summary}),
+        json!({"type":"message","id":"m1","message":{"role":"user","content":"Check auth bug"}}),
+        json!({"type":"message","id":"m2","message":{"role":"assistant","content":"NEWEST_DECISION: fixed token validation"}}),
+    );
+    std::fs::write(&session_path, content).unwrap();
+
+    let roster = "Current workers roster:\n- BuildWorker (id=w-99, status=idle, model=sonnet): ready";
+    let handoff =
+        orchestrator_core::rotation::handoff_text_with_context(&session_path, Some(roster))
+            .unwrap();
+    assert!(
+        handoff.chars().count() <= 8_200,
+        "handoff must stay bounded, got {} chars",
+        handoff.chars().count()
+    );
+    assert!(
+        handoff.contains("BuildWorker (id=w-99"),
+        "handoff must preserve worker roster even with huge compaction summary"
+    );
+    assert!(
+        handoff.contains("NEWEST_DECISION: fixed token validation"),
+        "handoff must preserve newest post-compaction message"
+    );
+}
+
+#[tokio::test]
+async fn model_selection_rejects_unknown_model_without_persisting_and_clears_thinking() {
+    let dir = TempDir::new().unwrap();
+    let mock_runtime = MockRuntime::new("gentle-shell");
+    *mock_runtime.catalog.lock().unwrap() = vec![
+        orchestrator_protocol::ModelInfo {
+            id: "claude-bridge/claude-opus-5-5".into(),
+            provider: "claude-bridge".into(),
+            model_id: "claude-opus-5-5".into(),
+            display_name: Some("Claude Opus 5.5".into()),
+            context_window: Some(1_000_000),
+            max_output_tokens: Some(128_000),
+            supports_thinking: true,
+            thinking_levels: vec!["low".into(), "medium".into(), "high".into()],
+            supports_images: true,
+        },
+        orchestrator_protocol::ModelInfo {
+            id: "cliproxy/fast-plain".into(),
+            provider: "cliproxy".into(),
+            model_id: "fast-plain".into(),
+            display_name: Some("Fast Plain".into()),
+            context_window: Some(128_000),
+            max_output_tokens: Some(16_000),
+            supports_thinking: false,
+            thinking_levels: vec![],
+            supports_images: false,
+        },
+    ];
+    let manager = new_test_manager(&dir, &mock_runtime);
+
+    // Valid pick succeeds.
+    manager
+        .set_central_model("claude-bridge/claude-opus-5-5", Some("high"))
+        .await
+        .unwrap();
+
+    // Unknown model fails and does NOT overwrite the valid persisted preference.
+    assert!(
+        manager
+            .set_central_model("unknown/does-not-exist", Some("low"))
+            .await
+            .is_err()
+    );
+    let (_, cur_model, cur_thinking) = manager.central_model_config();
+    assert_eq!(cur_model.as_deref(), Some("claude-bridge/claude-opus-5-5"));
+    assert_eq!(cur_thinking.as_deref(), Some("high"));
+
+    // Unsupported thinking level fails cleanly.
+    assert!(
+        manager
+            .set_central_model("claude-bridge/claude-opus-5-5", Some("invalid_level"))
+            .await
+            .is_err()
+    );
+
+    // Switching to a non-thinking model clears stale thinking to None.
+    let (_, next_model, next_thinking) = manager
+        .set_central_model("cliproxy/fast-plain", Some("high"))
+        .await
+        .unwrap();
+    assert_eq!(next_model.as_deref(), Some("cliproxy/fast-plain"));
+    assert_eq!(next_thinking, None);
+
+    // Worker rejects unknown model without corrupting its SQLite record.
+    let w = manager
+        .spawn_worker(SpawnWorkerRequest {
+            profile: "coder".into(),
+            task: "Task".into(),
+            cwd: None,
+            label: Some("ValWorker".into()),
+            runtime: None,
+            model: Some("claude-bridge/claude-opus-5-5".into()),
+            thinking: Some("low".into()),
+            context: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        manager
+            .set_worker_model(&w.id, "bogus/model", Some("low"))
+            .await
+            .is_err()
+    );
+    let status = manager.get_worker_status(&w.id, 0).unwrap();
+    assert_eq!(
+        status.worker.model.as_deref(),
+        Some("claude-bridge/claude-opus-5-5")
+    );
+    assert_eq!(status.worker.thinking.as_deref(), Some("low"));
+
+    manager.shutdown().await;
+}
+
+#[test]
+fn usage_ledger_accumulates_across_worker_rotations_and_cleans_up_on_delete() {
+    let dir = TempDir::new().unwrap();
+    let store = StateStore::open(dir.path().join("state.db")).unwrap();
+    let now = chrono::Utc::now().timestamp_millis();
+    store
+        .insert_worker(&WorkerRecord {
+            id: "w-rot".into(),
+            label: "RotWorker".into(),
+            profile_id: "coder".into(),
+            runtime: "gentle-shell".into(),
+            model: None,
+            thinking: None,
+            cwd: None,
+            status: WorkerStatus::Stopped,
+            session_ref: Some("/tmp/s1.jsonl".into()),
+            latest_summary: String::new(),
+            created_at: now,
+            updated_at: now,
+        })
+        .unwrap();
+
+    store
+        .upsert_usage_totals(
+            "worker_session",
+            "w-rot:/tmp/s1.jsonl",
+            &orchestrator_protocol::UsageTotals {
+                input_tokens: 1_000,
+                output_tokens: 500,
+                cache_read_tokens: 50_000,
+                cache_write_tokens: 2_000,
+                cost_usd: 0.45,
+                turns: 5,
+            },
+        )
+        .unwrap();
+    store
+        .upsert_usage_totals(
+            "worker_session",
+            "w-rot:/tmp/s2.jsonl",
+            &orchestrator_protocol::UsageTotals {
+                input_tokens: 400,
+                output_tokens: 200,
+                cache_read_tokens: 10_000,
+                cache_write_tokens: 1_000,
+                cost_usd: 0.12,
+                turns: 2,
+            },
+        )
+        .unwrap();
+
+    let summed = store
+        .sum_usage_totals_by_prefix("worker_session", "w-rot:")
+        .unwrap();
+    assert_eq!(summed.input_tokens, 1_400);
+    assert_eq!(summed.output_tokens, 700);
+    assert_eq!(summed.cache_read_tokens, 60_000);
+    assert_eq!(summed.turns, 7);
+    assert!((summed.cost_usd - 0.57).abs() < 1e-6);
+
+    store.delete_worker("w-rot").unwrap();
+    let after_delete = store
+        .sum_usage_totals_by_prefix("worker_session", "w-rot:")
+        .unwrap();
+    assert_eq!(after_delete.turns, 0);
+    assert_eq!(after_delete.cost_usd, 0.0);
 }

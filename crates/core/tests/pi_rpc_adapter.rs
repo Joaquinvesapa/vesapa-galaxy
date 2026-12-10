@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use orchestrator_core::runtime::pi_rpc::{PiRpcRuntime, PiRpcSession};
 use orchestrator_core::runtime::{
-    AgentRuntime, AgentSession, McpServerConfig, PromptDisposition, SpawnSpec,
+    AgentRole, AgentRuntime, AgentSession, McpServerConfig, PromptDisposition, SpawnSpec,
+    ToolPolicy,
 };
 use orchestrator_protocol::{
     AgentStreamEvent, ChatRole, ContextUsage, DeliveryMode, ImageAttachment, InputResponse,
@@ -30,6 +31,8 @@ log_dir = os.environ.get("FAKE_LOG_DIR")
 if log_dir:
     with open(os.path.join(log_dir, "argv.json"), "w", encoding="utf-8") as f:
         json.dump(sys.argv[1:], f)
+    with open(os.path.join(log_dir, "env.json"), "w", encoding="utf-8") as f:
+        json.dump({k: v for k, v in os.environ.items() if k.startswith("GENTLE_")}, f)
 
 write_lock = threading.Lock()
 state_lock = threading.Lock()
@@ -1154,6 +1157,11 @@ async fn spawn_passes_cli_flags_writes_mcp_json_switches_session_and_supports_im
         mcp_json["mcpServers"]["orchestrator"]["headers"]["Authorization"],
         "Bearer secret-token"
     );
+    assert_eq!(
+        mcp_json["mcpServers"]["orchestrator"]["exposure"],
+        "direct",
+        "Pi defaults omitted MCP exposure to hidden codemode; runtime-configured servers must default to direct"
+    );
 
     // Verify CLI arguments passed to process
     let argv: Vec<String> =
@@ -1509,6 +1517,8 @@ async fn get_context_usage_parses_populated_computed_percent_post_compaction_fal
             context_window: 200_000,
             percent: None,
             model: Some("anthropic/claude-sonnet-4".into()),
+            thinking_level: None,
+            totals: None,
         })
     );
 
@@ -1528,6 +1538,8 @@ async fn get_context_usage_parses_populated_computed_percent_post_compaction_fal
             context_window: 200_000,
             percent: Some(22.5),
             model: Some("anthropic/claude-sonnet-4".into()),
+            thinking_level: None,
+            totals: None,
         })
     );
 
@@ -1548,6 +1560,8 @@ async fn get_context_usage_parses_populated_computed_percent_post_compaction_fal
             context_window: 200_000,
             percent: Some(25.0),
             model: Some("openai/gpt-5".into()),
+            thinking_level: None,
+            totals: None,
         })
     );
 
@@ -1567,6 +1581,8 @@ async fn get_context_usage_parses_populated_computed_percent_post_compaction_fal
             context_window: 200_000,
             percent: None,
             model: Some("openai/gpt-5".into()),
+            thinking_level: None,
+            totals: None,
         })
     );
 
@@ -1602,4 +1618,109 @@ async fn get_context_usage_parses_populated_computed_percent_post_compaction_fal
         None
     );
     session2.shutdown().await.expect("shutdown session2");
+}
+
+#[tokio::test]
+async fn tool_policy_translates_to_lean_pi_cli_flags_for_central_and_workers() {
+    let tmp = TempDir::new().unwrap();
+    let script = write_fake_agent(&tmp);
+    let runtime = PiRpcRuntime::new().with_startup_timeout(Duration::from_secs(5));
+
+    // 1. Central lean policy
+    let mut central_spec = base_spec(&script, tmp.path());
+    central_spec.role = AgentRole::Central;
+    central_spec.system_prompt = Some("Central only".into());
+    central_spec.tool_policy = ToolPolicy::central_orchestrator();
+    let central = runtime.spawn(central_spec).await.expect("spawn central");
+    let central_argv: Vec<String> =
+        serde_json::from_str(&std::fs::read_to_string(tmp.path().join("argv.json")).unwrap())
+            .unwrap();
+    assert!(central_argv.contains(&"--no-builtin-tools".to_string()));
+    assert!(central_argv.contains(&"--no-skills".to_string()));
+    assert!(central_argv.contains(&"--no-skill-registry".to_string()));
+    assert!(central_argv.contains(&"--no-prompt-templates".to_string()));
+    assert!(central_argv.contains(&"--no-themes".to_string()));
+    assert!(central_argv
+        .windows(2)
+        .any(|w| w == ["--tools", "mcp__*,mem_*,ask_user*"]));
+    assert!(!central_argv.contains(&"--no-mcp".to_string()));
+    let central_env: HashMap<String, String> =
+        serde_json::from_str(&std::fs::read_to_string(tmp.path().join("env.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        central_env.get("GENTLE_SHELL_INTERACTIVE_HOST").map(String::as_str),
+        Some("1"),
+        "Central needs interactive host enabled so ask_user* tools work in RPC mode"
+    );
+    assert_eq!(
+        central_env.get("GENTLE_PI_AGENTS_CHILD").map(String::as_str),
+        Some("1"),
+        "Central must disable nested subagent/primary-session harness bloat"
+    );
+    assert_eq!(
+        central_env
+            .get("GENTLE_PI_AGENTS_NO_SKILLS_CATALOG")
+            .map(String::as_str),
+        Some("1"),
+        "Central must suppress bundled gentle-pi skills catalog when allow_skills=false"
+    );
+    central.shutdown().await.unwrap();
+
+    // 2. Worker read-only scoped policy
+    let mut worker_spec = base_spec(&script, tmp.path());
+    worker_spec.role = AgentRole::Worker;
+    worker_spec.read_only = true;
+    worker_spec.tool_policy = ToolPolicy::worker_scoped(true, false);
+    let worker = runtime.spawn(worker_spec).await.expect("spawn worker");
+    let worker_argv: Vec<String> =
+        serde_json::from_str(&std::fs::read_to_string(tmp.path().join("argv.json")).unwrap())
+            .unwrap();
+    assert!(worker_argv.contains(&"--no-mcp".to_string()));
+    assert!(worker_argv.contains(&"--no-skills".to_string()));
+    assert!(worker_argv
+        .windows(2)
+        .any(|w| w == ["--tools", "read,grep,find,ls,ask_user*"]));
+    let worker_env: HashMap<String, String> =
+        serde_json::from_str(&std::fs::read_to_string(tmp.path().join("env.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        worker_env.get("GENTLE_SHELL_INTERACTIVE_HOST").map(String::as_str),
+        Some("1"),
+        "Workers must keep interactive host enabled so NeedsInput dialogs work"
+    );
+    assert_eq!(
+        worker_env.get("GENTLE_PI_AGENTS_CHILD").map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        worker_env
+            .get("GENTLE_PI_AGENTS_NO_SKILLS_CATALOG")
+            .map(String::as_str),
+        Some("1")
+    );
+    worker.shutdown().await.unwrap();
+}
+
+#[test]
+fn parse_list_models_table_extracts_providers_windows_and_capabilities() {
+    let table = "\
+No models available for some-other-provider right now
+Error: failed to inspect optional bridge cache file
+provider       model                        context  max-out  thinking  images
+claude-bridge  claude-fable-5-2             1M       128K     yes       yes
+openai-codex   gpt-5.6-luna                 272K     128K     yes       yes
+cliproxy       gemini-3.8-flash-high        1.0M     65.5K    no        yes
+";
+    let models = orchestrator_core::runtime::pi_rpc::parse_list_models_table(table);
+    assert_eq!(models.len(), 3);
+    assert_eq!(models[0].id, "claude-bridge/claude-fable-5-2");
+    assert_eq!(models[0].context_window, Some(1_000_000));
+    assert_eq!(models[0].max_output_tokens, Some(128_000));
+    assert!(models[0].supports_thinking);
+    assert!(models[0].supports_images);
+    assert!(!models[0].thinking_levels.is_empty());
+    assert_eq!(models[1].context_window, Some(272_000));
+    assert_eq!(models[2].max_output_tokens, Some(65_500));
+    assert!(!models[2].supports_thinking);
+    assert!(models[2].thinking_levels.is_empty());
 }

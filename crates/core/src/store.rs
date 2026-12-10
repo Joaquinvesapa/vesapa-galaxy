@@ -13,7 +13,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use chrono::Utc;
 use orchestrator_protocol::{
     ChatMessage, ChatRole, ChatSessionRecord, PendingInputKind, PendingInputRecord,
-    PendingInputStatus, WorkerEventKind, WorkerEventRecord, WorkerRecord, WorkerStatus,
+    PendingInputStatus, UsageTotals, WorkerEventKind, WorkerEventRecord, WorkerRecord,
+    WorkerStatus,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::Value;
@@ -29,6 +30,7 @@ CREATE TABLE IF NOT EXISTS workers (
     profile_id TEXT NOT NULL,
     runtime TEXT NOT NULL,
     model TEXT,
+    thinking TEXT,
     cwd TEXT,
     status TEXT NOT NULL,
     session_ref TEXT,
@@ -85,6 +87,25 @@ CREATE TABLE IF NOT EXISTS chat_messages (
 );
 CREATE INDEX IF NOT EXISTS idx_chat_messages_session
     ON chat_messages(session_id);
+
+CREATE TABLE IF NOT EXISTS preferences (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS usage_ledger (
+    scope_kind TEXT NOT NULL,
+    scope_id TEXT NOT NULL,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+    cost_usd REAL NOT NULL DEFAULT 0.0,
+    turns INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (scope_kind, scope_id)
+);
 "#;
 
 #[derive(Debug, Error)]
@@ -156,15 +177,16 @@ impl StateStore {
         let conn = self.lock()?;
         conn.execute(
             "INSERT INTO workers (
-                id, label, profile_id, runtime, model, cwd,
+                id, label, profile_id, runtime, model, thinking, cwd,
                 status, session_ref, latest_summary, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 worker.id,
                 worker.label,
                 worker.profile_id,
                 worker.runtime,
                 worker.model,
+                worker.thinking,
                 worker.cwd,
                 worker.status.as_str(),
                 worker.session_ref,
@@ -184,7 +206,7 @@ impl StateStore {
     pub fn list_workers(&self) -> StoreResult<Vec<WorkerRecord>> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
-            "SELECT id, label, profile_id, runtime, model, cwd,
+            "SELECT id, label, profile_id, runtime, model, thinking, cwd,
                     status, session_ref, latest_summary, created_at, updated_at
              FROM workers
              ORDER BY created_at DESC, rowid DESC",
@@ -256,8 +278,34 @@ impl StateStore {
         })
     }
 
-    /// Permanently deletes a worker row (cascading `worker_events` and `pending_inputs`
-    /// via SQLite `ON DELETE CASCADE`).
+    pub fn update_worker_model_and_thinking(
+        &self,
+        id: &str,
+        model: Option<&str>,
+        thinking: Option<&str>,
+    ) -> StoreResult<WorkerRecord> {
+        let conn = self.lock()?;
+        let now = now_ms();
+        let affected = conn.execute(
+            "UPDATE workers
+             SET model = ?1, thinking = ?2, updated_at = ?3
+             WHERE id = ?4",
+            params![model, thinking, now, id],
+        )?;
+        if affected == 0 {
+            return Err(StoreError::NotFound {
+                entity: "worker",
+                id: id.to_string(),
+            });
+        }
+        get_worker_inner(&conn, id)?.ok_or_else(|| StoreError::NotFound {
+            entity: "worker",
+            id: id.to_string(),
+        })
+    }
+
+    /// Permanently deletes a worker row (cascading `worker_events`, `pending_inputs`,
+    /// and cleaning up any `usage_ledger` rows for that worker).
     pub fn delete_worker(&self, id: &str) -> StoreResult<()> {
         let conn = self.lock()?;
         let affected = conn.execute("DELETE FROM workers WHERE id = ?1", params![id])?;
@@ -267,6 +315,12 @@ impl StateStore {
                 id: id.to_string(),
             });
         }
+        let _ = conn.execute(
+            "DELETE FROM usage_ledger
+             WHERE (scope_kind = 'worker' AND scope_id = ?1)
+                OR (scope_kind = 'worker_session' AND scope_id LIKE ?2)",
+            params![id, format!("{id}:%")],
+        );
         Ok(())
     }
 
@@ -283,7 +337,7 @@ impl StateStore {
 
         let orphaned: Vec<WorkerRecord> = {
             let mut stmt = tx.prepare(
-                "SELECT id, label, profile_id, runtime, model, cwd,
+                "SELECT id, label, profile_id, runtime, model, thinking, cwd,
                         status, session_ref, latest_summary, created_at, updated_at
                  FROM workers
                  WHERE status IN ('starting', 'running', 'waiting_input', 'idle')
@@ -721,6 +775,131 @@ impl StateStore {
         };
         Ok((messages, has_more, next_cursor))
     }
+
+    // -------------------------------------------------------------------------
+    // Preferences & Usage Ledger
+    // -------------------------------------------------------------------------
+
+    pub fn get_preference(&self, key: &str) -> StoreResult<Option<String>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT value FROM preferences WHERE key = ?1",
+            params![key],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
+
+    pub fn set_preference(&self, key: &str, value: Option<&str>) -> StoreResult<()> {
+        let conn = self.lock()?;
+        match value.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(v) => {
+                conn.execute(
+                    "INSERT INTO preferences (key, value, updated_at)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                    params![key, v, now_ms()],
+                )?;
+            }
+            None => {
+                conn.execute("DELETE FROM preferences WHERE key = ?1", params![key])?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn upsert_usage_totals(
+        &self,
+        scope_kind: &str,
+        scope_id: &str,
+        totals: &UsageTotals,
+    ) -> StoreResult<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO usage_ledger (
+                scope_kind, scope_id, input_tokens, output_tokens,
+                cache_read_tokens, cache_write_tokens, cost_usd, turns, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(scope_kind, scope_id) DO UPDATE SET
+                input_tokens = MAX(usage_ledger.input_tokens, excluded.input_tokens),
+                output_tokens = MAX(usage_ledger.output_tokens, excluded.output_tokens),
+                cache_read_tokens = MAX(usage_ledger.cache_read_tokens, excluded.cache_read_tokens),
+                cache_write_tokens = MAX(usage_ledger.cache_write_tokens, excluded.cache_write_tokens),
+                cost_usd = MAX(usage_ledger.cost_usd, excluded.cost_usd),
+                turns = MAX(usage_ledger.turns, excluded.turns),
+                updated_at = excluded.updated_at",
+            params![
+                scope_kind,
+                scope_id,
+                totals.input_tokens as i64,
+                totals.output_tokens as i64,
+                totals.cache_read_tokens as i64,
+                totals.cache_write_tokens as i64,
+                totals.cost_usd,
+                totals.turns as i64,
+                now_ms(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn sum_usage_totals_by_prefix(
+        &self,
+        scope_kind: &str,
+        id_prefix: &str,
+    ) -> StoreResult<UsageTotals> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT COALESCE(SUM(input_tokens), 0),
+                    COALESCE(SUM(output_tokens), 0),
+                    COALESCE(SUM(cache_read_tokens), 0),
+                    COALESCE(SUM(cache_write_tokens), 0),
+                    COALESCE(SUM(cost_usd), 0.0),
+                    COALESCE(SUM(turns), 0)
+             FROM usage_ledger
+             WHERE scope_kind = ?1 AND scope_id LIKE ?2",
+            params![scope_kind, format!("{id_prefix}%")],
+            |row| {
+                Ok(UsageTotals {
+                    input_tokens: row.get::<_, i64>(0)?.max(0) as u64,
+                    output_tokens: row.get::<_, i64>(1)?.max(0) as u64,
+                    cache_read_tokens: row.get::<_, i64>(2)?.max(0) as u64,
+                    cache_write_tokens: row.get::<_, i64>(3)?.max(0) as u64,
+                    cost_usd: row.get(4)?,
+                    turns: row.get::<_, i64>(5)?.max(0) as u64,
+                })
+            },
+        )
+        .map_err(StoreError::from)
+    }
+
+    pub fn get_usage_totals(
+        &self,
+        scope_kind: &str,
+        scope_id: &str,
+    ) -> StoreResult<Option<UsageTotals>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT input_tokens, output_tokens, cache_read_tokens,
+                    cache_write_tokens, cost_usd, turns
+             FROM usage_ledger
+             WHERE scope_kind = ?1 AND scope_id = ?2",
+            params![scope_kind, scope_id],
+            |row| {
+                Ok(UsageTotals {
+                    input_tokens: row.get::<_, i64>(0)?.max(0) as u64,
+                    output_tokens: row.get::<_, i64>(1)?.max(0) as u64,
+                    cache_read_tokens: row.get::<_, i64>(2)?.max(0) as u64,
+                    cache_write_tokens: row.get::<_, i64>(3)?.max(0) as u64,
+                    cost_usd: row.get(4)?,
+                    turns: row.get::<_, i64>(5)?.max(0) as u64,
+                })
+            },
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
 }
 
 fn init_connection(conn: &Connection) -> StoreResult<()> {
@@ -730,6 +909,18 @@ fn init_connection(conn: &Connection) -> StoreResult<()> {
          PRAGMA busy_timeout = 5000;",
     )?;
     conn.execute_batch(SCHEMA_SQL)?;
+    ensure_worker_thinking_column(conn)?;
+    Ok(())
+}
+
+fn ensure_worker_thinking_column(conn: &Connection) -> StoreResult<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(workers)")?;
+    let cols: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if !cols.iter().any(|c| c == "thinking") {
+        conn.execute("ALTER TABLE workers ADD COLUMN thinking TEXT", [])?;
+    }
     Ok(())
 }
 
@@ -769,7 +960,7 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 fn get_worker_inner(conn: &Connection, id: &str) -> StoreResult<Option<WorkerRecord>> {
     let raw = conn
         .query_row(
-            "SELECT id, label, profile_id, runtime, model, cwd,
+            "SELECT id, label, profile_id, runtime, model, thinking, cwd,
                     status, session_ref, latest_summary, created_at, updated_at
              FROM workers
              WHERE id = ?1",
@@ -851,6 +1042,7 @@ struct RawWorker {
     profile_id: String,
     runtime: String,
     model: Option<String>,
+    thinking: Option<String>,
     cwd: Option<String>,
     status: String,
     session_ref: Option<String>,
@@ -868,6 +1060,7 @@ impl RawWorker {
             profile_id: self.profile_id,
             runtime: self.runtime,
             model: self.model,
+            thinking: self.thinking,
             cwd: self.cwd,
             status,
             session_ref: self.session_ref,
@@ -885,12 +1078,13 @@ fn read_worker_raw(row: &Row<'_>) -> rusqlite::Result<RawWorker> {
         profile_id: row.get(2)?,
         runtime: row.get(3)?,
         model: row.get(4)?,
-        cwd: row.get(5)?,
-        status: row.get(6)?,
-        session_ref: row.get(7)?,
-        latest_summary: row.get(8)?,
-        created_at: row.get(9)?,
-        updated_at: row.get(10)?,
+        thinking: row.get(5)?,
+        cwd: row.get(6)?,
+        status: row.get(7)?,
+        session_ref: row.get(8)?,
+        latest_summary: row.get(9)?,
+        created_at: row.get(10)?,
+        updated_at: row.get(11)?,
     })
 }
 

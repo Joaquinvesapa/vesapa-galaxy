@@ -18,7 +18,7 @@ use orchestrator_daemon::auth::{constant_time_eq, is_allowed_origin, load_or_cre
 use orchestrator_daemon::server::{DaemonState, build_router, seed_central_auth_from};
 use orchestrator_protocol::{
     AgentStreamEvent, ChatRole, ClientMessage, ContextUsage, DeliveryMode, ImageAttachment,
-    InputResponse, PendingInputKind, PendingInputStatus, ServerMessage, WorkerStatus,
+    InputResponse, ModelInfo, PendingInputKind, PendingInputStatus, ServerMessage, WorkerStatus,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -211,6 +211,48 @@ impl StubRuntime {
 impl AgentRuntime for StubRuntime {
     fn id(&self) -> &str {
         "gentle-shell"
+    }
+
+    fn list_models<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        _home_dir: Option<&'life1 Path>,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<ModelInfo>>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async {
+            Ok(vec![
+                ModelInfo {
+                    id: "claude-bridge/claude-sonnet-5-5".into(),
+                    provider: "claude-bridge".into(),
+                    model_id: "claude-sonnet-5-5".into(),
+                    display_name: Some("Claude Sonnet 5.5".into()),
+                    context_window: Some(1_000_000),
+                    max_output_tokens: Some(128_000),
+                    supports_thinking: true,
+                    supports_images: true,
+                    thinking_levels: vec![
+                        "off".into(),
+                        "low".into(),
+                        "medium".into(),
+                        "high".into(),
+                    ],
+                },
+                ModelInfo {
+                    id: "openai-codex/gpt-6-luna".into(),
+                    provider: "openai-codex".into(),
+                    model_id: "gpt-6-luna".into(),
+                    display_name: Some("GPT-6 Luna".into()),
+                    context_window: Some(272_000),
+                    max_output_tokens: Some(128_000),
+                    supports_thinking: true,
+                    supports_images: true,
+                    thinking_levels: vec!["low".into(), "medium".into(), "high".into()],
+                },
+            ])
+        })
     }
 
     fn spawn<'life0, 'async_trait>(
@@ -2179,12 +2221,16 @@ async fn websocket_streams_and_replays_chat_and_worker_context_usage() {
         context_window: 200_000,
         percent: Some(7.5),
         model: Some("anthropic/claude-sonnet-4".into()),
+        thinking_level: None,
+        totals: None,
     };
     let worker_usage = ContextUsage {
         tokens: Some(32_000),
         context_window: 128_000,
         percent: Some(25.0),
         model: Some("openai/gpt-5".into()),
+        thinking_level: None,
+        totals: None,
     };
 
     // Connect and authenticate ws1.
@@ -2384,4 +2430,236 @@ async fn websocket_streams_and_replays_chat_and_worker_context_usage() {
     })
     .await
     .expect("ws2 received replayed WorkerContextUsage on WorkerSubscribe");
+}
+
+#[tokio::test]
+async fn mcp_status_output_and_list_bound_payloads_and_strip_raw_tool_transcripts() {
+    let (_dir, host, _ws_token, mcp_token, runtime) = start_test_server().await;
+    let http = reqwest::Client::new();
+
+    // Spawn worker via MCP.
+    let spawn: Value = http
+        .post(format!("http://{host}/mcp"))
+        .bearer_auth(&mcp_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "agent_spawn",
+                "arguments": { "profile": "coder", "task": "Run big build" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let worker_val: Value =
+        serde_json::from_str(spawn["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let worker_id = worker_val["id"].as_str().unwrap().to_string();
+    assert!(
+        worker_val.get("session_ref").is_none(),
+        "MCP worker JSON must omit raw session_ref"
+    );
+
+    // Emit huge ToolStart args and ToolEnd outputs on the worker session.
+    let worker_session = runtime.latest();
+    let huge_blob = "X".repeat(25_000);
+    for i in 0..8 {
+        worker_session
+            .tx
+            .send(AgentStreamEvent::ToolStart {
+                call_id: format!("c-{i}"),
+                tool_name: "write".into(),
+                args: json!({ "content": huge_blob }),
+            })
+            .unwrap();
+        worker_session
+            .tx
+            .send(AgentStreamEvent::ToolEnd {
+                call_id: format!("c-{i}"),
+                tool_name: "bash".into(),
+                is_error: false,
+                output: huge_blob.clone(),
+                duration_ms: Some(42),
+            })
+            .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // 1. agent_status must NOT leak raw args or tool output and must stay compact.
+    let status_resp: Value = http
+        .post(format!("http://{host}/mcp"))
+        .bearer_auth(&mcp_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "agent_status",
+                "arguments": { "worker_id": worker_id }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let status_text = status_resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        status_text.len() < 4_500,
+        "agent_status must stay compact, got {} bytes",
+        status_text.len()
+    );
+    assert!(
+        !status_text.contains(&"X".repeat(250)),
+        "agent_status leaked raw tool payload"
+    );
+
+    // 2. agent_output must truncate individual tool payloads and cap total response bytes.
+    let output_resp: Value = http
+        .post(format!("http://{host}/mcp"))
+        .bearer_auth(&mcp_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "agent_output",
+                "arguments": { "worker_id": worker_id, "limit": 20 }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let output_text = output_resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        output_text.len() <= 9_000,
+        "agent_output must stay within byte budget, got {} bytes",
+        output_text.len()
+    );
+    let output_json: Value = serde_json::from_str(output_text).unwrap();
+    assert_eq!(output_json["truncated"], true);
+}
+
+#[tokio::test]
+async fn websocket_model_list_and_set_model_for_central_and_workers() {
+    let (_dir, host, ws_token, mcp_token, _runtime) = start_test_server().await;
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{host}/ws"))
+        .await
+        .unwrap();
+    ws.send(WsMessage::Text(
+        serde_json::to_string(&ClientMessage::Auth { token: ws_token })
+            .unwrap()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let _ = ws.next().await.unwrap().unwrap();
+
+    // 1. model.list returns runtime catalog
+    ws.send(WsMessage::Text(
+        serde_json::to_string(&ClientMessage::ModelList { runtime: None })
+            .unwrap()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let snap = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(Ok(frame)) = ws.next().await {
+            if let Ok(ServerMessage::ModelSnapshot {
+                runtime, models, ..
+            }) = serde_json::from_str::<ServerMessage>(frame.to_text().unwrap_or(""))
+            {
+                return (runtime, models);
+            }
+        }
+        panic!("closed before ModelSnapshot");
+    })
+    .await
+    .unwrap();
+    assert_eq!(snap.0, "gentle-shell");
+    assert_eq!(snap.1.len(), 2);
+
+    // 2. chat.set_model updates Central and broadcasts ChatModelUpdated
+    ws.send(WsMessage::Text(
+        serde_json::to_string(&ClientMessage::ChatSetModel {
+            model: "claude-bridge/claude-sonnet-5-5".into(),
+            thinking: Some("low".into()),
+        })
+        .unwrap()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(Ok(frame)) = ws.next().await {
+            if let Ok(ServerMessage::ChatModelUpdated {
+                model, thinking, ..
+            }) = serde_json::from_str::<ServerMessage>(frame.to_text().unwrap_or(""))
+            {
+                assert_eq!(model.as_deref(), Some("claude-bridge/claude-sonnet-5-5"));
+                assert_eq!(thinking.as_deref(), Some("low"));
+                break;
+            }
+        }
+    })
+    .await
+    .expect("ChatModelUpdated broadcast");
+
+    // 3. Spawn worker via MCP, then switch its model via WS worker.set_model
+    let http = reqwest::Client::new();
+    let spawn: Value = http
+        .post(format!("http://{host}/mcp"))
+        .bearer_auth(&mcp_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "agent_spawn",
+                "arguments": { "profile": "coder", "task": "Check model" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let worker_val: Value =
+        serde_json::from_str(spawn["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let worker_id = worker_val["id"].as_str().unwrap().to_string();
+
+    ws.send(WsMessage::Text(
+        serde_json::to_string(&ClientMessage::WorkerSetModel {
+            worker_id: worker_id.clone(),
+            model: "openai-codex/gpt-6-luna".into(),
+            thinking: Some("medium".into()),
+        })
+        .unwrap()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(Ok(frame)) = ws.next().await {
+            if let Ok(ServerMessage::WorkerUpdated { worker }) =
+                serde_json::from_str::<ServerMessage>(frame.to_text().unwrap_or(""))
+                && worker.id == worker_id
+                && worker.model.as_deref() == Some("openai-codex/gpt-6-luna")
+            {
+                assert_eq!(worker.thinking.as_deref(), Some("medium"));
+                break;
+            }
+        }
+    })
+    .await
+    .expect("WorkerUpdated after worker.set_model");
 }

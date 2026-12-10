@@ -1,7 +1,8 @@
 use orchestrator_protocol::{
     AgentStreamEvent, ChatMessage, ChatRole, ClientMessage, ContextUsage, DeliveryMode,
-    ImageAttachment, InputResponse, PendingInputKind, PendingInputRecord, PendingInputStatus,
-    ProfileSummary, ServerMessage, WorkerEventKind, WorkerEventRecord, WorkerRecord, WorkerStatus,
+    ImageAttachment, InputResponse, ModelInfo, PendingInputKind, PendingInputRecord,
+    PendingInputStatus, ProfileSummary, ServerMessage, UsageTotals, WorkerEventKind,
+    WorkerEventRecord, WorkerRecord, WorkerStatus,
 };
 use serde_json::json;
 
@@ -93,6 +94,32 @@ fn client_message_wire_tags_match_architecture() {
             "worker.respond_input",
         ),
         (ClientMessage::ProfileList, "profile.list"),
+        (
+            ClientMessage::ModelList { runtime: None },
+            "model.list",
+        ),
+        (
+            ClientMessage::ChatSetModel {
+                model: "claude-bridge/claude-sonnet-5-5".into(),
+                thinking: Some("low".into()),
+            },
+            "chat.set_model",
+        ),
+        (
+            ClientMessage::WorkerSetModel {
+                worker_id: "w-1".into(),
+                model: "openai-codex/gpt-6-luna".into(),
+                thinking: Some("medium".into()),
+            },
+            "worker.set_model",
+        ),
+        (
+            ClientMessage::DefaultsSetWorkerModel {
+                model: Some("claude-bridge/claude-sonnet-5-5".into()),
+                thinking: Some("medium".into()),
+            },
+            "defaults.set_worker_model",
+        ),
     ];
 
     for (msg, expected_tag) in cases {
@@ -167,6 +194,7 @@ fn server_message_round_trip_covers_worker_and_stream_events() {
         profile_id: "coder".into(),
         runtime: "gentle-shell".into(),
         model: Some("anthropic/claude-sonnet".into()),
+        thinking: None,
         cwd: Some("/tmp/demo".into()),
         status: WorkerStatus::WaitingInput,
         session_ref: Some("/tmp/s1.jsonl".into()),
@@ -262,6 +290,29 @@ fn server_message_round_trip_covers_worker_and_stream_events() {
                 read_only: false,
             }],
         },
+        ServerMessage::ModelSnapshot {
+            runtime: "gentle-shell".into(),
+            models: vec![ModelInfo {
+                id: "claude-bridge/claude-sonnet-5-5".into(),
+                provider: "claude-bridge".into(),
+                model_id: "claude-sonnet-5-5".into(),
+                display_name: Some("Claude Sonnet 5.5".into()),
+                context_window: Some(1_000_000),
+                max_output_tokens: Some(128_000),
+                supports_thinking: true,
+                supports_images: true,
+                thinking_levels: vec!["off".into(), "low".into(), "medium".into(), "high".into()],
+            }],
+            central_model: Some("claude-bridge/claude-sonnet-5-5".into()),
+            central_thinking: Some("low".into()),
+            default_worker_model: None,
+            default_worker_thinking: None,
+        },
+        ServerMessage::ChatModelUpdated {
+            runtime: "gentle-shell".into(),
+            model: Some("claude-bridge/claude-sonnet-5-5".into()),
+            thinking: Some("low".into()),
+        },
         ServerMessage::Error {
             code: "unauthorized".into(),
             message: "invalid token".into(),
@@ -310,12 +361,23 @@ fn server_context_usage_round_trips_and_defaults_optional_fields() {
         context_window: 200_000,
         percent: Some(21.0),
         model: Some("anthropic/claude-sonnet-4".into()),
+        thinking_level: Some("medium".into()),
+        totals: Some(UsageTotals {
+            input_tokens: 1_200,
+            output_tokens: 4_500,
+            cache_read_tokens: 80_000,
+            cache_write_tokens: 12_000,
+            cost_usd: 0.24,
+            turns: 3,
+        }),
     };
     let post_compaction = ContextUsage {
         tokens: None,
         context_window: 200_000,
         percent: None,
         model: Some("anthropic/claude-sonnet-4".into()),
+        thinking_level: None,
+        totals: None,
     };
 
     let cases = vec![
@@ -378,6 +440,8 @@ fn server_context_usage_round_trips_and_defaults_optional_fields() {
                 context_window: 128_000,
                 percent: None,
                 model: None,
+                thinking_level: None,
+                totals: None,
             },
         }
     );

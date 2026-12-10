@@ -50,6 +50,28 @@ pub fn model_short(model: &str) -> Option<String> {
     Some(short.to_string())
 }
 
+/// `claude-sonnet-5-5·low` when both model and thinking are known, else short model name.
+pub fn model_with_thinking(model: Option<&str>, thinking: Option<&str>) -> Option<String> {
+    let short = model.and_then(model_short)?;
+    match thinking.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(t) => Some(format!("{short}·{t}")),
+        None => Some(short),
+    }
+}
+
+/// Compact USD cost label (`$0.04`, `$1.25`), `None` when zero or absent.
+pub fn cost_label(usage: &ContextUsage) -> Option<String> {
+    let cost = usage.totals.as_ref()?.cost_usd;
+    if !cost.is_finite() || cost <= 0.0 {
+        return None;
+    }
+    if cost >= 0.01 {
+        Some(format!("${cost:.2}"))
+    } else {
+        Some(format!("${cost:.3}"))
+    }
+}
+
 /// Percent of the window in use: the daemon's `percent`, else `tokens / window`.
 pub fn percent(usage: &ContextUsage) -> Option<f64> {
     if let Some(p) = usage.percent.filter(|p| p.is_finite()) {
@@ -114,6 +136,8 @@ mod tests {
             context_window: window,
             percent,
             model: None,
+            thinking_level: None,
+            totals: None,
         }
     }
 

@@ -79,6 +79,8 @@ pub struct WorkerRecord {
     pub profile_id: String,
     pub runtime: String,
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
     pub cwd: Option<String>,
     pub status: WorkerStatus,
     pub session_ref: Option<String>,
@@ -286,7 +288,47 @@ pub struct ProfileSummary {
     pub read_only: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Cumulative token and USD spend reported by an agent session or ledger.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct UsageTotals {
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub cache_read_tokens: u64,
+    #[serde(default)]
+    pub cache_write_tokens: u64,
+    #[serde(default)]
+    pub cost_usd: f64,
+    #[serde(default)]
+    pub turns: u64,
+}
+
+/// Runtime-agnostic descriptor for a selectable model offered by an agent runtime.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelInfo {
+    /// Canonical model identifier (e.g. `claude-bridge/claude-sonnet-5-5`).
+    pub id: String,
+    /// Provider prefix within the runtime (e.g. `claude-bridge`, `openai-codex`).
+    pub provider: String,
+    /// Provider-local model identifier (e.g. `claude-sonnet-5-5`).
+    pub model_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u64>,
+    #[serde(default)]
+    pub supports_thinking: bool,
+    #[serde(default)]
+    pub supports_images: bool,
+    #[serde(default)]
+    pub thinking_levels: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ContextUsage {
     #[serde(default)]
     pub tokens: Option<u64>,
@@ -295,6 +337,10 @@ pub struct ContextUsage {
     pub percent: Option<f64>,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totals: Option<UsageTotals>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -414,6 +460,31 @@ pub enum ClientMessage {
     },
     #[serde(rename = "profile.list")]
     ProfileList,
+    #[serde(rename = "model.list")]
+    ModelList {
+        #[serde(default)]
+        runtime: Option<String>,
+    },
+    #[serde(rename = "chat.set_model")]
+    ChatSetModel {
+        model: String,
+        #[serde(default)]
+        thinking: Option<String>,
+    },
+    #[serde(rename = "worker.set_model")]
+    WorkerSetModel {
+        worker_id: String,
+        model: String,
+        #[serde(default)]
+        thinking: Option<String>,
+    },
+    #[serde(rename = "defaults.set_worker_model")]
+    DefaultsSetWorkerModel {
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        thinking: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -480,6 +551,27 @@ pub enum ServerMessage {
     },
     #[serde(rename = "profile.snapshot")]
     ProfileSnapshot { profiles: Vec<ProfileSummary> },
+    #[serde(rename = "model.snapshot")]
+    ModelSnapshot {
+        runtime: String,
+        models: Vec<ModelInfo>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        central_model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        central_thinking: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default_worker_model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default_worker_thinking: Option<String>,
+    },
+    #[serde(rename = "chat.model_updated")]
+    ChatModelUpdated {
+        runtime: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thinking: Option<String>,
+    },
     #[serde(rename = "error")]
     Error { code: String, message: String },
 }

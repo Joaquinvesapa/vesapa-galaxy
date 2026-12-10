@@ -15,7 +15,7 @@ use orchestrator_core::runtime::{AgentRuntime, McpServerConfig, PiRpcRuntime};
 use orchestrator_core::store::StateStore;
 use orchestrator_daemon::auth::{generate_random_token, load_or_create_token};
 use orchestrator_daemon::server::{
-    CENTRAL_SYSTEM_PROMPT, DaemonState, build_router, seed_central_auth,
+    CENTRAL_SYSTEM_PROMPT, DaemonState, build_router, seed_central_auth, seed_worker_auth,
 };
 use serde_json::json;
 use tokio::net::TcpListener;
@@ -111,6 +111,10 @@ async fn main() -> Result<()> {
     if let Err(err) = seed_central_auth(&central_home) {
         warn!(error = %err, "failed to seed central auth from ~/.gentle-shell/agent");
     }
+    let worker_home = data_dir.join("workers").join("home");
+    if let Err(err) = seed_worker_auth(&worker_home) {
+        warn!(error = %err, "failed to seed worker home from ~/.gentle-shell/agent");
+    }
 
     let central_workspace = default_central_workspace(&data_dir);
     fs::create_dir_all(&central_workspace).with_context(|| {
@@ -133,7 +137,8 @@ async fn main() -> Result<()> {
                 "vesapa-orchestrator",
                 mcp_url,
                 &mcp_token,
-            )],
+            )
+            .with_exposure("direct")],
             rotation_limits: RotationLimits::default(),
         },
     )?;

@@ -18,7 +18,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use orchestrator_protocol::{
     AgentStreamEvent, ChatRole, ContextUsage, DeliveryMode, ImageAttachment, InputResponse,
-    PendingInputKind,
+    ModelInfo, PendingInputKind, UsageTotals,
 };
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -29,8 +29,8 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::runtime::{
-    AgentRuntime, AgentSession, McpServerConfig, McpTransport, PromptDisposition, SessionState,
-    SpawnSpec,
+    AgentRuntime, AgentSession, BuiltinToolAccess, McpServerConfig, McpTransport,
+    PromptDisposition, RuntimeCapabilities, SessionState, SpawnSpec,
 };
 
 const DEFAULT_RUNTIME_ID: &str = "gentle-shell";
@@ -147,6 +147,26 @@ impl PiRpcRuntime {
         if let Some(cwd) = &spec.cwd {
             cmd.current_dir(cwd);
         }
+        if !spec.tool_policy.allow_nested_subagents
+            && !spec.env.contains_key("GENTLE_PI_AGENTS_CHILD")
+        {
+            // Keep gentle-shell/Pi in lean child mode: skips primary-session ODD/review
+            // prompt injection (~25 KB) and disables nested gentle-agents fan-out.
+            cmd.env("GENTLE_PI_AGENTS_CHILD", "1");
+        }
+        if !spec.tool_policy.allow_skills
+            && !spec.env.contains_key("GENTLE_PI_AGENTS_NO_SKILLS_CATALOG")
+        {
+            // Also prevent gentle-pi's `-e` extension from injecting its bundled skills catalog.
+            cmd.env("GENTLE_PI_AGENTS_NO_SKILLS_CATALOG", "1");
+        }
+        if spec.tool_policy.allow_user_input
+            && !spec.env.contains_key("GENTLE_SHELL_INTERACTIVE_HOST")
+        {
+            // Required by gentle-pi's ask_user_question / ask_user_choice extensions in RPC mode
+            // so the attached UI (TUI / herdr-app) can answer extension_ui_request dialogs.
+            cmd.env("GENTLE_SHELL_INTERACTIVE_HOST", "1");
+        }
         if !spec.env.is_empty() {
             cmd.envs(&spec.env);
         }
@@ -221,6 +241,44 @@ impl AgentRuntime for PiRpcRuntime {
         &self.runtime_id
     }
 
+    fn capabilities(&self) -> RuntimeCapabilities {
+        RuntimeCapabilities {
+            supports_live_model_switch: true,
+            supports_thinking_levels: true,
+            supports_session_switch: true,
+            supports_compact: true,
+        }
+    }
+
+    async fn list_models(&self, home_dir: Option<&Path>) -> Result<Vec<ModelInfo>> {
+        let mut cmd = Command::new(&self.default_binary);
+        if let Some(home) = home_dir {
+            cmd.arg("--home").arg(home);
+        }
+        cmd.arg("--").arg("--list-models");
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let output = timeout(self.startup_timeout, cmd.output())
+            .await
+            .map_err(|_| anyhow!("timed out listing models from `{}`", self.default_binary))?
+            .with_context(|| format!("failed to run `{} -- --list-models`", self.default_binary))?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            bail!(
+                "`{} -- --list-models` exited with {:?}: {}",
+                self.default_binary,
+                output.status.code(),
+                stderr.trim()
+            );
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        Ok(parse_list_models_table(&stdout))
+    }
+
     async fn spawn(&self, spec: SpawnSpec) -> Result<Arc<dyn AgentSession>> {
         let session = self.spawn_typed(spec).await?;
         Ok(session)
@@ -256,6 +314,7 @@ pub struct PiRpcSession {
     stderr_tail: Arc<StdMutex<VecDeque<String>>>,
     kill_tx: StdMutex<Option<oneshot::Sender<()>>>,
     latest_model: StdMutex<Option<String>>,
+    latest_thinking_level: StdMutex<Option<String>>,
     latest_context_window: AtomicU64,
     request_timeout: Duration,
     settle_timeout: Duration,
@@ -321,6 +380,7 @@ impl PiRpcSession {
             stderr_tail,
             kill_tx: StdMutex::new(Some(kill_tx)),
             latest_model: StdMutex::new(None),
+            latest_thinking_level: StdMutex::new(None),
             latest_context_window: AtomicU64::new(0),
             request_timeout,
             settle_timeout,
@@ -466,6 +526,9 @@ impl PiRpcSession {
         if let Ok(mut guard) = self.latest_model.lock() {
             *guard = state.model.clone();
         }
+        if let Ok(mut guard) = self.latest_thinking_level.lock() {
+            *guard = state.thinking_level.clone();
+        }
         if let Some(cw) = data
             .get("model")
             .and_then(|m| m.get("contextWindow"))
@@ -559,8 +622,13 @@ impl AgentSession for PiRpcSession {
     async fn get_context_usage(&self) -> Result<Option<ContextUsage>> {
         let data = self.send_command("get_session_stats", Map::new()).await?;
         let model = self.latest_model.lock().ok().and_then(|m| m.clone());
+        let thinking_level = self
+            .latest_thinking_level
+            .lock()
+            .ok()
+            .and_then(|t| t.clone());
         let cached_window = self.latest_context_window.load(Ordering::Relaxed);
-        let usage = parse_context_usage(&data, model, cached_window);
+        let usage = parse_context_usage(&data, model, thinking_level, cached_window);
         if let Some(u) = &usage
             && u.context_window > 0
         {
@@ -568,6 +636,29 @@ impl AgentSession for PiRpcSession {
                 .store(u.context_window, Ordering::Relaxed);
         }
         Ok(usage)
+    }
+
+    async fn available_models(&self) -> Result<Vec<ModelInfo>> {
+        let data = self
+            .send_command("get_available_models", Map::new())
+            .await?;
+        Ok(parse_rpc_available_models(&data))
+    }
+
+    async fn available_thinking_levels(&self) -> Result<Vec<String>> {
+        let data = self
+            .send_command("get_available_thinking_levels", Map::new())
+            .await?;
+        Ok(data
+            .get("levels")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default())
     }
 
     async fn switch_session(&self, session_path: &Path) -> Result<()> {
@@ -632,11 +723,40 @@ impl AgentSession for PiRpcSession {
         }
 
         if let Some(level) = thinking {
-            let mut thinking_body = Map::new();
-            thinking_body.insert("level".to_string(), Value::String(level.to_string()));
-            self.send_command("set_thinking_level", thinking_body)
-                .await?;
+            self.set_thinking_level(level).await?;
         }
+        // Refresh effective model & clamped thinking level from authoritative runtime state.
+        let _ = self.get_state().await;
+        Ok(())
+    }
+
+    async fn set_thinking_level(&self, level: &str) -> Result<()> {
+        let mut thinking_body = Map::new();
+        thinking_body.insert("level".to_string(), Value::String(level.to_string()));
+        self.send_command("set_thinking_level", thinking_body)
+            .await?;
+        if let Ok(state) = self.get_state().await
+            && let Ok(mut guard) = self.latest_thinking_level.lock()
+        {
+            *guard = state.thinking_level.or_else(|| Some(level.to_string()));
+        } else if let Ok(mut guard) = self.latest_thinking_level.lock() {
+            *guard = Some(level.to_string());
+        }
+        Ok(())
+    }
+
+    async fn compact(&self, custom_instructions: Option<&str>) -> Result<()> {
+        let mut body = Map::new();
+        if let Some(instructions) = custom_instructions
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            body.insert(
+                "customInstructions".to_string(),
+                Value::String(instructions.to_string()),
+            );
+        }
+        self.send_command("compact", body).await?;
         Ok(())
     }
 
@@ -823,9 +943,11 @@ async fn write_mcp_json(home_dir: &Path, servers: &[McpServerConfig]) -> Result<
         if let Some(desc) = &server.description {
             entry.insert("description".to_string(), Value::String(desc.clone()));
         }
-        if let Some(exposure) = &server.exposure {
-            entry.insert("exposure".to_string(), Value::String(exposure.clone()));
-        }
+        // Pi defaults omitted MCP `exposure` to `"codemode"`, which hides all server tools
+        // unless `codemode` is active. Default explicitly configured runtime MCP servers to
+        // `"direct"` so their tools are declared directly and waited on during the first turn.
+        let exposure = server.exposure.as_deref().unwrap_or("direct");
+        entry.insert("exposure".to_string(), Value::String(exposure.to_string()));
         mcp_servers.insert(server.name.clone(), Value::Object(entry));
     }
 
@@ -941,9 +1063,60 @@ fn build_cli_args(spec: &SpawnSpec) -> Vec<String> {
         args.push("--thinking".to_string());
         args.push(thinking.clone());
     }
-    if spec.read_only {
+
+    let policy = &spec.tool_policy;
+    if !policy.allow_skills {
+        args.push("--no-skills".to_string());
+        args.push("--no-skill-registry".to_string());
+    }
+    if !policy.allow_prompt_templates {
+        args.push("--no-prompt-templates".to_string());
+    }
+    if !policy.allow_themes {
+        args.push("--no-themes".to_string());
+    }
+    if !policy.allow_mcp && spec.mcp_servers.is_empty() {
+        args.push("--no-mcp".to_string());
+    }
+    if policy.builtins == BuiltinToolAccess::None {
+        args.push("--no-builtin-tools".to_string());
+    }
+    if let Some(allow) = &policy.allow_tools
+        && !allow.is_empty()
+    {
+        args.push("--tools".to_string());
+        args.push(allow.join(","));
+    } else if !policy.allow_nested_subagents
+        || policy.builtins != BuiltinToolAccess::Full
+        || !policy.allow_memory
+    {
+        // Translate semantic ToolPolicy into Pi's exact tool allowlist.
+        let mut allow: Vec<&str> = match policy.builtins {
+            BuiltinToolAccess::None => Vec::new(),
+            BuiltinToolAccess::ReadOnly => vec!["read", "grep", "find", "ls"],
+            BuiltinToolAccess::Full if spec.read_only => vec!["read", "grep", "find", "ls"],
+            BuiltinToolAccess::Full => vec!["read", "bash", "edit", "write", "grep", "find", "ls"],
+        };
+        if policy.allow_mcp || !spec.mcp_servers.is_empty() {
+            allow.push("mcp__*");
+        }
+        if policy.allow_memory {
+            allow.push("mem_*");
+        }
+        if policy.allow_user_input {
+            allow.push("ask_user*");
+        }
+        if !allow.is_empty() {
+            args.push("--tools".to_string());
+            args.push(allow.join(","));
+        }
+    } else if spec.read_only {
         args.push("--tools".to_string());
         args.push("read,grep,find,ls".to_string());
+    }
+    if !policy.deny_tools.is_empty() {
+        args.push("--exclude-tools".to_string());
+        args.push(policy.deny_tools.join(","));
     }
     args.extend(spec.extra_args.iter().cloned());
     args
@@ -1623,8 +1796,10 @@ fn parse_model_name(val: &Value) -> Option<String> {
 fn parse_context_usage(
     data: &Value,
     model: Option<String>,
+    thinking_level: Option<String>,
     cached_context_window: u64,
 ) -> Option<ContextUsage> {
+    let totals = parse_usage_totals(data);
     match data.get("contextUsage") {
         None | Some(Value::Null) => {
             if model.is_some() && cached_context_window > 0 {
@@ -1633,6 +1808,8 @@ fn parse_context_usage(
                     context_window: cached_context_window,
                     percent: None,
                     model,
+                    thinking_level,
+                    totals,
                 })
             } else {
                 None
@@ -1653,13 +1830,205 @@ fn parse_context_usage(
                 context_window,
                 percent,
                 model,
+                thinking_level,
+                totals,
             })
         }
     }
 }
 
+fn parse_usage_totals(data: &Value) -> Option<UsageTotals> {
+    let tokens = data.get("tokens")?.as_object()?;
+    let input_tokens = tokens.get("input").and_then(Value::as_u64).unwrap_or(0);
+    let output_tokens = tokens.get("output").and_then(Value::as_u64).unwrap_or(0);
+    let cache_read_tokens = tokens.get("cacheRead").and_then(Value::as_u64).unwrap_or(0);
+    let cache_write_tokens = tokens.get("cacheWrite").and_then(Value::as_u64).unwrap_or(0);
+    let cost_usd = data
+        .get("cost")
+        .and_then(|c| {
+            c.as_f64()
+                .or_else(|| c.get("total").and_then(Value::as_f64))
+        })
+        .unwrap_or(0.0);
+    let turns = data
+        .get("assistantMessages")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    Some(UsageTotals {
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_write_tokens,
+        cost_usd,
+        turns,
+    })
+}
+
+fn default_thinking_levels() -> Vec<String> {
+    vec![
+        "off".to_string(),
+        "minimal".to_string(),
+        "low".to_string(),
+        "medium".to_string(),
+        "high".to_string(),
+        "xhigh".to_string(),
+        "max".to_string(),
+    ]
+}
+
+fn parse_model_thinking_levels(item: &Value, supports_thinking: bool) -> Vec<String> {
+    if !supports_thinking {
+        return Vec::new();
+    }
+    if let Some(map) = item.get("thinkingLevelMap").and_then(Value::as_object)
+        && !map.is_empty()
+    {
+        let ordered = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+        let mut levels: Vec<String> = ordered
+            .iter()
+            .filter(|k| map.contains_key(**k) || matches!(**k, "low" | "medium" | "high"))
+            .map(|k| (*k).to_string())
+            .collect();
+        for k in map.keys() {
+            if !levels.iter().any(|l| l == k) {
+                levels.push(k.clone());
+            }
+        }
+        return levels;
+    }
+    default_thinking_levels()
+}
+
+fn parse_rpc_available_models(data: &Value) -> Vec<ModelInfo> {
+    let Some(models) = data.get("models").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(models.len());
+    for item in models {
+        let Some(model_id) = item.get("id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let provider = item
+            .get("provider")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default();
+        let canonical = if provider.is_empty() {
+            model_id.to_string()
+        } else {
+            format!("{provider}/{model_id}")
+        };
+        let display_name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != model_id)
+            .map(str::to_string);
+        let context_window = item.get("contextWindow").and_then(Value::as_u64);
+        let max_output_tokens = item.get("maxTokens").and_then(Value::as_u64);
+        let supports_thinking = item
+            .get("reasoning")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let supports_images = item
+            .get("input")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("image")));
+        let thinking_levels = parse_model_thinking_levels(item, supports_thinking);
+        out.push(ModelInfo {
+            id: canonical,
+            provider: provider.to_string(),
+            model_id: model_id.to_string(),
+            display_name,
+            context_window,
+            max_output_tokens,
+            supports_thinking,
+            supports_images,
+            thinking_levels,
+        });
+    }
+    out
+}
+
+/// Parses the whitespace-column table produced by `gentle-shell -- --list-models`.
+pub fn parse_list_models_table(stdout: &str) -> Vec<ModelInfo> {
+    let mut out = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split_whitespace().collect();
+        if cols.len() < 6 {
+            continue;
+        }
+        if cols[0].eq_ignore_ascii_case("provider") && cols[1].eq_ignore_ascii_case("model") {
+            continue;
+        }
+        let is_bool_token = |s: &str| {
+            matches!(
+                s.to_ascii_lowercase().as_str(),
+                "yes" | "no" | "true" | "false"
+            )
+        };
+        if !is_bool_token(cols[4]) || !is_bool_token(cols[5]) {
+            continue;
+        }
+        let provider = cols[0];
+        let model_id = cols[1];
+        let context_window = parse_compact_token_count(cols[2]);
+        let max_output_tokens = parse_compact_token_count(cols[3]);
+        let supports_thinking =
+            cols[4].eq_ignore_ascii_case("yes") || cols[4].eq_ignore_ascii_case("true");
+        let supports_images =
+            cols[5].eq_ignore_ascii_case("yes") || cols[5].eq_ignore_ascii_case("true");
+        let thinking_levels = if supports_thinking {
+            default_thinking_levels()
+        } else {
+            Vec::new()
+        };
+        out.push(ModelInfo {
+            id: format!("{provider}/{model_id}"),
+            provider: provider.to_string(),
+            model_id: model_id.to_string(),
+            display_name: None,
+            context_window,
+            max_output_tokens,
+            supports_thinking,
+            supports_images,
+            thinking_levels,
+        });
+    }
+    out
+}
+
+fn parse_compact_token_count(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if s.is_empty() || s == "-" || s == "—" {
+        return None;
+    }
+    let last = s.chars().last()?;
+    let (num_part, mult) = match last.to_ascii_uppercase() {
+        'K' => (&s[..s.len() - 1], 1_000.0),
+        'M' => (&s[..s.len() - 1], 1_000_000.0),
+        _ => (s, 1.0),
+    };
+    let val: f64 = num_part.parse().ok()?;
+    if val.is_finite() && val >= 0.0 {
+        Some((val * mult).round() as u64)
+    } else {
+        None
+    }
+}
+
 fn parse_session_state(data: &Value) -> SessionState {
     let model = data.get("model").and_then(parse_model_name);
+    let thinking_level = data
+        .get("thinkingLevel")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
 
     SessionState {
         session_id: data
@@ -1679,5 +2048,6 @@ fn parse_session_state(data: &Value) -> SessionState {
             .and_then(Value::as_bool)
             .unwrap_or(false),
         model,
+        thinking_level,
     }
 }

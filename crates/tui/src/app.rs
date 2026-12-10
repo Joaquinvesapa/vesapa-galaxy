@@ -2,7 +2,7 @@
 //! no orchestration logic lives here.
 
 use orchestrator_protocol::{
-    ClientMessage, ContextUsage, DeliveryMode, PendingInputRecord, PendingInputStatus,
+    ClientMessage, ContextUsage, DeliveryMode, ModelInfo, PendingInputRecord, PendingInputStatus,
     ServerMessage, WorkerRecord, WorkerStatus,
 };
 use std::cell::Cell;
@@ -93,6 +93,26 @@ pub struct WorkerView {
     central_scroll: u16,
 }
 
+/// Target affected by the interactive model/thinking picker (`Ctrl+P` / `/model`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelPickerTarget {
+    Central,
+    Worker { worker_id: String, label: String },
+    DefaultWorker,
+}
+
+/// State of the searchable Noir model + thinking selector overlay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelPicker {
+    pub target: ModelPickerTarget,
+    pub query: String,
+    pub selected: usize,
+    pub thinking: Option<String>,
+    pub loading: bool,
+}
+
+const DEFAULT_THINKING_OPTIONS: &[&str] = &["off", "low", "medium", "high", "xhigh", "max"];
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct App {
     pub connection: ConnectionState,
@@ -110,6 +130,18 @@ pub struct App {
     pub ask: AskBox,
     /// Central's context window usage (`chat.context_usage`), if reported.
     pub central_usage: Option<ContextUsage>,
+    /// Central's active/configured model (`chat.model_updated` / `model.snapshot`).
+    pub central_model: Option<String>,
+    /// Central's active/configured thinking effort level.
+    pub central_thinking: Option<String>,
+    /// Default model inherited by newly spawned workers (when set by user).
+    pub default_worker_model: Option<String>,
+    /// Default thinking level inherited by newly spawned workers (when set by user).
+    pub default_worker_thinking: Option<String>,
+    /// Runtime model catalog returned by `model.snapshot`.
+    pub models: Vec<ModelInfo>,
+    /// Active model/thinking picker overlay (`Ctrl+P` / `/model`), if open.
+    pub model_picker: Option<ModelPicker>,
     /// Each worker's context window usage (`worker.context_usage`).
     worker_usage: HashMap<String, ContextUsage>,
     pub selected_worker_id: Option<String>,
@@ -149,6 +181,12 @@ impl App {
             central_inputs: Vec::new(),
             ask: AskBox::default(),
             central_usage: None,
+            central_model: None,
+            central_thinking: None,
+            default_worker_model: None,
+            default_worker_thinking: None,
+            models: Vec::new(),
+            model_picker: None,
             worker_usage: HashMap::new(),
             selected_worker_id: None,
             chat: ChatStream::default(),
@@ -340,7 +378,75 @@ impl App {
                 }
                 self.chat.load_snapshot(session_id, messages, has_more);
             }
-            ServerMessage::ChatContextUsage { usage } => self.central_usage = usage,
+            ServerMessage::ChatContextUsage { usage } => {
+                if let Some(u) = &usage {
+                    if let Some(m) = &u.model {
+                        self.central_model = Some(m.clone());
+                    }
+                    if let Some(t) = &u.thinking_level {
+                        self.central_thinking = Some(t.clone());
+                    }
+                }
+                self.central_usage = usage;
+            }
+            ServerMessage::ChatModelUpdated {
+                model, thinking, ..
+            } => {
+                if let Some(u) = self.central_usage.as_mut() {
+                    if let Some(m) = &model {
+                        u.model = Some(m.clone());
+                    }
+                    u.thinking_level = thinking.clone();
+                }
+                self.central_model = model;
+                self.central_thinking = thinking;
+            }
+            ServerMessage::ModelSnapshot {
+                models,
+                central_model,
+                central_thinking,
+                default_worker_model,
+                default_worker_thinking,
+                ..
+            } => {
+                self.models = models;
+                if central_model.is_some() {
+                    self.central_model = central_model;
+                }
+                if central_thinking.is_some() {
+                    self.central_thinking = central_thinking;
+                }
+                self.default_worker_model = default_worker_model;
+                self.default_worker_thinking = default_worker_thinking;
+                if let Some((target, query, was_loading)) = self
+                    .model_picker
+                    .as_ref()
+                    .map(|p| (p.target.clone(), p.query.clone(), p.loading))
+                {
+                    let (current_model, _) = self.target_current_model(&target);
+                    let filtered = self.filtered_models(&query);
+                    let filtered_len = filtered.len();
+                    let active_pos = if query.is_empty() && was_loading {
+                        current_model.as_deref().and_then(|cur| {
+                            filtered
+                                .iter()
+                                .position(|m| m.id == cur || m.model_id == cur)
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some(picker) = &mut self.model_picker {
+                        picker.loading = false;
+                        if let Some(pos) = active_pos {
+                            picker.selected = pos;
+                        } else if filtered_len == 0 {
+                            picker.selected = 0;
+                        } else if picker.selected >= filtered_len {
+                            picker.selected = filtered_len - 1;
+                        }
+                    }
+                }
+            }
             ServerMessage::WorkerContextUsage { worker_id, usage } => {
                 self.worker_usage.insert(worker_id, usage);
             }
@@ -374,6 +480,11 @@ impl App {
                     // The error names no request: show every unconfirmed answer again.
                     self.ask.answering.clear();
                     self.ask.hidden = false;
+                }
+                if code == "model_list_failed"
+                    && let Some(picker) = &mut self.model_picker
+                {
+                    picker.loading = false;
                 }
                 self.last_error = Some(format!("{code}: {message}"));
             }
@@ -417,6 +528,12 @@ impl App {
         if key.code == KeyCode::F(1) {
             self.help_open = true;
             return Vec::new();
+        }
+        if self.model_picker.is_some() {
+            return self.on_model_picker_key(key);
+        }
+        if ctrl && key.code == KeyCode::Char('p') {
+            return self.open_model_picker(None);
         }
         let stop_key = ctrl && key.code == KeyCode::Char('k');
         if let Some(view) = &mut self.worker_view
@@ -533,6 +650,17 @@ impl App {
     /// Bracketed paste goes into the composer verbatim (newlines included),
     /// unless it names image files: those are attached instead.
     pub fn on_paste(&mut self, text: &str) {
+        if self.help_open {
+            return;
+        }
+        if let Some(picker) = &mut self.model_picker {
+            let cleaned: String = text.chars().filter(|c| !c.is_control()).collect();
+            if !cleaned.is_empty() {
+                picker.query.push_str(cleaned.trim());
+                picker.selected = 0;
+            }
+            return;
+        }
         if self.ask_open() && self.focused_choice() == Some(Choice::Field) {
             self.ask.field.insert_str(text);
             return;
@@ -609,6 +737,19 @@ impl App {
         if (self.composer.is_blank() && self.attachments.is_empty()) || !self.is_connected() {
             return Vec::new();
         }
+        if self.attachments.is_empty() {
+            let trimmed = self.composer.text().trim();
+            if trimmed == "/model" || trimmed.starts_with("/model ") {
+                let arg = trimmed.strip_prefix("/model").unwrap_or("").trim();
+                let explicit = match arg {
+                    "central" => Some(ModelPickerTarget::Central),
+                    "default" | "workers" => Some(ModelPickerTarget::DefaultWorker),
+                    _ => None,
+                };
+                self.composer.clear();
+                return self.open_model_picker(explicit);
+            }
+        }
         let text = self.composer.take();
         let attachments = std::mem::take(&mut self.attachments);
         let labels = attachments.iter().map(Attachment::label).collect();
@@ -635,6 +776,287 @@ impl App {
                 }]
             }
         }
+    }
+
+    /// Models matching `query` case-insensitively across canonical id, provider, model id, and name.
+    pub fn filtered_models(&self, query: &str) -> Vec<&ModelInfo> {
+        let q = query.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return self.models.iter().collect();
+        }
+        let terms: Vec<&str> = q.split_whitespace().collect();
+        self.models
+            .iter()
+            .filter(|m| {
+                let hay = format!(
+                    "{} {} {} {}",
+                    m.id,
+                    m.provider,
+                    m.model_id,
+                    m.display_name.as_deref().unwrap_or("")
+                )
+                .to_ascii_lowercase();
+                terms.iter().all(|t| hay.contains(t))
+            })
+            .collect()
+    }
+
+    /// Returns the currently configured `(model, thinking)` for a picker target.
+    pub fn target_current_model(&self, target: &ModelPickerTarget) -> (Option<String>, Option<String>) {
+        match target {
+            ModelPickerTarget::Central => (
+                self.central_model
+                    .clone()
+                    .or_else(|| self.central_usage.as_ref().and_then(|u| u.model.clone())),
+                self.central_thinking.clone().or_else(|| {
+                    self.central_usage
+                        .as_ref()
+                        .and_then(|u| u.thinking_level.clone())
+                }),
+            ),
+            ModelPickerTarget::Worker { worker_id, .. } => {
+                let w = self.workers.iter().find(|w| &w.id == worker_id);
+                let u = self.worker_usage.get(worker_id);
+                let model = u
+                    .and_then(|u| u.model.clone())
+                    .or_else(|| w.and_then(|w| w.model.clone()));
+                let thinking = u
+                    .and_then(|u| u.thinking_level.clone())
+                    .or_else(|| w.and_then(|w| w.thinking.clone()));
+                (model, thinking)
+            }
+            ModelPickerTarget::DefaultWorker => (
+                self.default_worker_model.clone(),
+                self.default_worker_thinking.clone(),
+            ),
+        }
+    }
+
+    fn open_model_picker(&mut self, explicit_target: Option<ModelPickerTarget>) -> Vec<ClientMessage> {
+        if !self.is_connected() {
+            self.last_error = Some("connect to the daemon before selecting a model".into());
+            return Vec::new();
+        }
+        let target = explicit_target.unwrap_or_else(|| {
+            if let Some(w) = self.viewed_worker() {
+                ModelPickerTarget::Worker {
+                    worker_id: w.id.clone(),
+                    label: w.label.clone(),
+                }
+            } else if self.drawer_open
+                && let Some(idx) = self.selected_index()
+            {
+                let w = &self.workers[idx];
+                ModelPickerTarget::Worker {
+                    worker_id: w.id.clone(),
+                    label: w.label.clone(),
+                }
+            } else {
+                ModelPickerTarget::Central
+            }
+        });
+        let (current_model, current_thinking) = self.target_current_model(&target);
+        let selected = current_model
+            .as_deref()
+            .and_then(|cur| self.models.iter().position(|m| m.id == cur || m.model_id == cur))
+            .unwrap_or(0);
+        let loading = self.models.is_empty();
+        self.model_picker = Some(ModelPicker {
+            target,
+            query: String::new(),
+            selected,
+            thinking: current_thinking,
+            loading,
+        });
+        vec![ClientMessage::ModelList { runtime: None }]
+    }
+
+    fn on_model_picker_key(&mut self, key: KeyEvent) -> Vec<ClientMessage> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Char('c') if ctrl => {
+                self.should_quit = true;
+                return Vec::new();
+            }
+            KeyCode::Esc | KeyCode::Char('p') if key.code == KeyCode::Esc || ctrl => {
+                self.model_picker = None;
+                return Vec::new();
+            }
+            KeyCode::Down => {
+                let len = self
+                    .model_picker
+                    .as_ref()
+                    .map(|p| self.filtered_models(&p.query).len())
+                    .unwrap_or(0);
+                if let Some(p) = &mut self.model_picker
+                    && len > 0
+                {
+                    p.selected = (p.selected + 1) % len;
+                }
+            }
+            KeyCode::Up => {
+                let len = self
+                    .model_picker
+                    .as_ref()
+                    .map(|p| self.filtered_models(&p.query).len())
+                    .unwrap_or(0);
+                if let Some(p) = &mut self.model_picker
+                    && len > 0
+                {
+                    p.selected = if p.selected == 0 {
+                        len - 1
+                    } else {
+                        p.selected - 1
+                    };
+                }
+            }
+            KeyCode::Tab => {
+                // Cycle thinking level for the selected model (clear when model does not support thinking).
+                let selected_meta = self.model_picker.as_ref().and_then(|p| {
+                    let list = self.filtered_models(&p.query);
+                    list.get(p.selected)
+                        .map(|m| (m.supports_thinking, m.thinking_levels.clone()))
+                });
+                if let Some((false, _)) = selected_meta {
+                    if let Some(p) = &mut self.model_picker {
+                        p.thinking = None;
+                    }
+                    return Vec::new();
+                }
+                let levels = selected_meta
+                    .map(|(_, levels)| levels)
+                    .filter(|l| !l.is_empty())
+                    .unwrap_or_else(|| {
+                        DEFAULT_THINKING_OPTIONS
+                            .iter()
+                            .map(|s| (*s).to_string())
+                            .collect()
+                    });
+                if let Some(p) = &mut self.model_picker {
+                    let next_idx = p
+                        .thinking
+                        .as_deref()
+                        .and_then(|cur| levels.iter().position(|l| l == cur))
+                        .map(|i| (i + 1) % levels.len())
+                        .unwrap_or(0);
+                    p.thinking = Some(levels[next_idx].clone());
+                }
+            }
+            KeyCode::Left | KeyCode::Right => {
+                // Cycle target: Central <-> active/selected Worker <-> DefaultWorker.
+                let mut targets = vec![ModelPickerTarget::Central];
+                if let Some(w) = self.viewed_worker().or_else(|| {
+                    self.selected_index().and_then(|i| self.workers.get(i))
+                }) {
+                    targets.push(ModelPickerTarget::Worker {
+                        worker_id: w.id.clone(),
+                        label: w.label.clone(),
+                    });
+                }
+                targets.push(ModelPickerTarget::DefaultWorker);
+                let switch_plan = self.model_picker.as_ref().map(|p| {
+                    let idx = targets
+                        .iter()
+                        .position(|t| t == &p.target)
+                        .unwrap_or(0);
+                    let next = if key.code == KeyCode::Right {
+                        (idx + 1) % targets.len()
+                    } else if idx == 0 {
+                        targets.len() - 1
+                    } else {
+                        idx - 1
+                    };
+                    let new_target = targets[next].clone();
+                    let (current_model, thinking) = self.target_current_model(&new_target);
+                    let active_pos = if p.query.is_empty() {
+                        let filtered = self.filtered_models(&p.query);
+                        current_model.as_deref().and_then(|cur| {
+                            filtered
+                                .iter()
+                                .position(|m| m.id == cur || m.model_id == cur)
+                        })
+                    } else {
+                        None
+                    };
+                    (new_target, thinking, active_pos)
+                });
+                if let Some((new_target, thinking, active_pos)) = switch_plan
+                    && let Some(p) = &mut self.model_picker
+                {
+                    p.target = new_target;
+                    p.thinking = thinking;
+                    if let Some(pos) = active_pos {
+                        p.selected = pos;
+                    }
+                }
+            }
+            KeyCode::Char('d') if ctrl => {
+                if self
+                    .model_picker
+                    .as_ref()
+                    .is_some_and(|p| p.target == ModelPickerTarget::DefaultWorker)
+                {
+                    self.model_picker = None;
+                    return vec![ClientMessage::DefaultsSetWorkerModel {
+                        model: None,
+                        thinking: None,
+                    }];
+                }
+            }
+            KeyCode::Backspace => {
+                if let Some(p) = &mut self.model_picker {
+                    p.query.pop();
+                    p.selected = 0;
+                }
+            }
+            KeyCode::Char(c) if !ctrl => {
+                if let Some(p) = &mut self.model_picker {
+                    p.query.push(c);
+                    p.selected = 0;
+                }
+            }
+            KeyCode::Enter => {
+                let chosen = self.model_picker.as_ref().and_then(|p| {
+                    let list = self.filtered_models(&p.query);
+                    let model = list.get(p.selected)?;
+                    let thinking = if model.supports_thinking {
+                        p.thinking.as_ref().and_then(|t| {
+                            if model.thinking_levels.is_empty()
+                                || model.thinking_levels.iter().any(|l| l == t)
+                            {
+                                Some(t.clone())
+                            } else {
+                                None
+                            }
+                        })
+                    } else {
+                        None
+                    };
+                    Some((p.target.clone(), model.id.clone(), thinking))
+                });
+                if let Some((target, model, thinking)) = chosen {
+                    self.model_picker = None;
+                    return vec![match target {
+                        ModelPickerTarget::Central => ClientMessage::ChatSetModel { model, thinking },
+                        ModelPickerTarget::Worker { worker_id, .. } => {
+                            ClientMessage::WorkerSetModel {
+                                worker_id,
+                                model,
+                                thinking,
+                            }
+                        }
+                        ModelPickerTarget::DefaultWorker => {
+                            ClientMessage::DefaultsSetWorkerModel {
+                                model: Some(model),
+                                thinking,
+                            }
+                        }
+                    }];
+                }
+            }
+            _ => {}
+        }
+        Vec::new()
     }
 
     /// The stream on screen: the open worker's, else the central chat.
@@ -1013,6 +1435,7 @@ pub(crate) mod tests {
             profile_id: "coder".into(),
             runtime: "gentle-shell".into(),
             model: None,
+            thinking: None,
             cwd: None,
             status,
             session_ref: None,
@@ -2491,6 +2914,8 @@ pub(crate) mod tests {
             context_window: 200_000,
             percent: None,
             model: model.map(str::to_string),
+            thinking_level: None,
+            totals: None,
         }
     }
 

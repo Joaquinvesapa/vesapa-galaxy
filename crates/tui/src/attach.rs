@@ -13,8 +13,8 @@ use image::imageops::FilterType;
 use image::{DynamicImage, ImageFormat, ImageReader};
 use orchestrator_protocol::ImageAttachment;
 
-/// Most images sent with one message: 4 x 2 MiB, base64-encoded, stays well
-/// under the 16 MiB WebSocket frame limit.
+/// Most images sent with one message: 4 x 1.5 MiB, base64-encoded, stays well
+/// under the 16 MiB WebSocket frame limit and matches the daemon normalizer.
 pub const MAX_ATTACHMENTS: usize = 4;
 
 /// Clipboard access; the real one shells out to `wl-paste`, tests use a fake.
@@ -47,8 +47,8 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             max_input_bytes: 25 * 1024 * 1024,
-            max_dimension: 2048,
-            max_encoded_bytes: 2 * 1024 * 1024,
+            max_dimension: 1568,
+            max_encoded_bytes: 1_500_000,
         }
     }
 }

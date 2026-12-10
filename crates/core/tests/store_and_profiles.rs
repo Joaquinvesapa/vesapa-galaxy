@@ -5,8 +5,8 @@ use std::thread;
 use orchestrator_core::profiles::{ProfileRegistry, WorkerProfile};
 use orchestrator_core::store::{StateStore, StoreError};
 use orchestrator_protocol::{
-    ChatRole, PendingInputKind, PendingInputRecord, PendingInputStatus, WorkerEventKind,
-    WorkerRecord, WorkerStatus,
+    ChatRole, PendingInputKind, PendingInputRecord, PendingInputStatus, UsageTotals,
+    WorkerEventKind, WorkerRecord, WorkerStatus,
 };
 use serde_json::json;
 use tempfile::tempdir;
@@ -18,6 +18,7 @@ fn sample_worker(id: &str, label: &str, created_at: i64) -> WorkerRecord {
         profile_id: "coder".to_string(),
         runtime: "gentle-shell".to_string(),
         model: Some("anthropic/claude-sonnet-4".to_string()),
+        thinking: None,
         cwd: Some("/tmp/project".to_string()),
         status: WorkerStatus::Starting,
         session_ref: None,
@@ -1080,4 +1081,92 @@ fn store_delete_worker_cascades_events_and_pending_inputs_and_errors_on_missing(
             ..
         })
     ));
+}
+
+#[test]
+fn store_migrates_legacy_workers_table_and_persists_preferences_and_usage_ledger() {
+    let dir = tempdir().expect("create tempdir");
+    let db_path = dir.path().join("legacy.db");
+
+    // Create a legacy `workers` table without the new `thinking` column.
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open raw sqlite");
+        conn.execute_batch(
+            "CREATE TABLE workers (
+                id TEXT PRIMARY KEY,
+                label TEXT NOT NULL,
+                profile_id TEXT NOT NULL,
+                runtime TEXT NOT NULL,
+                model TEXT,
+                cwd TEXT,
+                status TEXT NOT NULL,
+                session_ref TEXT,
+                latest_summary TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            INSERT INTO workers (id, label, profile_id, runtime, model, cwd, status, session_ref, latest_summary, created_at, updated_at)
+            VALUES ('w-old', 'Legacy', 'coder', 'gentle-shell', 'claude-bridge/claude-opus-5-5', '/tmp', 'stopped', NULL, 'Old', 100, 100);",
+        )
+        .expect("seed legacy db");
+    }
+
+    let store = StateStore::open(&db_path).expect("open and migrate legacy db");
+    let old = store
+        .get_worker("w-old")
+        .expect("read migrated worker")
+        .expect("worker exists");
+    assert_eq!(old.thinking, None);
+
+    let updated = store
+        .update_worker_model_and_thinking(
+            "w-old",
+            Some("claude-bridge/claude-sonnet-5-5"),
+            Some("medium"),
+        )
+        .expect("update model and thinking");
+    assert_eq!(
+        updated.model.as_deref(),
+        Some("claude-bridge/claude-sonnet-5-5")
+    );
+    assert_eq!(updated.thinking.as_deref(), Some("medium"));
+
+    // Preferences round-trip and clear.
+    store
+        .set_preference("central.model", Some("claude-bridge/claude-haiku-5-5"))
+        .expect("set pref");
+    assert_eq!(
+        store.get_preference("central.model").expect("get pref").as_deref(),
+        Some("claude-bridge/claude-haiku-5-5")
+    );
+    store.set_preference("central.model", None).expect("clear pref");
+    assert_eq!(store.get_preference("central.model").expect("get cleared"), None);
+
+    // Usage ledger upserts monotonically.
+    let t1 = UsageTotals {
+        input_tokens: 1_000,
+        output_tokens: 500,
+        cache_read_tokens: 40_000,
+        cache_write_tokens: 10_000,
+        cost_usd: 0.12,
+        turns: 2,
+    };
+    store
+        .upsert_usage_totals("worker", "w-old", &t1)
+        .expect("upsert usage 1");
+    let t2 = UsageTotals {
+        input_tokens: 1_500,
+        output_tokens: 900,
+        cache_read_tokens: 60_000,
+        cache_write_tokens: 10_000,
+        cost_usd: 0.19,
+        turns: 4,
+    };
+    store
+        .upsert_usage_totals("worker", "w-old", &t2)
+        .expect("upsert usage 2");
+    assert_eq!(
+        store.get_usage_totals("worker", "w-old").expect("get usage"),
+        Some(t2)
+    );
 }

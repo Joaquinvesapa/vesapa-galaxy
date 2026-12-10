@@ -1,5 +1,6 @@
 //! Local HTTP JSON-RPC 2.0 MCP server (`/mcp`) for engine-neutral orchestration.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
@@ -9,8 +10,10 @@ use axum::http::header::{AUTHORIZATION, ORIGIN};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use orchestrator_core::manager::SpawnWorkerRequest;
-use orchestrator_protocol::{DeliveryMode, InputResponse};
+use orchestrator_core::manager::{SpawnWorkerRequest, TurnOrigin};
+use orchestrator_protocol::{
+    DeliveryMode, InputResponse, WorkerEventKind, WorkerEventRecord, WorkerRecord,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tracing::debug;
@@ -19,9 +22,21 @@ use crate::auth::constant_time_eq;
 use crate::server::DaemonState;
 
 const DEFAULT_MCP_PROTOCOL_VERSION: &str = "2025-03-26";
-const DEFAULT_STATUS_EVENTS_LIMIT: usize = 20;
-const DEFAULT_OUTPUT_LIMIT: usize = 20;
-const MAX_OUTPUT_LIMIT: usize = 100;
+const DEFAULT_STATUS_EVENTS_LIMIT: usize = 6;
+const MAX_STATUS_EVENTS_LIMIT: usize = 20;
+const STATUS_FETCH_WINDOW: usize = 60;
+const STATUS_MAX_BYTES: usize = 3_500;
+const STATUS_EVENT_MAX_CHARS: usize = 200;
+
+const DEFAULT_OUTPUT_LIMIT: usize = 5;
+const MAX_OUTPUT_LIMIT: usize = 20;
+const OUTPUT_MAX_BYTES: usize = 8_000;
+const OUTPUT_TOOL_ARGS_MAX_CHARS: usize = 160;
+const OUTPUT_TOOL_RESULT_MAX_CHARS: usize = 500;
+const OUTPUT_MESSAGE_MAX_CHARS: usize = 1_500;
+
+const DEFAULT_LIST_TERMINAL_LIMIT: usize = 10;
+const MAX_LIST_LIMIT: usize = 50;
 
 #[derive(Debug, Deserialize)]
 struct JsonRpcRequest {
@@ -235,7 +250,7 @@ async fn handle_agent_spawn(state: &DaemonState, args: Value) -> Result<Value> {
         return Err(anyhow!("agent_spawn requires a non-empty 'task'"));
     }
     let worker = state.manager.spawn_worker(req).await?;
-    Ok(serde_json::to_value(worker)?)
+    Ok(compact_worker_json(&worker))
 }
 
 fn handle_agent_list(state: &DaemonState, args: Value) -> Result<Value> {
@@ -244,14 +259,46 @@ fn handle_agent_list(state: &DaemonState, args: Value) -> Result<Value> {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let include_finished = args
+        .get("include_finished")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let explicit_limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map(|n| (n as usize).clamp(1, MAX_LIST_LIMIT));
 
-    let (mut workers, pending_inputs) = state.manager.list_workers()?;
+    let (mut workers, mut pending_inputs) = state.manager.list_workers()?;
     if let Some(filter) = status_filter {
         workers.retain(|w| w.status.as_str() == filter);
+        let limit = explicit_limit.unwrap_or(MAX_LIST_LIMIT);
+        workers.truncate(limit);
+    } else if include_finished {
+        let limit = explicit_limit.unwrap_or(MAX_LIST_LIMIT);
+        workers.truncate(limit);
+    } else {
+        let terminal_limit = explicit_limit.unwrap_or(DEFAULT_LIST_TERMINAL_LIMIT);
+        let mut active = Vec::new();
+        let mut terminal = Vec::new();
+        for w in workers {
+            if w.status.is_terminal() {
+                if terminal.len() < terminal_limit {
+                    terminal.push(w);
+                }
+            } else {
+                active.push(w);
+            }
+        }
+        active.extend(terminal);
+        workers = active;
     }
 
+    let returned_ids: HashSet<&str> = workers.iter().map(|w| w.id.as_str()).collect();
+    pending_inputs.retain(|p| returned_ids.contains(p.worker_id.as_str()));
+
+    let compact_workers: Vec<Value> = workers.iter().map(compact_worker_json).collect();
     Ok(json!({
-        "workers": workers,
+        "workers": compact_workers,
         "pending_inputs": pending_inputs,
     }))
 }
@@ -261,11 +308,23 @@ fn handle_agent_status(state: &DaemonState, args: Value) -> Result<Value> {
     let limit = args
         .get("recent_events_limit")
         .and_then(Value::as_u64)
-        .map(|n| (n as usize).clamp(1, MAX_OUTPUT_LIMIT))
+        .map(|n| (n as usize).min(MAX_STATUS_EVENTS_LIMIT))
         .unwrap_or(DEFAULT_STATUS_EVENTS_LIMIT);
 
-    let snapshot = state.manager.get_worker_status(worker_id, limit)?;
-    Ok(serde_json::to_value(snapshot)?)
+    let fetch_limit = if limit == 0 {
+        0
+    } else {
+        STATUS_FETCH_WINDOW.max(limit * 3)
+    };
+    let snapshot = state.manager.get_worker_status(worker_id, fetch_limit)?;
+    let (recent_events, truncated) = compact_status_events(&snapshot.recent_events, limit);
+
+    Ok(json!({
+        "worker": compact_worker_json(&snapshot.worker),
+        "open_inputs": snapshot.open_inputs,
+        "recent_events": recent_events,
+        "truncated": truncated,
+    }))
 }
 
 #[derive(Debug, Deserialize)]
@@ -349,7 +408,13 @@ async fn handle_agent_message(state: &DaemonState, args: Value) -> Result<Value>
             let mode = parsed.delivery_mode.unwrap_or(DeliveryMode::FollowUp);
             let disposition = state
                 .manager
-                .send_worker_message(&parsed.worker_id, follow_up, &[], mode)
+                .send_worker_message_with_origin(
+                    &parsed.worker_id,
+                    follow_up,
+                    &[],
+                    mode,
+                    TurnOrigin::Central,
+                )
                 .await?;
             return Ok(json!({
                 "kind": "input_resolved_and_message_sent",
@@ -378,7 +443,13 @@ async fn handle_agent_message(state: &DaemonState, args: Value) -> Result<Value>
     let mode = parsed.delivery_mode.unwrap_or_default();
     let disposition = state
         .manager
-        .send_worker_message(&parsed.worker_id, text, &[], mode)
+        .send_worker_message_with_origin(
+            &parsed.worker_id,
+            text,
+            &[],
+            mode,
+            TurnOrigin::Central,
+        )
         .await?;
 
     Ok(json!({
@@ -391,7 +462,7 @@ async fn handle_agent_message(state: &DaemonState, args: Value) -> Result<Value>
 async fn handle_agent_stop(state: &DaemonState, args: Value) -> Result<Value> {
     let worker_id = required_string(&args, "worker_id")?;
     let stopped = state.manager.stop_worker(worker_id).await?;
-    Ok(serde_json::to_value(stopped)?)
+    Ok(compact_worker_json(&stopped))
 }
 
 fn handle_agent_output(state: &DaemonState, args: Value) -> Result<Value> {
@@ -403,10 +474,256 @@ fn handle_agent_output(state: &DaemonState, args: Value) -> Result<Value> {
         .unwrap_or(DEFAULT_OUTPUT_LIMIT);
 
     let events = state.manager.list_worker_events(worker_id, Some(limit))?;
+    let (bounded_events, truncated, omitted_events) = compact_output_events(&events);
     Ok(json!({
         "worker_id": worker_id,
-        "events": events,
+        "events": bounded_events,
+        "truncated": truncated,
+        "omitted_events": omitted_events,
     }))
+}
+
+fn compact_worker_json(worker: &WorkerRecord) -> Value {
+    let mut val = serde_json::to_value(worker).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = val.as_object_mut() {
+        obj.remove("session_ref");
+    }
+    val
+}
+
+fn compact_status_events(events: &[WorkerEventRecord], limit: usize) -> (Vec<Value>, bool) {
+    if limit == 0 {
+        return (Vec::new(), false);
+    }
+
+    let mut candidates = Vec::new();
+    for event in events {
+        let maybe_payload = match event.kind {
+            WorkerEventKind::Tool => {
+                // Skip tool start (args can contain entire files) and omit raw tool output.
+                if event.payload.get("phase").and_then(Value::as_str) != Some("end") {
+                    continue;
+                }
+                let tool_name = event
+                    .payload
+                    .get("tool_name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("tool");
+                let is_error = event
+                    .payload
+                    .get("is_error")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let duration_ms = event.payload.get("duration_ms").and_then(Value::as_u64);
+                let mut obj = json!({
+                    "tool_name": tool_name,
+                    "is_error": is_error,
+                    "duration_ms": duration_ms,
+                });
+                if is_error
+                    && let Some(out) = event.payload.get("output").and_then(Value::as_str)
+                    && !out.trim().is_empty()
+                {
+                    obj["error_preview"] = Value::String(clip_chars(out.trim(), STATUS_EVENT_MAX_CHARS));
+                }
+                Some(obj)
+            }
+            WorkerEventKind::Message => {
+                // Omit raw user prompts and full transcripts; worker.latest_summary covers them.
+                continue;
+            }
+            WorkerEventKind::Error => {
+                let msg = event
+                    .payload
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                Some(json!({ "message": clip_chars(msg, STATUS_EVENT_MAX_CHARS) }))
+            }
+            WorkerEventKind::InputRequest => {
+                let prompt = event
+                    .payload
+                    .get("prompt")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                Some(json!({
+                    "request_id": event.payload.get("request_id"),
+                    "kind": event.payload.get("kind"),
+                    "prompt": clip_chars(prompt, STATUS_EVENT_MAX_CHARS),
+                }))
+            }
+            WorkerEventKind::Milestone
+            | WorkerEventKind::State
+            | WorkerEventKind::InputResponse => Some(clip_json_strings(
+                &event.payload,
+                STATUS_EVENT_MAX_CHARS,
+            )),
+        };
+
+        if let Some(payload) = maybe_payload {
+            candidates.push(json!({
+                "seq": event.seq,
+                "kind": event.kind.as_str(),
+                "payload": payload,
+                "created_at": event.created_at,
+            }));
+        }
+    }
+
+    let mut truncated = false;
+    if candidates.len() > limit {
+        let drop_n = candidates.len() - limit;
+        candidates.drain(0..drop_n);
+        truncated = true;
+    }
+
+    let (bounded, byte_truncated, _) = enforce_byte_budget(candidates, STATUS_MAX_BYTES);
+    (bounded, truncated || byte_truncated)
+}
+
+fn compact_output_events(events: &[WorkerEventRecord]) -> (Vec<Value>, bool, usize) {
+    let mut any_clipped = false;
+    let mut compacted = Vec::with_capacity(events.len());
+    for event in events {
+        let payload = match event.kind {
+            WorkerEventKind::Tool => {
+                let phase = event
+                    .payload
+                    .get("phase")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                if phase == "start" {
+                    let args_str = event
+                        .payload
+                        .get("args")
+                        .map(|v| v.to_string())
+                        .unwrap_or_default();
+                    let (clipped, was_clipped) = clip_chars_flagged(&args_str, OUTPUT_TOOL_ARGS_MAX_CHARS);
+                    if was_clipped {
+                        any_clipped = true;
+                    }
+                    json!({
+                        "phase": "start",
+                        "call_id": event.payload.get("call_id"),
+                        "tool_name": event.payload.get("tool_name"),
+                        "args_preview": clipped,
+                    })
+                } else {
+                    let raw_out = event
+                        .payload
+                        .get("output")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let (clipped, was_clipped) =
+                        clip_head_tail_flagged(raw_out, OUTPUT_TOOL_RESULT_MAX_CHARS);
+                    if was_clipped {
+                        any_clipped = true;
+                    }
+                    json!({
+                        "phase": phase,
+                        "call_id": event.payload.get("call_id"),
+                        "tool_name": event.payload.get("tool_name"),
+                        "is_error": event.payload.get("is_error"),
+                        "duration_ms": event.payload.get("duration_ms"),
+                        "output": clipped,
+                    })
+                }
+            }
+            WorkerEventKind::Message => {
+                let raw_text = event
+                    .payload
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let (clipped, was_clipped) = clip_chars_flagged(raw_text, OUTPUT_MESSAGE_MAX_CHARS);
+                if was_clipped {
+                    any_clipped = true;
+                }
+                let mut msg = json!({
+                    "role": event.payload.get("role"),
+                    "text": clipped,
+                });
+                if let Some(count) = event.payload.get("image_count") {
+                    msg["image_count"] = count.clone();
+                }
+                msg
+            }
+            _ => clip_json_strings(&event.payload, OUTPUT_TOOL_RESULT_MAX_CHARS),
+        };
+        compacted.push(json!({
+            "seq": event.seq,
+            "kind": event.kind.as_str(),
+            "payload": payload,
+            "created_at": event.created_at,
+        }));
+    }
+
+    let (bounded, byte_truncated, omitted) = enforce_byte_budget(compacted, OUTPUT_MAX_BYTES);
+    (bounded, any_clipped || byte_truncated, omitted)
+}
+
+fn enforce_byte_budget(items: Vec<Value>, max_bytes: usize) -> (Vec<Value>, bool, usize) {
+    // Keep a contiguous tail of the newest items that fit within max_bytes.
+    let mut kept_rev = Vec::new();
+    let mut used = 2usize; // "[]"
+    let mut omitted = 0usize;
+    let total = items.len();
+    for (idx, item) in items.into_iter().rev().enumerate() {
+        let size = serde_json::to_string(&item).map(|s| s.len()).unwrap_or(0) + 1;
+        if used + size > max_bytes && !kept_rev.is_empty() {
+            omitted = total - idx;
+            break;
+        }
+        used += size;
+        kept_rev.push(item);
+    }
+    kept_rev.reverse();
+    (kept_rev, omitted > 0, omitted)
+}
+
+fn clip_chars(text: &str, max_chars: usize) -> String {
+    clip_chars_flagged(text, max_chars).0
+}
+
+fn clip_chars_flagged(text: &str, max_chars: usize) -> (String, bool) {
+    let mut chars = text.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        (format!("{head}…"), true)
+    } else {
+        (head, false)
+    }
+}
+
+fn clip_head_tail_flagged(text: &str, max_chars: usize) -> (String, bool) {
+    let total = text.chars().count();
+    if total <= max_chars || max_chars < 16 {
+        return clip_chars_flagged(text, max_chars);
+    }
+    let keep = (max_chars - 5) / 2;
+    let head: String = text.chars().take(keep).collect();
+    let tail: String = text
+        .chars()
+        .rev()
+        .take(keep)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    (format!("{head}\n…\n{tail}"), true)
+}
+
+fn clip_json_strings(val: &Value, max_chars: usize) -> Value {
+    match val {
+        Value::String(s) => Value::String(clip_chars(s, max_chars)),
+        Value::Array(arr) => Value::Array(arr.iter().map(|v| clip_json_strings(v, max_chars)).collect()),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), clip_json_strings(v, max_chars)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
 }
 
 fn required_string<'a>(args: &'a Value, field: &str) -> Result<&'a str> {
@@ -458,6 +775,10 @@ fn tool_definitions() -> Value {
                         "type": "string",
                         "description": "Optional provider/model override."
                     },
+                    "thinking": {
+                        "type": "string",
+                        "description": "Optional thinking/reasoning level override (off, low, medium, high, xhigh)."
+                    },
                     "context": {
                         "type": "string",
                         "description": "Optional concise background context to append to the worker prompt."
@@ -468,20 +789,30 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "agent_list",
-            "description": "List all active and recent workers with their status, profile, concise progress summary, and open pending input requests.",
+            "description": "List active workers and up to 10 recent finished workers with status, concise summary, and open pending inputs.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "status": {
                         "type": "string",
                         "description": "Optional status filter (starting, running, waiting_input, idle, completed, failed, stopped)."
+                    },
+                    "include_finished": {
+                        "type": "boolean",
+                        "description": "Include historical terminal workers beyond the default 10."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 50,
+                        "description": "Maximum number of finished/filtered workers to return."
                     }
                 }
             }
         },
         {
             "name": "agent_status",
-            "description": "Get structured status, latest concise summary, open pending inputs, and recent milestones for one worker.",
+            "description": "Get structured status, latest concise summary, open pending inputs, and compact recent milestones (no raw tool outputs) for one worker.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -491,9 +822,9 @@ fn tool_definitions() -> Value {
                     },
                     "recent_events_limit": {
                         "type": "integer",
-                        "minimum": 1,
-                        "maximum": 100,
-                        "description": "Maximum number of recent worker events to include (default 20)."
+                        "minimum": 0,
+                        "maximum": 20,
+                        "description": "Maximum number of compact milestone events to include (default 6, max 20)."
                     }
                 },
                 "required": ["worker_id"]
@@ -501,7 +832,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "agent_message",
-            "description": "Send a follow-up or steering message to a worker, or answer/cancel an open waiting_input request. Automatically resumes a stopped, completed, or failed worker onto its saved session—use this to continue an existing worker rather than spawning a duplicate one.",
+            "description": "Send a follow-up or steering message to a worker, or answer/cancel an open waiting_input request. Automatically resumes a stopped, completed, or failed worker onto its saved session—use this to continue an existing worker for follow-ups on the same scoped task; spawn a fresh worker for a new or unrelated phase.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -558,7 +889,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "agent_output",
-            "description": "Fetch a bounded tail of a worker's recent normalized messages and tool outcomes on demand.",
+            "description": "Fetch a bounded, byte-capped tail of a worker's recent messages and truncated tool outcomes on demand.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -569,8 +900,8 @@ fn tool_definitions() -> Value {
                     "limit": {
                         "type": "integer",
                         "minimum": 1,
-                        "maximum": 100,
-                        "description": "Maximum number of recent events to return (default 20, max 100)."
+                        "maximum": 20,
+                        "description": "Maximum number of recent events to return (default 5, max 20)."
                     }
                 },
                 "required": ["worker_id"]

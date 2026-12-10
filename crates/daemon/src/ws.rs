@@ -86,6 +86,8 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<DaemonState>) {
                         ServerMessage::ChatEvent { .. }
                         | ServerMessage::ChatSnapshot { .. }
                         | ServerMessage::ChatContextUsage { .. }
+                        | ServerMessage::ChatModelUpdated { .. }
+                        | ServerMessage::ModelSnapshot { .. }
                         | ServerMessage::ChatNeedsInput { .. }
                         | ServerMessage::ChatInputResolved { .. }
                         | ServerMessage::WorkerUpdated { .. }
@@ -298,6 +300,16 @@ async fn handle_client_message(
                             .send(ServerMessage::ChatContextUsage { usage: Some(usage) })
                             .await;
                     }
+                    let (runtime, model, thinking) = state.manager.central_model_config();
+                    if model.is_some() || thinking.is_some() {
+                        let _ = out_tx
+                            .send(ServerMessage::ChatModelUpdated {
+                                runtime,
+                                model,
+                                thinking,
+                            })
+                            .await;
+                    }
                 }
                 Err(err) => {
                     let _ = out_tx
@@ -481,6 +493,80 @@ async fn handle_client_message(
             let _ = out_tx
                 .send(ServerMessage::ProfileSnapshot { profiles })
                 .await;
+        }
+        ClientMessage::ModelList { runtime } => {
+            match state.manager.list_models(runtime.as_deref()).await {
+                Ok((runtime, models)) => {
+                    let (_, central_model, central_thinking) = state.manager.central_model_config();
+                    let (default_worker_model, default_worker_thinking) =
+                        state.manager.default_worker_model_config();
+                    let _ = out_tx
+                        .send(ServerMessage::ModelSnapshot {
+                            runtime,
+                            models,
+                            central_model,
+                            central_thinking,
+                            default_worker_model,
+                            default_worker_thinking,
+                        })
+                        .await;
+                }
+                Err(err) => {
+                    let _ = out_tx
+                        .send(ServerMessage::Error {
+                            code: "model_list_failed".to_string(),
+                            message: err.to_string(),
+                        })
+                        .await;
+                }
+            }
+        }
+        ClientMessage::ChatSetModel { model, thinking } => {
+            if let Err(err) = state
+                .manager
+                .set_central_model(&model, thinking.as_deref())
+                .await
+            {
+                let _ = out_tx
+                    .send(ServerMessage::Error {
+                        code: "chat_set_model_failed".to_string(),
+                        message: err.to_string(),
+                    })
+                    .await;
+            }
+        }
+        ClientMessage::WorkerSetModel {
+            worker_id,
+            model,
+            thinking,
+        } => {
+            if let Err(err) = state
+                .manager
+                .set_worker_model(&worker_id, &model, thinking.as_deref())
+                .await
+            {
+                let _ = out_tx
+                    .send(ServerMessage::Error {
+                        code: "worker_set_model_failed".to_string(),
+                        message: err.to_string(),
+                    })
+                    .await;
+            }
+        }
+        ClientMessage::DefaultsSetWorkerModel { model, thinking } => {
+            if let Err(err) = state
+                .manager
+                .set_default_worker_model(model.as_deref(), thinking.as_deref())
+            {
+                let _ = out_tx
+                    .send(ServerMessage::Error {
+                        code: "defaults_set_worker_model_failed".to_string(),
+                        message: err.to_string(),
+                    })
+                    .await;
+            } else {
+                state.manager.broadcast_model_snapshot(None).await;
+            }
         }
     }
 }

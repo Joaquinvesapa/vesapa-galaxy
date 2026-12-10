@@ -37,6 +37,7 @@ async fn daemon_with_worker() -> (common::Daemon, Arc<StubRuntime>, String) {
             label: Some("auth tests".into()),
             runtime: None,
             model: None,
+            thinking: None,
             context: None,
         })
         .await

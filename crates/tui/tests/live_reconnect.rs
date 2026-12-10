@@ -170,6 +170,7 @@ async fn daemon_with_worker() -> (common::Daemon, String) {
             label: Some("auth tests".into()),
             runtime: None,
             model: None,
+            thinking: None,
             context: None,
         })
         .await

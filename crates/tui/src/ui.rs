@@ -8,7 +8,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph};
 
-use crate::app::{App, ConnectionState};
+use crate::app::{App, ConnectionState, ModelPicker, ModelPickerTarget};
 use crate::ask::Choice;
 use crate::chat::{ChatEntry, ToolState};
 use crate::markdown;
@@ -65,9 +65,9 @@ pub fn status_badge(status: WorkerStatus) -> StatusBadge {
     }
 }
 
-pub const KEY_HINTS: &str = "Enter send · Shift/Alt+Enter newline · Ctrl+V image · Esc abort · Ctrl+O worker · Wheel/PgUp/PgDn scroll · Ctrl-R refresh · F1 help · Ctrl-C quit";
+pub const KEY_HINTS: &str = "Enter send · Shift/Alt+Enter newline · Ctrl+V img · Ctrl+P model · Esc abort · Ctrl+O worker · PgUp/PgDn scroll · Ctrl-R refresh · F1 help · Ctrl-C quit";
 /// Key hints while the direct worker view is open.
-pub const WORKER_KEY_HINTS: &str = "Enter send to worker · Esc abort/back · Ctrl+O central · Ctrl+K ×2 stop · Shift/Alt+Enter newline · Ctrl+V image · PgUp/PgDn scroll · F1 help · Ctrl-C quit";
+pub const WORKER_KEY_HINTS: &str = "Enter send to worker · Ctrl+P model · Esc abort/back · Ctrl+O central · Ctrl+K ×2 stop · Shift/Alt+Enter newline · PgUp/PgDn scroll · F1 help · Ctrl-C quit";
 /// Key hints while the ask box has the keyboard (S7).
 pub const ASK_KEY_HINTS: &str = "↑/↓ j/k choose · Enter answer · Tab/Shift+Tab next question · Esc/Ctrl+] hide · Ctrl+O switch view · Wheel/PgUp/PgDn scroll · F1 help · Ctrl-C quit";
 
@@ -85,6 +85,10 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
             (
                 "Ctrl+X",
                 "Remove the last image (Backspace on an empty composer too)",
+            ),
+            (
+                "Ctrl+P / /model",
+                "Select model & thinking level (Central, active worker, or default)",
             ),
             (
                 "Esc",
@@ -205,9 +209,134 @@ pub fn render(frame: &mut Frame, app: &App) {
         )),
         hints,
     );
+    if let Some(picker) = &app.model_picker {
+        render_model_picker(frame, area, app, picker);
+    }
     if app.help_open {
         render_help(frame, area);
     }
+}
+
+/// Centered Noir modal for searching & picking model + thinking effort (`Ctrl+P` / `/model`).
+fn render_model_picker(frame: &mut Frame, area: Rect, app: &App, picker: &ModelPicker) {
+    let panel = Style::default().bg(noir::SURFACE);
+    let width = area.width.saturating_sub(6).clamp(44, 88).min(area.width);
+    let height = area.height.saturating_sub(4).clamp(12, 24).min(area.height);
+    let popup = Rect {
+        x: area.x + (area.width.saturating_sub(width)) / 2,
+        y: area.y + (area.height.saturating_sub(height)) / 2,
+        width,
+        height,
+    };
+
+    let target_title = match &picker.target {
+        ModelPickerTarget::Central => "Model · Central".to_string(),
+        ModelPickerTarget::Worker { label, .. } => format!("Model · Worker ({label})"),
+        ModelPickerTarget::DefaultWorker => "Model · Default for new workers".to_string(),
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(panel.fg(noir::IRIS))
+        .title(Span::styled(
+            format!(" {target_title} "),
+            panel.fg(noir::ROSE).add_modifier(Modifier::BOLD),
+        ))
+        .style(panel);
+
+    frame.render_widget(Clear, popup);
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let [filter_row, list_area, footer_row] = Layout::vertical([
+        Constraint::Length(2),
+        Constraint::Min(3),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+
+    let thinking_disp = picker.thinking.as_deref().unwrap_or("default");
+    let query_disp = if picker.query.is_empty() {
+        "type to filter models…".to_string()
+    } else {
+        picker.query.clone()
+    };
+    let query_style = if picker.query.is_empty() {
+        panel.fg(noir::MUTED)
+    } else {
+        panel.fg(noir::TEXT)
+    };
+    let filter_lines = vec![
+        Line::from(vec![
+            Span::styled(" Filter: ", panel.fg(noir::SUBTLE)),
+            Span::styled(query_disp, query_style),
+            Span::styled("   Thinking: ", panel.fg(noir::SUBTLE)),
+            Span::styled(
+                format!("[{thinking_disp}]"),
+                panel.fg(noir::GOLD).add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::styled(
+            "─".repeat(filter_row.width as usize),
+            panel.fg(noir::BORDER),
+        ),
+    ];
+    frame.render_widget(Paragraph::new(filter_lines).style(panel), filter_row);
+
+    let (current_model, _) = app.target_current_model(&picker.target);
+    let filtered = app.filtered_models(&picker.query);
+    if filtered.is_empty() {
+        let msg = if picker.loading {
+            " Loading available models from runtime…"
+        } else {
+            " No matching models."
+        };
+        frame.render_widget(
+            Paragraph::new(Span::styled(msg, panel.fg(noir::SUBTLE))).style(panel),
+            list_area,
+        );
+    } else {
+        let items: Vec<ListItem> = filtered
+            .iter()
+            .map(|m| {
+                let is_active = current_model
+                    .as_deref()
+                    .is_some_and(|c| c == m.id || c == m.model_id);
+                let marker = if is_active { "● " } else { "  " };
+                let marker_color = if is_active { noir::GREEN } else { noir::MUTED };
+                let ctx = m
+                    .context_window
+                    .map(|cw| format!(" {}", usage::format_tokens(Some(cw))))
+                    .unwrap_or_default();
+                let think_badge = if m.supports_thinking { " · think" } else { "" };
+                ListItem::new(Line::from(vec![
+                    Span::styled(marker, panel.fg(marker_color)),
+                    Span::styled(
+                        format!("{:<15} ", truncate(&m.provider, 15)),
+                        panel.fg(noir::IRIS),
+                    ),
+                    Span::styled(m.model_id.clone(), panel.fg(noir::TEXT)),
+                    Span::styled(format!("{ctx}{think_badge}"), panel.fg(noir::SUBTLE)),
+                ]))
+            })
+            .collect();
+        let list = List::new(items)
+            .style(panel)
+            .highlight_style(Style::default().bg(noir::SELECTION).fg(noir::TEXT))
+            .highlight_symbol("▌");
+        let mut state = ListState::default()
+            .with_selected(Some(picker.selected.min(filtered.len() - 1)));
+        frame.render_stateful_widget(list, list_area, &mut state);
+    }
+
+    let footer_hint = if picker.target == ModelPickerTarget::DefaultWorker {
+        " ↑/↓ select · Enter apply · Ctrl+D clear · Tab thinking · ←/→ target · Esc close"
+    } else {
+        " ↑/↓ select · Enter apply · Tab thinking · ←/→ target · Esc close"
+    };
+    frame.render_widget(
+        Paragraph::new(Span::styled(footer_hint, panel.fg(noir::MUTED))).style(panel),
+        footer_row,
+    );
 }
 
 /// The F1 key list, centered over everything on a `surface` panel.
@@ -292,22 +421,42 @@ fn render_worker_banner(frame: &mut Frame, area: Rect, app: &App) {
     let right = match worker_usage {
         Some((worker, usage)) => {
             let model = usage.model.as_deref().or(worker.model.as_deref());
+            let thinking = usage
+                .thinking_level
+                .as_deref()
+                .or(worker.thinking.as_deref());
+            let model_label = usage::model_with_thinking(model, thinking);
             let with_tag = width.saturating_sub(used + tag.content.chars().count() + 4);
-            match fit_usage(usage, model, with_tag, bar) {
+            match fit_usage(usage, model_label.as_deref(), with_tag, bar) {
                 Some(mut fitted) => {
                     fitted.push(Span::styled("  ", bar));
                     fitted.push(tag);
                     fitted
                 }
                 None => {
-                    let mut fitted = fit_usage(usage, model, width.saturating_sub(used + 3), bar)
-                        .unwrap_or_default();
+                    let mut fitted = fit_usage(
+                        usage,
+                        model_label.as_deref(),
+                        width.saturating_sub(used + 3),
+                        bar,
+                    )
+                    .unwrap_or_default();
                     fitted.push(Span::styled(" ", bar));
                     fitted
                 }
             }
         }
-        None => vec![tag],
+        None => {
+            let mut fallback = Vec::new();
+            if let Some(worker) = app.viewed_worker()
+                && let Some(label) =
+                    usage::model_with_thinking(worker.model.as_deref(), worker.thinking.as_deref())
+            {
+                fallback.push(Span::styled(format!("{label}  "), bar.fg(noir::SUBTLE)));
+            }
+            fallback.push(tag);
+            fallback
+        }
     };
     let pad = width.saturating_sub(used + spans_width(&right));
     spans.push(Span::styled(" ".repeat(pad.max(2)), bar));
@@ -349,6 +498,9 @@ fn usage_spans(usage: &ContextUsage, model: Option<&str>, base: Style) -> Vec<Sp
             spans.push(Span::styled(pct.to_string(), base.fg(color)));
         }
         None => spans.push(Span::styled(format!(" {numbers}"), base.fg(noir::SUBTLE))),
+    }
+    if let Some(cost) = usage::cost_label(usage) {
+        spans.push(Span::styled(format!(" {cost}"), base.fg(noir::GOLD)));
     }
     spans
 }
@@ -411,28 +563,47 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
     // Central's usage sits on the right; the connection text is shortened
     // for it, down to this many cells.
     const MIN_TEXT: usize = 12;
-    let right = app.central_usage.as_ref().and_then(|usage| {
-        let room = width.saturating_sub(fixed + MIN_TEXT + 3);
-        let labeled = |mut spans: Vec<Span<'static>>| {
-            spans.insert(
-                0,
-                Span::styled("central · ", Style::default().fg(noir::MUTED)),
+    let right = match app.central_usage.as_ref() {
+        Some(usage) => {
+            let room = width.saturating_sub(fixed + MIN_TEXT + 3);
+            let labeled = |mut spans: Vec<Span<'static>>| {
+                spans.insert(
+                    0,
+                    Span::styled("central · ", Style::default().fg(noir::MUTED)),
+                );
+                spans
+            };
+            let base = Style::default();
+            let model_label = usage::model_with_thinking(
+                usage.model.as_deref().or(app.central_model.as_deref()),
+                usage
+                    .thinking_level
+                    .as_deref()
+                    .or(app.central_thinking.as_deref()),
             );
-            spans
-        };
-        let base = Style::default();
-        [
-            labeled(usage_spans(usage, usage.model.as_deref(), base)),
-            labeled(usage_spans(usage, None, base)),
-            vec![Span::styled(usage::numbers(usage), base.fg(noir::SUBTLE))],
-        ]
-        .into_iter()
-        .find(|spans| spans_width(spans) <= room)
-        .map(|mut right| {
-            right.push(Span::raw(" "));
-            right
-        })
-    });
+            [
+                labeled(usage_spans(usage, model_label.as_deref(), base)),
+                labeled(usage_spans(usage, None, base)),
+                vec![Span::styled(usage::numbers(usage), base.fg(noir::SUBTLE))],
+            ]
+            .into_iter()
+            .find(|spans| spans_width(spans) <= room)
+            .map(|mut right| {
+                right.push(Span::raw(" "));
+                right
+            })
+        }
+        None => usage::model_with_thinking(
+            app.central_model.as_deref(),
+            app.central_thinking.as_deref(),
+        )
+        .map(|label| {
+            vec![
+                Span::styled("central · ", Style::default().fg(noir::MUTED)),
+                Span::styled(format!("{label} "), Style::default().fg(noir::SUBTLE)),
+            ]
+        }),
+    };
     match right {
         Some(right) => {
             let room = width.saturating_sub(fixed + spans_width(&right) + 2);
@@ -1006,7 +1177,7 @@ fn render_composer(frame: &mut Frame, area: Rect, app: &App) {
             ])),
             inner,
         );
-        if !app.ask_open() {
+        if !app.ask_open() && app.model_picker.is_none() && !app.help_open {
             frame.set_cursor_position((inner.x + 2, inner.y));
         }
         return;
@@ -1038,7 +1209,7 @@ fn render_composer(frame: &mut Frame, area: Rect, app: &App) {
         })
         .collect();
     frame.render_widget(Paragraph::new(lines), inner);
-    if !app.ask_open() {
+    if !app.ask_open() && app.model_picker.is_none() && !app.help_open {
         frame.set_cursor_position((
             inner.x + 2 + (cursor_col - shift) as u16,
             inner.y + (cursor_line - first) as u16,
@@ -2118,6 +2289,8 @@ mod tests {
             context_window: 200_000,
             percent: None,
             model: model.map(str::to_string),
+            thinking_level: None,
+            totals: None,
         }
     }
 
@@ -2341,6 +2514,92 @@ mod tests {
         assert!(
             header.contains("reconnecting: attempt 1 failed, retry after 0.5s"),
             "{header}"
+        );
+    }
+
+    #[test]
+    fn model_picker_opens_filters_cycles_thinking_and_applies_for_central_and_workers() {
+        use orchestrator_protocol::{ClientMessage, ModelInfo};
+
+        let mut app = connected_app();
+        let mut w = worker("w1", WorkerStatus::Idle, 10);
+        w.label = "refactor".into();
+        app.apply(ServerMessage::WorkerSnapshot {
+            workers: vec![w],
+            pending_inputs: vec![],
+        });
+
+        // Ctrl+P opens picker for Central and requests model.list.
+        let reqs = app.on_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+        assert_eq!(reqs, vec![ClientMessage::ModelList { runtime: None }]);
+        assert!(app.model_picker.is_some());
+
+        app.apply(ServerMessage::ModelSnapshot {
+            runtime: "gentle-shell".into(),
+            models: vec![
+                ModelInfo {
+                    id: "claude-bridge/claude-sonnet-5-5".into(),
+                    provider: "claude-bridge".into(),
+                    model_id: "claude-sonnet-5-5".into(),
+                    display_name: None,
+                    context_window: Some(1_000_000),
+                    max_output_tokens: Some(128_000),
+                    supports_thinking: true,
+                    supports_images: true,
+                    thinking_levels: vec!["off".into(), "low".into(), "medium".into(), "high".into()],
+                },
+                ModelInfo {
+                    id: "openai-codex/gpt-6-luna".into(),
+                    provider: "openai-codex".into(),
+                    model_id: "gpt-6-luna".into(),
+                    display_name: None,
+                    context_window: Some(272_000),
+                    max_output_tokens: Some(128_000),
+                    supports_thinking: true,
+                    supports_images: true,
+                    thinking_levels: vec!["low".into(), "medium".into(), "high".into()],
+                },
+            ],
+            central_model: None,
+            central_thinking: None,
+            default_worker_model: None,
+            default_worker_thinking: None,
+        });
+
+        let screen = render_to_string(&app, 120, 28);
+        assert!(screen.contains("Model · Central"), "{screen}");
+        assert!(screen.contains("claude-sonnet-5-5"), "{screen}");
+        assert!(screen.contains("gpt-6-luna"), "{screen}");
+
+        // Filter by typing "luna", cycle thinking with Tab, press Enter -> ChatSetModel.
+        for ch in "luna".chars() {
+            app.on_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.on_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        let sent = app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            sent,
+            vec![ClientMessage::ChatSetModel {
+                model: "openai-codex/gpt-6-luna".into(),
+                thinking: Some("low".into()),
+            }]
+        );
+        assert!(app.model_picker.is_none());
+
+        // Inside direct worker view, Ctrl+P targets that worker directly -> WorkerSetModel.
+        ctrl(&mut app, 'o');
+        ctrl(&mut app, 'p');
+        let worker_screen = render_to_string(&app, 120, 28);
+        assert!(worker_screen.contains("Model · Worker (refactor)"), "{worker_screen}");
+        app.on_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        let worker_sent = app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            worker_sent,
+            vec![ClientMessage::WorkerSetModel {
+                worker_id: "w1".into(),
+                model: "claude-bridge/claude-sonnet-5-5".into(),
+                thinking: Some("off".into()),
+            }]
         );
     }
 }
