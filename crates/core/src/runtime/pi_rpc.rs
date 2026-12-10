@@ -17,7 +17,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use orchestrator_protocol::{
-    AgentStreamEvent, ChatRole, DeliveryMode, ImageAttachment, InputResponse, PendingInputKind,
+    AgentStreamEvent, ChatRole, ContextUsage, DeliveryMode, ImageAttachment, InputResponse,
+    PendingInputKind,
 };
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -254,6 +255,8 @@ pub struct PiRpcSession {
     lifecycle_tx: watch::Sender<LifecycleState>,
     stderr_tail: Arc<StdMutex<VecDeque<String>>>,
     kill_tx: StdMutex<Option<oneshot::Sender<()>>>,
+    latest_model: StdMutex<Option<String>>,
+    latest_context_window: AtomicU64,
     request_timeout: Duration,
     settle_timeout: Duration,
     shutdown_timeout: Duration,
@@ -317,6 +320,8 @@ impl PiRpcSession {
             lifecycle_tx,
             stderr_tail,
             kill_tx: StdMutex::new(Some(kill_tx)),
+            latest_model: StdMutex::new(None),
+            latest_context_window: AtomicU64::new(0),
             request_timeout,
             settle_timeout,
             shutdown_timeout,
@@ -457,7 +462,19 @@ impl PiRpcSession {
         let data = self
             .send_command_with_timeout("get_state", &mut body, cmd_timeout)
             .await?;
-        Ok(parse_session_state(&data))
+        let state = parse_session_state(&data);
+        if let Ok(mut guard) = self.latest_model.lock() {
+            *guard = state.model.clone();
+        }
+        if let Some(cw) = data
+            .get("model")
+            .and_then(|m| m.get("contextWindow"))
+            .and_then(Value::as_u64)
+            && cw > 0
+        {
+            self.latest_context_window.store(cw, Ordering::Relaxed);
+        }
+        Ok(state)
     }
 
     async fn ensure_idle_before_session_change(&self) -> Result<()> {
@@ -539,6 +556,20 @@ impl AgentSession for PiRpcSession {
         self.get_state_with_timeout(self.request_timeout).await
     }
 
+    async fn get_context_usage(&self) -> Result<Option<ContextUsage>> {
+        let data = self.send_command("get_session_stats", Map::new()).await?;
+        let model = self.latest_model.lock().ok().and_then(|m| m.clone());
+        let cached_window = self.latest_context_window.load(Ordering::Relaxed);
+        let usage = parse_context_usage(&data, model, cached_window);
+        if let Some(u) = &usage
+            && u.context_window > 0
+        {
+            self.latest_context_window
+                .store(u.context_window, Ordering::Relaxed);
+        }
+        Ok(usage)
+    }
+
     async fn switch_session(&self, session_path: &Path) -> Result<()> {
         self.ensure_idle_before_session_change().await?;
 
@@ -583,7 +614,22 @@ impl AgentSession for PiRpcSession {
         let mut body = Map::new();
         body.insert("provider".to_string(), Value::String(provider.to_string()));
         body.insert("modelId".to_string(), Value::String(model_id.to_string()));
-        self.send_command("set_model", body).await?;
+        let data = self.send_command("set_model", body).await?;
+
+        let fallback_model = if provider.is_empty() {
+            model_id.to_string()
+        } else {
+            format!("{provider}/{model_id}")
+        };
+        let parsed_model = parse_model_name(&data).unwrap_or(fallback_model);
+        if let Ok(mut guard) = self.latest_model.lock() {
+            *guard = Some(parsed_model);
+        }
+        if let Some(cw) = data.get("contextWindow").and_then(Value::as_u64)
+            && cw > 0
+        {
+            self.latest_context_window.store(cw, Ordering::Relaxed);
+        }
 
         if let Some(level) = thinking {
             let mut thinking_body = Map::new();
@@ -1558,10 +1604,10 @@ fn extract_tool_result_text(result: Option<&Value>) -> String {
     }
 }
 
-fn parse_session_state(data: &Value) -> SessionState {
-    let model = match data.get("model") {
-        Some(Value::String(s)) => Some(s.clone()),
-        Some(Value::Object(obj)) => {
+fn parse_model_name(val: &Value) -> Option<String> {
+    match val {
+        Value::String(s) => Some(s.clone()),
+        Value::Object(obj) => {
             let id = obj.get("id").and_then(Value::as_str);
             let provider = obj.get("provider").and_then(Value::as_str);
             match (provider, id) {
@@ -1571,7 +1617,49 @@ fn parse_session_state(data: &Value) -> SessionState {
             }
         }
         _ => None,
-    };
+    }
+}
+
+fn parse_context_usage(
+    data: &Value,
+    model: Option<String>,
+    cached_context_window: u64,
+) -> Option<ContextUsage> {
+    match data.get("contextUsage") {
+        None | Some(Value::Null) => {
+            if model.is_some() && cached_context_window > 0 {
+                Some(ContextUsage {
+                    tokens: None,
+                    context_window: cached_context_window,
+                    percent: None,
+                    model,
+                })
+            } else {
+                None
+            }
+        }
+        Some(usage) => {
+            let context_window = usage.get("contextWindow").and_then(Value::as_u64)?;
+            if context_window == 0 {
+                return None;
+            }
+            let tokens = usage.get("tokens").and_then(Value::as_u64);
+            let percent = usage
+                .get("percent")
+                .and_then(Value::as_f64)
+                .or_else(|| tokens.map(|t| (t as f64 / context_window as f64) * 100.0));
+            Some(ContextUsage {
+                tokens,
+                context_window,
+                percent,
+                model,
+            })
+        }
+    }
+}
+
+fn parse_session_state(data: &Value) -> SessionState {
+    let model = data.get("model").and_then(parse_model_name);
 
     SessionState {
         session_id: data

@@ -10,9 +10,9 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow};
 use chrono::Utc;
 use orchestrator_protocol::{
-    AgentStreamEvent, ChatMessage, ChatRole, ChatSessionRecord, DeliveryMode, ImageAttachment,
-    InputResponse, PendingInputKind, PendingInputRecord, PendingInputStatus, ProfileSummary,
-    ServerMessage, WorkerEventKind, WorkerEventRecord, WorkerRecord, WorkerStatus,
+    AgentStreamEvent, ChatMessage, ChatRole, ChatSessionRecord, ContextUsage, DeliveryMode,
+    ImageAttachment, InputResponse, PendingInputKind, PendingInputRecord, PendingInputStatus,
+    ProfileSummary, ServerMessage, WorkerEventKind, WorkerEventRecord, WorkerRecord, WorkerStatus,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -100,9 +100,11 @@ pub struct OrchestratorManager {
     central_session_id: RwLock<String>,
     central_busy: AtomicBool,
     central_pending_inputs: RwLock<HashMap<String, CentralPendingInput>>,
+    central_context_usage: RwLock<Option<ContextUsage>>,
     shutting_down: AtomicBool,
     live_workers: RwLock<HashMap<String, Arc<dyn AgentSession>>>,
     worker_activity: RwLock<HashMap<String, WorkerRuntimeActivity>>,
+    worker_context_usage: RwLock<HashMap<String, ContextUsage>>,
     events_tx: broadcast::Sender<ServerMessage>,
 }
 
@@ -137,9 +139,11 @@ impl OrchestratorManager {
             central_session_id: RwLock::new(active_session.id),
             central_busy: AtomicBool::new(false),
             central_pending_inputs: RwLock::new(HashMap::new()),
+            central_context_usage: RwLock::new(None),
             shutting_down: AtomicBool::new(false),
             live_workers: RwLock::new(HashMap::new()),
             worker_activity: RwLock::new(HashMap::new()),
+            worker_context_usage: RwLock::new(HashMap::new()),
             events_tx,
         }))
     }
@@ -175,6 +179,33 @@ impl OrchestratorManager {
             .read()
             .expect("central_session_id lock")
             .clone()
+    }
+
+    pub fn central_context_usage(&self) -> Option<ContextUsage> {
+        self.central_context_usage
+            .read()
+            .expect("central_context_usage lock")
+            .clone()
+    }
+
+    pub fn worker_context_usage(&self, worker_id: &str) -> Option<ContextUsage> {
+        self.worker_context_usage
+            .read()
+            .expect("worker_context_usage lock")
+            .get(worker_id)
+            .cloned()
+    }
+
+    pub fn all_worker_context_usage(&self) -> Vec<(String, ContextUsage)> {
+        let mut items: Vec<(String, ContextUsage)> = self
+            .worker_context_usage
+            .read()
+            .expect("worker_context_usage lock")
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        items.sort_by(|a, b| a.0.cmp(&b.0));
+        items
     }
 
     /// Lists open `NeedsInput` requests currently waiting on the central chat session.
@@ -244,7 +275,7 @@ impl OrchestratorManager {
             .and_then(|s| s.session_ref);
 
         let live = self.central_session.lock().await.clone();
-        let new_session_ref = match live {
+        let new_session_ref = match live.as_ref() {
             Some(session) => {
                 let fresh = session
                     .new_session(old_session_ref.as_deref().map(Path::new))
@@ -255,6 +286,11 @@ impl OrchestratorManager {
         };
         self.central_busy.store(false, Ordering::SeqCst);
         self.clear_central_pending_inputs();
+        *self
+            .central_context_usage
+            .write()
+            .expect("central_context_usage lock") = None;
+        self.broadcast(ServerMessage::ChatContextUsage { usage: None });
 
         let new_id = Uuid::new_v4().to_string();
         let record = self.store.rotate_chat_session(
@@ -282,6 +318,9 @@ impl OrchestratorManager {
             has_more,
             next_cursor,
         });
+        if let Some(session) = live {
+            self.refresh_central_context_usage(session);
+        }
         Ok(record)
     }
 
@@ -492,6 +531,7 @@ impl OrchestratorManager {
             return Err(err);
         }
 
+        self.refresh_worker_context_usage(worker_id, session);
         Ok(running)
     }
 
@@ -660,6 +700,7 @@ impl OrchestratorManager {
         self.broadcast(ServerMessage::WorkerUpdated {
             worker: updated.clone(),
         });
+        self.refresh_worker_context_usage(worker_id.to_string(), session);
         Ok(updated)
     }
 
@@ -835,6 +876,10 @@ impl OrchestratorManager {
         self.worker_activity
             .write()
             .expect("worker_activity lock")
+            .remove(worker_id);
+        self.worker_context_usage
+            .write()
+            .expect("worker_context_usage lock")
             .remove(worker_id);
 
         self.store.delete_worker(worker_id)?;
@@ -1019,7 +1064,70 @@ impl OrchestratorManager {
 
         self.spawn_central_event_pump(Arc::clone(&session));
         *guard = Some(Arc::clone(&session));
+        drop(guard);
+        self.refresh_central_context_usage(Arc::clone(&session));
         Ok(session)
+    }
+
+    fn refresh_central_context_usage(self: &Arc<Self>, session: Arc<dyn AgentSession>) {
+        let manager = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let Ok(Some(usage)) = session.get_context_usage().await else {
+                return;
+            };
+            let Some(mgr) = manager.upgrade() else {
+                return;
+            };
+            let changed = {
+                let mut guard = mgr
+                    .central_context_usage
+                    .write()
+                    .expect("central_context_usage lock");
+                if guard.as_ref() != Some(&usage) {
+                    *guard = Some(usage.clone());
+                    true
+                } else {
+                    false
+                }
+            };
+            if changed {
+                mgr.broadcast(ServerMessage::ChatContextUsage { usage: Some(usage) });
+            }
+        });
+    }
+
+    fn refresh_worker_context_usage(
+        self: &Arc<Self>,
+        worker_id: String,
+        session: Arc<dyn AgentSession>,
+    ) {
+        let manager = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let Ok(Some(usage)) = session.get_context_usage().await else {
+                return;
+            };
+            let Some(mgr) = manager.upgrade() else {
+                return;
+            };
+            if mgr.store.get_worker(&worker_id).ok().flatten().is_none() {
+                return;
+            }
+            let changed = {
+                let mut guard = mgr
+                    .worker_context_usage
+                    .write()
+                    .expect("worker_context_usage lock");
+                if guard.get(&worker_id) != Some(&usage) {
+                    guard.insert(worker_id.clone(), usage.clone());
+                    true
+                } else {
+                    false
+                }
+            };
+            if changed {
+                mgr.broadcast(ServerMessage::WorkerContextUsage { worker_id, usage });
+            }
+        });
     }
 
     fn spawn_central_event_pump(self: &Arc<Self>, session: Arc<dyn AgentSession>) {
@@ -1044,7 +1152,7 @@ impl OrchestratorManager {
     }
 
     async fn handle_central_event(
-        &self,
+        self: &Arc<Self>,
         session: &Arc<dyn AgentSession>,
         event: AgentStreamEvent,
     ) {
@@ -1074,6 +1182,7 @@ impl OrchestratorManager {
                         warn!(error = %err, "failed to persist central assistant message");
                     }
                 }
+                self.refresh_central_context_usage(Arc::clone(session));
             }
             AgentStreamEvent::TurnSettled { aborted } => {
                 let aborted = *aborted;
@@ -1109,7 +1218,11 @@ impl OrchestratorManager {
                         Err(err) => warn!(error = %err, "central session rotation failed"),
                     }
                 }
+                self.refresh_central_context_usage(Arc::clone(session));
                 return;
+            }
+            AgentStreamEvent::CompactionEnd { .. } => {
+                self.refresh_central_context_usage(Arc::clone(session));
             }
             AgentStreamEvent::NeedsInput {
                 request_id,
@@ -1244,6 +1357,9 @@ impl OrchestratorManager {
                             self.broadcast(ServerMessage::WorkerUpdated { worker: updated });
                         }
                     }
+                }
+                if *role == ChatRole::Assistant {
+                    self.refresh_worker_context_usage(worker_id.to_string(), Arc::clone(session));
                 }
             }
             AgentStreamEvent::ToolStart {
@@ -1468,6 +1584,7 @@ impl OrchestratorManager {
                         }
                     }
                 }
+                self.refresh_worker_context_usage(worker_id.to_string(), Arc::clone(session));
             }
             AgentStreamEvent::Error { message } => {
                 let _ = self.store.append_worker_event(
@@ -1560,11 +1677,13 @@ impl OrchestratorManager {
                     }
                 }
             }
+            AgentStreamEvent::CompactionEnd { .. } => {
+                self.refresh_worker_context_usage(worker_id.to_string(), Arc::clone(session));
+            }
             AgentStreamEvent::TextDelta { .. }
             | AgentStreamEvent::ThinkingDelta { .. }
             | AgentStreamEvent::ToolUpdate { .. }
-            | AgentStreamEvent::CompactionStart
-            | AgentStreamEvent::CompactionEnd { .. } => {}
+            | AgentStreamEvent::CompactionStart => {}
         }
 
         self.broadcast(ServerMessage::WorkerEvent {

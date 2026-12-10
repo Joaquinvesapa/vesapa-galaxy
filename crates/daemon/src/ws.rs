@@ -85,9 +85,11 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<DaemonState>) {
                     let should_send = match &msg {
                         ServerMessage::ChatEvent { .. }
                         | ServerMessage::ChatSnapshot { .. }
+                        | ServerMessage::ChatContextUsage { .. }
                         | ServerMessage::ChatNeedsInput { .. }
                         | ServerMessage::ChatInputResolved { .. }
                         | ServerMessage::WorkerUpdated { .. }
+                        | ServerMessage::WorkerContextUsage { .. }
                         | ServerMessage::WorkerNeedsInput { .. }
                         | ServerMessage::WorkerInputResolved { .. } => true,
                         ServerMessage::WorkerDismissed { worker_id } => {
@@ -291,6 +293,11 @@ async fn handle_client_message(
                             })
                             .await;
                     }
+                    if let Some(usage) = state.manager.central_context_usage() {
+                        let _ = out_tx
+                            .send(ServerMessage::ChatContextUsage { usage: Some(usage) })
+                            .await;
+                    }
                 }
                 Err(err) => {
                     let _ = out_tx
@@ -327,6 +334,11 @@ async fn handle_client_message(
                         pending_inputs,
                     })
                     .await;
+                for (worker_id, usage) in state.manager.all_worker_context_usage() {
+                    let _ = out_tx
+                        .send(ServerMessage::WorkerContextUsage { worker_id, usage })
+                        .await;
+                }
             }
             Err(err) => {
                 let _ = out_tx
@@ -348,8 +360,16 @@ async fn handle_client_message(
             {
                 Ok(events) => {
                     let _ = out_tx
-                        .send(ServerMessage::WorkerHistory { worker_id, events })
+                        .send(ServerMessage::WorkerHistory {
+                            worker_id: worker_id.clone(),
+                            events,
+                        })
                         .await;
+                    if let Some(usage) = state.manager.worker_context_usage(&worker_id) {
+                        let _ = out_tx
+                            .send(ServerMessage::WorkerContextUsage { worker_id, usage })
+                            .await;
+                    }
                 }
                 Err(err) => {
                     subscribed_workers

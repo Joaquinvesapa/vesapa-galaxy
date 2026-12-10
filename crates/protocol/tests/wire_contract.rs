@@ -1,7 +1,7 @@
 use orchestrator_protocol::{
-    AgentStreamEvent, ChatMessage, ChatRole, ClientMessage, DeliveryMode, ImageAttachment,
-    InputResponse, PendingInputKind, PendingInputRecord, PendingInputStatus, ProfileSummary,
-    ServerMessage, WorkerEventKind, WorkerEventRecord, WorkerRecord, WorkerStatus,
+    AgentStreamEvent, ChatMessage, ChatRole, ClientMessage, ContextUsage, DeliveryMode,
+    ImageAttachment, InputResponse, PendingInputKind, PendingInputRecord, PendingInputStatus,
+    ProfileSummary, ServerMessage, WorkerEventKind, WorkerEventRecord, WorkerRecord, WorkerStatus,
 };
 use serde_json::json;
 
@@ -301,4 +301,84 @@ fn server_message_round_trip_covers_worker_and_stream_events() {
     assert_eq!(chat_resolved_val["type"], "chat.input_resolved");
     assert_eq!(chat_resolved_val["request_id"], "chat-req-2");
     assert_eq!(chat_resolved_val["status"], "cancelled");
+}
+
+#[test]
+fn server_context_usage_round_trips_and_defaults_optional_fields() {
+    let populated = ContextUsage {
+        tokens: Some(42_000),
+        context_window: 200_000,
+        percent: Some(21.0),
+        model: Some("anthropic/claude-sonnet-4".into()),
+    };
+    let post_compaction = ContextUsage {
+        tokens: None,
+        context_window: 200_000,
+        percent: None,
+        model: Some("anthropic/claude-sonnet-4".into()),
+    };
+
+    let cases = vec![
+        (
+            ServerMessage::ChatContextUsage {
+                usage: Some(populated.clone()),
+            },
+            "chat.context_usage",
+        ),
+        (
+            ServerMessage::ChatContextUsage {
+                usage: Some(post_compaction.clone()),
+            },
+            "chat.context_usage",
+        ),
+        (
+            ServerMessage::ChatContextUsage { usage: None },
+            "chat.context_usage",
+        ),
+        (
+            ServerMessage::WorkerContextUsage {
+                worker_id: "w-1".into(),
+                usage: populated,
+            },
+            "worker.context_usage",
+        ),
+        (
+            ServerMessage::WorkerContextUsage {
+                worker_id: "w-2".into(),
+                usage: post_compaction,
+            },
+            "worker.context_usage",
+        ),
+    ];
+
+    for (msg, expected_tag) in cases {
+        let value = serde_json::to_value(&msg).expect("serialize context usage message");
+        assert_eq!(value["type"], expected_tag);
+        let decoded: ServerMessage =
+            serde_json::from_value(value).expect("deserialize context usage message");
+        assert_eq!(decoded, msg);
+    }
+
+    // Minimal payload with optional fields omitted must default tokens/percent/model to None.
+    let minimal = json!({
+        "type": "worker.context_usage",
+        "worker_id": "w-min",
+        "usage": {
+            "context_window": 128000
+        }
+    });
+    let parsed: ServerMessage =
+        serde_json::from_value(minimal).expect("parse minimal worker.context_usage");
+    assert_eq!(
+        parsed,
+        ServerMessage::WorkerContextUsage {
+            worker_id: "w-min".into(),
+            usage: ContextUsage {
+                tokens: None,
+                context_window: 128_000,
+                percent: None,
+                model: None,
+            },
+        }
+    );
 }

@@ -17,9 +17,9 @@ use orchestrator_core::rotation::{
 use orchestrator_core::runtime::{AgentRuntime, AgentSession, PromptDisposition, SessionState, SpawnSpec};
 use orchestrator_core::store::StateStore;
 use orchestrator_protocol::{
-    AgentStreamEvent, ChatRole, DeliveryMode, ImageAttachment, InputResponse, PendingInputKind,
-    PendingInputRecord, PendingInputStatus, ServerMessage, WorkerEventKind, WorkerRecord,
-    WorkerStatus,
+    AgentStreamEvent, ChatRole, ContextUsage, DeliveryMode, ImageAttachment, InputResponse,
+    PendingInputKind, PendingInputRecord, PendingInputStatus, ServerMessage, WorkerEventKind,
+    WorkerRecord, WorkerStatus,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -40,6 +40,7 @@ struct MockSessionState {
     aborted: bool,
     shutdown: bool,
     shutdown_exit_code: Option<i32>,
+    context_usage: Option<ContextUsage>,
 }
 
 struct MockSession {
@@ -98,6 +99,10 @@ impl AgentSession for MockSession {
             is_compacting: st.is_compacting,
             model: Some("mock/model".into()),
         })
+    }
+
+    async fn get_context_usage(&self) -> Result<Option<ContextUsage>> {
+        Ok(self.state.lock().unwrap().context_usage.clone())
     }
 
     async fn switch_session(&self, session_path: &Path) -> Result<()> {
@@ -161,6 +166,7 @@ struct MockRuntime {
     spawned_specs: Mutex<Vec<SpawnSpec>>,
     sessions: Mutex<Vec<Arc<MockSession>>>,
     next_session_files: Mutex<Vec<Option<PathBuf>>>,
+    next_context_usages: Mutex<Vec<Option<ContextUsage>>>,
     fail_next_spawn: Mutex<bool>,
     fail_next_send: Mutex<bool>,
 }
@@ -172,6 +178,7 @@ impl MockRuntime {
             spawned_specs: Mutex::new(Vec::new()),
             sessions: Mutex::new(Vec::new()),
             next_session_files: Mutex::new(Vec::new()),
+            next_context_usages: Mutex::new(Vec::new()),
             fail_next_spawn: Mutex::new(false),
             fail_next_send: Mutex::new(false),
         })
@@ -202,6 +209,12 @@ impl AgentRuntime for MockRuntime {
             if q.is_empty() { None } else { q.remove(0) }
         };
         let session = MockSession::new(file);
+        {
+            let mut q = self.next_context_usages.lock().unwrap();
+            if !q.is_empty() {
+                session.state.lock().unwrap().context_usage = q.remove(0);
+            }
+        }
         {
             let mut fail_send = self.fail_next_send.lock().unwrap();
             if *fail_send {
@@ -2880,6 +2893,260 @@ async fn resume_worker_and_send_worker_message_reopen_stopped_worker_with_saved_
             .is_err()
     );
     assert_eq!(mock_runtime.spawned_specs.lock().unwrap().len(), 3);
+
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn context_usage_caches_broadcasts_updates_and_clears_for_central_and_workers() {
+    let dir = TempDir::new().unwrap();
+    let mock_runtime = MockRuntime::new("gentle-shell");
+    let manager = new_test_manager(&dir, &mock_runtime);
+    let mut rx = manager.subscribe();
+
+    assert_eq!(manager.central_context_usage(), None);
+    assert!(manager.all_worker_context_usage().is_empty());
+
+    // 1. Central startup refreshes and broadcasts ChatContextUsage with model.
+    let central_initial = ContextUsage {
+        tokens: Some(0),
+        context_window: 200_000,
+        percent: Some(0.0),
+        model: Some("anthropic/claude-sonnet-4".into()),
+    };
+    mock_runtime
+        .next_context_usages
+        .lock()
+        .unwrap()
+        .push(Some(central_initial.clone()));
+
+    manager
+        .send_chat("Hello central", &[], DeliveryMode::Default)
+        .await
+        .unwrap();
+    let central = mock_runtime.latest_session();
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(ServerMessage::ChatContextUsage { usage }) = rx.recv().await {
+                assert_eq!(usage, Some(central_initial.clone()));
+                break;
+            }
+        }
+    })
+    .await
+    .expect("initial ChatContextUsage broadcast");
+    assert_eq!(manager.central_context_usage(), Some(central_initial.clone()));
+
+    // 2. Central MessageEnd(Assistant) and TurnSettled refresh updated usage.
+    let central_after_msg = ContextUsage {
+        tokens: Some(12_000),
+        context_window: 200_000,
+        percent: Some(6.0),
+        model: Some("anthropic/claude-sonnet-4".into()),
+    };
+    central.state.lock().unwrap().context_usage = Some(central_after_msg.clone());
+    central.emit(AgentStreamEvent::MessageEnd {
+        role: ChatRole::Assistant,
+        text: "Hi there.".into(),
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(ServerMessage::ChatContextUsage { usage }) = rx.recv().await
+                && usage == Some(central_after_msg.clone())
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("MessageEnd ChatContextUsage broadcast");
+    assert_eq!(manager.central_context_usage(), Some(central_after_msg));
+
+    // 3. Central CompactionEnd refreshes post-compaction usage (tokens: None).
+    let central_compacted = ContextUsage {
+        tokens: None,
+        context_window: 200_000,
+        percent: None,
+        model: Some("anthropic/claude-sonnet-4".into()),
+    };
+    central.state.lock().unwrap().context_usage = Some(central_compacted.clone());
+    central.emit(AgentStreamEvent::CompactionEnd {
+        summary: Some("Compacted.".into()),
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(ServerMessage::ChatContextUsage { usage }) = rx.recv().await
+                && usage == Some(central_compacted.clone())
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("CompactionEnd ChatContextUsage broadcast");
+    assert_eq!(manager.central_context_usage(), Some(central_compacted));
+
+    // 4. new_chat_session first clears cached usage + broadcasts None, then refreshes live session.
+    central.state.lock().unwrap().context_usage = Some(central_initial.clone());
+    manager.new_chat_session().await.unwrap();
+
+    let mut saw_cleared = false;
+    let mut saw_refreshed = false;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !saw_refreshed {
+            if let Ok(ServerMessage::ChatContextUsage { usage }) = rx.recv().await {
+                if usage.is_none() {
+                    saw_cleared = true;
+                } else if usage == Some(central_initial.clone()) {
+                    assert!(
+                        saw_cleared,
+                        "new_chat_session must broadcast None before refreshed usage"
+                    );
+                    saw_refreshed = true;
+                }
+            }
+        }
+    })
+    .await
+    .expect("new_chat_session clear + refresh ChatContextUsage");
+    assert_eq!(manager.central_context_usage(), Some(central_initial));
+
+    // 5. Worker spawn refreshes and caches WorkerContextUsage with model.
+    let worker_initial = ContextUsage {
+        tokens: Some(4_000),
+        context_window: 128_000,
+        percent: Some(3.125),
+        model: Some("openai/gpt-5".into()),
+    };
+    mock_runtime
+        .next_context_usages
+        .lock()
+        .unwrap()
+        .push(Some(worker_initial.clone()));
+
+    let worker = manager
+        .spawn_worker(SpawnWorkerRequest {
+            profile: "coder".into(),
+            task: "Audit context".into(),
+            cwd: Some(dir.path().to_string_lossy().into_owned()),
+            label: Some("Context worker".into()),
+            runtime: None,
+            model: Some("openai/gpt-5".into()),
+            context: None,
+        })
+        .await
+        .unwrap();
+    let wsession = mock_runtime.latest_session();
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(ServerMessage::WorkerContextUsage { worker_id, usage }) = rx.recv().await
+                && worker_id == worker.id
+            {
+                assert_eq!(usage, worker_initial);
+                break;
+            }
+        }
+    })
+    .await
+    .expect("initial WorkerContextUsage broadcast");
+    assert_eq!(
+        manager.worker_context_usage(&worker.id),
+        Some(worker_initial.clone())
+    );
+    assert_eq!(
+        manager.all_worker_context_usage(),
+        vec![(worker.id.clone(), worker_initial)]
+    );
+
+    // 6. Worker TurnSettled refreshes usage.
+    let worker_settled = ContextUsage {
+        tokens: Some(32_000),
+        context_window: 128_000,
+        percent: Some(25.0),
+        model: Some("openai/gpt-5".into()),
+    };
+    wsession.state.lock().unwrap().context_usage = Some(worker_settled.clone());
+    wsession.emit(AgentStreamEvent::TurnSettled { aborted: false });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(ServerMessage::WorkerContextUsage { worker_id, usage }) = rx.recv().await
+                && worker_id == worker.id
+                && usage == worker_settled
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("TurnSettled WorkerContextUsage broadcast");
+    assert_eq!(
+        manager.worker_context_usage(&worker.id),
+        Some(worker_settled)
+    );
+
+    // 7. Worker CompactionEnd refreshes post-compaction usage.
+    let worker_compacted = ContextUsage {
+        tokens: None,
+        context_window: 128_000,
+        percent: None,
+        model: Some("openai/gpt-5".into()),
+    };
+    wsession.state.lock().unwrap().context_usage = Some(worker_compacted.clone());
+    wsession.emit(AgentStreamEvent::CompactionEnd { summary: None });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(ServerMessage::WorkerContextUsage { worker_id, usage }) = rx.recv().await
+                && worker_id == worker.id
+                && usage == worker_compacted
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("CompactionEnd WorkerContextUsage broadcast");
+    assert_eq!(
+        manager.worker_context_usage(&worker.id),
+        Some(worker_compacted)
+    );
+
+    // 8. Stop + resume refreshes WorkerContextUsage; stop + dismiss clears it from cache.
+    manager.stop_worker(&worker.id).await.unwrap();
+    let worker_resumed = ContextUsage {
+        tokens: Some(8_000),
+        context_window: 128_000,
+        percent: Some(6.25),
+        model: Some("openai/gpt-5".into()),
+    };
+    mock_runtime
+        .next_context_usages
+        .lock()
+        .unwrap()
+        .push(Some(worker_resumed.clone()));
+    manager.resume_worker(&worker.id).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(ServerMessage::WorkerContextUsage { worker_id, usage }) = rx.recv().await
+                && worker_id == worker.id
+                && usage == worker_resumed
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("resume_worker WorkerContextUsage broadcast");
+    assert_eq!(
+        manager.worker_context_usage(&worker.id),
+        Some(worker_resumed)
+    );
+
+    manager.stop_worker(&worker.id).await.unwrap();
+    manager.dismiss_worker(&worker.id).unwrap();
+    assert_eq!(manager.worker_context_usage(&worker.id), None);
+    assert!(manager.all_worker_context_usage().is_empty());
 
     manager.shutdown().await;
 }

@@ -10,7 +10,9 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use async_trait::async_trait;
-use orchestrator_protocol::{AgentStreamEvent, DeliveryMode, ImageAttachment, InputResponse};
+use orchestrator_protocol::{
+    AgentStreamEvent, ContextUsage, DeliveryMode, ImageAttachment, InputResponse,
+};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
@@ -228,6 +230,11 @@ pub trait AgentSession: Send + Sync {
 
     /// Query the runtime for its authoritative state (also acts as a disk flush barrier).
     async fn get_state(&self) -> Result<SessionState>;
+
+    /// Query the runtime for the current context window usage.
+    async fn get_context_usage(&self) -> Result<Option<ContextUsage>> {
+        Ok(None)
+    }
 
     /// Safely switch to another session file (`clear_queue` + `abort` + wait settled if busy).
     async fn switch_session(&self, session_path: &Path) -> Result<()>;

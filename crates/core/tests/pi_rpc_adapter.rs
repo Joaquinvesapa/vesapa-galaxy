@@ -8,7 +8,8 @@ use orchestrator_core::runtime::{
     AgentRuntime, AgentSession, McpServerConfig, PromptDisposition, SpawnSpec,
 };
 use orchestrator_protocol::{
-    AgentStreamEvent, ChatRole, DeliveryMode, ImageAttachment, InputResponse, PendingInputKind,
+    AgentStreamEvent, ChatRole, ContextUsage, DeliveryMode, ImageAttachment, InputResponse,
+    PendingInputKind,
 };
 use serde_json::Value;
 use tempfile::TempDir;
@@ -40,6 +41,8 @@ state = {
     "is_compacting": False,
     "model_provider": "anthropic",
     "model_id": "claude-sonnet-4",
+    "model_context_window": int(os.environ.get("FAKE_MODEL_CONTEXT_WINDOW", "0")),
+    "context_usage_mode": os.environ.get("FAKE_CONTEXT_USAGE_MODE", "populated"),
     "thinking": "medium",
 }
 
@@ -522,18 +525,68 @@ def handle_command(cmd):
             return
 
         with state_lock:
+            model_obj = {"provider": state["model_provider"], "id": state["model_id"]}
+            if state["model_context_window"] > 0:
+                model_obj["contextWindow"] = state["model_context_window"]
             data = {
                 "sessionId": state["session_id"],
                 "sessionFile": state["session_file"],
                 "isStreaming": state["is_streaming"],
                 "isCompacting": state["is_compacting"],
-                "model": {"provider": state["model_provider"], "id": state["model_id"]},
+                "model": model_obj,
             }
         respond(req_id, "get_state", True, data)
         return
 
+    if cmd_type == "get_session_stats":
+        with state_lock:
+            mode = state["context_usage_mode"]
+        if mode == "populated":
+            data = {
+                "contextUsage": {
+                    "tokens": 45000,
+                    "contextWindow": 200000,
+                    "percent": 22.5,
+                }
+            }
+        elif mode == "missing_percent":
+            data = {
+                "contextUsage": {
+                    "tokens": 50000,
+                    "contextWindow": 200000,
+                    "percent": None,
+                }
+            }
+        elif mode == "post_compaction":
+            data = {
+                "contextUsage": {
+                    "tokens": None,
+                    "contextWindow": 200000,
+                    "percent": None,
+                }
+            }
+        elif mode == "zero_window":
+            data = {
+                "contextUsage": {
+                    "tokens": 100,
+                    "contextWindow": 0,
+                    "percent": 0.0,
+                }
+            }
+        elif mode == "absent":
+            data = {}
+        else:
+            data = {}
+        respond(req_id, "get_session_stats", True, data)
+        return
+
     if cmd_type == "prompt":
         msg = cmd.get("message", "")
+        if msg.startswith("/stats_mode:"):
+            with state_lock:
+                state["context_usage_mode"] = msg.split(":", 1)[1]
+            respond(req_id, "prompt", True, {"disposition": "handled"})
+            return
         streaming_behavior = cmd.get("streamingBehavior")
         with state_lock:
             was_streaming = state["is_streaming"]
@@ -1427,4 +1480,126 @@ async fn maps_gentle_agents_widget_and_jobs_status_to_background_activity() {
     assert!(activities[5].2.is_none());
 
     session.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn get_context_usage_parses_populated_computed_percent_post_compaction_fallback_and_model() {
+    let tmp = TempDir::new().unwrap();
+    let script = write_fake_agent(&tmp);
+    let runtime = PiRpcRuntime::new().with_startup_timeout(Duration::from_secs(5));
+
+    // 1. Session with contextUsage absent at startup falls back to model + model.contextWindow from get_state.
+    let mut spec = base_spec(&script, tmp.path());
+    spec.env
+        .insert("FAKE_CONTEXT_USAGE_MODE".to_string(), "absent".to_string());
+    spec.env.insert(
+        "FAKE_MODEL_CONTEXT_WINDOW".to_string(),
+        "200000".to_string(),
+    );
+
+    let session = runtime.spawn(spec).await.expect("spawn fake agent");
+    let startup_usage = session
+        .get_context_usage()
+        .await
+        .expect("get_context_usage at startup");
+    assert_eq!(
+        startup_usage,
+        Some(ContextUsage {
+            tokens: None,
+            context_window: 200_000,
+            percent: None,
+            model: Some("anthropic/claude-sonnet-4".into()),
+        })
+    );
+
+    // 2. Populated contextUsage returns tokens, context_window, percent, and cached model.
+    session
+        .send("/stats_mode:populated", &[], DeliveryMode::Default)
+        .await
+        .unwrap();
+    let populated = session
+        .get_context_usage()
+        .await
+        .expect("populated get_context_usage");
+    assert_eq!(
+        populated,
+        Some(ContextUsage {
+            tokens: Some(45_000),
+            context_window: 200_000,
+            percent: Some(22.5),
+            model: Some("anthropic/claude-sonnet-4".into()),
+        })
+    );
+
+    // 3. set_model updates cached model, and missing percent is computed from tokens / context_window.
+    session.set_model("openai", "gpt-5", None).await.unwrap();
+    session
+        .send("/stats_mode:missing_percent", &[], DeliveryMode::Default)
+        .await
+        .unwrap();
+    let computed = session
+        .get_context_usage()
+        .await
+        .expect("computed percent get_context_usage");
+    assert_eq!(
+        computed,
+        Some(ContextUsage {
+            tokens: Some(50_000),
+            context_window: 200_000,
+            percent: Some(25.0),
+            model: Some("openai/gpt-5".into()),
+        })
+    );
+
+    // 4. Post-compaction (tokens: null, percent: null) preserves context_window and model.
+    session
+        .send("/stats_mode:post_compaction", &[], DeliveryMode::Default)
+        .await
+        .unwrap();
+    let post_compaction = session
+        .get_context_usage()
+        .await
+        .expect("post-compaction get_context_usage");
+    assert_eq!(
+        post_compaction,
+        Some(ContextUsage {
+            tokens: None,
+            context_window: 200_000,
+            percent: None,
+            model: Some("openai/gpt-5".into()),
+        })
+    );
+
+    // 5. Explicit contextWindow == 0 returns None.
+    session
+        .send("/stats_mode:zero_window", &[], DeliveryMode::Default)
+        .await
+        .unwrap();
+    assert_eq!(
+        session
+            .get_context_usage()
+            .await
+            .expect("zero_window get_context_usage"),
+        None
+    );
+
+    session.shutdown().await.expect("shutdown");
+
+    // 6. Absent contextUsage without cached model.contextWindow returns None.
+    let mut no_window_spec = base_spec(&script, tmp.path());
+    no_window_spec
+        .env
+        .insert("FAKE_CONTEXT_USAGE_MODE".to_string(), "absent".to_string());
+    let session2 = runtime
+        .spawn(no_window_spec)
+        .await
+        .expect("spawn fake agent without contextWindow");
+    assert_eq!(
+        session2
+            .get_context_usage()
+            .await
+            .expect("absent without window"),
+        None
+    );
+    session2.shutdown().await.expect("shutdown session2");
 }

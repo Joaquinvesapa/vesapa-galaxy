@@ -17,8 +17,8 @@ use orchestrator_core::store::StateStore;
 use orchestrator_daemon::auth::{constant_time_eq, is_allowed_origin, load_or_create_token};
 use orchestrator_daemon::server::{DaemonState, build_router, seed_central_auth_from};
 use orchestrator_protocol::{
-    AgentStreamEvent, ChatRole, ClientMessage, DeliveryMode, ImageAttachment, InputResponse,
-    PendingInputKind, PendingInputStatus, ServerMessage, WorkerStatus,
+    AgentStreamEvent, ChatRole, ClientMessage, ContextUsage, DeliveryMode, ImageAttachment,
+    InputResponse, PendingInputKind, PendingInputStatus, ServerMessage, WorkerStatus,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -32,10 +32,11 @@ struct StubSession {
     sent_messages: Mutex<Vec<(String, DeliveryMode)>>,
     sent_images: Mutex<Vec<Vec<ImageAttachment>>>,
     aborts: Mutex<usize>,
+    context_usage: Mutex<Option<ContextUsage>>,
 }
 
 impl StubSession {
-    fn new() -> Arc<Self> {
+    fn new(context_usage: Option<ContextUsage>) -> Arc<Self> {
         let (tx, _) = broadcast::channel(64);
         Arc::new(Self {
             tx,
@@ -43,6 +44,7 @@ impl StubSession {
             sent_messages: Mutex::new(Vec::new()),
             sent_images: Mutex::new(Vec::new()),
             aborts: Mutex::new(0),
+            context_usage: Mutex::new(context_usage),
         })
     }
 }
@@ -102,6 +104,17 @@ impl AgentSession for StubSession {
         Self: 'async_trait,
     {
         Box::pin(async { Ok(SessionState::default()) })
+    }
+
+    fn get_context_usage<'life0, 'async_trait>(
+        &'life0 self,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<ContextUsage>>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        let usage = self.context_usage.lock().unwrap().clone();
+        Box::pin(async move { Ok(usage) })
     }
 
     fn switch_session<'life0, 'life1, 'async_trait>(
@@ -179,12 +192,14 @@ impl AgentSession for StubSession {
 
 struct StubRuntime {
     sessions: Mutex<Vec<Arc<StubSession>>>,
+    default_context_usage: Mutex<Option<ContextUsage>>,
 }
 
 impl StubRuntime {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             sessions: Mutex::new(Vec::new()),
+            default_context_usage: Mutex::new(None),
         })
     }
 
@@ -206,7 +221,8 @@ impl AgentRuntime for StubRuntime {
         'life0: 'async_trait,
         Self: 'async_trait,
     {
-        let s = StubSession::new();
+        let usage = self.default_context_usage.lock().unwrap().clone();
+        let s = StubSession::new(usage);
         self.sessions.lock().unwrap().push(Arc::clone(&s));
         Box::pin(async move { Ok(s as Arc<dyn AgentSession>) })
     }
@@ -2151,4 +2167,221 @@ async fn mcp_agent_message_auto_resumes_and_ws_worker_resume_reopens_stopped_wor
     })
     .await
     .expect("worker_resume_failed error");
+}
+
+#[tokio::test]
+async fn websocket_streams_and_replays_chat_and_worker_context_usage() {
+    let (_dir, host, ws_token, mcp_token, runtime) = start_test_server().await;
+    let http = reqwest::Client::new();
+
+    let central_usage = ContextUsage {
+        tokens: Some(15_000),
+        context_window: 200_000,
+        percent: Some(7.5),
+        model: Some("anthropic/claude-sonnet-4".into()),
+    };
+    let worker_usage = ContextUsage {
+        tokens: Some(32_000),
+        context_window: 128_000,
+        percent: Some(25.0),
+        model: Some("openai/gpt-5".into()),
+    };
+
+    // Connect and authenticate ws1.
+    let (mut ws1, _) = tokio_tungstenite::connect_async(format!("ws://{host}/ws"))
+        .await
+        .unwrap();
+    ws1.send(WsMessage::Text(
+        serde_json::to_string(&ClientMessage::Auth {
+            token: ws_token.clone(),
+        })
+        .unwrap()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let frame = ws1.next().await.unwrap().unwrap();
+    assert!(matches!(
+        serde_json::from_str::<ServerMessage>(frame.to_text().unwrap()).unwrap(),
+        ServerMessage::AuthOk { .. }
+    ));
+
+    // 1. Trigger Central spawn and observe live ChatContextUsage over WS.
+    *runtime.default_context_usage.lock().unwrap() = Some(central_usage.clone());
+    ws1.send(WsMessage::Text(
+        serde_json::to_string(&ClientMessage::ChatSend {
+            text: "check context".into(),
+            images: vec![],
+            delivery_mode: DeliveryMode::Default,
+        })
+        .unwrap()
+        .into(),
+    ))
+    .await
+    .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(Ok(frame)) = ws1.next().await {
+            if let Ok(ServerMessage::ChatContextUsage { usage }) =
+                serde_json::from_str::<ServerMessage>(frame.to_text().unwrap_or(""))
+            {
+                assert_eq!(usage, Some(central_usage.clone()));
+                break;
+            }
+        }
+    })
+    .await
+    .expect("ws1 received live ChatContextUsage");
+
+    // 2. Spawn worker via MCP and observe live WorkerContextUsage on ws1 (even without subscribing).
+    *runtime.default_context_usage.lock().unwrap() = Some(worker_usage.clone());
+    let spawn: Value = http
+        .post(format!("http://{host}/mcp"))
+        .bearer_auth(&mcp_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "agent_spawn",
+                "arguments": { "profile": "coder", "task": "Check usage" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let worker_val: Value =
+        serde_json::from_str(spawn["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let worker_id = worker_val["id"].as_str().unwrap().to_string();
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(Ok(frame)) = ws1.next().await {
+            if let Ok(ServerMessage::WorkerContextUsage {
+                worker_id: wid,
+                usage,
+            }) = serde_json::from_str::<ServerMessage>(frame.to_text().unwrap_or(""))
+                && wid == worker_id
+            {
+                assert_eq!(usage, worker_usage);
+                break;
+            }
+        }
+    })
+    .await
+    .expect("ws1 received live WorkerContextUsage");
+
+    // 3. Reconnecting client ws2 receives replayed ChatContextUsage on ChatHistory,
+    //    WorkerContextUsage on WorkerList, and WorkerContextUsage on WorkerSubscribe.
+    let (mut ws2, _) = tokio_tungstenite::connect_async(format!("ws://{host}/ws"))
+        .await
+        .unwrap();
+    ws2.send(WsMessage::Text(
+        serde_json::to_string(&ClientMessage::Auth { token: ws_token })
+            .unwrap()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let frame2 = ws2.next().await.unwrap().unwrap();
+    assert!(matches!(
+        serde_json::from_str::<ServerMessage>(frame2.to_text().unwrap()).unwrap(),
+        ServerMessage::AuthOk { .. }
+    ));
+
+    ws2.send(WsMessage::Text(
+        serde_json::to_string(&ClientMessage::ChatHistory {
+            cursor: None,
+            limit: Some(20),
+        })
+        .unwrap()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let mut saw_chat_snapshot = false;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(Ok(frame)) = ws2.next().await {
+            match serde_json::from_str::<ServerMessage>(frame.to_text().unwrap_or("")) {
+                Ok(ServerMessage::ChatSnapshot { .. }) => saw_chat_snapshot = true,
+                Ok(ServerMessage::ChatContextUsage { usage }) => {
+                    assert!(
+                        saw_chat_snapshot,
+                        "ChatContextUsage replay must follow ChatSnapshot"
+                    );
+                    assert_eq!(usage, Some(central_usage.clone()));
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("ws2 received replayed ChatContextUsage on ChatHistory");
+
+    ws2.send(WsMessage::Text(
+        serde_json::to_string(&ClientMessage::WorkerList)
+            .unwrap()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let mut saw_worker_snapshot = false;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(Ok(frame)) = ws2.next().await {
+            match serde_json::from_str::<ServerMessage>(frame.to_text().unwrap_or("")) {
+                Ok(ServerMessage::WorkerSnapshot { .. }) => saw_worker_snapshot = true,
+                Ok(ServerMessage::WorkerContextUsage {
+                    worker_id: wid,
+                    usage,
+                }) if wid == worker_id => {
+                    assert!(
+                        saw_worker_snapshot,
+                        "WorkerContextUsage replay must follow WorkerSnapshot"
+                    );
+                    assert_eq!(usage, worker_usage);
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("ws2 received replayed WorkerContextUsage on WorkerList");
+
+    ws2.send(WsMessage::Text(
+        serde_json::to_string(&ClientMessage::WorkerSubscribe {
+            worker_id: worker_id.clone(),
+        })
+        .unwrap()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let mut saw_worker_history = false;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(Ok(frame)) = ws2.next().await {
+            match serde_json::from_str::<ServerMessage>(frame.to_text().unwrap_or("")) {
+                Ok(ServerMessage::WorkerHistory { worker_id: wid, .. }) if wid == worker_id => {
+                    saw_worker_history = true;
+                }
+                Ok(ServerMessage::WorkerContextUsage {
+                    worker_id: wid,
+                    usage,
+                }) if wid == worker_id => {
+                    assert!(
+                        saw_worker_history,
+                        "WorkerContextUsage replay must follow WorkerHistory"
+                    );
+                    assert_eq!(usage, worker_usage);
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("ws2 received replayed WorkerContextUsage on WorkerSubscribe");
 }

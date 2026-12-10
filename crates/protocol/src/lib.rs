@@ -287,6 +287,17 @@ pub struct ProfileSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContextUsage {
+    #[serde(default)]
+    pub tokens: Option<u64>,
+    pub context_window: u64,
+    #[serde(default)]
+    pub percent: Option<f64>,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AgentStreamEvent {
     RunStart,
@@ -421,6 +432,8 @@ pub enum ServerMessage {
     },
     #[serde(rename = "chat.event")]
     ChatEvent { event: AgentStreamEvent },
+    #[serde(rename = "chat.context_usage")]
+    ChatContextUsage { usage: Option<ContextUsage> },
     #[serde(rename = "chat.needs_input")]
     ChatNeedsInput {
         request_id: String,
@@ -440,6 +453,11 @@ pub enum ServerMessage {
     },
     #[serde(rename = "worker.updated")]
     WorkerUpdated { worker: WorkerRecord },
+    #[serde(rename = "worker.context_usage")]
+    WorkerContextUsage {
+        worker_id: String,
+        usage: ContextUsage,
+    },
     #[serde(rename = "worker.dismissed")]
     WorkerDismissed { worker_id: String },
     #[serde(rename = "worker.history")]
