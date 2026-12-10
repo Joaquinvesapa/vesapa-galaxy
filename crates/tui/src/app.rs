@@ -3,7 +3,7 @@
 
 use orchestrator_protocol::{
     ClientMessage, DeliveryMode, PendingInputRecord, PendingInputStatus, ServerMessage,
-    WorkerRecord,
+    WorkerRecord, WorkerStatus,
 };
 use std::cell::Cell;
 use std::fmt;
@@ -61,6 +61,21 @@ impl PartialEq for ClipboardHandle {
     }
 }
 
+/// The direct worker view: one worker's stream replaces the central chat
+/// until the user goes back. The central draft is parked meanwhile, so a
+/// half-written message is never sent to the wrong agent.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorkerView {
+    pub worker_id: String,
+    /// `worker.history`, then live `worker.event`.
+    pub stream: ChatStream,
+    /// Ctrl+K was pressed once; a second press sends `worker.stop`.
+    pub stop_armed: bool,
+    central_composer: Composer,
+    central_attachments: Vec<Attachment>,
+    central_scroll: u16,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct App {
     pub connection: ConnectionState,
@@ -70,6 +85,9 @@ pub struct App {
     pub pending_inputs: Vec<PendingInputRecord>,
     pub selected_worker_id: Option<String>,
     pub chat: ChatStream,
+    /// The open direct worker view (Ctrl+O), if any.
+    pub worker_view: Option<WorkerView>,
+    /// Draft for the stream on screen (central chat or the open worker).
     pub composer: Composer,
     /// Images to send with the next message (chips above the composer).
     pub attachments: Vec<Attachment>,
@@ -96,6 +114,7 @@ impl App {
             pending_inputs: Vec::new(),
             selected_worker_id: None,
             chat: ChatStream::default(),
+            worker_view: None,
             composer: Composer::default(),
             attachments: Vec::new(),
             clipboard: ClipboardHandle(Arc::new(WlPaste)),
@@ -160,6 +179,9 @@ impl App {
                     .filter(|input| input.status == PendingInputStatus::Open)
                     .collect();
                 self.normalize_selection();
+                if self.worker_view.is_some() && self.viewed_worker().is_none() {
+                    self.close_worker_view();
+                }
             }
             ServerMessage::WorkerUpdated { worker } => {
                 match self.workers.iter_mut().find(|w| w.id == worker.id) {
@@ -170,6 +192,9 @@ impl App {
                 self.normalize_selection();
             }
             ServerMessage::WorkerDismissed { worker_id } => {
+                if self.viewed_worker_id() == Some(worker_id.as_str()) {
+                    self.close_worker_view();
+                }
                 let prev_idx = self.selected_index();
                 self.workers.retain(|w| w.id != worker_id);
                 self.pending_inputs.retain(|p| p.worker_id != worker_id);
@@ -201,15 +226,34 @@ impl App {
                 ..
             } => self.chat.load_snapshot(session_id, messages, has_more),
             ServerMessage::ChatEvent { event } => self.chat.apply_event(event),
+            ServerMessage::WorkerHistory { worker_id, events } => {
+                let busy = self
+                    .workers
+                    .iter()
+                    .find(|w| w.id == worker_id)
+                    .is_some_and(|w| is_working(w.status));
+                if let Some(view) = self.view_of(&worker_id) {
+                    view.stream.load_worker_history(events);
+                    view.stream.busy = busy;
+                }
+            }
+            ServerMessage::WorkerEvent { worker_id, event } => {
+                if let Some(view) = self.view_of(&worker_id) {
+                    view.stream.apply_event(event);
+                }
+            }
             ServerMessage::Error { code, message } => {
+                let not_sent = ChatEntry::Error(format!("message not sent: {message}"));
                 if code == "chat_send_failed" {
-                    self.chat
-                        .entries
-                        .push(ChatEntry::Error(format!("message not sent: {message}")));
+                    self.chat.entries.push(not_sent);
+                } else if code == "worker_send_failed"
+                    && let Some(view) = &mut self.worker_view
+                {
+                    view.stream.entries.push(not_sent);
                 }
                 self.last_error = Some(format!("{code}: {message}"));
             }
-            // Direct worker streams and profiles arrive in later sub-phases.
+            // Profiles and input prompts arrive in later sub-phases.
             _ => {}
         }
     }
@@ -221,11 +265,26 @@ impl App {
     /// Esc aborts a running turn (else clears the composer), Ctrl-C quits,
     /// Ctrl+V pastes from the clipboard (images become attachments), Ctrl+X
     /// or Backspace on an empty composer drops the last attachment.
+    ///
+    /// Ctrl+O opens the selected worker's direct view, and leaves it. Inside
+    /// it Enter sends to the worker, Esc aborts its turn, else clears the
+    /// composer, else goes back to the central chat, and Ctrl+K pressed
+    /// twice stops the worker (any other key cancels the first press).
     pub fn on_key(&mut self, key: KeyEvent) -> Vec<ClientMessage> {
         if key.kind != KeyEventKind::Press {
             return Vec::new();
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let stop_key = ctrl && key.code == KeyCode::Char('k');
+        if let Some(view) = &mut self.worker_view
+            && view.stop_armed
+            && !stop_key
+        {
+            view.stop_armed = false;
+            if key.code == KeyCode::Esc {
+                return Vec::new();
+            }
+        }
         let newline = key
             .modifiers
             .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT);
@@ -238,16 +297,39 @@ impl App {
             KeyCode::Backspace if self.composer.text().is_empty() => {
                 self.attachments.pop();
             }
+            KeyCode::Char('o') if ctrl => {
+                return if self.worker_view.is_some() {
+                    self.leave_worker()
+                } else {
+                    self.open_worker()
+                };
+            }
+            KeyCode::Char('k') if ctrl => return self.stop_worker(),
             KeyCode::Char('r') if ctrl => {
                 if self.is_connected() {
-                    return refresh_requests();
+                    let mut requests = refresh_requests();
+                    // Subscribing again makes the daemon resend the history.
+                    if let Some(worker_id) = self.viewed_worker_id() {
+                        requests.push(ClientMessage::WorkerSubscribe {
+                            worker_id: worker_id.to_string(),
+                        });
+                    }
+                    return requests;
                 }
             }
             KeyCode::Enter if newline => self.composer.insert_char('\n'),
             KeyCode::Enter => return self.send_composer(),
             KeyCode::Esc => {
-                if self.chat.busy && self.is_connected() {
-                    return vec![ClientMessage::ChatAbort];
+                if self.active_stream().busy && self.is_connected() {
+                    return vec![match self.viewed_worker_id() {
+                        Some(worker_id) => ClientMessage::WorkerAbort {
+                            worker_id: worker_id.to_string(),
+                        },
+                        None => ClientMessage::ChatAbort,
+                    }];
+                }
+                if self.worker_view.is_some() && self.composer.text().is_empty() {
+                    return self.leave_worker();
                 }
                 self.composer.clear();
             }
@@ -370,16 +452,122 @@ impl App {
         }
         let text = self.composer.take();
         let attachments = std::mem::take(&mut self.attachments);
-        self.chat.push_user_with_images(
-            text.clone(),
-            attachments.iter().map(Attachment::label).collect(),
-        );
+        let labels = attachments.iter().map(Attachment::label).collect();
+        let images = attachments.iter().map(Attachment::to_protocol).collect();
         self.stream_scroll = 0;
         self.last_error = None;
-        vec![ClientMessage::ChatSend {
-            text,
-            images: attachments.iter().map(Attachment::to_protocol).collect(),
-            delivery_mode: DeliveryMode::Default,
+        let delivery_mode = DeliveryMode::Default;
+        match &mut self.worker_view {
+            Some(view) => {
+                view.stream.push_user_with_images(text.clone(), labels);
+                vec![ClientMessage::WorkerSend {
+                    worker_id: view.worker_id.clone(),
+                    text,
+                    images,
+                    delivery_mode,
+                }]
+            }
+            None => {
+                self.chat.push_user_with_images(text.clone(), labels);
+                vec![ClientMessage::ChatSend {
+                    text,
+                    images,
+                    delivery_mode,
+                }]
+            }
+        }
+    }
+
+    /// The stream on screen: the open worker's, else the central chat.
+    pub fn active_stream(&self) -> &ChatStream {
+        match &self.worker_view {
+            Some(view) => &view.stream,
+            None => &self.chat,
+        }
+    }
+
+    pub fn viewed_worker_id(&self) -> Option<&str> {
+        self.worker_view
+            .as_ref()
+            .map(|view| view.worker_id.as_str())
+    }
+
+    /// The record of the worker open in the direct view.
+    pub fn viewed_worker(&self) -> Option<&WorkerRecord> {
+        let id = self.viewed_worker_id()?;
+        self.workers.iter().find(|w| w.id == id)
+    }
+
+    fn view_of(&mut self, worker_id: &str) -> Option<&mut WorkerView> {
+        self.worker_view
+            .as_mut()
+            .filter(|view| view.worker_id == worker_id)
+    }
+
+    /// Ctrl+O from the central chat: subscribe to the selected worker.
+    fn open_worker(&mut self) -> Vec<ClientMessage> {
+        if !self.is_connected() {
+            return Vec::new();
+        }
+        let Some(worker) = self.selected_index().map(|idx| &self.workers[idx]) else {
+            self.last_error = Some("no worker selected".into());
+            return Vec::new();
+        };
+        let worker_id = worker.id.clone();
+        let mut stream = ChatStream::worker();
+        stream.busy = is_working(worker.status);
+        self.worker_view = Some(WorkerView {
+            worker_id: worker_id.clone(),
+            stream,
+            stop_armed: false,
+            central_composer: std::mem::take(&mut self.composer),
+            central_attachments: std::mem::take(&mut self.attachments),
+            central_scroll: std::mem::take(&mut self.stream_scroll),
+        });
+        self.drawer_open = false;
+        self.last_error = None;
+        vec![ClientMessage::WorkerSubscribe { worker_id }]
+    }
+
+    /// Back to the central chat, telling the daemon to stop the stream.
+    fn leave_worker(&mut self) -> Vec<ClientMessage> {
+        match self.close_worker_view() {
+            Some(worker_id) => vec![ClientMessage::WorkerUnsubscribe { worker_id }],
+            None => Vec::new(),
+        }
+    }
+
+    /// Drops the view and restores the parked central draft and scroll.
+    fn close_worker_view(&mut self) -> Option<String> {
+        let view = self.worker_view.take()?;
+        self.composer = view.central_composer;
+        self.attachments = view.central_attachments;
+        self.stream_scroll = view.central_scroll;
+        Some(view.worker_id)
+    }
+
+    /// Ctrl+K: the first press arms the stop, the second sends it.
+    fn stop_worker(&mut self) -> Vec<ClientMessage> {
+        if !self.is_connected() {
+            return Vec::new();
+        }
+        let stopped = self
+            .viewed_worker()
+            .is_some_and(|w| w.status == WorkerStatus::Stopped);
+        let Some(view) = &mut self.worker_view else {
+            return Vec::new();
+        };
+        if stopped {
+            view.stop_armed = false;
+            self.last_error = Some("worker is already stopped".into());
+            return Vec::new();
+        }
+        view.stop_armed = !view.stop_armed;
+        if view.stop_armed {
+            return Vec::new();
+        }
+        vec![ClientMessage::WorkerStop {
+            worker_id: view.worker_id.clone(),
         }]
     }
 
@@ -419,6 +607,11 @@ impl App {
         let next = (current + delta).clamp(0, last) as usize;
         self.selected_worker_id = Some(self.workers[next].id.clone());
     }
+}
+
+/// A worker whose turn is in progress, as far as its status tells.
+fn is_working(status: WorkerStatus) -> bool {
+    matches!(status, WorkerStatus::Starting | WorkerStatus::Running)
 }
 
 #[cfg(test)]
@@ -1112,5 +1305,352 @@ pub(crate) mod tests {
         assert_eq!(ids(&app), ["x", "z"]);
         assert_eq!(app.selected_worker_id.as_deref(), Some("z"));
         assert_eq!(app.selected_index(), Some(1));
+    }
+
+    use orchestrator_protocol::{WorkerEventKind, WorkerEventRecord};
+
+    fn subscribe(id: &str) -> ClientMessage {
+        ClientMessage::WorkerSubscribe {
+            worker_id: id.into(),
+        }
+    }
+
+    fn unsubscribe(id: &str) -> ClientMessage {
+        ClientMessage::WorkerUnsubscribe {
+            worker_id: id.into(),
+        }
+    }
+
+    fn worker_event(id: &str, event: AgentStreamEvent) -> ServerMessage {
+        ServerMessage::WorkerEvent {
+            worker_id: id.into(),
+            event,
+        }
+    }
+
+    /// Workers `a` (idle, selected) and `b` (running); `a` is open.
+    fn viewing_a() -> App {
+        let mut app = connected();
+        app.apply(ServerMessage::WorkerSnapshot {
+            workers: vec![
+                worker("a", WorkerStatus::Idle, 2),
+                worker("b", WorkerStatus::Running, 1),
+            ],
+            pending_inputs: vec![],
+        });
+        assert_eq!(app.on_key(ctrl('o')), vec![subscribe("a")]);
+        app
+    }
+
+    fn view_entries(app: &App) -> &[ChatEntry] {
+        &app.worker_view
+            .as_ref()
+            .expect("worker view")
+            .stream
+            .entries
+    }
+
+    #[test]
+    fn ctrl_o_opens_the_selected_worker_and_parks_the_central_draft() {
+        let mut app = connected();
+        assert_eq!(app.on_key(ctrl('o')), vec![], "no worker to open");
+        assert!(app.worker_view.is_none());
+        assert_eq!(app.last_error.as_deref(), Some("no worker selected"));
+
+        app.apply(ServerMessage::WorkerSnapshot {
+            workers: vec![
+                worker("a", WorkerStatus::Idle, 2),
+                worker("b", WorkerStatus::Running, 1),
+            ],
+            pending_inputs: vec![],
+        });
+        app.on_key(press(KeyCode::Tab));
+        app.on_key(press(KeyCode::Down));
+        type_text(&mut app, "central draft");
+        app.attachments = vec![image("a.png")];
+        app.stream_scroll = 6;
+
+        assert_eq!(app.on_key(ctrl('o')), vec![subscribe("b")]);
+
+        let view = app.worker_view.as_ref().expect("worker view");
+        assert_eq!(view.worker_id, "b");
+        assert!(view.stream.busy, "a running worker starts as busy");
+        assert_eq!(app.viewed_worker().map(|w| w.id.as_str()), Some("b"));
+        assert!(!app.drawer_open, "opening a worker closes the drawer");
+        assert_eq!(app.composer.text(), "", "the worker gets its own draft");
+        assert!(app.attachments.is_empty());
+        assert_eq!(app.stream_scroll, 0);
+        assert_eq!(app.last_error, None);
+        assert_eq!(app.composer.text(), "", "Ctrl+O is not typed");
+
+        // Leaving restores the central draft, attachments and scroll.
+        type_text(&mut app, "worker draft");
+        assert_eq!(app.on_key(ctrl('o')), vec![unsubscribe("b")]);
+        assert!(app.worker_view.is_none());
+        assert_eq!(app.composer.text(), "central draft");
+        assert_eq!(app.attachments, [image("a.png")]);
+        assert_eq!(app.stream_scroll, 6);
+    }
+
+    #[test]
+    fn ctrl_o_does_nothing_while_disconnected() {
+        let mut app = App::new("ws://127.0.0.1:4390/ws");
+        app.workers = vec![worker("a", WorkerStatus::Idle, 1)];
+        app.selected_worker_id = Some("a".into());
+        assert_eq!(app.on_key(ctrl('o')), vec![]);
+        assert!(app.worker_view.is_none());
+    }
+
+    #[test]
+    fn worker_history_and_events_feed_only_the_open_worker_stream() {
+        let mut app = viewing_a();
+        let history = |id: &str, text: &str| ServerMessage::WorkerHistory {
+            worker_id: id.into(),
+            events: vec![WorkerEventRecord {
+                id: 1,
+                worker_id: id.into(),
+                seq: 1,
+                kind: WorkerEventKind::Message,
+                payload: serde_json::json!({"role": "user", "text": text}),
+                created_at: 1,
+            }],
+        };
+        app.apply(history("b", "not mine"));
+        assert!(view_entries(&app).is_empty());
+        app.apply(history("a", "fix the tests"));
+        app.apply(worker_event("b", AgentStreamEvent::RunStart));
+        app.apply(worker_event(
+            "b",
+            AgentStreamEvent::TextDelta {
+                delta: "other".into(),
+            },
+        ));
+        assert!(!app.worker_view.as_ref().unwrap().stream.busy);
+        app.apply(worker_event("a", AgentStreamEvent::RunStart));
+        app.apply(worker_event(
+            "a",
+            AgentStreamEvent::TextDelta {
+                delta: "On it.".into(),
+            },
+        ));
+
+        assert!(app.worker_view.as_ref().unwrap().stream.busy);
+        assert_eq!(
+            view_entries(&app),
+            [
+                ChatEntry::user("fix the tests"),
+                ChatEntry::Assistant("On it.".into()),
+            ]
+        );
+        assert!(app.chat.entries.is_empty(), "the central chat is untouched");
+        assert!(!app.chat.busy);
+
+        // History reflects the worker's status when it is (re)loaded.
+        app.apply(ServerMessage::WorkerUpdated {
+            worker: worker("a", WorkerStatus::Running, 9),
+        });
+        app.apply(worker_event(
+            "a",
+            AgentStreamEvent::TurnSettled { aborted: false },
+        ));
+        app.apply(history("a", "fix the tests"));
+        assert!(app.worker_view.as_ref().unwrap().stream.busy);
+
+        // Without a view, worker streams are ignored.
+        app.on_key(ctrl('o'));
+        app.apply(history("a", "late"));
+        app.apply(worker_event("a", AgentStreamEvent::RunStart));
+        assert!(app.worker_view.is_none());
+        assert!(app.chat.entries.is_empty());
+    }
+
+    #[test]
+    fn enter_in_the_worker_view_sends_worker_send_with_images() {
+        let mut app = viewing_a();
+        app.attachments = vec![image("a.png")];
+        app.stream_scroll = 3;
+        type_text(&mut app, "also lint");
+
+        let sent = app.on_key(press(KeyCode::Enter));
+
+        let [
+            ClientMessage::WorkerSend {
+                worker_id,
+                text,
+                images,
+                delivery_mode,
+            },
+        ] = &sent[..]
+        else {
+            panic!("{sent:?}");
+        };
+        assert_eq!(
+            (worker_id.as_str(), text.as_str(), *delivery_mode),
+            ("a", "also lint", DeliveryMode::Default)
+        );
+        assert_eq!(images.len(), 1);
+        assert_eq!(
+            view_entries(&app),
+            [ChatEntry::User {
+                text: "also lint".into(),
+                images: vec![image("a.png").label()],
+            }]
+        );
+        assert!(
+            app.chat.entries.is_empty(),
+            "nothing goes to the central chat"
+        );
+        assert_eq!(app.composer.text(), "");
+        assert!(app.attachments.is_empty());
+        assert_eq!(app.stream_scroll, 0);
+
+        // The daemon's echo of the same message is not shown twice.
+        app.apply(worker_event(
+            "a",
+            AgentStreamEvent::MessageEnd {
+                role: ChatRole::User,
+                text: "also lint".into(),
+            },
+        ));
+        assert_eq!(view_entries(&app).len(), 1);
+
+        type_text(&mut app, "  ");
+        assert_eq!(
+            app.on_key(press(KeyCode::Enter)),
+            vec![],
+            "blank is not sent"
+        );
+    }
+
+    #[test]
+    fn esc_in_the_worker_view_aborts_then_clears_then_returns_to_central() {
+        let mut app = viewing_a();
+        app.apply(worker_event("a", AgentStreamEvent::RunStart));
+        app.apply(ServerMessage::ChatEvent {
+            event: AgentStreamEvent::RunStart,
+        });
+        type_text(&mut app, "draft");
+
+        assert_eq!(
+            app.on_key(press(KeyCode::Esc)),
+            vec![ClientMessage::WorkerAbort {
+                worker_id: "a".into()
+            }],
+            "the worker turn is aborted, never the central one"
+        );
+        assert_eq!(app.composer.text(), "draft");
+        assert!(app.worker_view.is_some());
+
+        app.apply(worker_event(
+            "a",
+            AgentStreamEvent::TurnSettled { aborted: true },
+        ));
+        assert_eq!(app.on_key(press(KeyCode::Esc)), vec![]);
+        assert_eq!(app.composer.text(), "");
+        assert!(app.worker_view.is_some(), "the first idle Esc only clears");
+
+        assert_eq!(app.on_key(press(KeyCode::Esc)), vec![unsubscribe("a")]);
+        assert!(app.worker_view.is_none());
+        assert!(!app.should_quit);
+    }
+
+    #[test]
+    fn ctrl_k_stops_the_open_worker_only_when_pressed_twice() {
+        let stop = vec![ClientMessage::WorkerStop {
+            worker_id: "a".into(),
+        }];
+        let armed = |app: &App| app.worker_view.as_ref().unwrap().stop_armed;
+
+        let mut app = viewing_a();
+        assert_eq!(app.on_key(ctrl('k')), vec![]);
+        assert!(armed(&app));
+        assert_eq!(app.on_key(ctrl('k')), stop);
+        assert!(!armed(&app));
+        assert!(app.worker_view.is_some(), "the view stays open");
+
+        // Any other key cancels; a typed key is still typed.
+        app.on_key(ctrl('k'));
+        type_text(&mut app, "x");
+        assert!(!armed(&app));
+        assert_eq!(app.composer.text(), "x");
+        assert_eq!(app.on_key(ctrl('k')), vec![], "arming starts over");
+
+        // Esc only cancels the armed stop: no abort, no clear, no leave.
+        app.apply(worker_event("a", AgentStreamEvent::RunStart));
+        assert_eq!(app.on_key(press(KeyCode::Esc)), vec![]);
+        assert!(!armed(&app));
+        assert_eq!(app.composer.text(), "x");
+        assert!(app.worker_view.is_some());
+
+        // A stopped worker has nothing to stop.
+        app.apply(ServerMessage::WorkerUpdated {
+            worker: worker("a", WorkerStatus::Stopped, 9),
+        });
+        assert_eq!(app.on_key(ctrl('k')), vec![]);
+        assert!(!armed(&app));
+        assert_eq!(app.last_error.as_deref(), Some("worker is already stopped"));
+
+        // Ctrl+K means nothing in the central chat.
+        let mut app = connected();
+        assert_eq!(app.on_key(ctrl('k')), vec![]);
+        assert_eq!(app.on_key(ctrl('k')), vec![]);
+        assert_eq!(app.composer.text(), "");
+    }
+
+    #[test]
+    fn ctrl_r_in_the_worker_view_also_reloads_the_worker_history() {
+        let mut app = viewing_a();
+        let mut expected = refresh_requests();
+        expected.push(subscribe("a"));
+        assert_eq!(app.on_key(ctrl('r')), expected);
+    }
+
+    #[test]
+    fn a_dismissed_or_vanished_worker_closes_its_view_and_restores_central() {
+        let mut app = connected();
+        type_text(&mut app, "central draft");
+        app.apply(ServerMessage::WorkerSnapshot {
+            workers: vec![worker("a", WorkerStatus::Idle, 2)],
+            pending_inputs: vec![],
+        });
+        app.on_key(ctrl('o'));
+        app.apply(ServerMessage::WorkerDismissed {
+            worker_id: "a".into(),
+        });
+        assert!(app.worker_view.is_none());
+        assert_eq!(app.composer.text(), "central draft");
+
+        let mut app = viewing_a();
+        app.apply(ServerMessage::WorkerDismissed {
+            worker_id: "b".into(),
+        });
+        assert!(app.worker_view.is_some(), "another worker's dismissal");
+        app.apply(ServerMessage::WorkerSnapshot {
+            workers: vec![worker("b", WorkerStatus::Running, 1)],
+            pending_inputs: vec![],
+        });
+        assert!(app.worker_view.is_none());
+    }
+
+    #[test]
+    fn failed_worker_send_is_reported_in_the_worker_stream() {
+        let mut app = viewing_a();
+        type_text(&mut app, "ping");
+        app.on_key(press(KeyCode::Enter));
+        app.apply(ServerMessage::Error {
+            code: "worker_send_failed".into(),
+            message: "runtime 'gentle-shell' is not registered".into(),
+        });
+        assert_eq!(
+            view_entries(&app).last(),
+            Some(&ChatEntry::Error(
+                "message not sent: runtime 'gentle-shell' is not registered".into()
+            ))
+        );
+        assert!(app.chat.entries.is_empty());
+        assert_eq!(
+            app.last_error.as_deref(),
+            Some("worker_send_failed: runtime 'gentle-shell' is not registered")
+        );
     }
 }

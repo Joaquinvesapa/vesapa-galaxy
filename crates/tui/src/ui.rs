@@ -62,16 +62,26 @@ pub fn status_badge(status: WorkerStatus) -> StatusBadge {
     }
 }
 
-pub const KEY_HINTS: &str = "Enter send · Shift/Alt+Enter newline · Ctrl+V paste image · Esc abort · Wheel/PgUp/PgDn scroll · Shift+drag select · Ctrl-R refresh · Ctrl-C quit";
+pub const KEY_HINTS: &str = "Enter send · Shift/Alt+Enter newline · Ctrl+V image · Esc abort · Ctrl+O worker · Wheel/PgUp/PgDn scroll · Shift+drag select · Ctrl-R refresh · Ctrl-C quit";
+/// Key hints while the direct worker view is open.
+pub const WORKER_KEY_HINTS: &str = "Enter send to worker · Esc abort/back · Ctrl+O central · Ctrl+K ×2 stop · Shift/Alt+Enter newline · Ctrl+V image · Wheel/PgUp/PgDn scroll · Ctrl-C quit";
 pub const COMPOSER_PLACEHOLDER: &str = "Ask for a task, check status, or direct a worker…";
+/// Shown on the banner of the direct worker view.
+pub const BACK_HINT: &str = "← Central (Esc · Ctrl+O)";
+
+/// In the worker view, a run of consecutive tool calls longer than this is
+/// cut to its newest [`TOOL_RUN_TAIL`] lines under a one-line summary.
+const TOOL_RUN_MAX: usize = 4;
+const TOOL_RUN_TAIL: usize = 3;
 
 /// Composer rows shown before it scrolls.
 const COMPOSER_MAX_LINES: usize = 5;
 /// Worker rows shown in the open drawer before it scrolls.
 const DRAWER_MAX_ROWS: usize = 8;
 
-/// Layout (design 01, terminal stream): header, cardless chat stream, worker
-/// drawer (Tab), status strip, composer, key hints.
+/// Layout (design 01, terminal stream): header, direct-worker banner (only
+/// while a worker is open), cardless stream, worker drawer (Tab), status
+/// strip, composer, key hints.
 pub fn render(frame: &mut Frame, app: &App) {
     let area = frame.area();
     frame.render_widget(
@@ -90,8 +100,9 @@ pub fn render(frame: &mut Frame, app: &App) {
     } else {
         0
     };
-    let [header, stream, drawer, strip, composer, hints] = Layout::vertical([
+    let [header, banner, stream, drawer, strip, composer, hints] = Layout::vertical([
         Constraint::Length(1),
+        Constraint::Length(u16::from(app.worker_view.is_some())),
         Constraint::Min(1),
         Constraint::Length(drawer_height),
         Constraint::Length(1),
@@ -101,19 +112,61 @@ pub fn render(frame: &mut Frame, app: &App) {
     .areas(area);
 
     render_header(frame, header, app);
+    if app.worker_view.is_some() {
+        render_worker_banner(frame, banner, app);
+    }
     render_stream(frame, stream, app);
     if app.drawer_open {
         render_workers(frame, drawer, app);
     }
     render_status_strip(frame, strip, app);
     render_composer(frame, composer, app);
+    let key_hints = if app.worker_view.is_some() {
+        WORKER_KEY_HINTS
+    } else {
+        KEY_HINTS
+    };
     frame.render_widget(
         Paragraph::new(Span::styled(
-            format!(" {KEY_HINTS}"),
+            format!(" {key_hints}"),
             Style::default().fg(noir::MUTED),
         )),
         hints,
     );
+}
+
+/// Design 01 `.view-banner`: the way back to the central chat, then which
+/// worker this is (status badge, label, profile, cwd).
+fn render_worker_banner(frame: &mut Frame, area: Rect, app: &App) {
+    let bar = Style::default().bg(noir::SURFACE);
+    let mut spans = vec![Span::styled(
+        format!(" {BACK_HINT}   "),
+        bar.fg(noir::ROSE).add_modifier(Modifier::BOLD),
+    )];
+    if let Some(worker) = app.viewed_worker() {
+        let badge = status_badge(worker.status);
+        spans.push(Span::styled(
+            format!("{} {}  ", badge.glyph, badge.label),
+            bar.fg(badge.color),
+        ));
+        spans.push(Span::styled(
+            format!("{}  ", worker.label),
+            bar.fg(noir::TEXT).add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled(
+            format!("[{}]", worker.profile_id),
+            bar.fg(noir::IRIS),
+        ));
+        if let Some(cwd) = &worker.cwd {
+            spans.push(Span::styled(format!("  {cwd}"), bar.fg(noir::SUBTLE)));
+        }
+    }
+    let tag = "direct worker view ";
+    let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+    let pad = (area.width as usize).saturating_sub(used + tag.chars().count());
+    spans.push(Span::styled(" ".repeat(pad.max(2)), bar));
+    spans.push(Span::styled(tag, bar.fg(noir::MUTED)));
+    frame.render_widget(Paragraph::new(Line::from(spans)).style(bar), area);
 }
 
 fn render_header(frame: &mut Frame, area: Rect, app: &App) {
@@ -159,35 +212,66 @@ fn render_stream(frame: &mut Frame, area: Rect, app: &App) {
 /// Pre-wrapped stream lines, so scrolling can be computed exactly.
 fn stream_lines(app: &App, width: usize) -> Vec<Line<'static>> {
     let mut out: Vec<Line<'static>> = Vec::new();
-    if app.chat.has_more {
+    let chat = app.active_stream();
+    // The worker view keeps thinking and tool noise compact.
+    let compact = app.worker_view.is_some();
+    if chat.has_more {
         out.push(Line::styled(
             " ··· older messages are not loaded",
             Style::default().fg(noir::MUTED),
         ));
     }
-    if app.chat.entries.is_empty() {
+    if chat.entries.is_empty() {
+        let (title, note) = match app.viewed_worker() {
+            Some(worker) => (
+                format!(" {}", worker.label),
+                " · isolated worker; write to it below",
+            ),
+            None if compact => (" Worker".to_string(), " · isolated worker"),
+            None => (
+                " Central orchestrator".to_string(),
+                "  ·  workers run isolated; ask below",
+            ),
+        };
         out.push(Line::from(vec![
             Span::styled(
-                " Central orchestrator",
+                title,
                 Style::default().fg(noir::ROSE).add_modifier(Modifier::BOLD),
             ),
-            Span::styled(
-                "  ·  workers run isolated; ask below",
-                Style::default().fg(noir::MUTED),
-            ),
+            Span::styled(note, Style::default().fg(noir::MUTED)),
         ]));
     }
 
     let mut previous_was_tool = false;
-    for entry in &app.chat.entries {
+    // Tool entries before this index belong to the hidden head of a long run.
+    let mut hidden_until = 0;
+    for (idx, entry) in chat.entries.iter().enumerate() {
         let is_tool = matches!(entry, ChatEntry::Tool { .. });
+        if idx < hidden_until {
+            continue;
+        }
         if !out.is_empty() && !(is_tool && previous_was_tool) {
             out.push(Line::default());
+        }
+        if compact && is_tool && !previous_was_tool {
+            let run = &chat.entries[idx..];
+            let len = run
+                .iter()
+                .take_while(|e| matches!(e, ChatEntry::Tool { .. }))
+                .count();
+            if len > TOOL_RUN_MAX {
+                let hidden = &run[..len - TOOL_RUN_TAIL];
+                out.push(hidden_tools_line(hidden));
+                hidden_until = idx + hidden.len();
+                previous_was_tool = true;
+                continue;
+            }
         }
         previous_was_tool = is_tool;
         match entry {
             ChatEntry::User { text, images } => push_user_band(&mut out, text, images, width),
             ChatEntry::Assistant(text) => push_markdown(&mut out, text, width),
+            ChatEntry::Thinking(text) if compact => out.push(thinking_line(text, width)),
             ChatEntry::Thinking(text) => push_prefixed(
                 &mut out,
                 text,
@@ -220,7 +304,7 @@ fn stream_lines(app: &App, width: usize) -> Vec<Line<'static>> {
         }
     }
 
-    if app.chat.busy {
+    if chat.busy {
         if !out.is_empty() {
             out.push(Line::default());
         }
@@ -230,6 +314,57 @@ fn stream_lines(app: &App, width: usize) -> Vec<Line<'static>> {
         ]));
     }
     out
+}
+
+/// `··· N earlier tool calls (k failed)` for the hidden head of a tool run.
+fn hidden_tools_line(hidden: &[ChatEntry]) -> Line<'static> {
+    let failed = hidden
+        .iter()
+        .filter(|entry| {
+            matches!(
+                entry,
+                ChatEntry::Tool {
+                    state: ToolState::Done { is_error: true, .. },
+                    ..
+                }
+            )
+        })
+        .count();
+    let mut spans = vec![Span::styled(
+        format!("··· {} earlier tool calls", hidden.len()),
+        Style::default().fg(noir::MUTED),
+    )];
+    if failed > 0 {
+        spans.push(Span::styled(
+            format!(" ({failed} failed)"),
+            Style::default().fg(noir::LOVE),
+        ));
+    }
+    Line::from(spans)
+}
+
+/// Thinking on a single line: its newest words, cut on the left with `…`.
+fn thinking_line(text: &str, width: usize) -> Line<'static> {
+    let style = Style::default()
+        .fg(noir::MUTED)
+        .add_modifier(Modifier::ITALIC);
+    let flat: Vec<char> = text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .collect();
+    let avail = width.saturating_sub(2).max(1);
+    let shown: String = if flat.len() <= avail {
+        flat.into_iter().collect()
+    } else {
+        let tail = &flat[flat.len() - (avail - 1)..];
+        std::iter::once('…').chain(tail.iter().copied()).collect()
+    };
+    Line::from(vec![
+        Span::styled("∴ ", Style::default().fg(noir::MUTED)),
+        Span::styled(shown, style),
+    ])
 }
 
 /// Band columns before the text: `▌` + `› `.
@@ -466,10 +601,15 @@ fn render_composer(frame: &mut Frame, area: Rect, app: &App) {
 
     let prompt = Span::styled("› ", Style::default().fg(noir::ROSE));
     if app.composer.text().is_empty() {
+        let placeholder = match (&app.worker_view, app.viewed_worker()) {
+            (Some(_), Some(worker)) => format!("Write directly to {}…", worker.label),
+            (Some(_), None) => "Write directly to the worker…".to_string(),
+            (None, _) => COMPOSER_PLACEHOLDER.to_string(),
+        };
         frame.render_widget(
             Paragraph::new(Line::from(vec![
                 prompt,
-                Span::styled(COMPOSER_PLACEHOLDER, Style::default().fg(noir::MUTED)),
+                Span::styled(placeholder, Style::default().fg(noir::MUTED)),
             ])),
             inner,
         );
@@ -555,7 +695,15 @@ fn render_status_strip(frame: &mut Frame, area: Rect, app: &App) {
             Style::default().fg(noir::MUTED),
         ),
     ];
-    if let Some(error) = &app.last_error {
+    if app.worker_view.as_ref().is_some_and(|view| view.stop_armed) {
+        let label = app
+            .viewed_worker()
+            .map_or("the worker", |w| w.label.as_str());
+        spans.push(Span::styled(
+            format!(" ▲ Ctrl+K again to stop {label} · any other key cancels"),
+            Style::default().fg(noir::GOLD).add_modifier(Modifier::BOLD),
+        ));
+    } else if let Some(error) = &app.last_error {
         spans.push(Span::styled(
             format!(" ■ {error}"),
             Style::default().fg(noir::LOVE),
@@ -1137,5 +1285,187 @@ mod tests {
         assert_eq!(wrap("abcdefg", 3), ["abc", "def", "g"]);
         assert_eq!(wrap("a\n\nb", 5), ["a", "", "b"]);
         assert_eq!(wrap("", 5), [""]);
+    }
+
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    fn ctrl(app: &mut App, c: char) {
+        app.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+    }
+
+    /// The central chat of `chat_app`, with worker `w1` open in the direct view.
+    fn worker_view_app() -> App {
+        let mut app = chat_app();
+        let mut record = worker("w1", WorkerStatus::Running, 5);
+        record.label = "auth tests".into();
+        record.cwd = Some("/home/me/work/pharo-api".into());
+        app.apply(ServerMessage::WorkerSnapshot {
+            workers: vec![record],
+            pending_inputs: vec![],
+        });
+        ctrl(&mut app, 'o');
+        app
+    }
+
+    fn worker_event(app: &mut App, event: AgentStreamEvent) {
+        app.apply(ServerMessage::WorkerEvent {
+            worker_id: "w1".into(),
+            event,
+        });
+    }
+
+    fn tool(app: &mut App, n: usize, is_error: bool) {
+        worker_event(
+            app,
+            AgentStreamEvent::ToolStart {
+                call_id: format!("t{n}"),
+                tool_name: "read".into(),
+                args: json!({"path": format!("src/file{n}.rs")}),
+            },
+        );
+        worker_event(
+            app,
+            AgentStreamEvent::ToolEnd {
+                call_id: format!("t{n}"),
+                tool_name: "read".into(),
+                is_error,
+                output: String::new(),
+                duration_ms: Some(12),
+            },
+        );
+    }
+
+    #[test]
+    fn worker_view_replaces_the_central_stream_with_a_way_back() {
+        let mut app = worker_view_app();
+        let empty = render_to_string(&app, 160, 24);
+        assert!(
+            line_with(&empty, "auth tests · isolated worker").contains("write to it below"),
+            "{empty}"
+        );
+
+        app.worker_view
+            .as_mut()
+            .unwrap()
+            .stream
+            .push_user("also run clippy");
+        worker_event(
+            &mut app,
+            AgentStreamEvent::TextDelta {
+                delta: "Running **clippy** now.".into(),
+            },
+        );
+        let screen = render_to_string(&app, 160, 24);
+
+        let banner = screen.lines().nth(1).unwrap();
+        assert!(banner.starts_with(" ← Central (Esc · Ctrl+O)"), "{banner}");
+        assert!(
+            banner.contains("◐ running  auth tests  [coder]  /home/me/work/pharo-api"),
+            "{banner}"
+        );
+        assert!(
+            banner.trim_end().ends_with("direct worker view"),
+            "{banner}"
+        );
+        assert!(
+            line_with(&screen, "also run clippy").starts_with("▌› also run clippy"),
+            "worker turns reuse the user band: {screen}"
+        );
+        assert!(
+            line_with(&screen, "clippy now").starts_with("◆ Running clippy now."),
+            "worker replies are rendered as markdown: {screen}"
+        );
+        assert!(screen.contains("◐ working… Esc to abort"), "{screen}");
+        assert!(
+            !screen.contains("spawn a coder") && !screen.contains("On it."),
+            "the central chat is hidden: {screen}"
+        );
+        assert!(
+            screen.contains("› Write directly to auth tests…"),
+            "{screen}"
+        );
+        assert!(screen.contains(WORKER_KEY_HINTS), "{screen}");
+        assert!(!screen.contains(KEY_HINTS), "{screen}");
+
+        // Back in the central chat nothing of the worker view remains.
+        ctrl(&mut app, 'o');
+        let screen = render_to_string(&app, 200, 30);
+        assert!(screen.contains("▌› spawn a coder"), "{screen}");
+        assert!(!screen.contains("← Central"), "{screen}");
+        assert!(!screen.contains("also run clippy"), "{screen}");
+        assert!(screen.contains(KEY_HINTS), "{screen}");
+    }
+
+    #[test]
+    fn worker_view_keeps_thinking_and_long_tool_runs_compact() {
+        let mut app = worker_view_app();
+        worker_event(
+            &mut app,
+            AgentStreamEvent::ThinkingDelta {
+                delta: format!("first thought\n{}the tail", "word ".repeat(60)),
+            },
+        );
+        for n in 1..=6 {
+            tool(&mut app, n, n == 2);
+        }
+        worker_event(
+            &mut app,
+            AgentStreamEvent::TextDelta {
+                delta: "Done.".into(),
+            },
+        );
+        tool(&mut app, 7, false);
+        let screen = render_to_string(&app, 80, 30);
+
+        let thinking: Vec<&str> = screen.lines().filter(|l| l.contains('∴')).collect();
+        assert_eq!(thinking.len(), 1, "{screen}");
+        assert!(thinking[0].starts_with("∴ …"), "{}", thinking[0]);
+        assert!(
+            thinking[0].trim_end().ends_with("the tail"),
+            "{}",
+            thinking[0]
+        );
+        assert!(!screen.contains("first thought"), "{screen}");
+
+        assert!(
+            screen.contains("··· 3 earlier tool calls (1 failed)"),
+            "{screen}"
+        );
+        for hidden in 1..=3 {
+            assert!(!screen.contains(&format!("file{hidden}.rs")), "{screen}");
+        }
+        for shown in 4..=7 {
+            assert!(screen.contains(&format!("file{shown}.rs")), "{screen}");
+        }
+
+        // The central chat shows thinking in full.
+        let central = chat_app();
+        assert!(render_to_string(&central, 80, 30).contains("∴ which profile fits"));
+    }
+
+    #[test]
+    fn armed_stop_is_announced_in_the_status_strip() {
+        let mut app = worker_view_app();
+        ctrl(&mut app, 'k');
+        let screen = render_to_string(&app, 120, 20);
+        assert!(
+            screen.contains("▲ Ctrl+K again to stop auth tests · any other key cancels"),
+            "{screen}"
+        );
+        app.on_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        assert!(!render_to_string(&app, 120, 20).contains("again to stop"));
+    }
+
+    #[test]
+    fn key_hints_name_the_worker_view_keys() {
+        assert!(KEY_HINTS.contains("Ctrl+O worker"));
+        for hint in [
+            "Enter send to worker",
+            "Esc abort/back",
+            "Ctrl+O central",
+            "Ctrl+K ×2 stop",
+        ] {
+            assert!(WORKER_KEY_HINTS.contains(hint), "{hint}");
+        }
     }
 }
