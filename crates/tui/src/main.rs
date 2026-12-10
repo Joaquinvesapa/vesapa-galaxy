@@ -6,14 +6,23 @@ use orchestrator_protocol::ClientMessage;
 use orchestrator_tui::app::App;
 use orchestrator_tui::client::{self, AuthInfo, ServerEvent};
 use orchestrator_tui::config::{self, DiscoveryInput};
+use orchestrator_tui::terminal::{self, Restorer};
 use orchestrator_tui::ui;
-use ratatui::crossterm::event::{
-    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    Event, KeyboardEnhancementFlags, MouseEventKind, PopKeyboardEnhancementFlags,
-    PushKeyboardEnhancementFlags,
-};
-use ratatui::crossterm::execute;
+use ratatui::Terminal;
+use ratatui::backend::CrosstermBackend;
+use ratatui::crossterm::event::{self, Event, MouseEventKind};
+use ratatui::crossterm::terminal::{disable_raw_mode, enable_raw_mode};
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
+
+/// Restores the terminal once, from a normal exit, an error, a signal or a panic.
+static TERMINAL: Restorer = Restorer::new();
+
+fn restore_terminal() {
+    TERMINAL.restore(&mut std::io::stdout(), || {
+        let _ = disable_raw_mode();
+    });
+}
 
 /// Terminal client for the vesapa-galaxy orchestrator daemon.
 #[derive(Debug, Parser)]
@@ -37,6 +46,8 @@ enum AppEvent {
     Connected(AuthInfo, mpsc::UnboundedSender<ClientMessage>),
     ConnectFailed(String),
     Server(ServerEvent),
+    /// SIGTERM / SIGHUP / SIGINT: quit and restore the terminal.
+    Quit,
 }
 
 #[tokio::main]
@@ -53,55 +64,53 @@ async fn main() -> Result<()> {
         config_dir,
     })?;
 
-    let mut terminal = ratatui::init();
-    enable_input_extensions();
-    // ratatui's hook restores raw mode and the alternate screen; undo our
-    // extensions first so a panic never leaves mouse reporting on.
-    let restore_terminal = std::panic::take_hook();
+    // A panic anywhere (UI or a background task) restores the terminal,
+    // prints the report on the normal screen, and ends the process: a
+    // half-dead UI on a restored terminal is worse than a clean exit.
+    let report = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        disable_input_extensions();
-        restore_terminal(info);
+        restore_terminal();
+        report(info);
+        std::process::exit(101);
     }));
 
-    let (tx, rx) = mpsc::unbounded_channel::<AppEvent>();
-    spawn_input_reader(tx.clone());
-    spawn_connection(endpoint.clone(), tx);
+    enable_raw_mode()?;
+    TERMINAL.arm();
+    let result = async {
+        terminal::enter_modes(&mut std::io::stdout())?;
+        let mut terminal = Terminal::new(CrosstermBackend::new(std::io::stdout()))?;
+        terminal.clear()?;
 
-    let result = run(&mut terminal, App::new(endpoint.url.clone()), rx).await;
-    disable_input_extensions();
-    ratatui::restore();
+        let (tx, rx) = mpsc::unbounded_channel::<AppEvent>();
+        spawn_input_reader(tx.clone());
+        spawn_signal_listener(tx.clone())?;
+        spawn_connection(endpoint.clone(), tx);
+        run(&mut terminal, App::new(endpoint.url.clone()), rx).await
+    }
+    .await;
+    restore_terminal();
     result
 }
 
-/// Bracketed paste keeps pasted newlines out of Enter-to-send. The kitty
-/// keyboard protocol (Ghostty, kitty, …) lets Shift+Enter be told apart from
-/// Enter; terminals without it ignore the request, and Alt+Enter remains the
-/// portable newline key. The flags are pushed without querying support first:
-/// the query blocks for seconds on terminals that never answer it.
-/// Mouse capture makes the wheel scroll the chat stream; while it is on, the
-/// terminal's own text selection needs Shift+drag.
-fn enable_input_extensions() {
-    let mut stdout = std::io::stdout();
-    let _ = execute!(
-        stdout,
-        EnableBracketedPaste,
-        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES),
-        EnableMouseCapture
-    );
-}
-
-fn disable_input_extensions() {
-    let mut stdout = std::io::stdout();
-    let _ = execute!(
-        stdout,
-        DisableMouseCapture,
-        PopKeyboardEnhancementFlags,
-        DisableBracketedPaste
-    );
+/// Ctrl-C is a key in raw mode; these come from outside (`kill`, a closed
+/// terminal window).
+fn spawn_signal_listener(tx: mpsc::UnboundedSender<AppEvent>) -> std::io::Result<()> {
+    let mut term = signal(SignalKind::terminate())?;
+    let mut hangup = signal(SignalKind::hangup())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = hangup.recv() => {}
+            _ = interrupt.recv() => {}
+        }
+        let _ = tx.send(AppEvent::Quit);
+    });
+    Ok(())
 }
 
 async fn run(
-    terminal: &mut ratatui::DefaultTerminal,
+    terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
     mut app: App,
     mut rx: mpsc::UnboundedReceiver<AppEvent>,
 ) -> Result<()> {
@@ -130,6 +139,7 @@ async fn run(
                 outgoing = Some(sender);
             }
             AppEvent::ConnectFailed(message) => app.on_connect_failed(message),
+            AppEvent::Quit => return Ok(()),
             AppEvent::Server(server_event) => {
                 if matches!(server_event, ServerEvent::Closed(_)) {
                     outgoing = None;
