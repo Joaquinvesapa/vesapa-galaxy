@@ -128,6 +128,15 @@ question box. It sits above the status strip, in place of the worker drawer:
 
 ## Run
 
+The usual way is the launcher, which starts the daemon if needed and opens
+this TUI on the Central (see the top-level `README.md`):
+
+```sh
+vesapa-galaxy
+```
+
+Or run both pieces by hand:
+
 ```sh
 # 1. Start the daemon (writes ~/.config/vesapa-galaxy/{token,daemon.json})
 cargo run -p orchestrator-daemon

@@ -940,7 +940,7 @@ export default class VesapaOrchestrator extends View {
 
       if (!token) {
         this.connState = "offline";
-        this.connError = `Token no encontrado en ${tokenPath}. Iniciá orchestrator-daemon primero.`;
+        this.connError = `Token no encontrado en ${tokenPath}. Iniciá el daemon con "vesapa-galaxy start".`;
         this.connectTask = null;
         this.publishSharedStatus();
         tcx.notify();

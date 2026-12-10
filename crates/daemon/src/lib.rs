@@ -2,5 +2,8 @@
 
 pub mod auth;
 pub mod mcp;
+pub mod run;
 pub mod server;
 pub mod ws;
+
+pub use run::{DaemonArgs, run};

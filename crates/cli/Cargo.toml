@@ -1,0 +1,22 @@
+[package]
+name = "vesapa-galaxy"
+description = "One command to run the vesapa-galaxy daemon on demand and open the Central in the TUI"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "vesapa-galaxy"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+libc.workspace = true
+orchestrator-daemon = { path = "../daemon" }
+orchestrator-tui = { path = "../tui" }
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

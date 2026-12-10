@@ -82,6 +82,7 @@ async fn handle_health(State(state): State<Arc<DaemonState>>) -> Json<Value> {
         "status": "ok",
         "version": PROTOCOL_VERSION,
         "daemon_id": state.daemon_id,
+        "pid": std::process::id(),
     }))
 }
 
