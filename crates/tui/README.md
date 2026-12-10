@@ -6,8 +6,9 @@ orchestration state of its own.
 
 Phase 2 is delivered in sub-phases (`odd/tasks/phase-2-tui.md`). This crate
 currently implements **2.1: connection + live worker list**, **2.2: the
-central orchestrator chat** (stream + composer, worker list in a drawer) and
-**2.3: markdown replies + image attachments**.
+central orchestrator chat** (stream + composer, worker list in a drawer),
+**2.3: markdown replies + image attachments** and **2.4: the direct worker
+view**.
 
 ## Layout
 
@@ -31,6 +32,36 @@ Top to bottom, following design `01-terminal-stream`:
 4. Status strip: worker count and per-status totals, or the last daemon error.
 5. Composer (with a row of `▣` attachment chips when images are attached)
    and key hints.
+
+## Direct worker view
+
+Select a worker in the drawer (`Tab`, `↑`/`↓`) and press `Ctrl+O`: its
+conversation replaces the central chat (`worker.subscribe`, then
+`worker.history` and live `worker.event`). A banner under the header shows
+the way back and which worker it is:
+
+```
+ ← Central (Esc · Ctrl+O)   ◐ running  auth tests  [coder]  ~/work/api      direct worker view
+```
+
+- The composer now writes to that worker (`worker.send`, images included).
+  Your central draft is parked and comes back when you leave, so a
+  half-written message never reaches the wrong agent. Writing to a stopped
+  worker resumes it (the daemon does that).
+- Messages look like the central chat (your band, `◆` markdown replies), but
+  noise stays compact: thinking is one line showing its newest words, and a
+  run of more than 4 consecutive tool calls shows
+  `··· N earlier tool calls (k failed)` plus its last 3.
+- `Esc` aborts the worker's running turn (`worker.abort`); when idle it
+  clears the composer, and with an empty composer it goes back to the
+  central chat. `Ctrl+O` always goes back. Leaving sends `worker.unsubscribe`.
+- `Ctrl+K` twice stops the worker (`worker.stop`): the first press shows
+  `▲ Ctrl+K again to stop <label>` in the status strip and any other key
+  cancels it. The view stays open on the stopped worker.
+- If the worker is dismissed elsewhere, the view closes by itself.
+
+Answering a worker's input request from here arrives in sub-phase 2.5; for
+now requests show as `◇ input requested: …` notices.
 
 ## Run
 
@@ -59,17 +90,19 @@ The composer always has focus: every printable key is typed into it.
 
 | Key | Action |
 | --- | --- |
-| `Enter` | Send the message (`chat.send`) |
+| `Enter` | Send the message (`chat.send`; `worker.send` in the worker view) |
 | `Shift+Enter` / `Alt+Enter` | New line (`Shift+Enter` needs a terminal with the kitty keyboard protocol, e.g. Ghostty or kitty) |
 | `Ctrl+V` | Paste from the clipboard: a png/jpeg/webp image is attached, anything else is pasted as text |
 | `Ctrl+X` | Remove the last attached image (so does `Backspace` while the composer is empty) |
-| `Esc` | Abort the running turn (`chat.abort`); when idle, clear the composer |
+| `Esc` | Abort the running turn (`chat.abort`); when idle, clear the composer. In the worker view: abort (`worker.abort`), else clear, else back to the central chat |
+| `Ctrl+O` | Open the selected worker's direct view; inside it, go back to the central chat |
+| `Ctrl+K` `Ctrl+K` | In the worker view: stop the worker (`worker.stop`); any other key after the first press cancels |
 | `Tab` | Expand / collapse the worker drawer |
 | `↑` / `↓` | Select a worker while the drawer is open |
 | Mouse wheel | Scroll the chat stream (3 lines per tick) |
 | `PgUp` / `PgDn` | Scroll the chat stream (10 lines) |
 | `Shift+drag` | Select text with the terminal (mouse capture is on, so a plain drag does not select) |
-| `Ctrl-R` | Refresh workers and chat (`worker.list` + `chat.history`) |
+| `Ctrl-R` | Refresh workers and chat (`worker.list` + `chat.history`), and the open worker's history |
 | `Ctrl-C` | Quit |
 
 Pasted text (bracketed paste) goes into the composer as-is, newlines included.
@@ -99,5 +132,5 @@ signal: `◐` starting/running, `▲` waiting_input, `●` idle/done, `■` fail
 `○` stopped/paused/handed_off. A worker with an open input request also shows
 `▲ N input`.
 
-The connection does not reconnect yet (sub-phase 2.5). If the daemon goes
+The connection does not reconnect yet (sub-phase 2.6). If the daemon goes
 away, the header shows `disconnected` and you restart the TUI.

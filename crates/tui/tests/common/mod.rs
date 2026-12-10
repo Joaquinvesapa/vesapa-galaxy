@@ -60,6 +60,8 @@ pub struct Seed {
 pub struct Daemon {
     pub dir: TempDir,
     pub url: String,
+    /// For test setup the TUI cannot do itself (e.g. spawning a worker).
+    pub manager: Arc<OrchestratorManager>,
 }
 
 pub async fn start_daemon(seed: Seed) -> Daemon {
@@ -100,7 +102,7 @@ pub async fn start_daemon(seed: Seed) -> Daemon {
         daemon_id: "daemon-tui-test".into(),
         ws_token,
         mcp_token: "unused".into(),
-        manager,
+        manager: Arc::clone(&manager),
     });
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -116,7 +118,7 @@ pub async fn start_daemon(seed: Seed) -> Daemon {
         format!(r#"{{"url":"{url}","port":0,"pid":1}}"#),
     )
     .unwrap();
-    Daemon { dir, url }
+    Daemon { dir, url, manager }
 }
 
 pub async fn next_message(connection: &mut client::Connection) -> ServerMessage {
