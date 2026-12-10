@@ -4,8 +4,9 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use rand::RngCore;
+use uuid::Uuid;
 
 /// Generates a cryptographically random 256-bit token encoded as 64 lowercase hex characters.
 pub fn generate_random_token() -> String {
@@ -17,33 +18,42 @@ pub fn generate_random_token() -> String {
 /// Loads an existing trimmed non-empty token from `path` or creates a new 256-bit random token.
 ///
 /// On Unix platforms, parent directories are ensured with `0700` permissions and the token file
-/// is created and enforced with `0600` permissions.
+/// is created and enforced with `0600` permissions. Symlinks at `path` or its parent are rejected.
 pub fn load_or_create_token(path: &Path) -> Result<String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
+        reject_symlink(parent)?;
         fs::create_dir_all(parent).with_context(|| {
             format!("failed to create token parent directory '{}'", parent.display())
         })?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).with_context(|| {
-                format!(
-                    "failed to set 0700 permissions on token directory '{}'",
-                    parent.display()
-                )
-            })?;
-        }
+        enforce_dir_permissions(parent)?;
     }
 
-    if path.exists() {
-        let existing = fs::read_to_string(path)
-            .with_context(|| format!("failed to read token file '{}'", path.display()))?;
-        let trimmed = existing.trim();
-        if !trimmed.is_empty() {
-            enforce_token_file_permissions(path)?;
-            return Ok(trimmed.to_string());
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!("refusing to follow symlink at token file '{}'", path.display());
+            }
+            if !meta.file_type().is_file() {
+                bail!(
+                    "refusing to use non-regular file as token file '{}'",
+                    path.display()
+                );
+            }
+            let existing = fs::read_to_string(path)
+                .with_context(|| format!("failed to read token file '{}'", path.display()))?;
+            let trimmed = existing.trim();
+            if !trimmed.is_empty() {
+                enforce_token_file_permissions(path)?;
+                return Ok(trimmed.to_string());
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!("failed to inspect token file metadata '{}'", path.display())
+            });
         }
     }
 
@@ -53,9 +63,78 @@ pub fn load_or_create_token(path: &Path) -> Result<String> {
     Ok(token)
 }
 
+pub(crate) fn reject_symlink(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!("refusing to follow symlink at '{}'", path.display());
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err).with_context(|| {
+            format!("failed to inspect metadata for '{}'", path.display())
+        }),
+    }
+}
+
+pub(crate) fn enforce_dir_permissions(path: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(path).with_context(|| {
+        format!("failed to inspect directory metadata '{}'", path.display())
+    })?;
+    if meta.file_type().is_symlink() {
+        bail!("refusing to follow symlink at directory '{}'", path.display());
+    }
+    if !meta.file_type().is_dir() {
+        bail!("expected directory at '{}'", path.display());
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).with_context(|| {
+            format!(
+                "failed to set 0700 permissions on directory '{}'",
+                path.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
 pub(crate) fn write_secret_file(path: &Path, contents: &[u8]) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!("refusing to follow symlink at secret file '{}'", path.display());
+            }
+            if !meta.file_type().is_file() {
+                bail!(
+                    "refusing to overwrite non-regular file '{}'",
+                    path.display()
+                );
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!("failed to inspect secret file metadata '{}'", path.display())
+            });
+        }
+    }
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("secret");
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}", Uuid::new_v4()));
+
     let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
 
     #[cfg(unix)]
     {
@@ -63,17 +142,65 @@ pub(crate) fn write_secret_file(path: &Path, contents: &[u8]) -> Result<()> {
         opts.mode(0o600);
     }
 
-    let mut file = opts
-        .open(path)
-        .with_context(|| format!("failed to open secret file '{}' for writing", path.display()))?;
-    file.write_all(contents)
-        .with_context(|| format!("failed to write secret file '{}'", path.display()))?;
-    file.flush()
-        .with_context(|| format!("failed to flush secret file '{}'", path.display()))?;
-    Ok(())
+    let write_res = (|| -> Result<()> {
+        let mut file = opts.open(&tmp_path).with_context(|| {
+            format!(
+                "failed to create temporary secret file '{}'",
+                tmp_path.display()
+            )
+        })?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .with_context(|| {
+                    format!(
+                        "failed to set 0600 permissions on temporary secret file '{}'",
+                        tmp_path.display()
+                    )
+                })?;
+        }
+
+        file.write_all(contents)
+            .with_context(|| format!("failed to write secret file '{}'", tmp_path.display()))?;
+        file.flush()
+            .with_context(|| format!("failed to flush secret file '{}'", tmp_path.display()))?;
+        drop(file);
+
+        reject_symlink(path)?;
+        fs::rename(&tmp_path, path).with_context(|| {
+            format!(
+                "failed to atomically replace secret file '{}'",
+                path.display()
+            )
+        })?;
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res
 }
 
 pub(crate) fn enforce_token_file_permissions(path: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(path).with_context(|| {
+        format!("failed to inspect secret file metadata '{}'", path.display())
+    })?;
+    if meta.file_type().is_symlink() {
+        bail!(
+            "refusing to change permissions on symlink '{}'",
+            path.display()
+        );
+    }
+    if !meta.file_type().is_file() {
+        bail!(
+            "refusing to change permissions on non-regular file '{}'",
+            path.display()
+        );
+    }
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -81,22 +208,19 @@ pub(crate) fn enforce_token_file_permissions(path: &Path) -> Result<()> {
             format!("failed to set 0600 permissions on '{}'", path.display())
         })?;
     }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-    }
     Ok(())
 }
 
-/// Compares two byte slices in constant time with respect to their contents.
+/// Compares two byte slices in constant time without early-returning on length mismatch.
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
+    let mut byte_diff = 0u8;
+    let max_len = a.len().max(b.len());
+    for i in 0..max_len {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        byte_diff |= x ^ y;
     }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
+    let diff = (a.len() ^ b.len()) | usize::from(std::hint::black_box(byte_diff));
     std::hint::black_box(diff) == 0
 }
 

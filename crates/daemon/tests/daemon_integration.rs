@@ -15,7 +15,7 @@ use orchestrator_core::runtime::{
 };
 use orchestrator_core::store::StateStore;
 use orchestrator_daemon::auth::{constant_time_eq, is_allowed_origin, load_or_create_token};
-use orchestrator_daemon::server::{DaemonState, build_router};
+use orchestrator_daemon::server::{DaemonState, build_router, seed_central_auth_from};
 use orchestrator_protocol::{
     AgentStreamEvent, ChatRole, ClientMessage, DeliveryMode, ImageAttachment, InputResponse,
     PendingInputKind, ServerMessage, WorkerStatus,
@@ -1160,5 +1160,240 @@ async fn websocket_worker_subscribe_returns_history_and_filters_worker_events() 
             .unwrap()
             .iter()
             .any(|(txt, mode)| txt == "direct message" && *mode == DeliveryMode::FollowUp)
+    );
+}
+
+#[test]
+fn load_or_create_token_rejects_dangling_symlinks_and_tightens_existing_permissions() {
+    let dir = TempDir::new().unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        // Dangling symlink must be rejected and target must not be created.
+        let target = dir.path().join("outside-target");
+        let link_dir = dir.path().join("link-parent");
+        std::fs::create_dir_all(&link_dir).unwrap();
+        let link_path = link_dir.join("token");
+        symlink(&target, &link_path).unwrap();
+
+        let err = load_or_create_token(&link_path).unwrap_err();
+        assert!(
+            err.to_string().to_lowercase().contains("symlink"),
+            "expected symlink rejection error, got: {err:#}"
+        );
+        assert!(
+            !target.exists(),
+            "dangling symlink target must not be created"
+        );
+
+        // Existing 0644 token in 0755 parent must be tightened to 0600 and 0700.
+        let perm_dir = dir.path().join("loose-parent");
+        std::fs::create_dir_all(&perm_dir).unwrap();
+        std::fs::set_permissions(&perm_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let token_path = perm_dir.join("token");
+        std::fs::write(&token_path, "existing-secret-token\n").unwrap();
+        std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let loaded = load_or_create_token(&token_path).unwrap();
+        assert_eq!(loaded, "existing-secret-token");
+        let parent_mode = std::fs::metadata(&perm_dir).unwrap().permissions().mode() & 0o777;
+        let file_mode = std::fs::metadata(&token_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(parent_mode, 0o700);
+        assert_eq!(file_mode, 0o600);
+    }
+
+    // Constant-time equality handles differing lengths and matching contents accurately.
+    assert!(constant_time_eq(b"", b""));
+    assert!(constant_time_eq(b"abcdef", b"abcdef"));
+    assert!(!constant_time_eq(b"abcdef", b"abcde"));
+    assert!(!constant_time_eq(b"abcde", b"abcdef"));
+    assert!(!constant_time_eq(b"", b"\0"));
+    assert!(!constant_time_eq(b"a\0", b"a"));
+}
+
+#[test]
+fn seed_central_auth_from_rejects_symlinks_and_tightens_existing_auth_file() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("auth.json"), r#"{"token":"from-source"}"#).unwrap();
+    std::fs::write(src.join("models.json"), r#"{"default":"m"}"#).unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        // 1. Dangling symlink at destination auth.json must be rejected.
+        let dst_link = dir.path().join("central-symlink-auth");
+        std::fs::create_dir_all(&dst_link).unwrap();
+        let victim = dir.path().join("victim-auth.json");
+        symlink(&victim, dst_link.join("auth.json")).unwrap();
+
+        let err = seed_central_auth_from(&dst_link, &src).unwrap_err();
+        assert!(
+            err.to_string().to_lowercase().contains("symlink"),
+            "expected symlink error for dest auth.json, got: {err:#}"
+        );
+        assert!(!victim.exists(), "symlink target must not be written");
+
+        // 2. Symlink at optional destination models.json must also be rejected.
+        let dst_opt_link = dir.path().join("central-symlink-models");
+        std::fs::create_dir_all(&dst_opt_link).unwrap();
+        let victim_models = dir.path().join("victim-models.json");
+        symlink(&victim_models, dst_opt_link.join("models.json")).unwrap();
+
+        let err = seed_central_auth_from(&dst_opt_link, &src).unwrap_err();
+        assert!(
+            err.to_string().to_lowercase().contains("symlink"),
+            "expected symlink error for dest models.json, got: {err:#}"
+        );
+        assert!(!victim_models.exists());
+
+        // 3. Existing 0644 auth.json in 0755 central_home must be tightened to 0600 / 0700 without overwriting.
+        let dst_existing = dir.path().join("central-existing");
+        std::fs::create_dir_all(&dst_existing).unwrap();
+        std::fs::set_permissions(&dst_existing, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let existing_auth = dst_existing.join("auth.json");
+        std::fs::write(&existing_auth, r#"{"token":"keep-existing"}"#).unwrap();
+        std::fs::set_permissions(&existing_auth, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        seed_central_auth_from(&dst_existing, &src).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&existing_auth).unwrap(),
+            r#"{"token":"keep-existing"}"#
+        );
+        let dir_mode = std::fs::metadata(&dst_existing)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        let auth_mode = std::fs::metadata(&existing_auth)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(auth_mode, 0o600);
+    }
+}
+
+#[tokio::test]
+async fn websocket_rejects_duplicate_origin_headers_and_binary_first_frame() {
+    let (_dir, host, _ws_token, _mcp_token, _runtime) = start_test_server().await;
+
+    // 1. Duplicate Origin headers (even when first is loopback) must be rejected with 403.
+    let mut dup_req = format!("ws://{host}/ws").into_client_request().unwrap();
+    dup_req
+        .headers_mut()
+        .append("Origin", "http://127.0.0.1:4390".parse().unwrap());
+    dup_req
+        .headers_mut()
+        .append("Origin", "https://attacker.example".parse().unwrap());
+    let err = tokio_tungstenite::connect_async(dup_req).await.unwrap_err();
+    assert!(
+        format!("{err}").contains("403"),
+        "expected 403 for duplicate Origin headers, got: {err}"
+    );
+
+    // Also reject duplicate loopback Origin headers.
+    let mut dup_loopback_req = format!("ws://{host}/ws").into_client_request().unwrap();
+    dup_loopback_req
+        .headers_mut()
+        .append("Origin", "http://127.0.0.1:4390".parse().unwrap());
+    dup_loopback_req
+        .headers_mut()
+        .append("Origin", "http://localhost:4390".parse().unwrap());
+    let err = tokio_tungstenite::connect_async(dup_loopback_req)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err}").contains("403"),
+        "expected 403 for duplicate loopback Origin headers, got: {err}"
+    );
+
+    // 2. Binary first frame before auth must return AuthError and close.
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{host}/ws"))
+        .await
+        .unwrap();
+    ws.send(WsMessage::Binary(vec![0x01, 0x02, 0x03].into()))
+        .await
+        .unwrap();
+    let frame = ws.next().await.unwrap().unwrap();
+    let msg: ServerMessage = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+    assert!(
+        matches!(msg, ServerMessage::AuthError { .. }),
+        "expected AuthError on binary first frame, got: {msg:?}"
+    );
+}
+
+#[tokio::test]
+async fn mcp_agent_message_with_cancelled_false_sends_text_normally() {
+    let (_dir, host, _ws_token, mcp_token, runtime) = start_test_server().await;
+    let http = reqwest::Client::new();
+
+    let spawn: Value = http
+        .post(format!("http://{host}/mcp"))
+        .bearer_auth(&mcp_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "agent_spawn",
+                "arguments": { "profile": "coder", "task": "Initial task" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let worker_val: Value =
+        serde_json::from_str(spawn["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let worker_id = worker_val["id"].as_str().unwrap().to_string();
+    let session = runtime.latest();
+
+    let resp: Value = http
+        .post(format!("http://{host}/mcp"))
+        .bearer_auth(&mcp_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "agent_message",
+                "arguments": {
+                    "worker_id": worker_id,
+                    "text": "hi from cancelled=false",
+                    "cancelled": false
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    assert_eq!(
+        resp["result"]["isError"], false,
+        "expected success when cancelled=false with text, got: {resp}"
+    );
+    let payload: Value =
+        serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(payload["kind"], "message_sent");
+    assert!(
+        session
+            .sent_messages
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(txt, _)| txt == "hi from cancelled=false"),
+        "worker session should have received the text message"
     );
 }

@@ -1069,3 +1069,98 @@ async fn shutdown_force_kills_unresponsive_child_after_timeout() {
     }
     assert!(saw_exited, "expected Exited event after force-kill");
 }
+
+#[tokio::test]
+async fn mcp_json_rejects_symlinks_hardens_home_dir_0700_and_writes_0600() {
+    let tmp = TempDir::new().unwrap();
+    let script = write_fake_agent(&tmp);
+    let runtime = PiRpcRuntime::new().with_startup_timeout(Duration::from_secs(5));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        // 1. Dangling symlink at home_dir/mcp.json must be rejected before spawning.
+        let link_home = tmp.path().join("symlink-home");
+        std::fs::create_dir_all(&link_home).unwrap();
+        let target = tmp.path().join("outside-mcp.json");
+        symlink(&target, link_home.join("mcp.json")).unwrap();
+
+        let mut bad_spec = base_spec(&script, tmp.path());
+        bad_spec.home_dir = Some(link_home.clone());
+        bad_spec.mcp_servers = vec![McpServerConfig::http_bearer(
+            "orchestrator",
+            "http://127.0.0.1:43210/mcp",
+            "top-secret-bearer-token",
+        )];
+
+        let err = match runtime.spawn(bad_spec).await {
+            Ok(_) => panic!("expected symlink rejection when writing mcp.json"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().to_lowercase().contains("symlink"),
+            "expected symlink error, got: {err:#}"
+        );
+        assert!(
+            !target.exists(),
+            "symlink target must not be created by write_mcp_json"
+        );
+
+        // 2. Existing loose 0755 home_dir must be hardened to 0700 and mcp.json written as 0600.
+        let home_dir = tmp.path().join("hardened-home");
+        std::fs::create_dir_all(&home_dir).unwrap();
+        std::fs::set_permissions(&home_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut spec = base_spec(&script, tmp.path());
+        spec.home_dir = Some(home_dir.clone());
+        spec.mcp_servers = vec![McpServerConfig::http_bearer(
+            "orchestrator",
+            "http://127.0.0.1:43210/mcp",
+            "top-secret-bearer-token",
+        )];
+
+        let session = runtime.spawn(spec).await.expect("spawn with hardened home");
+
+        let home_mode = std::fs::metadata(&home_dir).unwrap().permissions().mode() & 0o777;
+        let mcp_mode = std::fs::metadata(home_dir.join("mcp.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(home_mode, 0o700, "home_dir should be hardened to 0700");
+        assert_eq!(mcp_mode, 0o600, "mcp.json should have mode 0600");
+
+        session.shutdown().await.expect("shutdown");
+    }
+}
+
+#[test]
+fn mcp_server_config_debug_redacts_bearer_token() {
+    let secret = "super-secret-bearer-token-9876543210";
+    let cfg = McpServerConfig::http_bearer(
+        "orchestrator",
+        "http://127.0.0.1:43210/mcp",
+        secret,
+    );
+
+    let dbg = format!("{cfg:?}");
+    assert!(
+        !dbg.contains(secret),
+        "Debug output must not leak bearer token: {dbg}"
+    );
+    assert!(
+        dbg.contains("Authorization") && dbg.contains("<redacted>"),
+        "Debug output should show header key with <redacted>: {dbg}"
+    );
+
+    let spec = SpawnSpec {
+        mcp_servers: vec![cfg],
+        ..Default::default()
+    };
+    let spec_dbg = format!("{spec:?}");
+    assert!(
+        !spec_dbg.contains(secret),
+        "SpawnSpec Debug output must not leak bearer token: {spec_dbg}"
+    );
+}

@@ -30,14 +30,18 @@ pub async fn handle_ws_upgrade(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let origin = match headers.get(ORIGIN) {
-        Some(val) => match val.to_str() {
+    let mut origins = headers.get_all(ORIGIN).iter();
+    let origin = match (origins.next(), origins.next()) {
+        (None, _) => None,
+        (Some(_), Some(_)) => {
+            return (StatusCode::FORBIDDEN, "duplicate Origin headers").into_response();
+        }
+        (Some(val), None) => match val.to_str() {
             Ok(s) => Some(s),
             Err(_) => {
                 return (StatusCode::FORBIDDEN, "invalid Origin header").into_response();
             }
         },
-        None => None,
     };
 
     if !is_allowed_origin(origin) {

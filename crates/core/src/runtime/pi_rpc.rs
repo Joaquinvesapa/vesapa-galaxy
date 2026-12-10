@@ -6,6 +6,7 @@
 //! and `extension_ui_request`/`extension_ui_response` bridging.
 
 use std::collections::{HashMap, VecDeque};
+use std::io::Write;
 use std::path::Path;
 use std::process::Stdio;
 use std::str::FromStr;
@@ -24,6 +25,7 @@ use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::sync::{Mutex, broadcast, oneshot, watch};
 use tokio::time::{Instant, timeout};
 use tracing::{debug, warn};
+use uuid::Uuid;
 
 use crate::runtime::{
     AgentRuntime, AgentSession, McpServerConfig, McpTransport, PromptDisposition, SessionState,
@@ -648,9 +650,10 @@ impl AgentSession for PiRpcSession {
 
 async fn prepare_isolation_dirs_and_mcp(spec: &SpawnSpec) -> Result<()> {
     if let Some(home_dir) = &spec.home_dir {
-        tokio::fs::create_dir_all(home_dir)
+        let dir = home_dir.clone();
+        tokio::task::spawn_blocking(move || ensure_hardened_dir(&dir))
             .await
-            .with_context(|| format!("failed to create home_dir `{}`", home_dir.display()))?;
+            .context("home_dir hardening task panicked")??;
     }
     if let Some(session_dir) = &spec.session_dir {
         tokio::fs::create_dir_all(session_dir).await.with_context(|| {
@@ -663,6 +666,47 @@ async fn prepare_isolation_dirs_and_mcp(spec: &SpawnSpec) -> Result<()> {
             anyhow!("mcp_servers requires an isolated SpawnSpec::home_dir to write mcp.json")
         })?;
         write_mcp_json(home_dir, &spec.mcp_servers).await?;
+    }
+
+    Ok(())
+}
+
+fn ensure_hardened_dir(dir: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!("refusing to follow symlink at home_dir `{}`", dir.display());
+            }
+            if !meta.file_type().is_dir() {
+                bail!("home_dir `{}` is not a directory", dir.display());
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(dir)
+                .with_context(|| format!("failed to create home_dir `{}`", dir.display()))?;
+        }
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("failed to inspect home_dir `{}`", dir.display()));
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = std::fs::symlink_metadata(dir)
+            .with_context(|| format!("failed to inspect home_dir `{}`", dir.display()))?;
+        if meta.file_type().is_symlink() {
+            bail!("refusing to follow symlink at home_dir `{}`", dir.display());
+        }
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).with_context(
+            || {
+                format!(
+                    "failed to set 0700 permissions on home_dir `{}`",
+                    dir.display()
+                )
+            },
+        )?;
     }
 
     Ok(())
@@ -722,19 +766,85 @@ async fn write_mcp_json(home_dir: &Path, servers: &[McpServerConfig]) -> Result<
 
     let doc = json!({ "mcpServers": mcp_servers });
     let bytes = serde_json::to_vec_pretty(&doc).context("failed to serialize mcp.json")?;
-    let path = home_dir.join("mcp.json");
-    tokio::fs::write(&path, bytes)
+    let home_dir = home_dir.to_path_buf();
+
+    tokio::task::spawn_blocking(move || write_mcp_json_sync(&home_dir, &bytes))
         .await
-        .with_context(|| format!("failed to write `{}`", path.display()))?;
+        .context("write_mcp_json task panicked")?
+}
+
+fn write_mcp_json_sync(home_dir: &Path, bytes: &[u8]) -> Result<()> {
+    ensure_hardened_dir(home_dir)?;
+
+    let path = home_dir.join("mcp.json");
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!("refusing to follow symlink at `{}`", path.display());
+            }
+            if !meta.file_type().is_file() {
+                bail!("refusing to overwrite non-regular file `{}`", path.display());
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("failed to inspect metadata for `{}`", path.display()));
+        }
+    }
+
+    let tmp_path = home_dir.join(format!(".mcp.json.tmp.{}", Uuid::new_v4()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
 
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = std::fs::Permissions::from_mode(0o600);
-        let _ = tokio::fs::set_permissions(&path, perms).await;
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
 
-    Ok(())
+    let write_res = (|| -> Result<()> {
+        let mut file = opts.open(&tmp_path).with_context(|| {
+            format!(
+                "failed to create temporary mcp.json file `{}`",
+                tmp_path.display()
+            )
+        })?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .with_context(|| {
+                    format!(
+                        "failed to set 0600 permissions on temporary mcp.json `{}`",
+                        tmp_path.display()
+                    )
+                })?;
+        }
+
+        file.write_all(bytes)
+            .with_context(|| format!("failed to write `{}`", tmp_path.display()))?;
+        file.flush()
+            .with_context(|| format!("failed to flush `{}`", tmp_path.display()))?;
+        drop(file);
+
+        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+            if meta.file_type().is_symlink() {
+                bail!("refusing to follow symlink at `{}`", path.display());
+            }
+        }
+
+        std::fs::rename(&tmp_path, &path).with_context(|| {
+            format!("failed to atomically replace `{}`", path.display())
+        })?;
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    write_res
 }
 
 fn build_cli_args(spec: &SpawnSpec) -> Vec<String> {

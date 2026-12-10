@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use axum::extract::State;
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -12,7 +12,9 @@ use orchestrator_core::manager::OrchestratorManager;
 use orchestrator_protocol::PROTOCOL_VERSION;
 use serde_json::{Value, json};
 
-use crate::auth::{enforce_token_file_permissions, write_secret_file};
+use crate::auth::{
+    enforce_dir_permissions, enforce_token_file_permissions, reject_symlink, write_secret_file,
+};
 use crate::{mcp, ws};
 
 /// Neutral system instructions appended to the central orchestrator session.
@@ -73,9 +75,31 @@ pub fn seed_central_auth(central_home: &Path) -> Result<()> {
 
 /// Seeds `central_home` from an explicit `source_dir` (separated for deterministic testing).
 pub fn seed_central_auth_from(central_home: &Path, source_dir: &Path) -> Result<()> {
+    reject_symlink(central_home)?;
     let dest_auth = central_home.join("auth.json");
-    if dest_auth.exists() {
-        return Ok(());
+    reject_symlink(&dest_auth)?;
+    for optional_name in ["models.json", "settings.json"] {
+        reject_symlink(&central_home.join(optional_name))?;
+    }
+
+    match fs::symlink_metadata(&dest_auth) {
+        Ok(meta) => {
+            if !meta.file_type().is_file() {
+                bail!(
+                    "refusing to use non-regular file at '{}'",
+                    dest_auth.display()
+                );
+            }
+            enforce_dir_permissions(central_home)?;
+            enforce_token_file_permissions(&dest_auth)?;
+            return Ok(());
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!("failed to inspect metadata for '{}'", dest_auth.display())
+            });
+        }
     }
 
     let src_auth = source_dir.join("auth.json");
@@ -89,27 +113,28 @@ pub fn seed_central_auth_from(central_home: &Path, source_dir: &Path) -> Result<
             central_home.display()
         )
     })?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(central_home, fs::Permissions::from_mode(0o700)).with_context(
-            || {
-                format!(
-                    "failed to set 0700 permissions on central home '{}'",
-                    central_home.display()
-                )
-            },
-        )?;
-    }
+    enforce_dir_permissions(central_home)?;
 
     copy_secret_file(&src_auth, &dest_auth)?;
 
     for optional_name in ["models.json", "settings.json"] {
         let src = source_dir.join(optional_name);
         let dst = central_home.join(optional_name);
-        if src.is_file() && !dst.exists() {
-            copy_secret_file(&src, &dst)?;
+        if src.is_file() {
+            match fs::symlink_metadata(&dst) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    bail!("refusing to follow symlink at '{}'", dst.display());
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    copy_secret_file(&src, &dst)?;
+                }
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!("failed to inspect metadata for '{}'", dst.display())
+                    });
+                }
+            }
         }
     }
 

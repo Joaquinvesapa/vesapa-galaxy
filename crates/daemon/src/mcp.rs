@@ -295,7 +295,7 @@ async fn handle_agent_message(state: &DaemonState, args: Value) -> Result<Value>
         || parsed.confirmed.is_some()
         || parsed.selected.is_some()
         || parsed.value.is_some()
-        || parsed.cancelled.is_some();
+        || parsed.cancelled == Some(true);
 
     if has_input_fields {
         let request_id = match parsed.request_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {

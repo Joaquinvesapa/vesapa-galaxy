@@ -2,7 +2,8 @@
 
 pub mod pi_rpc;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -16,7 +17,7 @@ use tokio::sync::broadcast;
 pub use pi_rpc::{PiRpcRuntime, PiRpcSession};
 
 /// Transport configuration for a single MCP server written to an agent's isolated `mcp.json`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "transport", rename_all = "snake_case")]
 pub enum McpTransport {
     Http {
@@ -33,6 +34,40 @@ pub enum McpTransport {
         #[serde(default)]
         cwd: Option<PathBuf>,
     },
+}
+
+impl fmt::Debug for McpTransport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Http { url, headers } => {
+                let redacted_headers: BTreeMap<&str, &str> = headers
+                    .keys()
+                    .map(|k| (k.as_str(), "<redacted>"))
+                    .collect();
+                f.debug_struct("Http")
+                    .field("url", url)
+                    .field("headers", &redacted_headers)
+                    .finish()
+            }
+            Self::Stdio {
+                command,
+                args,
+                env,
+                cwd,
+            } => {
+                let redacted_env: BTreeMap<&str, &str> = env
+                    .keys()
+                    .map(|k| (k.as_str(), "<redacted>"))
+                    .collect();
+                f.debug_struct("Stdio")
+                    .field("command", command)
+                    .field("args", args)
+                    .field("env", &redacted_env)
+                    .field("cwd", cwd)
+                    .finish()
+            }
+        }
+    }
 }
 
 /// Declarative MCP server entry attached to a spawned agent session.

@@ -508,7 +508,62 @@ impl OrchestratorManager {
         let central_dir = self.config.data_dir.join("central");
         let home_dir = central_dir.join("home");
         let session_dir = central_dir.join("sessions");
-        std::fs::create_dir_all(&home_dir)?;
+
+        match std::fs::symlink_metadata(&home_dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(anyhow!(
+                        "refusing to follow symlink at central home directory '{}'",
+                        home_dir.display()
+                    ));
+                }
+                if !meta.file_type().is_dir() {
+                    return Err(anyhow!(
+                        "central home path '{}' is not a directory",
+                        home_dir.display()
+                    ));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir_all(&home_dir).with_context(|| {
+                    format!(
+                        "failed to create central home directory '{}'",
+                        home_dir.display()
+                    )
+                })?;
+            }
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "failed to inspect central home directory '{}'",
+                        home_dir.display()
+                    )
+                });
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let meta = std::fs::symlink_metadata(&home_dir).with_context(|| {
+                format!(
+                    "failed to inspect central home directory '{}'",
+                    home_dir.display()
+                )
+            })?;
+            if meta.file_type().is_symlink() {
+                return Err(anyhow!(
+                    "refusing to follow symlink at central home directory '{}'",
+                    home_dir.display()
+                ));
+            }
+            std::fs::set_permissions(&home_dir, std::fs::Permissions::from_mode(0o700))
+                .with_context(|| {
+                    format!(
+                        "failed to set 0700 permissions on central home directory '{}'",
+                        home_dir.display()
+                    )
+                })?;
+        }
         std::fs::create_dir_all(&session_dir)?;
 
         let active = self
