@@ -13,6 +13,7 @@ use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind,
 };
 
+use crate::ask::{self, AskBox, Choice, Prompt};
 use crate::attach::{
     self, AttachError, Attachment, Clipboard, ClipboardContent, MAX_ATTACHMENTS, WlPaste,
 };
@@ -81,8 +82,12 @@ pub struct App {
     pub connection: ConnectionState,
     /// Sorted by `updated_at` descending (most recent activity first).
     pub workers: Vec<WorkerRecord>,
-    /// Open pending inputs only.
+    /// Open pending inputs of workers only.
     pub pending_inputs: Vec<PendingInputRecord>,
+    /// Open input requests of Central (`chat.needs_input`), oldest first.
+    pub central_inputs: Vec<Prompt>,
+    /// The ask box answering those requests.
+    pub ask: AskBox,
     pub selected_worker_id: Option<String>,
     pub chat: ChatStream,
     /// The open direct worker view (Ctrl+O), if any.
@@ -112,6 +117,8 @@ impl App {
             connection: ConnectionState::Connecting { url: url.into() },
             workers: Vec::new(),
             pending_inputs: Vec::new(),
+            central_inputs: Vec::new(),
+            ask: AskBox::default(),
             selected_worker_id: None,
             chat: ChatStream::default(),
             worker_view: None,
@@ -178,6 +185,13 @@ impl App {
                     .into_iter()
                     .filter(|input| input.status == PendingInputStatus::Open)
                     .collect();
+                let open: Vec<String> = self.pending_inputs.iter().map(|p| p.id.clone()).collect();
+                self.ask.answering.retain(|id| {
+                    open.contains(id) || self.central_inputs.iter().any(|p| &p.request_id == id)
+                });
+                for id in open {
+                    self.prompt_arrived(&id);
+                }
                 self.normalize_selection();
                 if self.worker_view.is_some() && self.viewed_worker().is_none() {
                     self.close_worker_view();
@@ -213,18 +227,50 @@ impl App {
                 if input.status == PendingInputStatus::Open
                     && !self.pending_inputs.iter().any(|p| p.id == input.id)
                 {
+                    let id = input.id.clone();
                     self.pending_inputs.push(input);
+                    self.prompt_arrived(&id);
                 }
             }
-            ServerMessage::WorkerInputResolved { request_id, .. } => {
-                self.pending_inputs.retain(|p| p.id != request_id);
+            ServerMessage::WorkerInputResolved {
+                request_id, status, ..
+            } => self.prompt_resolved(&request_id, status),
+            ServerMessage::ChatNeedsInput {
+                request_id,
+                kind,
+                prompt,
+                options,
+            } => {
+                if !self
+                    .central_inputs
+                    .iter()
+                    .any(|p| p.request_id == request_id)
+                {
+                    self.central_inputs.push(Prompt {
+                        request_id: request_id.clone(),
+                        worker_id: None,
+                        kind,
+                        prompt,
+                        options: options.unwrap_or_default(),
+                    });
+                    self.prompt_arrived(&request_id);
+                }
+            }
+            ServerMessage::ChatInputResolved { request_id, status } => {
+                self.prompt_resolved(&request_id, status);
             }
             ServerMessage::ChatSnapshot {
                 session_id,
                 messages,
                 has_more,
                 ..
-            } => self.chat.load_snapshot(session_id, messages, has_more),
+            } => {
+                // The daemon resends Central's open requests right after it.
+                for prompt in std::mem::take(&mut self.central_inputs) {
+                    self.ask.answering.remove(&prompt.request_id);
+                }
+                self.chat.load_snapshot(session_id, messages, has_more);
+            }
             ServerMessage::ChatEvent { event } => self.chat.apply_event(event),
             ServerMessage::WorkerHistory { worker_id, events } => {
                 let busy = self
@@ -251,9 +297,14 @@ impl App {
                 {
                     view.stream.entries.push(not_sent);
                 }
+                if code == "worker_respond_input_failed" || code == "chat_respond_input_failed" {
+                    // The error names no request: show every unconfirmed answer again.
+                    self.ask.answering.clear();
+                    self.ask.hidden = false;
+                }
                 self.last_error = Some(format!("{code}: {message}"));
             }
-            // Profiles and input prompts arrive in later sub-phases.
+            // Profiles arrive in a later sub-phase.
             _ => {}
         }
     }
@@ -270,6 +321,11 @@ impl App {
     /// it Enter sends to the worker, Esc aborts its turn, else clears the
     /// composer, else goes back to the central chat, and Ctrl+K pressed
     /// twice stops the worker (any other key cancels the first press).
+    ///
+    /// While an input request's ask box is open it has the keyboard:
+    /// ↑/↓ or j/k choose, Enter answers, Tab/Shift+Tab move between
+    /// requests, Esc hides it; Ctrl+] hides or shows it anywhere. Ctrl-C,
+    /// Ctrl+O, Ctrl+K, Ctrl-R and PgUp/PgDn keep working.
     pub fn on_key(&mut self, key: KeyEvent) -> Vec<ClientMessage> {
         if key.kind != KeyEventKind::Press {
             return Vec::new();
@@ -284,6 +340,17 @@ impl App {
             if key.code == KeyCode::Esc {
                 return Vec::new();
             }
+        }
+        // Ctrl+] arrives as ']' with the kitty keyboard protocol and as '5'
+        // from legacy terminals (0x1D).
+        if ctrl && matches!(key.code, KeyCode::Char(']') | KeyCode::Char('5')) {
+            self.toggle_ask();
+            return Vec::new();
+        }
+        if self.ask_open()
+            && let Some(messages) = self.on_ask_key(key)
+        {
+            return messages;
         }
         let newline = key
             .modifiers
@@ -378,6 +445,10 @@ impl App {
     /// Bracketed paste goes into the composer verbatim (newlines included),
     /// unless it names image files: those are attached instead.
     pub fn on_paste(&mut self, text: &str) {
+        if self.ask_open() && self.focused_choice() == Some(Choice::Field) {
+            self.ask.field.insert_str(text);
+            return;
+        }
         let Some(paths) = attach::image_paths(text) else {
             self.composer.insert_str(text);
             return;
@@ -526,6 +597,7 @@ impl App {
         });
         self.drawer_open = false;
         self.last_error = None;
+        self.reset_ask_view();
         vec![ClientMessage::WorkerSubscribe { worker_id }]
     }
 
@@ -543,6 +615,7 @@ impl App {
         self.composer = view.central_composer;
         self.attachments = view.central_attachments;
         self.stream_scroll = view.central_scroll;
+        self.reset_ask_view();
         Some(view.worker_id)
     }
 
@@ -568,6 +641,222 @@ impl App {
         }
         vec![ClientMessage::WorkerStop {
             worker_id: view.worker_id.clone(),
+        }]
+    }
+
+    /// Open requests the current view shows, in box order: in the central
+    /// chat Central's first, then every worker's; in a direct worker view
+    /// only that worker's. Requests answered here and not yet resolved are left out.
+    pub fn visible_prompts(&self) -> Vec<Prompt> {
+        let viewed = self.viewed_worker_id();
+        let central = self
+            .central_inputs
+            .iter()
+            .filter(|_| viewed.is_none())
+            .cloned();
+        let workers = self
+            .pending_inputs
+            .iter()
+            .filter(|p| viewed.is_none_or(|id| p.worker_id == id))
+            .map(Prompt::from_record);
+        central
+            .chain(workers)
+            .filter(|p| !self.ask.answering.contains(&p.request_id))
+            .collect()
+    }
+
+    /// The ask box has the keyboard: a request is open here and not hidden.
+    pub fn ask_open(&self) -> bool {
+        !self.ask.hidden && !self.visible_prompts().is_empty()
+    }
+
+    /// The request on the ask box and its position among the visible ones.
+    pub fn prompt_position(&self) -> Option<(usize, usize)> {
+        let prompts = self.visible_prompts();
+        if prompts.is_empty() {
+            return None;
+        }
+        let idx = self
+            .ask
+            .current
+            .as_ref()
+            .and_then(|id| prompts.iter().position(|p| &p.request_id == id))
+            .unwrap_or(0);
+        Some((idx, prompts.len()))
+    }
+
+    pub fn focused_prompt(&self) -> Option<Prompt> {
+        let (idx, _) = self.prompt_position()?;
+        self.visible_prompts().into_iter().nth(idx)
+    }
+
+    fn focused_choice(&self) -> Option<Choice> {
+        let choices = self.focused_prompt()?.choices();
+        let idx = self.ask.choice.min(choices.len() - 1);
+        choices.into_iter().nth(idx)
+    }
+
+    /// Who asked, for notices and the box header.
+    pub fn prompt_owner(&self, prompt: &Prompt) -> String {
+        match &prompt.worker_id {
+            None => "Central".to_string(),
+            Some(id) => self
+                .workers
+                .iter()
+                .find(|w| &w.id == id)
+                .map_or_else(|| id.clone(), |w| w.label.clone()),
+        }
+    }
+
+    /// A request id seen for the first time shows the box again (when this
+    /// view shows it) and keeps it on the request it already showed.
+    fn prompt_arrived(&mut self, request_id: &str) {
+        if !self.ask.seen.insert(request_id.to_string()) {
+            return;
+        }
+        let visible = self.visible_prompts();
+        if !visible.iter().any(|p| p.request_id == request_id) {
+            return;
+        }
+        if self.ask.current.is_none() && !self.ask.hidden {
+            // Pin the request already on screen so the newcomer does not replace it.
+            self.ask.current = visible
+                .iter()
+                .find(|p| p.request_id != request_id)
+                .map(|p| p.request_id.clone());
+        }
+        self.ask.hidden = false;
+    }
+
+    /// The daemon resolved a request: drop it, and say so when it was
+    /// answered somewhere else while this view showed it.
+    fn prompt_resolved(&mut self, request_id: &str, status: PendingInputStatus) {
+        let shown = self
+            .visible_prompts()
+            .into_iter()
+            .find(|p| p.request_id == request_id);
+        let answered_here = self.ask.answering.remove(request_id);
+        self.pending_inputs.retain(|p| p.id != request_id);
+        self.central_inputs.retain(|p| p.request_id != request_id);
+        if self.ask.current.as_deref() == Some(request_id) {
+            self.ask.focus(None);
+        }
+        if let Some(prompt) = shown
+            && !answered_here
+        {
+            let text = format!(
+                "input {} elsewhere: {}",
+                status.as_str(),
+                prompt.prompt.lines().next().unwrap_or_default()
+            );
+            self.push_prompt_notice(&prompt, text);
+        }
+    }
+
+    /// A notice about `prompt` in the stream on screen, naming who asked
+    /// unless this is that worker's own view.
+    fn push_prompt_notice(&mut self, prompt: &Prompt, text: String) {
+        let own_view =
+            prompt.worker_id.is_some() && prompt.worker_id.as_deref() == self.viewed_worker_id();
+        let text = if own_view {
+            text
+        } else {
+            format!("{}: {text}", self.prompt_owner(prompt))
+        };
+        match &mut self.worker_view {
+            Some(view) => view.stream.entries.push(ChatEntry::Notice(text)),
+            None => self.chat.entries.push(ChatEntry::Notice(text)),
+        }
+    }
+
+    /// Ctrl+]: hide the box to read the stream, or show it again.
+    fn toggle_ask(&mut self) {
+        if self.visible_prompts().is_empty() {
+            self.last_error = Some("no input request pending".into());
+            return;
+        }
+        self.ask.hidden = !self.ask.hidden;
+    }
+
+    /// A new view starts with its box shown on its first request.
+    fn reset_ask_view(&mut self) {
+        self.ask.hidden = false;
+        self.ask.focus(None);
+    }
+
+    /// Keys while the ask box has focus. `None` lets the key through to the
+    /// global bindings (Ctrl-C, Ctrl+O, Ctrl+K, Ctrl-R, PgUp/PgDn).
+    fn on_ask_key(&mut self, key: KeyEvent) -> Option<Vec<ClientMessage>> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let prompt = self.focused_prompt()?;
+        let choices = prompt.choices();
+        let last = choices.len() - 1;
+        let on_field = choices.get(self.ask.choice.min(last)) == Some(&Choice::Field);
+        match key.code {
+            KeyCode::Char('c' | 'o' | 'k' | 'r') if ctrl => return None,
+            KeyCode::PageUp | KeyCode::PageDown => return None,
+            KeyCode::Up => self.ask.choice = self.ask.choice.min(last).saturating_sub(1),
+            KeyCode::Down => self.ask.choice = (self.ask.choice + 1).min(last),
+            KeyCode::Char('k') if !ctrl && !on_field => {
+                self.ask.choice = self.ask.choice.min(last).saturating_sub(1);
+            }
+            KeyCode::Char('j') if !ctrl && !on_field => {
+                self.ask.choice = (self.ask.choice + 1).min(last);
+            }
+            KeyCode::Tab => self.cycle_prompt(1),
+            KeyCode::BackTab => self.cycle_prompt(-1),
+            KeyCode::Esc => self.ask.hidden = true,
+            KeyCode::Enter => {
+                return Some(self.answer(&prompt, &choices[self.ask.choice.min(last)]));
+            }
+            KeyCode::Char(c) if on_field && !ctrl => self.ask.field.insert_char(c),
+            KeyCode::Backspace if on_field => self.ask.field.backspace(),
+            KeyCode::Delete if on_field => self.ask.field.delete(),
+            KeyCode::Left if on_field => self.ask.field.left(),
+            KeyCode::Right if on_field => self.ask.field.right(),
+            KeyCode::Home if on_field => self.ask.field.home(),
+            KeyCode::End if on_field => self.ask.field.end(),
+            _ => {}
+        }
+        Some(Vec::new())
+    }
+
+    /// Tab / Shift+Tab: the next or previous request, wrapping around.
+    fn cycle_prompt(&mut self, delta: isize) {
+        let prompts = self.visible_prompts();
+        let Some((idx, len)) = self.prompt_position() else {
+            return;
+        };
+        let next = (idx as isize + delta).rem_euclid(len as isize) as usize;
+        self.ask.focus(Some(prompts[next].request_id.clone()));
+    }
+
+    /// Enter: sends the highlighted answer; the request stays pending
+    /// until the daemon's resolution event (or comes back on an error).
+    fn answer(&mut self, prompt: &Prompt, choice: &Choice) -> Vec<ClientMessage> {
+        if !self.is_connected() {
+            self.last_error = Some("not connected to the daemon".into());
+            return Vec::new();
+        }
+        let Some(response) = choice.response(self.ask.field.text()) else {
+            self.last_error = Some("type an answer first".into());
+            return Vec::new();
+        };
+        self.last_error = None;
+        self.ask.answering.insert(prompt.request_id.clone());
+        self.ask.focus(None);
+        self.push_prompt_notice(prompt, ask::describe(&response));
+        let request_id = prompt.request_id.clone();
+        vec![match &prompt.worker_id {
+            Some(worker_id) => ClientMessage::WorkerRespondInput {
+                worker_id: worker_id.clone(),
+                request_id,
+                response,
+            },
+            None => ClientMessage::ChatRespondInput {
+                request_id,
+                response,
+            },
         }]
     }
 
@@ -619,7 +908,8 @@ pub(crate) mod tests {
     use super::*;
     use crate::chat::ChatEntry;
     use orchestrator_protocol::{
-        AgentStreamEvent, ChatMessage, ChatRole, DeliveryMode, PendingInputKind, WorkerStatus,
+        AgentStreamEvent, ChatMessage, ChatRole, DeliveryMode, InputResponse, PendingInputKind,
+        WorkerStatus,
     };
     use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 
@@ -1253,6 +1543,8 @@ pub(crate) mod tests {
             ],
         });
         assert_eq!(ids(&app), ["a", "b", "c"]);
+        // The open requests take the keyboard; hide them to use the drawer.
+        app.on_key(ctrl(']'));
 
         // Select the last row ("c"), then dismiss it -> clamps selection to new last row ("b").
         app.on_key(press(KeyCode::Tab));
@@ -1651,6 +1943,452 @@ pub(crate) mod tests {
         assert_eq!(
             app.last_error.as_deref(),
             Some("worker_send_failed: runtime 'gentle-shell' is not registered")
+        );
+    }
+
+    // --- needs_input prompts (T5, S7) ---
+
+    fn input(
+        id: &str,
+        worker_id: &str,
+        kind: PendingInputKind,
+        options: &[&str],
+    ) -> PendingInputRecord {
+        PendingInputRecord {
+            kind,
+            prompt: format!("question {id}?"),
+            options: (!options.is_empty()).then(|| options.iter().map(|o| o.to_string()).collect()),
+            ..pending(id, worker_id)
+        }
+    }
+
+    fn central_input(id: &str, kind: PendingInputKind, options: &[&str]) -> ServerMessage {
+        ServerMessage::ChatNeedsInput {
+            request_id: id.into(),
+            kind,
+            prompt: format!("central {id}?"),
+            options: (!options.is_empty()).then(|| options.iter().map(|o| o.to_string()).collect()),
+        }
+    }
+
+    fn with_workers() -> App {
+        let mut app = connected();
+        app.apply(ServerMessage::WorkerSnapshot {
+            workers: vec![
+                worker("a", WorkerStatus::Idle, 2),
+                worker("b", WorkerStatus::Running, 1),
+            ],
+            pending_inputs: vec![],
+        });
+        app
+    }
+
+    fn focused(app: &App) -> Option<String> {
+        app.focused_prompt().map(|p| p.request_id)
+    }
+
+    fn respond(worker_id: &str, request_id: &str, response: InputResponse) -> ClientMessage {
+        ClientMessage::WorkerRespondInput {
+            worker_id: worker_id.into(),
+            request_id: request_id.into(),
+            response,
+        }
+    }
+
+    #[test]
+    fn a_worker_prompt_takes_the_keyboard_and_enter_approves_it() {
+        let mut app = with_workers();
+        type_text(&mut app, "draft");
+        app.apply(ServerMessage::WorkerNeedsInput {
+            input: pending("p1", "a"),
+        });
+        assert!(app.ask_open());
+        assert_eq!(focused(&app).as_deref(), Some("p1"));
+
+        // Keys go to the box, not the composer; j/k and arrows move.
+        assert_eq!(app.on_key(press(KeyCode::Char('x'))), vec![]);
+        assert_eq!(app.composer.text(), "draft");
+        app.on_key(press(KeyCode::Char('j')));
+        assert_eq!(app.ask.choice, 1);
+        app.on_key(press(KeyCode::Down));
+        assert_eq!(app.ask.choice, 2);
+        app.on_key(press(KeyCode::Down));
+        assert_eq!(app.ask.choice, 2, "clamped at Cancel request");
+        app.on_key(press(KeyCode::Char('k')));
+        app.on_key(press(KeyCode::Up));
+        assert_eq!(app.ask.choice, 0);
+
+        assert_eq!(
+            app.on_key(press(KeyCode::Enter)),
+            vec![respond(
+                "a",
+                "p1",
+                InputResponse::Confirmed { confirmed: true }
+            )]
+        );
+        // Sent: the box closes, but the request stays pending until the daemon resolves it.
+        assert!(!app.ask_open());
+        assert_eq!(app.pending_count("a"), 1);
+        assert_eq!(
+            app.chat.entries.last(),
+            Some(&ChatEntry::Notice("label-a: input approved".into()))
+        );
+        // The keyboard is back in the composer.
+        type_text(&mut app, "!");
+        assert_eq!(app.composer.text(), "draft!");
+
+        app.apply(ServerMessage::WorkerInputResolved {
+            worker_id: "a".into(),
+            request_id: "p1".into(),
+            status: PendingInputStatus::Answered,
+        });
+        assert_eq!(app.pending_count("a"), 0);
+        assert!(app.ask.answering.is_empty());
+        assert_eq!(app.chat.entries.len(), 1, "no 'answered elsewhere' notice");
+    }
+
+    #[test]
+    fn confirm_can_reject_or_cancel_and_select_sends_the_chosen_option() {
+        let mut app = with_workers();
+        app.apply(ServerMessage::WorkerNeedsInput {
+            input: pending("p1", "a"),
+        });
+        app.on_key(press(KeyCode::Down));
+        assert_eq!(
+            app.on_key(press(KeyCode::Enter)),
+            vec![respond(
+                "a",
+                "p1",
+                InputResponse::Confirmed { confirmed: false }
+            )]
+        );
+
+        app.apply(ServerMessage::WorkerNeedsInput {
+            input: pending("p2", "a"),
+        });
+        app.on_key(press(KeyCode::Down));
+        app.on_key(press(KeyCode::Down));
+        assert_eq!(
+            app.on_key(press(KeyCode::Enter)),
+            vec![respond("a", "p2", InputResponse::Cancelled)]
+        );
+        assert_eq!(
+            app.chat.entries.last(),
+            Some(&ChatEntry::Notice("label-a: input cancelled".into()))
+        );
+
+        app.apply(ServerMessage::WorkerNeedsInput {
+            input: input("p3", "b", PendingInputKind::Select, &["sqlite", "postgres"]),
+        });
+        app.on_key(press(KeyCode::Char('j')));
+        assert_eq!(
+            app.on_key(press(KeyCode::Enter)),
+            vec![respond(
+                "b",
+                "p3",
+                InputResponse::Selected {
+                    value: "postgres".into()
+                }
+            )]
+        );
+    }
+
+    #[test]
+    fn an_input_prompt_types_into_its_own_field() {
+        let mut app = with_workers();
+        type_text(&mut app, "draft");
+        app.apply(ServerMessage::WorkerNeedsInput {
+            input: input("p1", "a", PendingInputKind::Input, &[]),
+        });
+        // An empty answer is not sent.
+        assert_eq!(app.on_key(press(KeyCode::Enter)), vec![]);
+        assert_eq!(app.last_error.as_deref(), Some("type an answer first"));
+
+        // j and k are text here; the arrows still move.
+        for c in "use jk".chars() {
+            assert_eq!(app.on_key(press(KeyCode::Char(c))), vec![]);
+        }
+        app.on_key(press(KeyCode::Backspace));
+        app.on_paste("eep");
+        assert_eq!(app.ask.field.text(), "use jeep");
+        assert_eq!(app.composer.text(), "draft");
+        app.on_key(press(KeyCode::Down));
+        assert_eq!(app.ask.choice, 1);
+        app.on_key(press(KeyCode::Up));
+
+        assert_eq!(
+            app.on_key(press(KeyCode::Enter)),
+            vec![respond(
+                "a",
+                "p1",
+                InputResponse::Text {
+                    value: "use jeep".into()
+                }
+            )]
+        );
+        assert!(app.ask.field.text().is_empty());
+        assert_eq!(
+            app.chat.entries.last(),
+            Some(&ChatEntry::Notice(
+                "label-a: input answered: use jeep".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn central_prompts_come_first_and_answer_with_chat_respond_input() {
+        let mut app = with_workers();
+        app.apply(ServerMessage::WorkerNeedsInput {
+            input: pending("p1", "a"),
+        });
+        app.apply(central_input("c1", PendingInputKind::Confirm, &[]));
+        let order: Vec<String> = app
+            .visible_prompts()
+            .into_iter()
+            .map(|p| p.request_id)
+            .collect();
+        assert_eq!(order, ["c1", "p1"]);
+        // The box stays on the request it showed when another one arrives.
+        assert_eq!(focused(&app).as_deref(), Some("p1"));
+        app.on_key(press(KeyCode::Tab));
+        assert_eq!(focused(&app).as_deref(), Some("c1"));
+
+        assert_eq!(
+            app.on_key(press(KeyCode::Enter)),
+            vec![ClientMessage::ChatRespondInput {
+                request_id: "c1".into(),
+                response: InputResponse::Confirmed { confirmed: true },
+            }]
+        );
+        assert_eq!(
+            app.chat.entries.last(),
+            Some(&ChatEntry::Notice("Central: input approved".into()))
+        );
+        // The next open request takes the box.
+        assert_eq!(focused(&app).as_deref(), Some("p1"));
+        app.apply(ServerMessage::ChatInputResolved {
+            request_id: "c1".into(),
+            status: PendingInputStatus::Answered,
+        });
+        assert!(app.central_inputs.is_empty());
+
+        // A duplicate is ignored; a new chat snapshot drops what the daemon resends after it.
+        app.apply(central_input("c2", PendingInputKind::Select, &["x"]));
+        app.apply(central_input("c2", PendingInputKind::Select, &["x"]));
+        assert_eq!(app.central_inputs.len(), 1);
+        app.apply(ServerMessage::ChatSnapshot {
+            session_id: "s1".into(),
+            messages: vec![],
+            has_more: false,
+            next_cursor: None,
+        });
+        assert!(app.central_inputs.is_empty());
+    }
+
+    #[test]
+    fn tab_and_shift_tab_move_between_prompts_and_reset_the_choice() {
+        let mut app = with_workers();
+        for id in ["p1", "p2", "p3"] {
+            app.apply(ServerMessage::WorkerNeedsInput {
+                input: pending(id, "a"),
+            });
+        }
+        assert_eq!(app.prompt_position(), Some((0, 3)));
+        app.on_key(press(KeyCode::Down));
+        app.on_key(press(KeyCode::Tab));
+        assert_eq!(focused(&app).as_deref(), Some("p2"));
+        assert_eq!(app.ask.choice, 0);
+        app.on_key(press(KeyCode::Tab));
+        app.on_key(press(KeyCode::Tab));
+        assert_eq!(focused(&app).as_deref(), Some("p1"), "wraps around");
+        app.on_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+        assert_eq!(focused(&app).as_deref(), Some("p3"));
+        assert_eq!(app.prompt_position(), Some((2, 3)));
+        assert!(
+            !app.drawer_open,
+            "Tab no longer toggles the drawer while the box is open"
+        );
+    }
+
+    #[test]
+    fn ctrl_bracket_and_esc_hide_the_box_and_ctrl_bracket_shows_it_again() {
+        let mut app = with_workers();
+        app.apply(ServerMessage::ChatEvent {
+            event: AgentStreamEvent::RunStart,
+        });
+        app.apply(ServerMessage::WorkerNeedsInput {
+            input: pending("p1", "a"),
+        });
+        // Esc hides; it never aborts the running central turn while the box has focus.
+        assert_eq!(app.on_key(press(KeyCode::Esc)), vec![]);
+        assert!(!app.ask_open());
+        assert!(app.ask.hidden);
+
+        // Ctrl+] (kitty: ']', legacy terminals: '5') toggles it.
+        app.on_key(ctrl(']'));
+        assert!(app.ask_open());
+        app.on_key(ctrl('5'));
+        assert!(!app.ask_open());
+
+        // Hidden, keys reach the composer and Tab toggles the drawer again.
+        type_text(&mut app, "hi");
+        assert_eq!(app.composer.text(), "hi");
+        app.on_key(press(KeyCode::Tab));
+        assert!(app.drawer_open);
+        assert_eq!(
+            app.on_key(press(KeyCode::Esc)),
+            vec![ClientMessage::ChatAbort]
+        );
+
+        // A repeated snapshot does not show it again; a new request does.
+        app.apply(ServerMessage::WorkerSnapshot {
+            workers: app.workers.clone(),
+            pending_inputs: vec![pending("p1", "a")],
+        });
+        assert!(!app.ask_open());
+        app.apply(ServerMessage::WorkerNeedsInput {
+            input: pending("p2", "b"),
+        });
+        assert!(app.ask_open());
+    }
+
+    #[test]
+    fn ctrl_bracket_without_prompts_says_so() {
+        let mut app = with_workers();
+        app.on_key(ctrl(']'));
+        assert!(!app.ask.hidden);
+        assert_eq!(app.last_error.as_deref(), Some("no input request pending"));
+    }
+
+    #[test]
+    fn global_keys_still_work_while_the_box_has_focus() {
+        let mut app = with_workers();
+        app.apply(ServerMessage::WorkerNeedsInput {
+            input: pending("p1", "a"),
+        });
+        assert_eq!(app.on_key(ctrl('r')), refresh_requests());
+        app.on_key(press(KeyCode::PageUp));
+        assert!(app.stream_scroll > 0);
+        assert_eq!(app.on_key(ctrl('o')), vec![subscribe("a")]);
+        assert!(app.ask_open(), "the worker's own prompt shows in its view");
+        app.on_key(ctrl('c'));
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn the_worker_view_shows_only_that_workers_prompts() {
+        let mut app = with_workers();
+        app.apply(central_input("c1", PendingInputKind::Confirm, &[]));
+        app.apply(ServerMessage::WorkerNeedsInput {
+            input: pending("pb", "b"),
+        });
+        app.on_key(press(KeyCode::Esc));
+        assert!(!app.ask_open());
+
+        // Opening a view shows its box again, without Central's or other workers' requests.
+        app.on_key(ctrl(']'));
+        app.on_key(press(KeyCode::Esc));
+        app.on_key(ctrl('o')); // opens "a", which has no request
+        assert!(app.visible_prompts().is_empty());
+        assert!(!app.ask_open());
+        app.apply(ServerMessage::WorkerNeedsInput {
+            input: pending("pa", "a"),
+        });
+        let visible: Vec<String> = app
+            .visible_prompts()
+            .into_iter()
+            .map(|p| p.request_id)
+            .collect();
+        assert_eq!(visible, ["pa"]);
+        assert_eq!(
+            app.on_key(press(KeyCode::Enter)),
+            vec![respond(
+                "a",
+                "pa",
+                InputResponse::Confirmed { confirmed: true }
+            )]
+        );
+        assert_eq!(
+            view_entries(&app).last(),
+            Some(&ChatEntry::Notice("input approved".into())),
+            "in the worker's own view the notice needs no name"
+        );
+
+        // Back in the central chat every request shows again.
+        app.on_key(ctrl('o'));
+        assert!(app.ask_open());
+        let visible: Vec<String> = app
+            .visible_prompts()
+            .into_iter()
+            .map(|p| p.request_id)
+            .collect();
+        assert_eq!(visible, ["c1", "pb"], "pa is waiting for the daemon");
+    }
+
+    #[test]
+    fn a_request_resolved_elsewhere_closes_and_says_so() {
+        let mut app = with_workers();
+        app.apply(ServerMessage::WorkerNeedsInput {
+            input: pending("p1", "a"),
+        });
+        app.apply(central_input("c1", PendingInputKind::Confirm, &[]));
+        app.apply(ServerMessage::WorkerInputResolved {
+            worker_id: "a".into(),
+            request_id: "p1".into(),
+            status: PendingInputStatus::Answered,
+        });
+        assert_eq!(focused(&app).as_deref(), Some("c1"));
+        assert_eq!(
+            app.chat.entries.last(),
+            Some(&ChatEntry::Notice(
+                "label-a: input answered elsewhere: Proceed?".into()
+            ))
+        );
+        app.apply(ServerMessage::ChatInputResolved {
+            request_id: "c1".into(),
+            status: PendingInputStatus::Cancelled,
+        });
+        assert!(!app.ask_open());
+        assert_eq!(
+            app.chat.entries.last(),
+            Some(&ChatEntry::Notice(
+                "Central: input cancelled elsewhere: central c1?".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn a_failed_answer_brings_the_prompt_back() {
+        let mut app = with_workers();
+        app.apply(ServerMessage::WorkerNeedsInput {
+            input: pending("p1", "a"),
+        });
+        app.on_key(press(KeyCode::Enter));
+        assert!(!app.ask_open());
+        app.apply(ServerMessage::Error {
+            code: "worker_respond_input_failed".into(),
+            message: "pending input 'p1' not found".into(),
+        });
+        assert!(app.ask_open());
+        assert_eq!(focused(&app).as_deref(), Some("p1"));
+        assert_eq!(
+            app.last_error.as_deref(),
+            Some("worker_respond_input_failed: pending input 'p1' not found")
+        );
+    }
+
+    #[test]
+    fn answers_need_a_connection() {
+        let mut app = with_workers();
+        app.apply(ServerMessage::WorkerNeedsInput {
+            input: pending("p1", "a"),
+        });
+        app.on_server_event(ServerEvent::Closed("gone".into()));
+        assert_eq!(app.on_key(press(KeyCode::Enter)), vec![]);
+        assert!(app.ask_open());
+        assert_eq!(
+            app.last_error.as_deref(),
+            Some("not connected to the daemon")
         );
     }
 }
