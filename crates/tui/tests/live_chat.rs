@@ -95,7 +95,7 @@ async fn chat_history_snapshot_is_rendered_on_connect() {
         "{screen}"
     );
     assert!(
-        screen.contains("  Spawned worker w1 with the coder profile."),
+        screen.contains("◆ Spawned worker w1 with the coder profile."),
         "{screen}"
     );
     assert!(
@@ -131,7 +131,7 @@ async fn composer_sends_chat_and_renders_the_streamed_reply() {
     );
     let screen = ui::render_to_string(&app, 100, 14);
     assert!(screen.contains("› ping orchestrator"), "{screen}");
-    assert!(screen.contains("  echo: ping orchestrator"), "{screen}");
+    assert!(screen.contains("◆ echo: ping orchestrator"), "{screen}");
     assert!(!screen.contains("working…"), "{screen}");
 
     // The daemon persisted both sides: a fresh chat.history shows them.

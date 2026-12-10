@@ -13,9 +13,10 @@ central orchestrator chat** (stream + composer, worker list in a drawer).
 Top to bottom, following design `01-terminal-stream`:
 
 1. Header: daemon id, protocol version and URL.
-2. Chat stream (cardless): `›` your messages, indented assistant text, `∴`
-   thinking, `▸ tool  args … ok · 180ms` tool calls, `◇` system notices,
-   `■` errors, and `◐ working… Esc to abort` while a turn runs. It loads the
+2. Chat stream (cardless): your messages sit on a highlighted band with a
+   rose `▌›` edge; assistant replies start with `◆` on the plain background;
+   `∴` thinking, `▸ tool  args … ok · 180ms` tool calls, dimmed `◇` system
+   notices, `■` errors, and `◐ working… Esc to abort` while a turn runs. It loads the
    `chat.history` snapshot on connect and then follows `chat.event`.
 3. Worker drawer (collapsed by default, `Tab` toggles it).
 4. Status strip: worker count and per-status totals, or the last daemon error.

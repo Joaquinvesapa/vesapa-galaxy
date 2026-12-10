@@ -16,6 +16,7 @@ pub mod noir {
     use ratatui::style::Color;
 
     pub const BASE: Color = Color::Rgb(0x07, 0x04, 0x0e);
+    pub const OVERLAY: Color = Color::Rgb(0x1a, 0x15, 0x23);
     pub const BORDER: Color = Color::Rgb(0x25, 0x20, 0x2e);
     pub const SELECTION: Color = Color::Rgb(0x38, 0x2f, 0x48);
     pub const TEXT: Color = Color::Rgb(0xe0, 0xde, 0xf4);
@@ -180,18 +181,12 @@ fn stream_lines(app: &App, width: usize) -> Vec<Line<'static>> {
         }
         previous_was_tool = is_tool;
         match entry {
-            ChatEntry::User(text) => push_prefixed(
-                &mut out,
-                text,
-                width,
-                Span::styled("› ", Style::default().fg(noir::ROSE)),
-                Style::default().fg(noir::TEXT),
-            ),
+            ChatEntry::User(text) => push_user_band(&mut out, text, width),
             ChatEntry::Assistant(text) => push_prefixed(
                 &mut out,
                 text,
                 width,
-                Span::raw("  "),
+                Span::styled("◆ ", Style::default().fg(noir::IRIS)),
                 Style::default().fg(noir::TEXT),
             ),
             ChatEntry::Thinking(text) => push_prefixed(
@@ -213,7 +208,7 @@ fn stream_lines(app: &App, width: usize) -> Vec<Line<'static>> {
                 &mut out,
                 text,
                 width,
-                Span::styled("◇ ", Style::default().fg(noir::IRIS)),
+                Span::styled("◇ ", Style::default().fg(noir::MUTED)),
                 Style::default().fg(noir::SUBTLE),
             ),
             ChatEntry::Error(text) => push_prefixed(
@@ -236,6 +231,31 @@ fn stream_lines(app: &App, width: usize) -> Vec<Line<'static>> {
         ]));
     }
     out
+}
+
+/// A user turn (design 01 `.turn-user`): a `rose` edge and `›` prompt on an
+/// `overlay` band that spans the stream width, so your messages never blend
+/// into the assistant's open prose.
+fn push_user_band(out: &mut Vec<Line<'static>>, text: &str, width: usize) {
+    const LEAD: usize = 3; // "▌" + "› "
+    let band = Style::default().bg(noir::OVERLAY);
+    for (idx, chunk) in wrap(text, width.saturating_sub(LEAD).max(1))
+        .into_iter()
+        .enumerate()
+    {
+        let prompt = if idx == 0 {
+            Span::styled("› ", band.fg(noir::ROSE).add_modifier(Modifier::BOLD))
+        } else {
+            Span::styled("  ", band)
+        };
+        let pad = width.saturating_sub(LEAD + chunk.chars().count());
+        out.push(Line::from(vec![
+            Span::styled("▌", band.fg(noir::ROSE)),
+            prompt,
+            Span::styled(chunk, band.fg(noir::TEXT)),
+            Span::styled(" ".repeat(pad), band),
+        ]));
+    }
 }
 
 /// Wraps `text` under a 2-column prefix; continuation lines are indented.
@@ -732,12 +752,11 @@ mod tests {
         let screen = render_to_string(&app, 80, 30);
 
         assert!(
-            line_with(&screen, "spawn a coder")
-                .trim_start()
-                .starts_with("› spawn a coder")
+            line_with(&screen, "spawn a coder").starts_with("▌› spawn a coder"),
+            "{screen}"
         );
         assert!(line_with(&screen, "which profile").contains("∴ which profile fits"));
-        assert!(line_with(&screen, "On it.").starts_with("  On it."));
+        assert!(line_with(&screen, "On it.").starts_with("◆ On it."));
         let spawn = line_with(&screen, "spawn_worker");
         assert!(spawn.contains("▸ spawn_worker  coder"), "{spawn}");
         assert!(
@@ -778,9 +797,106 @@ mod tests {
             },
         });
         let screen = render_to_string(&app, 24, 12);
-        assert!(screen.contains("  alpha beta gamma"), "{screen}");
+        assert!(screen.contains("◆ alpha beta gamma"), "{screen}");
         assert!(screen.contains("  delta epsilon zeta"), "{screen}");
         assert!(screen.contains("  eta theta"), "{screen}");
+    }
+
+    fn render_buffer(app: &App, width: u16, height: u16) -> ratatui::buffer::Buffer {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test backend");
+        terminal.draw(|frame| render(frame, app)).expect("draw");
+        terminal.backend().buffer().clone()
+    }
+
+    /// Row index and text of the first row containing `needle`.
+    fn row_with(buffer: &ratatui::buffer::Buffer, needle: &str) -> (u16, String) {
+        (0..buffer.area.height)
+            .map(|y| {
+                let text: String = (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect();
+                (y, text)
+            })
+            .find(|(_, text)| text.contains(needle))
+            .unwrap_or_else(|| panic!("no row with {needle:?}"))
+    }
+
+    /// Column of the first cell of `needle` in `text` (one cell per char).
+    fn col_of(text: &str, needle: &str) -> u16 {
+        text.find(needle)
+            .map(|byte| text[..byte].chars().count() as u16)
+            .expect("needle in row")
+    }
+
+    #[test]
+    fn user_turns_sit_on_a_rose_edged_band_apart_from_assistant_text() {
+        let mut app = connected_app();
+        app.chat.push_user("spawn a coder");
+        for event in [
+            AgentStreamEvent::MessageEnd {
+                role: ChatRole::Assistant,
+                text: "On it.".into(),
+            },
+            AgentStreamEvent::MessageEnd {
+                role: ChatRole::SystemNotice,
+                text: "worker w1 finished".into(),
+            },
+        ] {
+            app.apply(ServerMessage::ChatEvent { event });
+        }
+        let (width, height) = (60, 20);
+        let buffer = render_buffer(&app, width, height);
+
+        // User turn: rose edge + rose prompt on an `overlay` band spanning the stream.
+        let (user, text) = row_with(&buffer, "spawn a coder");
+        assert!(text.starts_with("▌› spawn a coder"), "{text}");
+        let edge = &buffer[(0, user)];
+        assert_eq!(edge.fg, noir::ROSE);
+        assert_eq!(edge.bg, noir::OVERLAY);
+        assert_eq!(buffer[(1, user)].fg, noir::ROSE);
+        assert!(buffer[(1, user)].modifier.contains(Modifier::BOLD));
+        let body = &buffer[(col_of(&text, "spawn"), user)];
+        assert_eq!((body.fg, body.bg), (noir::TEXT, noir::OVERLAY));
+        assert_eq!(
+            buffer[(width - 2, user)].bg,
+            noir::OVERLAY,
+            "the band spans the stream width"
+        );
+
+        // Assistant turn: its own marker, open prose on the base background.
+        let (assistant, text) = row_with(&buffer, "On it.");
+        assert!(text.starts_with("◆ On it."), "{text}");
+        assert_eq!(buffer[(0, assistant)].fg, noir::IRIS);
+        let prose = &buffer[(col_of(&text, "On"), assistant)];
+        assert_eq!((prose.fg, prose.bg), (noir::TEXT, noir::BASE));
+        assert_eq!(buffer[(width - 2, assistant)].bg, noir::BASE);
+        assert!(
+            assistant > user + 1,
+            "a blank row separates the user turn from the reply"
+        );
+
+        // System notice stays tertiary: muted glyph, subtle text, no band.
+        let (notice, text) = row_with(&buffer, "worker w1 finished");
+        assert!(text.starts_with("◇ worker w1 finished"), "{text}");
+        assert_eq!(buffer[(0, notice)].fg, noir::MUTED);
+        let note = &buffer[(col_of(&text, "worker"), notice)];
+        assert_eq!((note.fg, note.bg), (noir::SUBTLE, noir::BASE));
+    }
+
+    #[test]
+    fn multiline_user_messages_keep_the_band_on_every_row() {
+        let mut app = connected_app();
+        app.chat.push_user("first line\nsecond line");
+        let buffer = render_buffer(&app, 40, 12);
+        let (first, _) = row_with(&buffer, "first line");
+        let (second, text) = row_with(&buffer, "second line");
+        assert_eq!(second, first + 1);
+        assert!(text.starts_with("▌  second line"), "{text}");
+        assert_eq!(buffer[(0, second)].fg, noir::ROSE);
+        assert_eq!(buffer[(38, second)].bg, noir::OVERLAY);
     }
 
     #[test]
