@@ -210,11 +210,13 @@ If the daemon goes away (restart, crash, closed socket), the TUI keeps
 everything on screen and reconnects by itself. The header shows
 
 ```
-◐ reconnecting in 2s (attempt 3) · Ctrl-R now · connection refused
+◐ reconnecting: attempt 3 failed, retry after 2s · Ctrl-R now · connection refused
 ```
 
-- Waits double from 0.5 s up to 15 s (0.5, 1, 2, 4, 8, 15, 15, …) and reset
-  after a successful connection. It never gives up; `Ctrl-R` skips the wait.
+- Waits double from 0.5 s up to 15 s (0.5, 1, 2, 4, 8, 15, 15, …) and start
+  over once a connection has stayed up for 10 s (a daemon that drops right
+  after accepting does not reset them). It never gives up; `Ctrl-R` skips
+  the wait.
 - Every attempt runs discovery again, so a daemon that comes back on another
   port (`daemon.json`) or with a new token is found. A `--url` flag stays
   fixed.

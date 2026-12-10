@@ -234,7 +234,7 @@ starting ──► running ◄──► waiting_input
 The daemon keeps no per-client state beyond the socket, so a client that loses the connection recovers by repeating its bootstrap. The standalone TUI does this automatically:
 
 1. Re-run discovery (`daemon.json` URL, `token` file) on every attempt, so a daemon restarted on another port or with a new token is found again.
-2. Retry with exponential backoff (0.5 s doubling to a 15 s cap, reset on success; a manual "reconnect now" skips the wait). View state (drafts, open worker view, scroll) is kept meanwhile.
+2. Retry with exponential backoff (0.5 s doubling to a 15 s cap, reset once a connection stayed up 10 s; a manual "reconnect now" skips the wait). View state (drafts, open worker view, scroll) is kept meanwhile.
 3. After `auth.ok`: request `worker.list` and `chat.history` again and re-send `worker.subscribe` for the open direct view, which also replays its history and context usage. Snapshots replace the client's mirror, so nothing is duplicated.
 4. Answers to input requests that were in flight are treated as unconfirmed: the fresh snapshots show which requests are still open.
 

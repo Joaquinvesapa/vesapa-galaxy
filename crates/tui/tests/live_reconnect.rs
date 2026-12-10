@@ -145,7 +145,7 @@ impl Tui {
             }
         }
         if std::mem::take(&mut self.app.reconnect_requested) {
-            self.wake.notify_one();
+            self.wake.notify_waiters();
         }
     }
 }

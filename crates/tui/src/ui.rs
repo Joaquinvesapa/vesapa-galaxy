@@ -392,7 +392,7 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
         } => (
             "◐",
             format!(
-                "reconnecting in {}s (attempt {attempt}) · Ctrl-R now · {reason}",
+                "reconnecting: attempt {attempt} failed, retry after {}s · Ctrl-R now · {reason}",
                 *delay_ms as f64 / 1000.0
             ),
             noir::GOLD,
@@ -2327,7 +2327,9 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(
-            header.contains("◐ reconnecting in 2s (attempt 3) · Ctrl-R now · connection refused"),
+            header.contains(
+                "◐ reconnecting: attempt 3 failed, retry after 2s · Ctrl-R now · connection refused"
+            ),
             "{header}"
         );
         app.on_link_retrying(1, std::time::Duration::from_millis(500), "x".into());
@@ -2337,7 +2339,7 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(
-            header.contains("reconnecting in 0.5s (attempt 1)"),
+            header.contains("reconnecting: attempt 1 failed, retry after 0.5s"),
             "{header}"
         );
     }

@@ -20,6 +20,10 @@ pub struct Backoff {
     next: Duration,
 }
 
+/// A connection must stay up this long before the backoff starts over, so a
+/// daemon that accepts and drops right away is not hammered every 0.5 s.
+pub const STABLE_AFTER: Duration = Duration::from_secs(10);
+
 impl Default for Backoff {
     /// 0.5 s, 1 s, 2 s, 4 s, 8 s, then every 15 s.
     fn default() -> Self {
@@ -86,8 +90,7 @@ pub async fn maintain<F>(
             Ok(endpoint) => match client::connect(&endpoint).await {
                 Err(err) => err.to_string(),
                 Ok(connection) => {
-                    backoff.reset();
-                    attempt = 0;
+                    let connected_at = std::time::Instant::now();
                     let client::Connection {
                         auth,
                         outgoing,
@@ -114,6 +117,10 @@ pub async fn maintain<F>(
                             return;
                         }
                         if let Some(reason) = closed {
+                            if connected_at.elapsed() >= STABLE_AFTER {
+                                backoff.reset();
+                                attempt = 0;
+                            }
                             break reason;
                         }
                     }
@@ -122,6 +129,11 @@ pub async fn maintain<F>(
         };
         attempt = attempt.saturating_add(1);
         let delay = backoff.next_delay();
+        // Listen for a wake before announcing the wait, so a Ctrl-R sent
+        // right after the announcement (`notify_waiters`) is not missed.
+        let woken = wake.notified();
+        tokio::pin!(woken);
+        woken.as_mut().enable();
         let retrying = LinkEvent::Retrying {
             attempt,
             delay,
@@ -132,7 +144,7 @@ pub async fn maintain<F>(
         }
         tokio::select! {
             _ = tokio::time::sleep(delay) => {}
-            _ = wake.notified() => {}
+            _ = woken => {}
             _ = events.closed() => return,
         }
     }

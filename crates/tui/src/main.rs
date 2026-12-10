@@ -163,8 +163,10 @@ async fn run(
             }) => app.on_link_retrying(attempt, delay, reason),
             AppEvent::Quit => return Ok(()),
         }
+        // Wakes a pending wait only; no permit is stored, so holding Ctrl-R
+        // during an attempt does not skip the waits after it.
         if std::mem::take(&mut app.reconnect_requested) {
-            wake.notify_one();
+            wake.notify_waiters();
         }
         if app.should_quit {
             return Ok(());
