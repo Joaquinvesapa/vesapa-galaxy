@@ -2,7 +2,7 @@
 //! isolated worker lifecycles, concise progress summaries, and dual input routing.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -10,7 +10,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow};
 use chrono::Utc;
 use orchestrator_protocol::{
-    AgentStreamEvent, ChatMessage, ChatRole, DeliveryMode, ImageAttachment, InputResponse,
+    AgentStreamEvent, ChatMessage, ChatRole, ChatSessionRecord, DeliveryMode, ImageAttachment, InputResponse,
     PendingInputRecord, PendingInputStatus, ProfileSummary, ServerMessage, WorkerEventKind,
     WorkerEventRecord, WorkerRecord, WorkerStatus,
 };
@@ -184,6 +184,10 @@ impl OrchestratorManager {
         images: &[ImageAttachment],
         mode: DeliveryMode,
     ) -> Result<PromptDisposition> {
+        if images.is_empty() && text.trim() == "/new" {
+            self.new_chat_session().await?;
+            return Ok(PromptDisposition::Handled);
+        }
         let session = self.ensure_central_session().await?;
         let session_id = self.active_chat_session_id();
 
@@ -206,6 +210,54 @@ impl OrchestratorManager {
             self.central_busy.store(false, Ordering::SeqCst);
         }
         Ok(disposition)
+    }
+
+    /// Starts a fresh central chat session with clean model context.
+    pub async fn new_chat_session(self: &Arc<Self>) -> Result<ChatSessionRecord> {
+        let old_session_ref = self
+            .store
+            .get_active_chat_session()?
+            .and_then(|s| s.session_ref);
+
+        let live = self.central_session.lock().await.clone();
+        let new_session_ref = match live {
+            Some(session) => {
+                let fresh = session
+                    .new_session(old_session_ref.as_deref().map(Path::new))
+                    .await?;
+                fresh.session_file
+            }
+            None => None,
+        };
+        self.central_busy.store(false, Ordering::SeqCst);
+
+        let new_id = Uuid::new_v4().to_string();
+        let record = self.store.rotate_chat_session(
+            &new_id,
+            &self.config.default_runtime,
+            new_session_ref.as_deref(),
+            None,
+        )?;
+        *self
+            .central_session_id
+            .write()
+            .expect("central_session_id lock") = record.id.clone();
+
+        let notice = self.store.append_chat_message(
+            &record.id,
+            ChatRole::SystemNotice,
+            &json!({ "text": "Nueva sesión iniciada. El contexto del modelo está limpio." }),
+        )?;
+        let (older, _, _) = self.store.list_chat_messages(Some(notice.id), 1)?;
+        let has_more = !older.is_empty();
+        let next_cursor = has_more.then_some(notice.id);
+        self.broadcast(ServerMessage::ChatSnapshot {
+            session_id: record.id.clone(),
+            messages: vec![notice],
+            has_more,
+            next_cursor,
+        });
+        Ok(record)
     }
 
     /// Aborts any active turn in the central orchestrator chat.
@@ -788,6 +840,14 @@ impl OrchestratorManager {
         session: &Arc<dyn AgentSession>,
         event: AgentStreamEvent,
     ) {
+        if let AgentStreamEvent::MessageEnd {
+            role: ChatRole::User,
+            text,
+        } = &event
+            && text.trim_start().starts_with("[Worker update]")
+        {
+            return;
+        }
         match &event {
             AgentStreamEvent::RunStart => {
                 self.central_busy.store(true, Ordering::SeqCst);

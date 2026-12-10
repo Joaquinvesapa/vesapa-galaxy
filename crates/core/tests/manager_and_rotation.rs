@@ -30,6 +30,7 @@ struct MockSessionState {
     sent_images: Vec<Vec<ImageAttachment>>,
     ui_responses: Vec<(String, InputResponse)>,
     switched_sessions: Vec<PathBuf>,
+    new_session_parents: Vec<Option<PathBuf>>,
     session_file: Option<String>,
     is_streaming: bool,
     is_compacting: bool,
@@ -110,6 +111,8 @@ impl AgentSession for MockSession {
 
     async fn new_session(&self, parent_session: Option<&Path>) -> Result<SessionState> {
         let mut st = self.state.lock().unwrap();
+        st.new_session_parents
+            .push(parent_session.map(Path::to_path_buf));
         let next = parent_session
             .and_then(|p| p.parent())
             .unwrap_or_else(|| Path::new("/tmp"))
@@ -2370,4 +2373,140 @@ async fn send_worker_message_forwards_images_and_persists_image_count() {
     assert_eq!(img_event.payload["image_count"], 2);
 
     manager.shutdown().await;
+}
+
+fn new_test_manager(dir: &TempDir, mock_runtime: &Arc<MockRuntime>) -> Arc<OrchestratorManager> {
+    let mut runtimes: HashMap<String, Arc<dyn AgentRuntime>> = HashMap::new();
+    runtimes.insert("gentle-shell".into(), mock_runtime.clone());
+    OrchestratorManager::new(
+        StateStore::open_in_memory().unwrap(),
+        ProfileRegistry::built_in(),
+        runtimes,
+        OrchestratorConfig {
+            data_dir: dir.path().to_path_buf(),
+            default_runtime: "gentle-shell".into(),
+            central_cwd: Some(dir.path().to_path_buf()),
+            central_system_prompt: "Central".into(),
+            central_mcp_servers: vec![],
+            rotation_limits: RotationLimits::default(),
+        },
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn worker_update_user_message_end_is_not_broadcast_to_clients() {
+    let dir = TempDir::new().unwrap();
+    let mock_runtime = MockRuntime::new("gentle-shell");
+    let manager = new_test_manager(&dir, &mock_runtime);
+    let mut rx = manager.subscribe();
+
+    manager
+        .send_chat("Hi", &[], DeliveryMode::Default)
+        .await
+        .unwrap();
+    let central = mock_runtime.latest_session();
+    central.emit(AgentStreamEvent::MessageEnd {
+        role: ChatRole::User,
+        text: "  [Worker update] Worker 'w' (id=1) finished.".into(),
+    });
+    central.emit(AgentStreamEvent::MessageEnd {
+        role: ChatRole::User,
+        text: "real human text".into(),
+    });
+    central.emit(AgentStreamEvent::TurnSettled { aborted: false });
+
+    let mut user_texts = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match rx.recv().await {
+                Ok(ServerMessage::ChatEvent {
+                    event:
+                        AgentStreamEvent::MessageEnd {
+                            role: ChatRole::User,
+                            text,
+                        },
+                }) => user_texts.push(text),
+                Ok(ServerMessage::ChatEvent {
+                    event: AgentStreamEvent::TurnSettled { .. },
+                }) => break,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("central TurnSettled");
+    assert_eq!(user_texts, vec!["real human text".to_string()]);
+}
+
+#[tokio::test]
+async fn send_chat_slash_new_rotates_session_without_forwarding_prompt() {
+    let dir = TempDir::new().unwrap();
+    let mock_runtime = MockRuntime::new("gentle-shell");
+    let old_file = dir.path().join("sessions").join("old.jsonl");
+    mock_runtime
+        .next_session_files
+        .lock()
+        .unwrap()
+        .push(Some(old_file.clone()));
+    let manager = new_test_manager(&dir, &mock_runtime);
+
+    // Start the live central session first.
+    manager
+        .send_chat("Hello", &[], DeliveryMode::Default)
+        .await
+        .unwrap();
+    let central = mock_runtime.latest_session();
+    let old_session_id = manager.active_chat_session_id();
+    let mut rx = manager.subscribe();
+
+    let disposition = manager
+        .send_chat(" /new ", &[], DeliveryMode::Default)
+        .await
+        .unwrap();
+    assert_eq!(disposition, PromptDisposition::Handled);
+
+    {
+        let st = central.state.lock().unwrap();
+        assert_eq!(st.sent_prompts.len(), 1, "/new must not be forwarded");
+        assert_eq!(st.sent_prompts[0].0, "Hello");
+        assert_eq!(st.new_session_parents.len(), 1);
+    }
+
+    let new_id = manager.active_chat_session_id();
+    assert_ne!(new_id, old_session_id);
+
+    let snapshot = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(ServerMessage::ChatSnapshot {
+                session_id,
+                messages,
+                has_more,
+                next_cursor,
+            }) = rx.recv().await
+            {
+                break (session_id, messages, has_more, next_cursor);
+            }
+        }
+    })
+    .await
+    .expect("ChatSnapshot broadcast");
+    assert_eq!(snapshot.0, new_id);
+    assert_eq!(snapshot.1.len(), 1);
+    assert_eq!(snapshot.1[0].role, ChatRole::SystemNotice);
+    assert_eq!(
+        snapshot.1[0].content["text"],
+        "Nueva sesión iniciada. El contexto del modelo está limpio."
+    );
+    assert!(snapshot.2, "older history exists");
+    assert_eq!(snapshot.3, Some(snapshot.1[0].id));
+
+    // "/new" itself is never persisted as a user message.
+    let (_sid, messages, _, _) = manager.chat_history(None, 50).unwrap();
+    assert!(
+        !messages
+            .iter()
+            .any(|m| m.role == ChatRole::User && m.content["text"] == "/new")
+    );
+    assert_eq!(messages.last().unwrap().role, ChatRole::SystemNotice);
 }

@@ -1700,3 +1700,77 @@ async fn websocket_worker_send_forwards_images_and_accepts_minimal_json() {
         .expect("persisted worker event for image message");
     assert_eq!(img_event["payload"]["image_count"], 1);
 }
+
+#[tokio::test]
+async fn websocket_chat_new_session_rotates_and_broadcasts_snapshot() {
+    let (_dir, host, ws_token, _mcp_token, _runtime) = start_test_server().await;
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{host}/ws"))
+        .await
+        .unwrap();
+    ws.send(WsMessage::Text(
+        serde_json::to_string(&ClientMessage::Auth { token: ws_token })
+            .unwrap()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let auth: ServerMessage =
+        serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+    let ServerMessage::AuthOk { .. } = auth else {
+        panic!("expected AuthOk, got {auth:?}");
+    };
+
+    ws.send(WsMessage::Text(
+        serde_json::to_string(&ClientMessage::ChatHistory {
+            cursor: None,
+            limit: Some(10),
+        })
+        .unwrap()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let old_session_id = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(Ok(frame)) = ws.next().await {
+            if let Ok(ServerMessage::ChatSnapshot { session_id, .. }) =
+                serde_json::from_str::<ServerMessage>(frame.to_text().unwrap_or(""))
+            {
+                return session_id;
+            }
+        }
+        panic!("socket closed");
+    })
+    .await
+    .expect("initial ChatSnapshot");
+
+    ws.send(WsMessage::Text(
+        serde_json::to_string(&ClientMessage::ChatNewSession)
+            .unwrap()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let (new_session_id, messages) = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(Ok(frame)) = ws.next().await {
+            match serde_json::from_str::<ServerMessage>(frame.to_text().unwrap_or("")) {
+                Ok(ServerMessage::ChatSnapshot {
+                    session_id,
+                    messages,
+                    ..
+                }) => return (session_id, messages),
+                Ok(ServerMessage::Error { code, message }) => panic!("{code}: {message}"),
+                _ => {}
+            }
+        }
+        panic!("socket closed");
+    })
+    .await
+    .expect("new-session ChatSnapshot");
+    assert_ne!(new_session_id, old_session_id);
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].role, ChatRole::SystemNotice);
+    assert_eq!(
+        messages[0].content["text"],
+        "Nueva sesión iniciada. El contexto del modelo está limpio."
+    );
+}

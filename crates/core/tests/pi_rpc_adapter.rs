@@ -348,6 +348,7 @@ def handle_prompt_scenario(message):
             "Background job job-42 finished with exit 0",
             "Current todo list:\n- step 1",
             "The todo plan has not been reviewed yet",
+            "[Worker update] Worker 'w' (id=1) finished. Latest summary: ok.",
         ]:
             emit({
                 "type": "message_end",

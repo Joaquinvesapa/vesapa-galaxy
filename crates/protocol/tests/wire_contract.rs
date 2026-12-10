@@ -23,6 +23,7 @@ fn client_message_wire_tags_match_architecture() {
             "chat.send",
         ),
         (ClientMessage::ChatAbort, "chat.abort"),
+        (ClientMessage::ChatNewSession, "chat.new_session"),
         (
             ClientMessage::ChatHistory {
                 cursor: Some(42),

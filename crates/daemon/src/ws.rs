@@ -84,6 +84,7 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<DaemonState>) {
                 Ok(msg) => {
                     let should_send = match &msg {
                         ServerMessage::ChatEvent { .. }
+                        | ServerMessage::ChatSnapshot { .. }
                         | ServerMessage::WorkerUpdated { .. }
                         | ServerMessage::WorkerNeedsInput { .. }
                         | ServerMessage::WorkerInputResolved { .. } => true,
@@ -248,6 +249,17 @@ async fn handle_client_message(
                 let _ = out_tx
                     .send(ServerMessage::Error {
                         code: "chat_abort_failed".to_string(),
+                        message: err.to_string(),
+                    })
+                    .await;
+            }
+        }
+        ClientMessage::ChatNewSession => {
+            // The fresh-session ChatSnapshot is delivered through the manager broadcast.
+            if let Err(err) = state.manager.new_chat_session().await {
+                let _ = out_tx
+                    .send(ServerMessage::Error {
+                        code: "chat_new_session_failed".to_string(),
                         message: err.to_string(),
                     })
                     .await;

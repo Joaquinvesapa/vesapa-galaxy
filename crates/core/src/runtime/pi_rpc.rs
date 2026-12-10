@@ -47,6 +47,7 @@ const INTERNAL_HARNESS_PREFIXES: &[&str] = &[
     "Background job ",
     "Current todo list:",
     "The todo plan has not been reviewed",
+    "[Worker update]",
 ];
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]

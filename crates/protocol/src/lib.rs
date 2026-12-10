@@ -358,6 +358,8 @@ pub enum ClientMessage {
     },
     #[serde(rename = "chat.abort")]
     ChatAbort,
+    #[serde(rename = "chat.new_session")]
+    ChatNewSession,
     #[serde(rename = "chat.history")]
     ChatHistory {
         #[serde(default)]
