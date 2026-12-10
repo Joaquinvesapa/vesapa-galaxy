@@ -5,6 +5,7 @@ members = [
     "crates/core",
     "crates/daemon",
     "crates/tui",
+    "crates/cli",
 ]
 
 [workspace.package]
@@ -22,6 +23,7 @@ clap = { version = "4", features = ["derive", "env"] }
 futures-util = "0.3"
 hex = "0.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+libc = "0.2"
 pulldown-cmark = { version = "0.13", default-features = false }
 rand = "0.9"
 ratatui = "0.30"
