@@ -11,8 +11,11 @@ pub mod client;
 pub mod composer;
 pub mod config;
 pub mod highlight;
+mod launch;
 pub mod link;
 pub mod markdown;
 pub mod terminal;
 pub mod ui;
 pub mod usage;
+
+pub use launch::{TuiArgs, run};
