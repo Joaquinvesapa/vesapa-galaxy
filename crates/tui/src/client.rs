@@ -33,6 +33,8 @@ pub struct AuthInfo {
 
 /// Events delivered by the reader task.
 #[derive(Debug, Clone, PartialEq)]
+// Short-lived channel values; boxing every server message buys nothing.
+#[allow(clippy::large_enum_variant)]
 pub enum ServerEvent {
     Message(ServerMessage),
     /// A frame that could not be decoded; the connection stays open.
