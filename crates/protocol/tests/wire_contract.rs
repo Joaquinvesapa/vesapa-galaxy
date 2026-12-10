@@ -1,0 +1,197 @@
+use orchestrator_protocol::{
+    AgentStreamEvent, ChatMessage, ChatRole, ClientMessage, DeliveryMode, InputResponse,
+    PendingInputKind, PendingInputRecord, PendingInputStatus, ProfileSummary, ServerMessage,
+    WorkerEventKind, WorkerEventRecord, WorkerRecord, WorkerStatus,
+};
+use serde_json::json;
+
+#[test]
+fn client_message_wire_tags_match_architecture() {
+    let cases = vec![
+        (
+            ClientMessage::Auth {
+                token: "secret-token".into(),
+            },
+            "auth",
+        ),
+        (
+            ClientMessage::ChatSend {
+                text: "hello".into(),
+                images: vec![],
+                delivery_mode: DeliveryMode::Default,
+            },
+            "chat.send",
+        ),
+        (ClientMessage::ChatAbort, "chat.abort"),
+        (
+            ClientMessage::ChatHistory {
+                cursor: Some(42),
+                limit: Some(50),
+            },
+            "chat.history",
+        ),
+        (ClientMessage::WorkerList, "worker.list"),
+        (
+            ClientMessage::WorkerSubscribe {
+                worker_id: "w-1".into(),
+            },
+            "worker.subscribe",
+        ),
+        (
+            ClientMessage::WorkerUnsubscribe {
+                worker_id: "w-1".into(),
+            },
+            "worker.unsubscribe",
+        ),
+        (
+            ClientMessage::WorkerSend {
+                worker_id: "w-1".into(),
+                text: "continue".into(),
+                delivery_mode: DeliveryMode::Steer,
+            },
+            "worker.send",
+        ),
+        (
+            ClientMessage::WorkerAbort {
+                worker_id: "w-1".into(),
+            },
+            "worker.abort",
+        ),
+        (
+            ClientMessage::WorkerStop {
+                worker_id: "w-1".into(),
+            },
+            "worker.stop",
+        ),
+        (
+            ClientMessage::WorkerRespondInput {
+                worker_id: "w-1".into(),
+                request_id: "req-1".into(),
+                response: InputResponse::Confirmed { confirmed: true },
+            },
+            "worker.respond_input",
+        ),
+        (ClientMessage::ProfileList, "profile.list"),
+    ];
+
+    for (msg, expected_tag) in cases {
+        let value = serde_json::to_value(&msg).expect("serialize client message");
+        assert_eq!(value["type"], expected_tag);
+        let decoded: ClientMessage =
+            serde_json::from_value(value).expect("deserialize client message");
+        assert_eq!(decoded, msg);
+    }
+}
+
+#[test]
+fn client_chat_send_defaults_optional_fields() {
+    let raw = json!({
+        "type": "chat.send",
+        "text": "status update?"
+    });
+    let parsed: ClientMessage = serde_json::from_value(raw).expect("parse minimal chat.send");
+    assert_eq!(
+        parsed,
+        ClientMessage::ChatSend {
+            text: "status update?".into(),
+            images: vec![],
+            delivery_mode: DeliveryMode::Default,
+        }
+    );
+}
+
+#[test]
+fn server_message_round_trip_covers_worker_and_stream_events() {
+    let worker = WorkerRecord {
+        id: "w-1".into(),
+        label: "Implement auth".into(),
+        profile_id: "coder".into(),
+        runtime: "gentle-shell".into(),
+        model: Some("anthropic/claude-sonnet".into()),
+        cwd: Some("/tmp/demo".into()),
+        status: WorkerStatus::WaitingInput,
+        session_ref: Some("/tmp/s1.jsonl".into()),
+        latest_summary: "Waiting for migration confirmation".into(),
+        created_at: 1_700_000_000,
+        updated_at: 1_700_000_010,
+    };
+
+    let input = PendingInputRecord {
+        id: "req-9".into(),
+        worker_id: "w-1".into(),
+        kind: PendingInputKind::Confirm,
+        prompt: "Run database migration?".into(),
+        options: None,
+        status: PendingInputStatus::Open,
+        answer: None,
+        created_at: 1_700_000_010,
+        resolved_at: None,
+    };
+
+    let messages = vec![
+        ServerMessage::AuthOk {
+            version: "0.1.0".into(),
+            daemon_id: "d-1".into(),
+        },
+        ServerMessage::ChatSnapshot {
+            session_id: "s-1".into(),
+            messages: vec![ChatMessage {
+                id: 1,
+                session_id: "s-1".into(),
+                role: ChatRole::Assistant,
+                content: json!({ "text": "Ready." }),
+                created_at: 1_700_000_001,
+            }],
+            has_more: false,
+            next_cursor: None,
+        },
+        ServerMessage::WorkerSnapshot {
+            workers: vec![worker.clone()],
+            pending_inputs: vec![input.clone()],
+        },
+        ServerMessage::WorkerUpdated { worker },
+        ServerMessage::WorkerHistory {
+            worker_id: "w-1".into(),
+            events: vec![WorkerEventRecord {
+                id: 1,
+                worker_id: "w-1".into(),
+                seq: 1,
+                kind: WorkerEventKind::Milestone,
+                payload: json!({ "summary": "Tests passing" }),
+                created_at: 1_700_000_005,
+            }],
+        },
+        ServerMessage::WorkerEvent {
+            worker_id: "w-1".into(),
+            event: AgentStreamEvent::ToolEnd {
+                call_id: "c-1".into(),
+                tool_name: "bash".into(),
+                is_error: false,
+                output: "ok".into(),
+                duration_ms: Some(120),
+            },
+        },
+        ServerMessage::WorkerNeedsInput { input },
+        ServerMessage::ProfileSnapshot {
+            profiles: vec![ProfileSummary {
+                id: "coder".into(),
+                name: "Code Implementer".into(),
+                description: "Implements scoped tasks".into(),
+                runtime: "gentle-shell".into(),
+                model: None,
+                read_only: false,
+            }],
+        },
+        ServerMessage::Error {
+            code: "unauthorized".into(),
+            message: "invalid token".into(),
+        },
+    ];
+
+    for msg in messages {
+        let encoded = serde_json::to_string(&msg).expect("serialize server message");
+        let decoded: ServerMessage =
+            serde_json::from_str(&encoded).expect("deserialize server message");
+        assert_eq!(decoded, msg);
+    }
+}
