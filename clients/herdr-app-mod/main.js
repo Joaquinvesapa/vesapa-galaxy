@@ -571,6 +571,8 @@ export default class VesapaOrchestrator extends View {
     this.inputStates = new Map(); // request_id -> InputState (for kind === "input")
     this.workerStreams = new Map(); // worker_id -> stream state
     this.expandedTools = new Set();
+    this.expandedToolGroups = new Set();
+    this.expandedThinking = new Set();
     this.lastPublishedStatusJson = null;
 
     // Connection / task handles
@@ -979,7 +981,18 @@ export default class VesapaOrchestrator extends View {
       }
 
       case "chat.snapshot": {
+        const sessionSwitched =
+          msg.session_id != null && msg.session_id !== this.chatSessionId;
         this.chatSessionId = msg.session_id ?? this.chatSessionId;
+        if (sessionSwitched) {
+          this.chatStreaming = false;
+          this.chatStreamText = "";
+          this.chatThinkingText = "";
+          this.chatLiveTools = [];
+          this.pinned = true;
+          this.loadingOlderChat = false;
+          this.chatMessages = [];
+        }
         const incoming = Array.isArray(msg.messages) ? msg.messages : [];
         const wasLoadingOlder = this.loadingOlderChat;
         this.loadingOlderChat = false;
@@ -1189,6 +1202,7 @@ export default class VesapaOrchestrator extends View {
       case "message_end": {
         const role = event.role ?? "assistant";
         const text = event.text ?? "";
+        if (role === "user" && text.trimStart().startsWith("[Worker update]")) break;
         const last = this.chatMessages[this.chatMessages.length - 1];
         if (
           role === "user" &&
@@ -1197,7 +1211,7 @@ export default class VesapaOrchestrator extends View {
           extractText(last.content).trim() === text.trim()
         ) {
           last._optimistic = false;
-        } else if (text.trim() || this.chatLiveTools.length > 0) {
+        } else if (text.trim() || this.chatLiveTools.length > 0 || (role === "assistant" && this.chatThinkingText.trim())) {
           this.chatMessages.push({
             id: `live-${this.nextLocalId++}`,
             session_id: this.chatSessionId ?? "",
@@ -1207,6 +1221,8 @@ export default class VesapaOrchestrator extends View {
               role === "assistant" && this.chatLiveTools.length > 0
                 ? [...this.chatLiveTools]
                 : undefined,
+            thinking:
+              role === "assistant" ? this.chatThinkingText.trim() || undefined : undefined,
             created_at: Math.floor(Date.now() / 1000),
           });
         }
@@ -1230,6 +1246,7 @@ export default class VesapaOrchestrator extends View {
             role: "assistant",
             content: { text: finalText },
             tools: this.chatLiveTools.length > 0 ? [...this.chatLiveTools] : undefined,
+            thinking: this.chatThinkingText.trim() || undefined,
             created_at: Math.floor(Date.now() / 1000),
           });
         }
@@ -1370,6 +1387,7 @@ export default class VesapaOrchestrator extends View {
             role,
             text,
             tools: role === "assistant" && st.liveTools.length > 0 ? [...st.liveTools] : undefined,
+            thinking: role === "assistant" ? st.thinkingText.trim() || undefined : undefined,
             created_at: Math.floor(Date.now() / 1000),
           });
         }
@@ -1394,6 +1412,7 @@ export default class VesapaOrchestrator extends View {
             role: "assistant",
             text: finalText,
             tools: st.liveTools.length > 0 ? [...st.liveTools] : undefined,
+            thinking: st.thinkingText.trim() || undefined,
             created_at: Math.floor(Date.now() / 1000),
           });
         }
@@ -1913,6 +1932,12 @@ export default class VesapaOrchestrator extends View {
     }));
     if (!text && images.length === 0) return;
 
+    if (!this.activeWorkerId && text === "/new" && images.length === 0) {
+      this.composerState.set_value("");
+      this.startNewCentralSession(cx);
+      return;
+    }
+
     this.composerState.set_value("");
     this.pendingImages = [];
     this.attachError = null;
@@ -1949,6 +1974,18 @@ export default class VesapaOrchestrator extends View {
         cx,
       );
     }
+    cx.notify();
+  }
+
+  startNewCentralSession(cx) {
+    if (this.connState !== "connected" || this.activeWorkerId) return;
+    this.chatStreaming = false;
+    this.chatStreamText = "";
+    this.chatThinkingText = "";
+    this.chatLiveTools = [];
+    this.pinned = true;
+    this.lastError = null;
+    this.sendFrame({ type: "chat.new_session" }, cx);
     cx.notify();
   }
 
@@ -2185,6 +2222,84 @@ export default class VesapaOrchestrator extends View {
 
   renderToolTraceBlock(tools, keyPrefix) {
     if (!Array.isArray(tools) || tools.length === 0) return null;
+    const groupKey = `tg-${keyPrefix}`;
+    const open = this.expandedToolGroups.has(groupKey);
+    const shortName = (t) =>
+      String(t?.tool_name ?? "tool").replace(/^mcp__vesapa_orchestrator__/, "");
+    const counts = new Map();
+    for (const t of tools) counts.set(shortName(t), (counts.get(shortName(t)) ?? 0) + 1);
+    const allBash = counts.size === 1 && counts.has("bash");
+    const n = tools.length;
+    const head = allBash
+      ? `${n} ${n === 1 ? "comando" : "comandos"}`
+      : `${n} ${n === 1 ? "tool" : "tools"}`;
+    const breakdown = [...counts.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 3)
+      .map(([name, c]) => (n === 1 || counts.size === 1 ? name : `${c} ${name}`))
+      .join(", ");
+    const running = tools.find((t) => t.status === "running");
+    const errCount = tools.filter((t) => t.is_error).length;
+    const totalMs = tools.reduce((acc, t) => acc + (Number(t.duration_ms) || 0), 0);
+    const dur = totalMs > 0 ? formatDuration(totalMs) : "";
+    let label;
+    let rightText = "";
+    let rightColor = NOIR.green;
+    if (running) {
+      label = `${head} · corriendo ${shortName(running)}…`;
+    } else {
+      label = allBash ? head : `${head} · ${breakdown}`;
+      if (errCount > 0) {
+        rightText = `${errCount} ${errCount === 1 ? "error" : "errores"}${dur ? ` · ${dur}` : ""}`;
+        rightColor = NOIR.love;
+      } else {
+        rightText = dur ? `ok · ${dur}` : "ok";
+      }
+    }
+    return v_flex()
+      .id(`toolgroup-${keyPrefix}`)
+      .w_full()
+      .gap(4)
+      .child(
+        h_flex()
+          .id(`toolgroup-${keyPrefix}-row`)
+          .w_full()
+          .items_center()
+          .gap(8)
+          .border_l(1)
+          .border_color(NOIR.border)
+          .pl(10)
+          .py(3)
+          .font_family(FONTS.mono)
+          .text_size(12)
+          .cursor_pointer()
+          .hover((s) => s.bg(NOIR.overlay))
+          .on_click((_e, cx) => {
+            if (this.expandedToolGroups.has(groupKey)) this.expandedToolGroups.delete(groupKey);
+            else this.expandedToolGroups.add(groupKey);
+            cx.notify();
+          })
+          .child(div().flex_none().text_color(NOIR.subtle).child(open ? "▾" : "▸"))
+          .child(
+            div()
+              .flex_1()
+              .min_w(0)
+              .truncate()
+              .text_color(running ? NOIR.blue : NOIR.subtle)
+              .child(label),
+          )
+          .when(Boolean(rightText), (row) =>
+            row.child(
+              div().flex_none().whitespace_nowrap().text_color(rightColor).child(rightText),
+            ),
+          ),
+      )
+      .when(open, (el) =>
+        el.child(div().w_full().pl(14).child(this.renderToolTraceLines(tools, keyPrefix))),
+      );
+  }
+
+  renderToolTraceLines(tools, keyPrefix) {
 
     return v_flex()
       .id(`tools-${keyPrefix}`)
@@ -2324,7 +2439,7 @@ export default class VesapaOrchestrator extends View {
       );
   }
 
-  renderAssistantTurn({ id, text, tools }) {
+  renderAssistantTurn({ id, text, tools, thinking }) {
     const bodyText = (text ?? "").trim();
     const hasTools = Array.isArray(tools) && tools.length > 0;
 
@@ -2334,6 +2449,9 @@ export default class VesapaOrchestrator extends View {
       .max_w(STREAM_MAX_WIDTH)
       .pl(26)
       .gap(10)
+      .when(Boolean(thinking), (el) =>
+        el.child(this.renderThinkingTrace(`thinking-${id}`, thinking, false)),
+      )
       .when(hasTools, (el) => el.child(this.renderToolTraceBlock(tools, `msgtool-${id}`)))
       .when(Boolean(bodyText), (el) =>
         el.child(
@@ -2372,24 +2490,53 @@ export default class VesapaOrchestrator extends View {
       );
   }
 
-  renderThinkingTrace(id, thinkingText) {
-    return div()
+  renderThinkingTrace(id, thinkingText, isStreaming = false) {
+    const open = this.expandedThinking.has(id);
+    const body = String(thinkingText ?? "").trim();
+    const lineCount = body ? body.split("\n").length : 0;
+    const hint = lineCount > 0 ? ` · ${lineCount} ${lineCount === 1 ? "línea" : "líneas"}` : "";
+    const title = open ? "Pensamiento" : isStreaming ? "Pensando…" : `Pensamiento${hint}`;
+    return v_flex()
       .id(id)
       .w_full()
       .max_w(STREAM_MAX_WIDTH)
       .pl(26)
+      .gap(4)
       .child(
-        div()
-          .w_full()
-          .border_l(1)
-          .border_color(NOIR.border)
-          .pl(12)
+        h_flex()
+          .id(`${id}-toggle`)
+          .items_center()
+          .gap(8)
+          .px(4)
           .py(2)
+          .rounded(2)
           .font_family(FONTS.mono)
           .text_size(12)
-          .italic()
-          .text_color(NOIR.muted)
-          .child(formatCompactJson(thinkingText, 240)),
+          .text_color(NOIR.subtle)
+          .cursor_pointer()
+          .hover((s) => s.bg(NOIR.overlay))
+          .on_click((_e, cx) => {
+            if (this.expandedThinking.has(id)) this.expandedThinking.delete(id);
+            else this.expandedThinking.add(id);
+            cx.notify();
+          })
+          .child(div().flex_none().child(open ? "▾" : "▸"))
+          .child(div().child(title)),
+      )
+      .when(open, (el) =>
+        el.child(
+          div()
+            .w_full()
+            .border_l(1)
+            .border_color(NOIR.border)
+            .pl(12)
+            .py(2)
+            .font_family(FONTS.mono)
+            .text_size(12)
+            .italic()
+            .text_color(NOIR.subtle)
+            .child(body),
+        ),
       );
   }
 
@@ -2795,13 +2942,14 @@ export default class VesapaOrchestrator extends View {
             id: `chat-${msg.id}`,
             text,
             tools: msg.tools,
+            thinking: msg.thinking,
           }),
         );
       }
     }
 
     if (this.chatThinkingText) {
-      nodes.push(this.renderThinkingTrace("chat-thinking", this.chatThinkingText));
+      nodes.push(this.renderThinkingTrace("chat-thinking", this.chatThinkingText, this.chatStreaming));
     }
 
     if (this.chatLiveTools.length > 0) {
@@ -2931,6 +3079,7 @@ export default class VesapaOrchestrator extends View {
               id: `whist-${worker.id}-${item.id}`,
               text: item.text,
               tools: item.tools,
+              thinking: item.thinking,
             }),
           );
         }
@@ -2974,13 +3123,14 @@ export default class VesapaOrchestrator extends View {
             id: `${worker.id}-${item.id}`,
             text: item.text,
             tools: item.tools,
+            thinking: item.thinking,
           }),
         );
       }
     }
 
     if (st.thinkingText) {
-      nodes.push(this.renderThinkingTrace(`worker-thinking-${worker.id}`, st.thinkingText));
+      nodes.push(this.renderThinkingTrace(`worker-thinking-${worker.id}`, st.thinkingText, st.streaming));
     }
 
     if (st.liveTools.length > 0) {
@@ -3398,6 +3548,20 @@ export default class VesapaOrchestrator extends View {
                   cx.notify();
                 })
                 .child("↓ Ir al final"),
+            ),
+          )
+          .when(!this.activeWorkerId && this.connState === "connected" && !this.chatStreaming, (el) =>
+            el.child(
+              div()
+                .id("strip-new-session")
+                .px(5)
+                .py(2)
+                .rounded(2)
+                .text_color(NOIR.subtle)
+                .cursor_pointer()
+                .hover((s) => s.bg(NOIR.overlay).text_color(NOIR.text))
+                .on_click((_e, cx) => this.startNewCentralSession(cx))
+                .child("Nueva sesión"),
             ),
           )
           .child(
