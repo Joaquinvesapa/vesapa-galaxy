@@ -6,7 +6,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph};
 
 use crate::app::{App, ConnectionState};
 use crate::ask::Choice;
@@ -65,11 +65,66 @@ pub fn status_badge(status: WorkerStatus) -> StatusBadge {
     }
 }
 
-pub const KEY_HINTS: &str = "Enter send · Shift/Alt+Enter newline · Ctrl+V image · Esc abort · Ctrl+O worker · Wheel/PgUp/PgDn scroll · Shift+drag select · Ctrl-R refresh · Ctrl-C quit";
+pub const KEY_HINTS: &str = "Enter send · Shift/Alt+Enter newline · Ctrl+V image · Esc abort · Ctrl+O worker · Wheel/PgUp/PgDn scroll · Ctrl-R refresh · F1 help · Ctrl-C quit";
 /// Key hints while the direct worker view is open.
-pub const WORKER_KEY_HINTS: &str = "Enter send to worker · Esc abort/back · Ctrl+O central · Ctrl+K ×2 stop · Shift/Alt+Enter newline · Ctrl+V image · Wheel/PgUp/PgDn scroll · Ctrl-C quit";
+pub const WORKER_KEY_HINTS: &str = "Enter send to worker · Esc abort/back · Ctrl+O central · Ctrl+K ×2 stop · Shift/Alt+Enter newline · Ctrl+V image · PgUp/PgDn scroll · F1 help · Ctrl-C quit";
 /// Key hints while the ask box has the keyboard (S7).
-pub const ASK_KEY_HINTS: &str = "↑/↓ j/k choose · Enter answer · Tab/Shift+Tab next question · Esc/Ctrl+] hide · Ctrl+O switch view · Wheel/PgUp/PgDn scroll · Ctrl-C quit";
+pub const ASK_KEY_HINTS: &str = "↑/↓ j/k choose · Enter answer · Tab/Shift+Tab next question · Esc/Ctrl+] hide · Ctrl+O switch view · Wheel/PgUp/PgDn scroll · F1 help · Ctrl-C quit";
+
+/// The F1 overlay: every key, grouped by where it applies.
+pub const HELP: &[(&str, &[(&str, &str)])] = &[
+    (
+        "Chat",
+        &[
+            ("Enter", "Send the message (to the open worker in its view)"),
+            (
+                "Shift/Alt+Enter",
+                "New line (Shift needs the kitty keyboard protocol)",
+            ),
+            ("Ctrl+V", "Paste: an image is attached, text is typed"),
+            (
+                "Ctrl+X",
+                "Remove the last image (Backspace on an empty composer too)",
+            ),
+            (
+                "Esc",
+                "Abort the running turn; when idle, clear the composer",
+            ),
+        ],
+    ),
+    (
+        "Worker view",
+        &[
+            (
+                "Ctrl+O",
+                "Open the selected worker; inside it, back to Central",
+            ),
+            ("Esc", "Abort, else clear, else back to Central"),
+            ("Ctrl+K ×2", "Stop the worker (any other key cancels)"),
+        ],
+    ),
+    (
+        "Input requests",
+        &[
+            ("↑/↓ j/k", "Choose an answer"),
+            ("Enter", "Answer"),
+            ("Tab/Shift+Tab", "Next / previous request"),
+            ("Ctrl+] Esc", "Hide the box; Ctrl+] shows it again"),
+        ],
+    ),
+    (
+        "View",
+        &[
+            ("Tab", "Expand / collapse the worker drawer"),
+            ("↑/↓", "Select a worker while the drawer is open"),
+            ("Wheel PgUp/PgDn", "Scroll the stream"),
+            ("Shift+drag", "Select text with the terminal"),
+            ("Ctrl-R", "Refresh workers, chat and the open worker"),
+            ("F1", "Show / hide this help"),
+            ("Ctrl-C", "Quit"),
+        ],
+    ),
+];
 /// Shown in an `input` request's empty answer field.
 pub const ANSWER_PLACEHOLDER: &str = "Type your answer…";
 pub const COMPOSER_PLACEHOLDER: &str = "Ask for a task, check status, or direct a worker…";
@@ -150,6 +205,54 @@ pub fn render(frame: &mut Frame, app: &App) {
         )),
         hints,
     );
+    if app.help_open {
+        render_help(frame, area);
+    }
+}
+
+/// The F1 key list, centered over everything on a `surface` panel.
+fn render_help(frame: &mut Frame, area: Rect) {
+    let key_width = HELP
+        .iter()
+        .flat_map(|(_, keys)| keys.iter().map(|(key, _)| key.chars().count()))
+        .max()
+        .unwrap_or(0);
+    let panel = Style::default().bg(noir::SURFACE);
+    let mut lines: Vec<Line> = Vec::new();
+    for (index, (section, keys)) in HELP.iter().enumerate() {
+        if index > 0 {
+            lines.push(Line::default());
+        }
+        lines.push(Line::styled(
+            format!(" {section}"),
+            panel.fg(noir::IRIS).add_modifier(Modifier::BOLD),
+        ));
+        for (key, action) in *keys {
+            lines.push(Line::from(vec![
+                Span::styled(format!("   {key:<key_width$}  "), panel.fg(noir::GOLD)),
+                Span::styled((*action).to_string(), panel.fg(noir::TEXT)),
+            ]));
+        }
+    }
+    let content_width = lines.iter().map(Line::width).max().unwrap_or(0) as u16 + 2;
+    let width = (content_width + 2).min(area.width);
+    let height = (lines.len() as u16 + 2).min(area.height);
+    let popup = Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + (area.height - height) / 2,
+        width,
+        height,
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(panel.fg(noir::BORDER))
+        .title(Span::styled(
+            " Keys · F1/Esc close ",
+            panel.fg(noir::ROSE).add_modifier(Modifier::BOLD),
+        ))
+        .style(panel);
+    frame.render_widget(Clear, popup);
+    frame.render_widget(Paragraph::new(lines).block(block), popup);
 }
 
 /// Design 01 `.view-banner`: the way back to the central chat, then which
@@ -2146,5 +2249,44 @@ mod tests {
         let screen = render_to_string(&app, 160, 14);
         let banner = screen.lines().find(|l| l.contains(BACK_HINT)).unwrap();
         assert!(banner.contains("gpt-5-mini ▰▱"), "{banner}");
+    }
+
+    #[test]
+    fn help_overlay_lists_the_keys_by_context() {
+        let mut app = connected_app();
+        app.chat.push_user("hello there");
+        app.on_key(KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE));
+        let screen = render_to_string(&app, 120, 40);
+        assert!(screen.contains("Keys · F1/Esc close"), "{screen}");
+        for row in [
+            "Enter",
+            "Send the message",
+            "Shift/Alt+Enter",
+            "Ctrl+V",
+            "Ctrl+O",
+            "Ctrl+K ×2",
+            "Ctrl+]",
+            "Tab",
+            "Shift+drag",
+            "Ctrl-R",
+            "Ctrl-C",
+            "F1",
+        ] {
+            assert!(screen.contains(row), "{row} missing:\n{screen}");
+        }
+        for section in ["Chat", "Worker view", "Input requests", "View"] {
+            assert!(screen.contains(section), "{section} missing:\n{screen}");
+        }
+        // Small terminals still render without panicking.
+        let tiny = render_to_string(&app, 30, 8);
+        assert!(tiny.contains("Keys"), "{tiny}");
+    }
+
+    #[test]
+    fn every_footer_names_f1_help_and_fits_160_columns() {
+        for hints in [KEY_HINTS, WORKER_KEY_HINTS, ASK_KEY_HINTS] {
+            assert!(hints.contains("F1 help"), "{hints}");
+            assert!(hints.chars().count() < 159, "{hints}");
+        }
     }
 }

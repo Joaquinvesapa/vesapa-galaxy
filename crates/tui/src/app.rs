@@ -107,6 +107,8 @@ pub struct App {
     pasted_images: usize,
     /// The worker drawer above the composer (Tab).
     pub drawer_open: bool,
+    /// The key list overlay (F1).
+    pub help_open: bool,
     /// Lines scrolled up from the newest chat output; 0 follows the stream.
     pub stream_scroll: u16,
     /// Highest useful `stream_scroll`, recorded by the last render (the
@@ -134,6 +136,7 @@ impl App {
             clipboard: ClipboardHandle(Arc::new(WlPaste)),
             pasted_images: 0,
             drawer_open: false,
+            help_open: false,
             stream_scroll: 0,
             stream_max_scroll: Cell::new(u16::MAX),
             last_error: None,
@@ -351,6 +354,20 @@ impl App {
             return Vec::new();
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        // The help overlay sits above everything: F1/Esc close it, Ctrl-C
+        // still quits, other keys are swallowed so nothing is typed blind.
+        if self.help_open {
+            match key.code {
+                KeyCode::F(1) | KeyCode::Esc => self.help_open = false,
+                KeyCode::Char('c') if ctrl => self.should_quit = true,
+                _ => {}
+            }
+            return Vec::new();
+        }
+        if key.code == KeyCode::F(1) {
+            self.help_open = true;
+            return Vec::new();
+        }
         let stop_key = ctrl && key.code == KeyCode::Char('k');
         if let Some(view) = &mut self.worker_view
             && view.stop_armed
@@ -2506,5 +2523,54 @@ pub(crate) mod tests {
         );
         app.apply(snapshot("s2"));
         assert_eq!(app.central_usage, None);
+    }
+
+    // --- help overlay (T6, S8) ---
+
+    #[test]
+    fn f1_toggles_the_help_overlay_which_swallows_other_keys() {
+        let mut app = connected();
+        type_text(&mut app, "draft");
+        assert!(!app.help_open);
+        assert_eq!(app.on_key(press(KeyCode::F(1))), vec![]);
+        assert!(app.help_open);
+
+        // Typing and Enter do not reach the composer behind it.
+        type_text(&mut app, "xyz");
+        assert_eq!(app.on_key(press(KeyCode::Enter)), vec![]);
+        assert_eq!(app.composer.text(), "draft");
+        assert!(app.help_open);
+
+        // Esc only closes it: no abort, the draft stays.
+        app.chat.busy = true;
+        assert_eq!(app.on_key(press(KeyCode::Esc)), vec![]);
+        assert!(!app.help_open);
+        assert_eq!(app.composer.text(), "draft");
+
+        app.on_key(press(KeyCode::F(1)));
+        app.on_key(press(KeyCode::F(1)));
+        assert!(!app.help_open, "F1 closes it too");
+
+        app.on_key(press(KeyCode::F(1)));
+        app.on_key(ctrl('c'));
+        assert!(app.should_quit, "Ctrl-C still quits");
+    }
+
+    #[test]
+    fn f1_opens_help_over_the_ask_box_without_answering() {
+        let mut app = connected();
+        app.apply(ServerMessage::ChatNeedsInput {
+            request_id: "r1".into(),
+            kind: orchestrator_protocol::PendingInputKind::Confirm,
+            prompt: "ok?".into(),
+            options: None,
+        });
+        assert!(app.ask_open());
+        app.on_key(press(KeyCode::F(1)));
+        assert!(app.help_open);
+        assert_eq!(app.on_key(press(KeyCode::Enter)), vec![], "no answer sent");
+        app.on_key(press(KeyCode::Esc));
+        assert!(!app.help_open);
+        assert!(app.ask_open(), "the ask box is still there");
     }
 }

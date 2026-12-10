@@ -167,6 +167,7 @@ input request's ask box is open; see the end of this section.
 | `PgUp` / `PgDn` | Scroll the chat stream (10 lines) |
 | `Shift+drag` | Select text with the terminal (mouse capture is on, so a plain drag does not select) |
 | `Ctrl-R` | Refresh workers and chat (`worker.list` + `chat.history`), and the open worker's history |
+| `F1` | Show / hide the key list overlay (`Esc` also closes it; other keys do nothing while it is open) |
 | `Ctrl-C` | Quit |
 
 While the ask box has the keyboard, `↑`/`↓` `j`/`k` choose, `Enter`
