@@ -1,115 +1,31 @@
 //! End-to-end: discovery files -> WS handshake -> worker snapshot -> rendered
 //! screen, against a real in-process daemon router (no agent runtime needed).
 
-use std::collections::HashMap;
-use std::sync::Arc;
-use std::time::Duration;
+mod common;
 
-use orchestrator_core::manager::{OrchestratorConfig, OrchestratorManager};
-use orchestrator_core::profiles::ProfileRegistry;
-use orchestrator_core::rotation::RotationLimits;
-use orchestrator_core::store::StateStore;
-use orchestrator_daemon::auth::load_or_create_token;
-use orchestrator_daemon::server::{DaemonState, build_router};
-use orchestrator_protocol::{ServerMessage, WorkerRecord, WorkerStatus};
+use common::{Seed, next_message, read_until, seeded_worker, start_daemon};
+use orchestrator_protocol::{ServerMessage, WorkerStatus};
 use orchestrator_tui::app::{App, ConnectionState};
-use orchestrator_tui::client::{self, ClientError, ServerEvent};
+use orchestrator_tui::client::{self, ClientError};
 use orchestrator_tui::config::{self, DiscoveryInput, Endpoint, UrlSource};
 use orchestrator_tui::ui;
-use tempfile::TempDir;
 use tokio::net::TcpListener;
-use tokio::time::timeout;
 
-fn seeded_worker(id: &str, label: &str, status: WorkerStatus, updated_at: i64) -> WorkerRecord {
-    WorkerRecord {
-        id: id.into(),
-        label: label.into(),
-        profile_id: "coder".into(),
-        runtime: "gentle-shell".into(),
-        model: None,
-        cwd: None,
-        status,
-        session_ref: None,
-        latest_summary: format!("{label} finished its task"),
-        created_at: 1,
-        updated_at,
-    }
-}
-
-/// Starts a daemon router with two seeded workers and writes `token` +
-/// `daemon.json` into a temp config dir, like `orchestrator-daemon` does.
-async fn start_daemon() -> (TempDir, String) {
-    let dir = TempDir::new().unwrap();
-    let store = StateStore::open_in_memory().unwrap();
-    store
-        .insert_worker(&seeded_worker(
-            "w-old",
-            "billing audit",
-            WorkerStatus::Completed,
-            10,
-        ))
-        .unwrap();
-    store
-        .insert_worker(&seeded_worker(
-            "w-new",
-            "auth tests",
-            WorkerStatus::Failed,
-            20,
-        ))
-        .unwrap();
-
-    let manager = OrchestratorManager::new(
-        store,
-        ProfileRegistry::built_in(),
-        HashMap::new(),
-        OrchestratorConfig {
-            data_dir: dir.path().to_path_buf(),
-            default_runtime: "gentle-shell".into(),
-            central_cwd: Some(dir.path().to_path_buf()),
-            central_system_prompt: "test".into(),
-            central_mcp_servers: vec![],
-            rotation_limits: RotationLimits::default(),
-        },
-    )
-    .unwrap();
-    let ws_token = load_or_create_token(&dir.path().join("token")).unwrap();
-    let state = Arc::new(DaemonState {
-        daemon_id: "daemon-tui-test".into(),
-        ws_token,
-        mcp_token: "unused".into(),
-        manager,
-    });
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!(
-        "ws://127.0.0.1:{}/ws",
-        listener.local_addr().unwrap().port()
-    );
-    tokio::spawn(async move {
-        axum::serve(listener, build_router(state)).await.unwrap();
-    });
-    std::fs::write(
-        dir.path().join("daemon.json"),
-        format!(r#"{{"url":"{url}","port":0,"pid":1}}"#),
-    )
-    .unwrap();
-    (dir, url)
-}
-
-async fn next_message(connection: &mut client::Connection) -> ServerMessage {
-    match timeout(Duration::from_secs(5), connection.incoming.recv())
-        .await
-        .expect("daemon reply in time")
-        .expect("connection open")
-    {
-        ServerEvent::Message(message) => message,
-        other => panic!("unexpected event: {other:?}"),
-    }
+async fn start_seeded_daemon() -> (tempfile::TempDir, String) {
+    let daemon = start_daemon(Seed {
+        workers: vec![
+            seeded_worker("w-old", "billing audit", WorkerStatus::Completed, 10),
+            seeded_worker("w-new", "auth tests", WorkerStatus::Failed, 20),
+        ],
+        ..Seed::default()
+    })
+    .await;
+    (daemon.dir, daemon.url)
 }
 
 #[tokio::test]
 async fn discovers_daemon_authenticates_and_renders_worker_list() {
-    let (dir, url) = start_daemon().await;
+    let (dir, url) = start_seeded_daemon().await;
 
     let endpoint = config::resolve(&DiscoveryInput {
         url: None,
@@ -127,17 +43,25 @@ async fn discovers_daemon_authenticates_and_renders_worker_list() {
         orchestrator_protocol::PROTOCOL_VERSION
     );
 
-    // bootstrap_requests() asked for worker.list; the daemon pushes nothing else.
-    let snapshot = next_message(&mut connection).await;
-    let ServerMessage::WorkerSnapshot { workers, .. } = &snapshot else {
-        panic!("expected worker.snapshot, got {snapshot:?}");
+    // bootstrap_requests() asked for worker.list and chat.history; the daemon
+    // pushes nothing else.
+    let replies = read_until(&mut connection, |m| {
+        matches!(m, ServerMessage::ChatSnapshot { .. })
+    })
+    .await;
+    assert_eq!(replies.len(), 2, "{replies:?}");
+    let ServerMessage::WorkerSnapshot { workers, .. } = &replies[0] else {
+        panic!("expected worker.snapshot first, got {replies:?}");
     };
     assert_eq!(workers.len(), 2);
 
     let mut app = App::new(endpoint.url.clone());
     app.on_connected(connection.auth.clone());
-    app.apply(snapshot);
-    let screen = ui::render_to_string(&app, 110, 8);
+    for reply in replies {
+        app.apply(reply);
+    }
+    app.drawer_open = true;
+    let screen = ui::render_to_string(&app, 110, 12);
 
     assert!(screen.contains("daemon daemon-tui-test"), "{screen}");
     assert!(screen.contains("Workers (2)"), "{screen}");
@@ -168,7 +92,7 @@ async fn discovers_daemon_authenticates_and_renders_worker_list() {
 
 #[tokio::test]
 async fn wrong_token_is_reported_as_auth_rejection() {
-    let (_dir, url) = start_daemon().await;
+    let (_dir, url) = start_seeded_daemon().await;
 
     let err = client::connect(&Endpoint {
         url,

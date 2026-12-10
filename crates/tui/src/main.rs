@@ -7,7 +7,11 @@ use orchestrator_tui::app::App;
 use orchestrator_tui::client::{self, AuthInfo, ServerEvent};
 use orchestrator_tui::config::{self, DiscoveryInput};
 use orchestrator_tui::ui;
-use ratatui::crossterm::event::{self, Event};
+use ratatui::crossterm::event::{
+    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyboardEnhancementFlags,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+};
+use ratatui::crossterm::execute;
 use tokio::sync::mpsc;
 
 /// Terminal client for the vesapa-galaxy orchestrator daemon.
@@ -48,14 +52,36 @@ async fn main() -> Result<()> {
         config_dir,
     })?;
 
+    let mut terminal = ratatui::init();
+    enable_input_extensions();
+
     let (tx, rx) = mpsc::unbounded_channel::<AppEvent>();
     spawn_input_reader(tx.clone());
     spawn_connection(endpoint.clone(), tx);
 
-    let mut terminal = ratatui::init();
     let result = run(&mut terminal, App::new(endpoint.url.clone()), rx).await;
+    disable_input_extensions();
     ratatui::restore();
     result
+}
+
+/// Bracketed paste keeps pasted newlines out of Enter-to-send. The kitty
+/// keyboard protocol (Ghostty, kitty, …) lets Shift+Enter be told apart from
+/// Enter; terminals without it ignore the request, and Alt+Enter remains the
+/// portable newline key. The flags are pushed without querying support first:
+/// the query blocks for seconds on terminals that never answer it.
+fn enable_input_extensions() {
+    let mut stdout = std::io::stdout();
+    let _ = execute!(
+        stdout,
+        EnableBracketedPaste,
+        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+    );
+}
+
+fn disable_input_extensions() {
+    let mut stdout = std::io::stdout();
+    let _ = execute!(stdout, PopKeyboardEnhancementFlags, DisableBracketedPaste);
 }
 
 async fn run(
@@ -71,10 +97,14 @@ async fn run(
         };
         match event {
             AppEvent::Input(Event::Key(key)) => {
-                if let (Some(message), Some(sender)) = (app.on_key(key), outgoing.as_ref()) {
-                    let _ = sender.send(message);
+                let messages = app.on_key(key);
+                if let Some(sender) = outgoing.as_ref() {
+                    for message in messages {
+                        let _ = sender.send(message);
+                    }
                 }
             }
+            AppEvent::Input(Event::Paste(text)) => app.on_paste(&text),
             AppEvent::Input(_) => {}
             AppEvent::Connected(auth, sender) => {
                 app.on_connected(auth);

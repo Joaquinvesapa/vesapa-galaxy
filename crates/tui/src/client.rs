@@ -67,7 +67,7 @@ pub enum ClientError {
 
 /// Requests sent right after `auth.ok`: the daemon pushes no snapshot on its own.
 pub fn bootstrap_requests() -> Vec<ClientMessage> {
-    vec![ClientMessage::WorkerList]
+    crate::app::refresh_requests()
 }
 
 /// Connects, authenticates with the first frame, and sends [`bootstrap_requests`].

@@ -21,6 +21,7 @@ tokio.workspace = true
 tokio-tungstenite.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
 axum.workspace = true
 orchestrator-core = { path = "../core" }
 orchestrator-daemon = { path = "../daemon" }

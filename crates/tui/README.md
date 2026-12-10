@@ -5,7 +5,21 @@ same loopback WebSocket protocol as the herdr-app mod and holds no
 orchestration state of its own.
 
 Phase 2 is delivered in sub-phases (`odd/tasks/phase-2-tui.md`). This crate
-currently implements **2.1: connection + live worker list**.
+currently implements **2.1: connection + live worker list** and **2.2: the
+central orchestrator chat** (stream + composer, worker list in a drawer).
+
+## Layout
+
+Top to bottom, following design `01-terminal-stream`:
+
+1. Header: daemon id, protocol version and URL.
+2. Chat stream (cardless): `›` your messages, indented assistant text, `∴`
+   thinking, `▸ tool  args … ok · 180ms` tool calls, `◇` system notices,
+   `■` errors, and `◐ working… Esc to abort` while a turn runs. It loads the
+   `chat.history` snapshot on connect and then follows `chat.event`.
+3. Worker drawer (collapsed by default, `Tab` toggles it).
+4. Status strip: worker count and per-status totals, or the last daemon error.
+5. Composer and key hints.
 
 ## Run
 
@@ -30,12 +44,20 @@ the token is never sent to another host.
 
 ## Keys
 
+The composer always has focus: every printable key is typed into it.
+
 | Key | Action |
 | --- | --- |
-| `j` / `↓` | Select next worker |
-| `k` / `↑` | Select previous worker |
-| `r` | Refresh the worker list (`worker.list`) |
-| `q` / `Esc` / `Ctrl-C` | Quit |
+| `Enter` | Send the message (`chat.send`) |
+| `Shift+Enter` / `Alt+Enter` | New line (`Shift+Enter` needs a terminal with the kitty keyboard protocol, e.g. Ghostty or kitty) |
+| `Esc` | Abort the running turn (`chat.abort`); when idle, clear the composer |
+| `Tab` | Expand / collapse the worker drawer |
+| `↑` / `↓` | Select a worker while the drawer is open |
+| `PgUp` / `PgDn` | Scroll the chat stream |
+| `Ctrl-R` | Refresh workers and chat (`worker.list` + `chat.history`) |
+| `Ctrl-C` | Quit |
+
+Pasted text (bracketed paste) goes into the composer as-is, newlines included.
 
 ## Status badges
 

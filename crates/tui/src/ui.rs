@@ -9,6 +9,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
 
 use crate::app::{App, ConnectionState};
+use crate::chat::{ChatEntry, ToolState};
 
 /// Noir palette tokens used by the TUI.
 pub mod noir {
@@ -57,8 +58,16 @@ pub fn status_badge(status: WorkerStatus) -> StatusBadge {
     }
 }
 
-pub const KEY_HINTS: &str = "j/k select · r refresh · q quit";
+pub const KEY_HINTS: &str = "Enter send · Shift/Alt+Enter newline · Esc abort · PgUp/PgDn scroll · Ctrl-R refresh · Ctrl-C quit";
+pub const COMPOSER_PLACEHOLDER: &str = "Ask for a task, check status, or direct a worker…";
 
+/// Composer rows shown before it scrolls.
+const COMPOSER_MAX_LINES: usize = 5;
+/// Worker rows shown in the open drawer before it scrolls.
+const DRAWER_MAX_ROWS: usize = 8;
+
+/// Layout (design 01, terminal stream): header, cardless chat stream, worker
+/// drawer (Tab), status strip, composer, key hints.
 pub fn render(frame: &mut Frame, app: &App) {
     let area = frame.area();
     frame.render_widget(
@@ -66,16 +75,41 @@ pub fn render(frame: &mut Frame, app: &App) {
         area,
     );
 
-    let [header, body, footer] = Layout::vertical([
+    let composer_lines = app
+        .composer
+        .text()
+        .split('\n')
+        .count()
+        .clamp(1, COMPOSER_MAX_LINES);
+    let drawer_height = if app.drawer_open {
+        app.workers.len().clamp(1, DRAWER_MAX_ROWS) as u16 + 1
+    } else {
+        0
+    };
+    let [header, stream, drawer, strip, composer, hints] = Layout::vertical([
         Constraint::Length(1),
-        Constraint::Min(3),
+        Constraint::Min(1),
+        Constraint::Length(drawer_height),
+        Constraint::Length(1),
+        Constraint::Length(composer_lines as u16 + 1),
         Constraint::Length(1),
     ])
     .areas(area);
 
     render_header(frame, header, app);
-    render_workers(frame, body, app);
-    render_footer(frame, footer, app);
+    render_stream(frame, stream, app);
+    if app.drawer_open {
+        render_workers(frame, drawer, app);
+    }
+    render_status_strip(frame, strip, app);
+    render_composer(frame, composer, app);
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            format!(" {KEY_HINTS}"),
+            Style::default().fg(noir::MUTED),
+        )),
+        hints,
+    );
 }
 
 fn render_header(frame: &mut Frame, area: Rect, app: &App) {
@@ -106,17 +140,204 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(Paragraph::new(line), area);
 }
 
-fn render_workers(frame: &mut Frame, area: Rect, app: &App) {
-    let block = Block::default()
-        .borders(Borders::TOP | Borders::BOTTOM)
-        .border_style(Style::default().fg(noir::BORDER))
-        .title(Line::from(vec![
-            Span::styled(" Workers ", Style::default().fg(noir::TEXT)),
+fn render_stream(frame: &mut Frame, area: Rect, app: &App) {
+    let width = area.width.saturating_sub(1).max(1) as usize;
+    let lines = stream_lines(app, width);
+    let height = area.height as usize;
+    let max_top = lines.len().saturating_sub(height);
+    let top = max_top.saturating_sub(app.stream_scroll as usize);
+    let visible: Vec<Line> = lines.into_iter().skip(top).take(height).collect();
+    frame.render_widget(Paragraph::new(visible), area);
+}
+
+/// Pre-wrapped stream lines, so scrolling can be computed exactly.
+fn stream_lines(app: &App, width: usize) -> Vec<Line<'static>> {
+    let mut out: Vec<Line<'static>> = Vec::new();
+    if app.chat.has_more {
+        out.push(Line::styled(
+            " ··· older messages are not loaded",
+            Style::default().fg(noir::MUTED),
+        ));
+    }
+    if app.chat.entries.is_empty() {
+        out.push(Line::from(vec![
             Span::styled(
-                format!("({}) ", app.workers.len()),
+                " Central orchestrator",
+                Style::default().fg(noir::ROSE).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "  ·  workers run isolated; ask below",
                 Style::default().fg(noir::MUTED),
             ),
         ]));
+    }
+
+    let mut previous_was_tool = false;
+    for entry in &app.chat.entries {
+        let is_tool = matches!(entry, ChatEntry::Tool { .. });
+        if !out.is_empty() && !(is_tool && previous_was_tool) {
+            out.push(Line::default());
+        }
+        previous_was_tool = is_tool;
+        match entry {
+            ChatEntry::User(text) => push_prefixed(
+                &mut out,
+                text,
+                width,
+                Span::styled("› ", Style::default().fg(noir::ROSE)),
+                Style::default().fg(noir::TEXT),
+            ),
+            ChatEntry::Assistant(text) => push_prefixed(
+                &mut out,
+                text,
+                width,
+                Span::raw("  "),
+                Style::default().fg(noir::TEXT),
+            ),
+            ChatEntry::Thinking(text) => push_prefixed(
+                &mut out,
+                text,
+                width,
+                Span::styled("∴ ", Style::default().fg(noir::MUTED)),
+                Style::default()
+                    .fg(noir::MUTED)
+                    .add_modifier(Modifier::ITALIC),
+            ),
+            ChatEntry::Tool {
+                tool_name,
+                args,
+                state,
+                ..
+            } => out.push(tool_line(tool_name, args, state, width)),
+            ChatEntry::Notice(text) => push_prefixed(
+                &mut out,
+                text,
+                width,
+                Span::styled("◇ ", Style::default().fg(noir::IRIS)),
+                Style::default().fg(noir::SUBTLE),
+            ),
+            ChatEntry::Error(text) => push_prefixed(
+                &mut out,
+                text,
+                width,
+                Span::styled("■ ", Style::default().fg(noir::LOVE)),
+                Style::default().fg(noir::LOVE),
+            ),
+        }
+    }
+
+    if app.chat.busy {
+        if !out.is_empty() {
+            out.push(Line::default());
+        }
+        out.push(Line::from(vec![
+            Span::styled("◐ working…", Style::default().fg(noir::BLUE)),
+            Span::styled(" Esc to abort", Style::default().fg(noir::MUTED)),
+        ]));
+    }
+    out
+}
+
+/// Wraps `text` under a 2-column prefix; continuation lines are indented.
+fn push_prefixed(
+    out: &mut Vec<Line<'static>>,
+    text: &str,
+    width: usize,
+    prefix: Span<'static>,
+    style: Style,
+) {
+    for (idx, chunk) in wrap(text, width.saturating_sub(2).max(1))
+        .into_iter()
+        .enumerate()
+    {
+        let lead = if idx == 0 {
+            prefix.clone()
+        } else {
+            Span::raw("  ")
+        };
+        out.push(Line::from(vec![lead, Span::styled(chunk, style)]));
+    }
+}
+
+/// `▸ tool  args ……… result`, with the result right-aligned.
+fn tool_line(tool_name: &str, args: &str, state: &ToolState, width: usize) -> Line<'static> {
+    let (result, color) = match state {
+        ToolState::Running => ("running".to_string(), noir::BLUE),
+        ToolState::Done {
+            is_error,
+            duration_ms,
+        } => {
+            let label = if *is_error { "failed" } else { "ok" };
+            let text = match duration_ms {
+                Some(ms) => format!("{label} · {}", format_duration(*ms)),
+                None => label.to_string(),
+            };
+            (text, if *is_error { noir::LOVE } else { noir::GREEN })
+        }
+    };
+    let head = format!("▸ {tool_name}  ");
+    let fixed = head.chars().count() + result.chars().count() + 1;
+    let args = truncate(args, width.saturating_sub(fixed));
+    let pad = width.saturating_sub(fixed + args.chars().count()) + 1;
+    Line::from(vec![
+        Span::styled("▸ ", Style::default().fg(noir::SUBTLE)),
+        Span::styled(format!("{tool_name}  "), Style::default().fg(noir::IRIS)),
+        Span::styled(args, Style::default().fg(noir::MUTED)),
+        Span::raw(" ".repeat(pad)),
+        Span::styled(result, Style::default().fg(color)),
+    ])
+}
+
+fn format_duration(ms: u64) -> String {
+    if ms < 1000 {
+        format!("{ms}ms")
+    } else {
+        format!("{:.1}s", ms as f64 / 1000.0)
+    }
+}
+
+/// Greedy word wrap by char count; words longer than `width` are hard-split.
+/// Explicit newlines are kept (an empty text yields one empty line).
+pub fn wrap(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut lines = Vec::new();
+    for paragraph in text.split('\n') {
+        let mut current = String::new();
+        let mut current_len = 0;
+        for word in paragraph.split_whitespace() {
+            let mut word: Vec<char> = word.chars().collect();
+            let needed = if current_len == 0 {
+                word.len()
+            } else {
+                current_len + 1 + word.len()
+            };
+            if needed <= width {
+                if current_len > 0 {
+                    current.push(' ');
+                    current_len += 1;
+                }
+                current.extend(word.iter());
+                current_len += word.len();
+                continue;
+            }
+            if current_len > 0 {
+                lines.push(std::mem::take(&mut current));
+            }
+            while word.len() > width {
+                lines.push(word.drain(..width).collect());
+            }
+            current = word.iter().collect();
+            current_len = word.len();
+        }
+        lines.push(current);
+    }
+    lines
+}
+
+fn render_workers(frame: &mut Frame, area: Rect, app: &App) {
+    let block = Block::default()
+        .borders(Borders::TOP)
+        .border_style(Style::default().fg(noir::BORDER));
 
     if app.workers.is_empty() {
         let message = match app.connection {
@@ -159,6 +380,58 @@ fn render_workers(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_stateful_widget(list, area, &mut state);
 }
 
+fn render_composer(frame: &mut Frame, area: Rect, app: &App) {
+    let block = Block::default()
+        .borders(Borders::TOP)
+        .border_style(Style::default().fg(noir::BORDER));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let prompt = Span::styled("› ", Style::default().fg(noir::ROSE));
+    if app.composer.text().is_empty() {
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                prompt,
+                Span::styled(COMPOSER_PLACEHOLDER, Style::default().fg(noir::MUTED)),
+            ])),
+            inner,
+        );
+        frame.set_cursor_position((inner.x + 2, inner.y));
+        return;
+    }
+
+    let (cursor_line, cursor_col) = app.composer.cursor_line_col();
+    let rows = inner.height.max(1) as usize;
+    let first = (cursor_line + 1).saturating_sub(rows);
+    let avail = (inner.width as usize).saturating_sub(2).max(1);
+    let shift = cursor_col.saturating_sub(avail - 1);
+    let lines: Vec<Line> = app
+        .composer
+        .text()
+        .split('\n')
+        .enumerate()
+        .skip(first)
+        .take(rows)
+        .map(|(idx, text)| {
+            let lead = if idx == 0 {
+                prompt.clone()
+            } else {
+                Span::raw("  ")
+            };
+            let visible: String = text.chars().skip(shift).take(avail).collect();
+            Line::from(vec![
+                lead,
+                Span::styled(visible, Style::default().fg(noir::TEXT)),
+            ])
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines), inner);
+    frame.set_cursor_position((
+        inner.x + 2 + (cursor_col - shift) as u16,
+        inner.y + (cursor_line - first) as u16,
+    ));
+}
+
 fn worker_line(worker: &WorkerRecord, pending: usize, label_width: usize) -> Line<'static> {
     let badge = status_badge(worker.status);
     let mut spans = vec![
@@ -197,8 +470,14 @@ fn worker_line(worker: &WorkerRecord, pending: usize, label_width: usize) -> Lin
     Line::from(spans)
 }
 
-fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
-    let mut spans = Vec::new();
+fn render_status_strip(frame: &mut Frame, area: Rect, app: &App) {
+    let mut spans = vec![
+        Span::styled(" Workers ", Style::default().fg(noir::TEXT)),
+        Span::styled(
+            format!("({}) ", app.workers.len()),
+            Style::default().fg(noir::MUTED),
+        ),
+    ];
     if let Some(error) = &app.last_error {
         spans.push(Span::styled(
             format!(" ■ {error}"),
@@ -244,8 +523,13 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
             ));
         }
     }
+    let toggle = if app.drawer_open {
+        "Tab collapse · ↑/↓ select"
+    } else {
+        "Tab expand workers"
+    };
     spans.push(Span::styled(
-        format!("   {KEY_HINTS}"),
+        format!("  {toggle}"),
         Style::default().fg(noir::MUTED),
     ));
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
@@ -283,7 +567,8 @@ mod tests {
     use super::*;
     use crate::app::tests::{pending, worker};
     use crate::client::AuthInfo;
-    use orchestrator_protocol::ServerMessage;
+    use orchestrator_protocol::{AgentStreamEvent, ChatRole, ServerMessage};
+    use serde_json::json;
 
     fn connected_app() -> App {
         let mut app = App::new("ws://127.0.0.1:4390/ws");
@@ -318,8 +603,9 @@ mod tests {
             ],
             pending_inputs: vec![pending("p1", "w1")],
         });
+        app.drawer_open = true;
 
-        let screen = render_to_string(&app, 110, 8);
+        let screen = render_to_string(&app, 110, 14);
 
         assert!(
             screen.contains("daemon daemon-abc · protocol v1"),
@@ -340,12 +626,14 @@ mod tests {
 
     #[test]
     fn renders_empty_state_and_connection_states() {
-        let app = connected_app();
-        let screen = render_to_string(&app, 100, 6);
+        let mut app = connected_app();
+        app.drawer_open = true;
+        let screen = render_to_string(&app, 100, 12);
         assert!(screen.contains("No workers yet."), "{screen}");
 
-        let app = App::new("ws://127.0.0.1:4390/ws");
-        let screen = render_to_string(&app, 100, 6);
+        let mut app = App::new("ws://127.0.0.1:4390/ws");
+        app.drawer_open = true;
+        let screen = render_to_string(&app, 100, 12);
         assert!(
             screen.contains("connecting to ws://127.0.0.1:4390/ws"),
             "{screen}"
@@ -354,7 +642,7 @@ mod tests {
 
         let mut app = connected_app();
         app.on_connect_failed("daemon rejected authentication: invalid token");
-        let screen = render_to_string(&app, 100, 6);
+        let screen = render_to_string(&app, 100, 12);
         assert!(
             screen.contains("■ daemon rejected authentication"),
             "{screen}"
@@ -368,7 +656,7 @@ mod tests {
             code: "invalid_message".into(),
             message: "nope".into(),
         });
-        let screen = render_to_string(&app, 100, 6);
+        let screen = render_to_string(&app, 100, 12);
         assert!(screen.contains("■ invalid_message: nope"), "{screen}");
     }
 
@@ -376,5 +664,200 @@ mod tests {
     fn long_labels_are_truncated() {
         assert_eq!(truncate("abcdef", 4), "abc…");
         assert_eq!(truncate("abc", 4), "abc");
+    }
+
+    fn chat_app() -> App {
+        let mut app = connected_app();
+        app.chat.push_user("spawn a coder for the flaky tests");
+        for event in [
+            AgentStreamEvent::RunStart,
+            AgentStreamEvent::ThinkingDelta {
+                delta: "which profile fits".into(),
+            },
+            AgentStreamEvent::TextDelta {
+                delta: "On it.".into(),
+            },
+            AgentStreamEvent::ToolStart {
+                call_id: "c1".into(),
+                tool_name: "spawn_worker".into(),
+                args: json!({"profile": "coder"}),
+            },
+            AgentStreamEvent::ToolEnd {
+                call_id: "c1".into(),
+                tool_name: "spawn_worker".into(),
+                is_error: false,
+                output: "ok".into(),
+                duration_ms: Some(180),
+            },
+            AgentStreamEvent::ToolStart {
+                call_id: "c2".into(),
+                tool_name: "bash".into(),
+                args: json!({"command": "cargo test"}),
+            },
+            AgentStreamEvent::ToolEnd {
+                call_id: "c2".into(),
+                tool_name: "bash".into(),
+                is_error: true,
+                output: "2 failed".into(),
+                duration_ms: Some(1400),
+            },
+            AgentStreamEvent::ToolStart {
+                call_id: "c3".into(),
+                tool_name: "read".into(),
+                args: json!({"path": "src/lib.rs"}),
+            },
+            AgentStreamEvent::MessageEnd {
+                role: ChatRole::SystemNotice,
+                text: "worker w1 completed".into(),
+            },
+            AgentStreamEvent::Error {
+                message: "rate limited".into(),
+            },
+        ] {
+            app.apply(ServerMessage::ChatEvent { event });
+        }
+        app
+    }
+
+    fn line_with<'a>(screen: &'a str, needle: &str) -> &'a str {
+        screen
+            .lines()
+            .find(|l| l.contains(needle))
+            .unwrap_or_else(|| panic!("no line with {needle:?} in\n{screen}"))
+    }
+
+    #[test]
+    fn stream_renders_each_entry_kind_with_its_glyph() {
+        let app = chat_app();
+        let screen = render_to_string(&app, 80, 30);
+
+        assert!(
+            line_with(&screen, "spawn a coder")
+                .trim_start()
+                .starts_with("› spawn a coder")
+        );
+        assert!(line_with(&screen, "which profile").contains("∴ which profile fits"));
+        assert!(line_with(&screen, "On it.").starts_with("  On it."));
+        let spawn = line_with(&screen, "spawn_worker");
+        assert!(spawn.contains("▸ spawn_worker  coder"), "{spawn}");
+        assert!(
+            spawn.trim_end().ends_with("ok · 180ms"),
+            "result is right-aligned: {spawn}"
+        );
+        assert!(
+            line_with(&screen, "▸ bash")
+                .trim_end()
+                .ends_with("failed · 1.4s")
+        );
+        assert!(line_with(&screen, "▸ read").trim_end().ends_with("running"));
+        assert!(line_with(&screen, "worker w1 completed").contains("◇ worker w1 completed"));
+        assert!(line_with(&screen, "rate limited").contains("■ rate limited"));
+        assert!(line_with(&screen, "working…").contains("◐ working… Esc to abort"));
+    }
+
+    #[test]
+    fn empty_stream_shows_the_orchestrator_banner_and_composer_placeholder() {
+        let app = connected_app();
+        let screen = render_to_string(&app, 100, 12);
+        assert!(screen.contains("Central orchestrator"), "{screen}");
+        assert!(
+            line_with(&screen, COMPOSER_PLACEHOLDER).contains("› "),
+            "{screen}"
+        );
+        assert!(screen.contains(KEY_HINTS), "{screen}");
+        assert!(!screen.contains("working…"), "{screen}");
+    }
+
+    #[test]
+    fn long_assistant_text_wraps_inside_the_stream() {
+        let mut app = connected_app();
+        app.apply(ServerMessage::ChatEvent {
+            event: AgentStreamEvent::MessageEnd {
+                role: ChatRole::Assistant,
+                text: "alpha beta gamma delta epsilon zeta eta theta".into(),
+            },
+        });
+        let screen = render_to_string(&app, 24, 12);
+        assert!(screen.contains("  alpha beta gamma"), "{screen}");
+        assert!(screen.contains("  delta epsilon zeta"), "{screen}");
+        assert!(screen.contains("  eta theta"), "{screen}");
+    }
+
+    #[test]
+    fn stream_follows_the_newest_output_and_page_up_scrolls_back() {
+        let mut app = connected_app();
+        for n in 0..40 {
+            app.chat.push_user(format!("message {n:02}"));
+        }
+        let screen = render_to_string(&app, 60, 16);
+        assert!(screen.contains("message 39"), "{screen}");
+        assert!(!screen.contains("message 00"), "{screen}");
+
+        app.stream_scroll = 200;
+        let screen = render_to_string(&app, 60, 16);
+        assert!(
+            screen.contains("message 00"),
+            "scroll clamps at the top: {screen}"
+        );
+        assert!(!screen.contains("message 39"), "{screen}");
+    }
+
+    #[test]
+    fn drawer_is_collapsed_by_default_and_tab_expands_it_above_the_composer() {
+        let mut app = connected_app();
+        app.apply(ServerMessage::WorkerSnapshot {
+            workers: vec![
+                worker("w1", WorkerStatus::Running, 30),
+                worker("w2", WorkerStatus::Completed, 20),
+            ],
+            pending_inputs: vec![],
+        });
+        let screen = render_to_string(&app, 100, 16);
+        assert!(!screen.contains("label-w1"), "{screen}");
+        let strip = line_with(&screen, "Workers (2)");
+        assert!(
+            strip.contains("1 working") && strip.contains("1 idle/done"),
+            "{strip}"
+        );
+        assert!(strip.contains("Tab expand"), "{strip}");
+
+        app.drawer_open = true;
+        let screen = render_to_string(&app, 100, 16);
+        let lines: Vec<&str> = screen.lines().collect();
+        let row = lines.iter().position(|l| l.contains("label-w1")).unwrap();
+        let strip = lines
+            .iter()
+            .position(|l| l.contains("Workers (2)"))
+            .unwrap();
+        let composer = lines
+            .iter()
+            .position(|l| l.contains(COMPOSER_PLACEHOLDER))
+            .unwrap();
+        assert!(row < strip && strip < composer, "{screen}");
+        assert!(lines[strip].contains("Tab collapse"), "{screen}");
+    }
+
+    #[test]
+    fn composer_shows_typed_multiline_text() {
+        let mut app = connected_app();
+        app.on_paste("first line\nsecond line");
+        let screen = render_to_string(&app, 80, 14);
+        assert!(
+            line_with(&screen, "first line").contains("› first line"),
+            "{screen}"
+        );
+        assert!(
+            line_with(&screen, "second line").starts_with("  second line"),
+            "{screen}"
+        );
+        assert!(!screen.contains(COMPOSER_PLACEHOLDER), "{screen}");
+    }
+
+    #[test]
+    fn wrap_splits_on_words_and_hard_splits_long_words() {
+        assert_eq!(wrap("ab cd ef", 5), ["ab cd", "ef"]);
+        assert_eq!(wrap("abcdefg", 3), ["abc", "def", "g"]);
+        assert_eq!(wrap("a\n\nb", 5), ["a", "", "b"]);
+        assert_eq!(wrap("", 5), [""]);
     }
 }

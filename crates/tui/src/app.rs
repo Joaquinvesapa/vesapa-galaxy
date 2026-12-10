@@ -2,11 +2,28 @@
 //! no orchestration logic lives here.
 
 use orchestrator_protocol::{
-    ClientMessage, PendingInputRecord, PendingInputStatus, ServerMessage, WorkerRecord,
+    ClientMessage, DeliveryMode, PendingInputRecord, PendingInputStatus, ServerMessage,
+    WorkerRecord,
 };
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
+use crate::chat::{ChatEntry, ChatStream};
 use crate::client::{AuthInfo, ServerEvent};
+use crate::composer::Composer;
+
+/// Lines moved per PageUp/PageDown in the chat stream.
+pub const SCROLL_PAGE: u16 = 10;
+
+/// Snapshots requested on connect and on Ctrl-R: the daemon pushes none on its own.
+pub fn refresh_requests() -> Vec<ClientMessage> {
+    vec![
+        ClientMessage::WorkerList,
+        ClientMessage::ChatHistory {
+            cursor: None,
+            limit: None,
+        },
+    ]
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionState {
@@ -24,6 +41,12 @@ pub struct App {
     /// Open pending inputs only.
     pub pending_inputs: Vec<PendingInputRecord>,
     pub selected_worker_id: Option<String>,
+    pub chat: ChatStream,
+    pub composer: Composer,
+    /// The worker drawer above the composer (Tab).
+    pub drawer_open: bool,
+    /// Lines scrolled up from the newest chat output; 0 follows the stream.
+    pub stream_scroll: u16,
     pub last_error: Option<String>,
     pub should_quit: bool,
 }
@@ -35,6 +58,10 @@ impl App {
             workers: Vec::new(),
             pending_inputs: Vec::new(),
             selected_worker_id: None,
+            chat: ChatStream::default(),
+            composer: Composer::default(),
+            drawer_open: false,
+            stream_scroll: 0,
             last_error: None,
             should_quit: false,
         }
@@ -120,42 +147,95 @@ impl App {
             ServerMessage::WorkerInputResolved { request_id, .. } => {
                 self.pending_inputs.retain(|p| p.id != request_id);
             }
+            ServerMessage::ChatSnapshot {
+                session_id,
+                messages,
+                has_more,
+                ..
+            } => self.chat.load_snapshot(session_id, messages, has_more),
+            ServerMessage::ChatEvent { event } => self.chat.apply_event(event),
             ServerMessage::Error { code, message } => {
+                if code == "chat_send_failed" {
+                    self.chat
+                        .entries
+                        .push(ChatEntry::Error(format!("message not sent: {message}")));
+                }
                 self.last_error = Some(format!("{code}: {message}"));
             }
-            // Chat, direct worker streams and profiles arrive in later sub-phases.
+            // Direct worker streams and profiles arrive in later sub-phases.
             _ => {}
         }
     }
 
-    /// Handles a key press; returns a message to send to the daemon, if any.
-    pub fn on_key(&mut self, key: KeyEvent) -> Option<ClientMessage> {
+    /// Handles a key press; returns the messages to send to the daemon.
+    ///
+    /// The composer always has focus: printable keys are typed, Enter sends,
+    /// Shift/Alt+Enter insert a newline, Tab toggles the worker drawer,
+    /// Esc aborts a running turn (else clears the composer), Ctrl-C quits.
+    pub fn on_key(&mut self, key: KeyEvent) -> Vec<ClientMessage> {
         if key.kind != KeyEventKind::Press {
-            return None;
+            return Vec::new();
         }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let newline = key
+            .modifiers
+            .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT);
         match key.code {
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.should_quit = true;
-                None
+            KeyCode::Char('c') if ctrl => self.should_quit = true,
+            KeyCode::Char('r') if ctrl => {
+                if self.is_connected() {
+                    return refresh_requests();
+                }
             }
-            KeyCode::Char('q') | KeyCode::Esc => {
-                self.should_quit = true;
-                None
+            KeyCode::Enter if newline => self.composer.insert_char('\n'),
+            KeyCode::Enter => return self.send_composer(),
+            KeyCode::Esc => {
+                if self.chat.busy && self.is_connected() {
+                    return vec![ClientMessage::ChatAbort];
+                }
+                self.composer.clear();
             }
-            KeyCode::Char('j') | KeyCode::Down => {
-                self.move_selection(1);
-                None
+            KeyCode::Tab => self.drawer_open = !self.drawer_open,
+            KeyCode::Down if self.drawer_open => self.move_selection(1),
+            KeyCode::Up if self.drawer_open => self.move_selection(-1),
+            KeyCode::PageUp => self.stream_scroll = self.stream_scroll.saturating_add(SCROLL_PAGE),
+            KeyCode::PageDown => {
+                self.stream_scroll = self.stream_scroll.saturating_sub(SCROLL_PAGE);
             }
-            KeyCode::Char('k') | KeyCode::Up => {
-                self.move_selection(-1);
-                None
-            }
-            KeyCode::Char('r') => match self.connection {
-                ConnectionState::Connected { .. } => Some(ClientMessage::WorkerList),
-                _ => None,
-            },
-            _ => None,
+            KeyCode::Backspace => self.composer.backspace(),
+            KeyCode::Delete => self.composer.delete(),
+            KeyCode::Left => self.composer.left(),
+            KeyCode::Right => self.composer.right(),
+            KeyCode::Home => self.composer.home(),
+            KeyCode::End => self.composer.end(),
+            KeyCode::Char(c) if !ctrl => self.composer.insert_char(c),
+            _ => {}
         }
+        Vec::new()
+    }
+
+    /// Bracketed paste goes into the composer verbatim (newlines included).
+    pub fn on_paste(&mut self, text: &str) {
+        self.composer.insert_str(text);
+    }
+
+    pub fn is_connected(&self) -> bool {
+        matches!(self.connection, ConnectionState::Connected { .. })
+    }
+
+    fn send_composer(&mut self) -> Vec<ClientMessage> {
+        if self.composer.is_blank() || !self.is_connected() {
+            return Vec::new();
+        }
+        let text = self.composer.take();
+        self.chat.push_user(text.clone());
+        self.stream_scroll = 0;
+        self.last_error = None;
+        vec![ClientMessage::ChatSend {
+            text,
+            images: Vec::new(),
+            delivery_mode: DeliveryMode::Default,
+        }]
     }
 
     pub fn selected_index(&self) -> Option<usize> {
@@ -199,7 +279,10 @@ impl App {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use orchestrator_protocol::{PendingInputKind, WorkerStatus};
+    use crate::chat::ChatEntry;
+    use orchestrator_protocol::{
+        AgentStreamEvent, ChatMessage, ChatRole, DeliveryMode, PendingInputKind, WorkerStatus,
+    };
 
     pub(crate) fn worker(id: &str, status: WorkerStatus, updated_at: i64) -> WorkerRecord {
         WorkerRecord {
@@ -244,6 +327,16 @@ pub(crate) mod tests {
         KeyEvent::new(code, KeyModifiers::NONE)
     }
 
+    fn ctrl(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+    }
+
+    fn type_text(app: &mut App, text: &str) {
+        for c in text.chars() {
+            assert_eq!(app.on_key(press(KeyCode::Char(c))), vec![]);
+        }
+    }
+
     fn ids(app: &App) -> Vec<&str> {
         app.workers.iter().map(|w| w.id.as_str()).collect()
     }
@@ -279,7 +372,8 @@ pub(crate) mod tests {
             ],
             pending_inputs: vec![],
         });
-        app.on_key(press(KeyCode::Char('j')));
+        app.on_key(press(KeyCode::Tab));
+        app.on_key(press(KeyCode::Down));
         assert_eq!(app.selected_worker_id.as_deref(), Some("b"));
 
         app.apply(ServerMessage::WorkerUpdated {
@@ -316,6 +410,7 @@ pub(crate) mod tests {
     #[test]
     fn selection_is_clamped_to_list_bounds() {
         let mut app = connected();
+        app.on_key(press(KeyCode::Tab));
         app.on_key(press(KeyCode::Down));
         assert_eq!(app.selected_worker_id, None);
 
@@ -329,43 +424,239 @@ pub(crate) mod tests {
         app.on_key(press(KeyCode::Up));
         assert_eq!(app.selected_index(), Some(0));
         for _ in 0..5 {
-            app.on_key(press(KeyCode::Char('j')));
+            app.on_key(press(KeyCode::Down));
         }
         assert_eq!(app.selected_index(), Some(1));
     }
 
     #[test]
-    fn refresh_requests_worker_list_only_when_connected() {
+    fn ctrl_r_refreshes_workers_and_chat_only_when_connected() {
         let mut app = App::new("ws://127.0.0.1:4390/ws");
-        assert_eq!(app.on_key(press(KeyCode::Char('r'))), None);
+        assert_eq!(app.on_key(ctrl('r')), vec![]);
 
         let mut app = connected();
+        assert_eq!(app.on_key(ctrl('r')), refresh_requests());
         assert_eq!(
-            app.on_key(press(KeyCode::Char('r'))),
-            Some(ClientMessage::WorkerList)
+            app.composer.text(),
+            "",
+            "Ctrl-R is not typed into the composer"
         );
     }
 
     #[test]
-    fn quit_keys_set_should_quit() {
-        for key in [
-            press(KeyCode::Char('q')),
-            press(KeyCode::Esc),
-            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
-        ] {
-            let mut app = connected();
-            app.on_key(key);
-            assert!(app.should_quit, "{key:?} should quit");
+    fn ctrl_c_quits_and_former_shortcuts_type_into_the_composer() {
+        let mut app = connected();
+        app.apply(ServerMessage::WorkerSnapshot {
+            workers: vec![
+                worker("a", WorkerStatus::Idle, 2),
+                worker("b", WorkerStatus::Idle, 1),
+            ],
+            pending_inputs: vec![],
+        });
+        for c in ['q', 'j', 'k', 'r'] {
+            assert_eq!(app.on_key(press(KeyCode::Char(c))), vec![]);
         }
+        assert!(!app.should_quit);
+        assert_eq!(app.composer.text(), "qjkr");
+        assert_eq!(app.selected_worker_id.as_deref(), Some("a"));
+
+        app.on_key(ctrl('c'));
+        assert!(app.should_quit);
     }
 
     #[test]
     fn key_release_events_are_ignored() {
         let mut app = connected();
-        let mut key = press(KeyCode::Char('q'));
+        let mut key = ctrl('c');
         key.kind = KeyEventKind::Release;
         app.on_key(key);
         assert!(!app.should_quit);
+    }
+
+    #[test]
+    fn enter_sends_chat_echoes_the_message_and_clears_the_composer() {
+        let mut app = connected();
+        app.last_error = Some("old".into());
+        app.stream_scroll = 4;
+        type_text(&mut app, "spawn a coder");
+
+        let sent = app.on_key(press(KeyCode::Enter));
+
+        assert_eq!(
+            sent,
+            vec![ClientMessage::ChatSend {
+                text: "spawn a coder".into(),
+                images: vec![],
+                delivery_mode: DeliveryMode::Default,
+            }]
+        );
+        assert_eq!(app.composer.text(), "");
+        assert_eq!(app.chat.entries, [ChatEntry::User("spawn a coder".into())]);
+        assert_eq!(app.last_error, None);
+        assert_eq!(
+            app.stream_scroll, 0,
+            "sending jumps back to the newest output"
+        );
+    }
+
+    #[test]
+    fn enter_ignores_blank_input_and_keeps_text_while_disconnected() {
+        let mut app = connected();
+        type_text(&mut app, "   ");
+        assert_eq!(app.on_key(press(KeyCode::Enter)), vec![]);
+        assert!(app.chat.entries.is_empty());
+
+        let mut app = App::new("ws://127.0.0.1:4390/ws");
+        type_text(&mut app, "hello");
+        assert_eq!(app.on_key(press(KeyCode::Enter)), vec![]);
+        assert_eq!(app.composer.text(), "hello");
+        assert!(app.chat.entries.is_empty());
+    }
+
+    #[test]
+    fn shift_enter_and_alt_enter_insert_a_newline() {
+        let mut app = connected();
+        type_text(&mut app, "a");
+        assert_eq!(
+            app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)),
+            vec![]
+        );
+        type_text(&mut app, "b");
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
+        type_text(&mut app, "c");
+        assert_eq!(app.composer.text(), "a\nb\nc");
+
+        let sent = app.on_key(press(KeyCode::Enter));
+        assert!(matches!(&sent[..], [ClientMessage::ChatSend { text, .. }] if text == "a\nb\nc"));
+    }
+
+    #[test]
+    fn esc_aborts_a_running_turn_otherwise_clears_the_composer() {
+        let mut app = connected();
+        type_text(&mut app, "draft");
+        assert_eq!(app.on_key(press(KeyCode::Esc)), vec![]);
+        assert_eq!(app.composer.text(), "");
+        assert!(!app.should_quit, "Esc never quits");
+
+        app.apply(ServerMessage::ChatEvent {
+            event: AgentStreamEvent::RunStart,
+        });
+        type_text(&mut app, "keep me");
+        assert_eq!(
+            app.on_key(press(KeyCode::Esc)),
+            vec![ClientMessage::ChatAbort]
+        );
+        assert_eq!(app.composer.text(), "keep me");
+    }
+
+    #[test]
+    fn tab_toggles_the_drawer_and_arrows_select_only_while_it_is_open() {
+        let mut app = connected();
+        app.apply(ServerMessage::WorkerSnapshot {
+            workers: vec![
+                worker("a", WorkerStatus::Idle, 2),
+                worker("b", WorkerStatus::Idle, 1),
+            ],
+            pending_inputs: vec![],
+        });
+        assert!(!app.drawer_open);
+        app.on_key(press(KeyCode::Down));
+        assert_eq!(app.selected_worker_id.as_deref(), Some("a"));
+
+        app.on_key(press(KeyCode::Tab));
+        assert!(app.drawer_open);
+        app.on_key(press(KeyCode::Down));
+        assert_eq!(app.selected_worker_id.as_deref(), Some("b"));
+        app.on_key(press(KeyCode::Up));
+        assert_eq!(app.selected_worker_id.as_deref(), Some("a"));
+
+        app.on_key(press(KeyCode::Tab));
+        assert!(!app.drawer_open);
+        assert_eq!(app.composer.text(), "");
+    }
+
+    #[test]
+    fn composer_editing_keys_and_paste() {
+        let mut app = connected();
+        type_text(&mut app, "helo");
+        app.on_key(press(KeyCode::Left));
+        type_text(&mut app, "l");
+        app.on_key(press(KeyCode::End));
+        app.on_key(press(KeyCode::Backspace));
+        app.on_key(press(KeyCode::Home));
+        app.on_key(press(KeyCode::Delete));
+        assert_eq!(app.composer.text(), "ell");
+
+        app.on_paste("one\r\ntwo");
+        assert_eq!(app.composer.text(), "one\ntwoell");
+    }
+
+    #[test]
+    fn page_keys_scroll_the_stream_and_clamp_at_the_bottom() {
+        let mut app = connected();
+        app.on_key(press(KeyCode::PageUp));
+        app.on_key(press(KeyCode::PageUp));
+        assert_eq!(app.stream_scroll, 2 * SCROLL_PAGE);
+        app.on_key(press(KeyCode::PageDown));
+        app.on_key(press(KeyCode::PageDown));
+        app.on_key(press(KeyCode::PageDown));
+        assert_eq!(app.stream_scroll, 0);
+    }
+
+    #[test]
+    fn chat_snapshot_and_events_feed_the_stream() {
+        let mut app = connected();
+        app.apply(ServerMessage::ChatSnapshot {
+            session_id: "s1".into(),
+            messages: vec![ChatMessage {
+                id: 1,
+                session_id: "s1".into(),
+                role: ChatRole::User,
+                content: serde_json::json!({"text": "hi"}),
+                created_at: 1,
+            }],
+            has_more: false,
+            next_cursor: None,
+        });
+        app.apply(ServerMessage::ChatEvent {
+            event: AgentStreamEvent::RunStart,
+        });
+        app.apply(ServerMessage::ChatEvent {
+            event: AgentStreamEvent::TextDelta {
+                delta: "hello".into(),
+            },
+        });
+        assert!(app.chat.busy);
+        assert_eq!(
+            app.chat.entries,
+            [
+                ChatEntry::User("hi".into()),
+                ChatEntry::Assistant("hello".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn failed_chat_send_is_reported_in_the_stream_and_the_status_strip() {
+        let mut app = connected();
+        type_text(&mut app, "ping");
+        app.on_key(press(KeyCode::Enter));
+        app.apply(ServerMessage::Error {
+            code: "chat_send_failed".into(),
+            message: "default runtime 'gentle-shell' is not registered".into(),
+        });
+        assert_eq!(
+            app.chat.entries.last(),
+            Some(&ChatEntry::Error(
+                "message not sent: default runtime 'gentle-shell' is not registered".into()
+            ))
+        );
+        assert!(
+            app.last_error
+                .as_deref()
+                .unwrap()
+                .starts_with("chat_send_failed")
+        );
     }
 
     #[test]
@@ -404,8 +695,9 @@ pub(crate) mod tests {
         assert_eq!(ids(&app), ["a", "b", "c"]);
 
         // Select the last row ("c"), then dismiss it -> clamps selection to new last row ("b").
-        app.on_key(press(KeyCode::Char('j')));
-        app.on_key(press(KeyCode::Char('j')));
+        app.on_key(press(KeyCode::Tab));
+        app.on_key(press(KeyCode::Down));
+        app.on_key(press(KeyCode::Down));
         assert_eq!(app.selected_worker_id.as_deref(), Some("c"));
 
         app.apply(ServerMessage::WorkerDismissed {
@@ -445,7 +737,7 @@ pub(crate) mod tests {
             ],
             pending_inputs: vec![],
         });
-        app.on_key(press(KeyCode::Char('j')));
+        app.on_key(press(KeyCode::Down));
         assert_eq!(app.selected_worker_id.as_deref(), Some("y"));
         app.apply(ServerMessage::WorkerDismissed {
             worker_id: "y".into(),
