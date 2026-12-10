@@ -291,6 +291,175 @@ def handle_prompt_scenario(message):
         emit({"type": "agent_settled", "aborted": True})
         return
 
+    if message == "filter_internal_messages":
+        emit({"type": "agent_start"})
+        # Filtered custom messages
+        emit({
+            "type": "message_end",
+            "message": {
+                "role": "custom",
+                "customType": "some.hidden",
+                "display": False,
+                "content": "hidden custom message",
+            },
+        })
+        emit({
+            "type": "message_end",
+            "message": {
+                "role": "custom",
+                "customType": "gentle-pi.internal-note",
+                "display": True,
+                "content": "gentle-pi internal",
+            },
+        })
+        emit({
+            "type": "message_end",
+            "message": {
+                "role": "custom",
+                "customType": "vesapa-galaxy.handoff",
+                "display": True,
+                "content": "handoff seed",
+            },
+        })
+        emit({
+            "type": "message_end",
+            "message": {
+                "role": "custom",
+                "customType": "ext.custom",
+                "display": True,
+                "content": "[Harness note, not written by the human] synthetic custom",
+            },
+        })
+        # Visible custom message (must pass through)
+        emit({
+            "type": "message_end",
+            "message": {
+                "role": "custom",
+                "customType": "ext.visible",
+                "display": True,
+                "content": "Visible custom notice",
+            },
+        })
+        # Filtered synthetic harness user messages
+        for synthetic in [
+            "[Harness note, not written by the human] keep going",
+            "  [System-generated Gentle Agents notification] worker finished",
+            "Exploration budget: 80% used",
+            "Background job job-42 finished with exit 0",
+            "Current todo list:\n- step 1",
+            "The todo plan has not been reviewed yet",
+        ]:
+            emit({
+                "type": "message_end",
+                "message": {
+                    "role": "user",
+                    "content": synthetic,
+                },
+            })
+        # Normal user message (must pass through)
+        emit({
+            "type": "message_end",
+            "message": {
+                "role": "user",
+                "content": "Normal human message",
+            },
+        })
+        # Assistant message starting with a harness prefix (must NOT be filtered)
+        emit({
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Background job completed cleanly."}],
+            },
+        })
+        emit({"type": "agent_end", "messages": [], "willRetry": False})
+        with state_lock:
+            state["is_streaming"] = False
+        emit({"type": "agent_settled", "aborted": False})
+        return
+
+    if message == "background_activity_events":
+        emit({"type": "agent_start"})
+        # 1. setWidget with summary counts (running=1, waiting=1, queued=0 -> 2)
+        emit({
+            "type": "extension_ui_request",
+            "id": "w-1",
+            "method": "setWidget",
+            "widgetKey": "gentle-agents",
+            "widgetLines": [
+                json.dumps({
+                    "schema": "gentle-agents.activity/v1",
+                    "summary": {"running": 1, "waiting": 1, "queued": 0, "done": 2},
+                })
+            ],
+        })
+        # 2. Duplicate total count (running=2, waiting=0 -> still 2): must NOT emit duplicate
+        emit({
+            "type": "extension_ui_request",
+            "id": "w-2",
+            "method": "setWidget",
+            "widgetKey": "gentle-agents",
+            "widgetLines": [
+                json.dumps({
+                    "schema": "gentle-agents.activity/v1",
+                    "summary": {"running": 2, "waiting": 0, "queued": 0},
+                })
+            ],
+        })
+        # 3. setStatus for jobs with ANSI styling and integer count -> active_jobs = 2
+        emit({
+            "type": "extension_ui_request",
+            "id": "s-1",
+            "method": "setStatus",
+            "statusKey": "gentle-agents-jobs",
+            "statusText": "\u001b[33m2 jobs running\u001b[0m",
+        })
+        # 4. setWidget falling back to tasks[] without summary (1 waiting, 1 done -> 1)
+        emit({
+            "type": "extension_ui_request",
+            "id": "w-3",
+            "method": "setWidget",
+            "widgetKey": "gentle-agents",
+            "widgetLines": [
+                json.dumps({
+                    "schema": "gentle-agents.activity/v1",
+                    "tasks": [
+                        {"id": "t1", "summary": {"status": "waiting"}},
+                        {"id": "t2", "summary": {"status": "completed"}},
+                    ],
+                })
+            ],
+        })
+        # 5. setStatus non-empty without digits -> defaults to 1
+        emit({
+            "type": "extension_ui_request",
+            "id": "s-2",
+            "method": "setStatus",
+            "statusKey": "BackgroundJobs",
+            "statusText": "Running job",
+        })
+        # 6. setWidget cleared (empty widgetLines) -> active_subagents = 0
+        emit({
+            "type": "extension_ui_request",
+            "id": "w-4",
+            "method": "setWidget",
+            "widgetKey": "gentle-agents",
+            "widgetLines": [],
+        })
+        # 7. setStatus cleared (null statusText) -> active_jobs = 0
+        emit({
+            "type": "extension_ui_request",
+            "id": "s-3",
+            "method": "setStatus",
+            "statusKey": "gentle-agents-jobs",
+            "statusText": None,
+        })
+        emit({"type": "agent_end", "messages": [], "willRetry": False})
+        with state_lock:
+            state["is_streaming"] = False
+        emit({"type": "agent_settled", "aborted": False})
+        return
+
     # Default echo
     emit({"type": "agent_start"})
     emit(
@@ -1163,4 +1332,98 @@ fn mcp_server_config_debug_redacts_bearer_token() {
         !spec_dbg.contains(secret),
         "SpawnSpec Debug output must not leak bearer token: {spec_dbg}"
     );
+}
+
+#[tokio::test]
+async fn filters_hidden_custom_and_synthetic_harness_messages() {
+    let tmp = TempDir::new().unwrap();
+    let script = write_fake_agent(&tmp);
+    let runtime = PiRpcRuntime::new().with_startup_timeout(Duration::from_secs(5));
+
+    let session = runtime
+        .spawn(base_spec(&script, tmp.path()))
+        .await
+        .expect("spawn fake agent");
+    let mut events = session.subscribe();
+
+    session
+        .send("filter_internal_messages", &[], DeliveryMode::Default)
+        .await
+        .expect("send filter_internal_messages");
+
+    let mut received_messages = Vec::new();
+    loop {
+        match recv_event(&mut events).await {
+            AgentStreamEvent::MessageEnd { role, text } => {
+                received_messages.push((role, text));
+            }
+            AgentStreamEvent::TurnSettled { .. } => break,
+            AgentStreamEvent::Error { message } => panic!("unexpected error: {message}"),
+            _ => {}
+        }
+    }
+
+    assert_eq!(
+        received_messages,
+        vec![
+            (ChatRole::SystemNotice, "Visible custom notice".to_string()),
+            (ChatRole::User, "Normal human message".to_string()),
+            (
+                ChatRole::Assistant,
+                "Background job completed cleanly.".to_string(),
+            ),
+        ]
+    );
+
+    session.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn maps_gentle_agents_widget_and_jobs_status_to_background_activity() {
+    let tmp = TempDir::new().unwrap();
+    let script = write_fake_agent(&tmp);
+    let runtime = PiRpcRuntime::new().with_startup_timeout(Duration::from_secs(5));
+
+    let session = runtime
+        .spawn(base_spec(&script, tmp.path()))
+        .await
+        .expect("spawn fake agent");
+    let mut events = session.subscribe();
+
+    session
+        .send("background_activity_events", &[], DeliveryMode::Default)
+        .await
+        .expect("send background_activity_events");
+
+    let mut activities = Vec::new();
+    let mut saw_needs_input = false;
+    loop {
+        match recv_event(&mut events).await {
+            AgentStreamEvent::BackgroundActivity {
+                active_subagents,
+                active_jobs,
+                summary,
+            } => {
+                activities.push((active_subagents, active_jobs, summary));
+            }
+            AgentStreamEvent::NeedsInput { .. } => saw_needs_input = true,
+            AgentStreamEvent::TurnSettled { .. } => break,
+            AgentStreamEvent::Error { message } => panic!("unexpected error: {message}"),
+            _ => {}
+        }
+    }
+
+    assert!(
+        !saw_needs_input,
+        "setWidget and setStatus must not emit NeedsInput"
+    );
+    let counts: Vec<(usize, usize)> = activities.iter().map(|(s, j, _)| (*s, *j)).collect();
+    assert_eq!(
+        counts,
+        vec![(2, 0), (2, 2), (1, 2), (1, 1), (0, 1), (0, 0)]
+    );
+    assert!(activities[0].2.is_some());
+    assert!(activities[5].2.is_none());
+
+    session.shutdown().await.expect("shutdown");
 }

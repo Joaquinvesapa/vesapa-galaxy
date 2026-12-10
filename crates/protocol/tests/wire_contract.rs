@@ -171,6 +171,14 @@ fn server_message_round_trip_covers_worker_and_stream_events() {
                 duration_ms: Some(120),
             },
         },
+        ServerMessage::WorkerEvent {
+            worker_id: "w-1".into(),
+            event: AgentStreamEvent::BackgroundActivity {
+                active_subagents: 2,
+                active_jobs: 1,
+                summary: Some("Waiting on 2 subagents and 1 job".into()),
+            },
+        },
         ServerMessage::WorkerNeedsInput { input },
         ServerMessage::ProfileSnapshot {
             profiles: vec![ProfileSummary {

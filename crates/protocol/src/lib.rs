@@ -320,6 +320,11 @@ pub enum AgentStreamEvent {
     TurnSettled {
         aborted: bool,
     },
+    BackgroundActivity {
+        active_subagents: usize,
+        active_jobs: usize,
+        summary: Option<String>,
+    },
     NeedsInput {
         request_id: String,
         input_kind: PendingInputKind,

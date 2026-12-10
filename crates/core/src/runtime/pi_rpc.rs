@@ -40,6 +40,20 @@ const DEFAULT_SETTLE_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_EVENT_CHANNEL_CAPACITY: usize = 512;
 const MAX_STDERR_LINES: usize = 32;
+const INTERNAL_HARNESS_PREFIXES: &[&str] = &[
+    "[Harness note, not written by the human]",
+    "[System-generated Gentle Agents notification",
+    "Exploration budget:",
+    "Background job ",
+    "Current todo list:",
+    "The todo plan has not been reviewed",
+];
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct BackgroundActivityState {
+    active_subagents: usize,
+    active_jobs: usize,
+}
 
 /// Pi RPC runtime factory (`gentle-shell --mode rpc` or compatible binaries).
 #[derive(Debug, Clone)]
@@ -920,6 +934,7 @@ async fn read_stdout_loop(
 ) {
     let mut reader = BufReader::new(stdout);
     let mut buf = Vec::with_capacity(4096);
+    let mut bg_state = BackgroundActivityState::default();
 
     loop {
         buf.clear();
@@ -941,7 +956,7 @@ async fn read_stdout_loop(
                         continue;
                     }
                 };
-                dispatch_record(record, &pending, &events_tx, &lifecycle_tx);
+                dispatch_record(record, &pending, &events_tx, &lifecycle_tx, &mut bg_state);
             }
             Err(err) => {
                 warn!(target: "pi_rpc::stdout", "stdout read error: {err}");
@@ -1001,6 +1016,7 @@ fn dispatch_record(
     pending: &PendingMap,
     events_tx: &broadcast::Sender<AgentStreamEvent>,
     lifecycle_tx: &watch::Sender<LifecycleState>,
+    bg_state: &mut BackgroundActivityState,
 ) {
     let Some(record_type) = record.get("type").and_then(Value::as_str) else {
         return;
@@ -1062,6 +1078,13 @@ fn dispatch_record(
                 st.active_run = false;
             });
             let _ = events_tx.send(AgentStreamEvent::TurnSettled { aborted });
+        }
+        "extension_ui_request" => {
+            if let Some(event) = update_background_activity(&record, bg_state) {
+                let _ = events_tx.send(event);
+            } else if let Some(event) = map_extension_ui_request(&record) {
+                let _ = events_tx.send(event);
+            }
         }
         _ => {
             for event in map_pi_event(&record) {
@@ -1156,7 +1179,6 @@ fn map_pi_event(record: &Value) -> Vec<AgentStreamEvent> {
                 }
             out
         }
-        "extension_ui_request" => map_extension_ui_request(record).into_iter().collect(),
         "extension_error" => {
             let message = record
                 .get("error")
@@ -1224,6 +1246,17 @@ fn map_message_end(record: &Value) -> Vec<AgentStreamEvent> {
         return Vec::new();
     };
     let role_str = msg.get("role").and_then(Value::as_str).unwrap_or_default();
+    if role_str == "custom" {
+        if msg.get("display").and_then(Value::as_bool) == Some(false) {
+            return Vec::new();
+        }
+        if let Some(custom_type) = msg.get("customType").and_then(Value::as_str)
+            && (custom_type.starts_with("gentle-pi.") || custom_type == "vesapa-galaxy.handoff")
+        {
+            return Vec::new();
+        }
+    }
+
     let role = match role_str {
         "user" => ChatRole::User,
         "assistant" => ChatRole::Assistant,
@@ -1233,6 +1266,16 @@ fn map_message_end(record: &Value) -> Vec<AgentStreamEvent> {
     };
 
     let text = extract_message_text(msg.get("content"));
+    if matches!(role_str, "user" | "custom") {
+        let trimmed = text.trim();
+        if INTERNAL_HARNESS_PREFIXES
+            .iter()
+            .any(|prefix| trimmed.starts_with(prefix))
+        {
+            return Vec::new();
+        }
+    }
+
     let mut out = vec![AgentStreamEvent::MessageEnd { role, text }];
 
     if role == ChatRole::Assistant
@@ -1245,6 +1288,169 @@ fn map_message_end(record: &Value) -> Vec<AgentStreamEvent> {
             }
 
     out
+}
+
+fn update_background_activity(
+    record: &Value,
+    state: &mut BackgroundActivityState,
+) -> Option<AgentStreamEvent> {
+    let method = record.get("method").and_then(Value::as_str)?;
+    let prev = *state;
+
+    match method {
+        "setWidget" => {
+            if record.get("widgetKey").and_then(Value::as_str) != Some("gentle-agents") {
+                return None;
+            }
+            state.active_subagents = parse_gentle_agents_widget_active(record.get("widgetLines"))?;
+        }
+        "setStatus" => {
+            let status_key = record.get("statusKey").and_then(Value::as_str)?;
+            if !status_key.to_ascii_lowercase().contains("job") {
+                return None;
+            }
+            state.active_jobs =
+                parse_active_jobs_count(record.get("statusText").and_then(Value::as_str));
+        }
+        _ => return None,
+    }
+
+    if *state == prev {
+        return None;
+    }
+
+    let summary = format_background_activity_summary(state.active_subagents, state.active_jobs);
+    Some(AgentStreamEvent::BackgroundActivity {
+        active_subagents: state.active_subagents,
+        active_jobs: state.active_jobs,
+        summary,
+    })
+}
+
+fn parse_gentle_agents_widget_active(widget_lines: Option<&Value>) -> Option<usize> {
+    let Some(lines_val) = widget_lines else {
+        return Some(0);
+    };
+    if lines_val.is_null() {
+        return Some(0);
+    }
+    let lines = lines_val.as_array()?;
+    if lines.is_empty() {
+        return Some(0);
+    }
+    let Some(first_line) = lines
+        .iter()
+        .find_map(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Some(0);
+    };
+
+    let doc: Value = serde_json::from_str(first_line).ok()?;
+    if doc.get("schema").and_then(Value::as_str) != Some("gentle-agents.activity/v1") {
+        return None;
+    }
+
+    if let Some(summary) = doc.get("summary").and_then(Value::as_object)
+        && (summary.contains_key("running")
+            || summary.contains_key("waiting")
+            || summary.contains_key("queued"))
+    {
+        let running = summary.get("running").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let waiting = summary.get("waiting").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let queued = summary.get("queued").and_then(Value::as_u64).unwrap_or(0) as usize;
+        return Some(running.saturating_add(waiting).saturating_add(queued));
+    }
+
+    if let Some(tasks) = doc.get("tasks").and_then(Value::as_array) {
+        let count = tasks
+            .iter()
+            .filter(|task| {
+                matches!(
+                    task.get("summary")
+                        .and_then(|s| s.get("status"))
+                        .or_else(|| task.get("status"))
+                        .and_then(Value::as_str),
+                    Some("running" | "waiting" | "queued")
+                )
+            })
+            .count();
+        return Some(count);
+    }
+
+    Some(0)
+}
+
+fn strip_ansi_csi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\u{1b}' && chars.peek() == Some(&'[') {
+            chars.next();
+            for seq_ch in chars.by_ref() {
+                if ('\u{40}'..='\u{7e}').contains(&seq_ch) {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn parse_active_jobs_count(status_text: Option<&str>) -> usize {
+    let Some(raw) = status_text else {
+        return 0;
+    };
+    let cleaned = strip_ansi_csi(raw);
+    let text = cleaned.trim();
+    if text.is_empty() {
+        return 0;
+    }
+
+    let mut has_digits = false;
+    let mut current: Option<usize> = None;
+    for ch in text.chars() {
+        if let Some(d) = ch.to_digit(10) {
+            has_digits = true;
+            current = Some(
+                current
+                    .unwrap_or(0)
+                    .saturating_mul(10)
+                    .saturating_add(d as usize),
+            );
+        } else if let Some(val) = current.take()
+            && val > 0
+        {
+            return val;
+        }
+    }
+    if let Some(val) = current
+        && val > 0
+    {
+        return val;
+    }
+    if has_digits { 0 } else { 1 }
+}
+
+fn format_background_activity_summary(
+    active_subagents: usize,
+    active_jobs: usize,
+) -> Option<String> {
+    let subagent_word = |n: usize| if n == 1 { "subagent" } else { "subagents" };
+    let job_word = |n: usize| if n == 1 { "job" } else { "jobs" };
+    match (active_subagents, active_jobs) {
+        (0, 0) => None,
+        (s, 0) => Some(format!("Waiting on {s} {}", subagent_word(s))),
+        (0, j) => Some(format!("Waiting on {j} {}", job_word(j))),
+        (s, j) => Some(format!(
+            "Waiting on {s} {} and {j} {}",
+            subagent_word(s),
+            job_word(j)
+        )),
+    }
 }
 
 fn map_extension_ui_request(record: &Value) -> Option<AgentStreamEvent> {

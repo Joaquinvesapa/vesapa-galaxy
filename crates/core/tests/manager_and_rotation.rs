@@ -15,7 +15,8 @@ use orchestrator_core::runtime::{AgentRuntime, AgentSession, PromptDisposition, 
 use orchestrator_core::store::StateStore;
 use orchestrator_protocol::{
     AgentStreamEvent, ChatRole, DeliveryMode, ImageAttachment, InputResponse, PendingInputKind,
-    PendingInputRecord, PendingInputStatus, ServerMessage, WorkerRecord, WorkerStatus,
+    PendingInputRecord, PendingInputStatus, ServerMessage, WorkerEventKind, WorkerRecord,
+    WorkerStatus,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -971,4 +972,327 @@ async fn manager_emits_bounded_central_notices_for_worker_milestones_without_lea
 
     // Only the 5 worker spawn attempts happened; central session was never started (0 LLM tokens).
     assert_eq!(mock_runtime.spawned_specs.lock().unwrap().len(), 5);
+}
+
+#[tokio::test]
+async fn worker_user_prompts_are_not_duplicated_when_runtime_echoes_message_end() {
+    let dir = TempDir::new().unwrap();
+    let store = StateStore::open_in_memory().unwrap();
+    let mock_runtime = MockRuntime::new("gentle-shell");
+    let mut runtimes: HashMap<String, Arc<dyn AgentRuntime>> = HashMap::new();
+    runtimes.insert("gentle-shell".into(), mock_runtime.clone());
+
+    let manager = OrchestratorManager::new(
+        store,
+        ProfileRegistry::built_in(),
+        runtimes,
+        OrchestratorConfig {
+            data_dir: dir.path().to_path_buf(),
+            default_runtime: "gentle-shell".into(),
+            central_cwd: Some(dir.path().to_path_buf()),
+            central_system_prompt: "Central".into(),
+            central_mcp_servers: vec![],
+            rotation_limits: RotationLimits::default(),
+        },
+    )
+    .unwrap();
+
+    let mut rx = manager.subscribe();
+
+    let worker = manager
+        .spawn_worker(SpawnWorkerRequest {
+            profile: "coder".into(),
+            task: "Initial task".into(),
+            cwd: Some(dir.path().to_string_lossy().into_owned()),
+            label: Some("Dedup worker".into()),
+            runtime: None,
+            model: None,
+            context: None,
+        })
+        .await
+        .unwrap();
+
+    // Verify GENTLE_SHELL_INTERACTIVE_HOST=1 is injected into worker SpawnSpec env.
+    {
+        let specs = mock_runtime.spawned_specs.lock().unwrap();
+        assert_eq!(
+            specs[0].env.get("GENTLE_SHELL_INTERACTIVE_HOST").map(String::as_str),
+            Some("1")
+        );
+    }
+
+    let session = mock_runtime.latest_session();
+
+    // Runtime echoes back the initial user prompt via Pi RPC message_end.
+    session.emit(AgentStreamEvent::MessageEnd {
+        role: ChatRole::User,
+        text: "Initial task".into(),
+    });
+
+    // Follow-up message via send_worker_message, also echoed back by Pi RPC.
+    manager
+        .send_worker_message(&worker.id, "Follow-up instruction", DeliveryMode::Default)
+        .await
+        .unwrap();
+    session.emit(AgentStreamEvent::MessageEnd {
+        role: ChatRole::User,
+        text: "Follow-up instruction".into(),
+    });
+    session.emit(AgentStreamEvent::MessageEnd {
+        role: ChatRole::Assistant,
+        text: "Done.".into(),
+    });
+    session.emit(AgentStreamEvent::TurnSettled { aborted: false });
+
+    let mut broadcast_messages = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match rx.recv().await {
+                Ok(ServerMessage::WorkerEvent {
+                    worker_id,
+                    event: AgentStreamEvent::MessageEnd { role, text },
+                }) if worker_id == worker.id => {
+                    broadcast_messages.push((role, text));
+                }
+                Ok(ServerMessage::WorkerUpdated { worker: w })
+                    if w.id == worker.id && w.status == WorkerStatus::Idle =>
+                {
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("worker settled to Idle");
+
+    assert_eq!(
+        broadcast_messages,
+        vec![
+            (ChatRole::User, "Initial task".to_string()),
+            (ChatRole::User, "Follow-up instruction".to_string()),
+            (ChatRole::Assistant, "Done.".to_string()),
+        ]
+    );
+
+    let events = manager.list_worker_events(&worker.id, None).unwrap();
+    let user_texts: Vec<&str> = events
+        .iter()
+        .filter(|e| e.kind == WorkerEventKind::Message && e.payload["role"] == "user")
+        .filter_map(|e| e.payload["text"].as_str())
+        .collect();
+    assert_eq!(user_texts, vec!["Initial task", "Follow-up instruction"]);
+
+    let assistant_texts: Vec<&str> = events
+        .iter()
+        .filter(|e| e.kind == WorkerEventKind::Message && e.payload["role"] == "assistant")
+        .filter_map(|e| e.payload["text"].as_str())
+        .collect();
+    assert_eq!(assistant_texts, vec!["Done."]);
+}
+
+#[tokio::test]
+async fn worker_run_start_flips_idle_to_running_and_background_activity_prevents_premature_idle() {
+    let dir = TempDir::new().unwrap();
+    let store = StateStore::open_in_memory().unwrap();
+    let mock_runtime = MockRuntime::new("gentle-shell");
+    let mut runtimes: HashMap<String, Arc<dyn AgentRuntime>> = HashMap::new();
+    runtimes.insert("gentle-shell".into(), mock_runtime.clone());
+
+    let manager = OrchestratorManager::new(
+        store,
+        ProfileRegistry::built_in(),
+        runtimes,
+        OrchestratorConfig {
+            data_dir: dir.path().to_path_buf(),
+            default_runtime: "gentle-shell".into(),
+            central_cwd: Some(dir.path().to_path_buf()),
+            central_system_prompt: "Central".into(),
+            central_mcp_servers: vec![],
+            rotation_limits: RotationLimits::default(),
+        },
+    )
+    .unwrap();
+
+    let mut rx = manager.subscribe();
+
+    let worker = manager
+        .spawn_worker(SpawnWorkerRequest {
+            profile: "coder".into(),
+            task: "Delegate work".into(),
+            cwd: Some(dir.path().to_string_lossy().into_owned()),
+            label: Some("Async worker".into()),
+            runtime: None,
+            model: None,
+            context: None,
+        })
+        .await
+        .unwrap();
+    let session = mock_runtime.latest_session();
+
+    // 1. Active turn spawns 1 subagent and 1 background job, then main turn settles.
+    session.emit(AgentStreamEvent::RunStart);
+    session.emit(AgentStreamEvent::MessageEnd {
+        role: ChatRole::Assistant,
+        text: "Dispatched subagent and background job.".into(),
+    });
+    session.emit(AgentStreamEvent::BackgroundActivity {
+        active_subagents: 1,
+        active_jobs: 1,
+        summary: Some("Waiting on 1 subagent and 1 job".into()),
+    });
+    session.emit(AgentStreamEvent::TurnSettled { aborted: false });
+
+    // Wait for WorkerEvent(TurnSettled) so we know TurnSettled has been processed.
+    let mut saw_premature_idle = false;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match rx.recv().await {
+                Ok(ServerMessage::WorkerUpdated { worker: w })
+                    if w.id == worker.id && w.status == WorkerStatus::Idle =>
+                {
+                    saw_premature_idle = true;
+                }
+                Ok(ServerMessage::WorkerEvent {
+                    worker_id,
+                    event: AgentStreamEvent::TurnSettled { .. },
+                }) if worker_id == worker.id => {
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("TurnSettled event");
+
+    assert!(
+        !saw_premature_idle,
+        "worker must stay Running while subagents/jobs are active"
+    );
+    let snap = manager.get_worker_status(&worker.id, 10).unwrap();
+    assert_eq!(snap.worker.status, WorkerStatus::Running);
+    assert!(
+        snap.worker.latest_summary.contains("1 subagent")
+            && snap.worker.latest_summary.contains("1 job"),
+        "expected concise background summary, got: {}",
+        snap.worker.latest_summary
+    );
+    let (_sid, chat_msgs, _, _) = manager.chat_history(None, 50).unwrap();
+    assert!(
+        chat_msgs.is_empty(),
+        "must not emit 'terminó turno' while background work is still active: {chat_msgs:?}"
+    );
+
+    // 2. Subagent finishes, 1 job remains -> still Running, still no 'terminó turno'.
+    session.emit(AgentStreamEvent::BackgroundActivity {
+        active_subagents: 0,
+        active_jobs: 1,
+        summary: Some("Waiting on 1 background job".into()),
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(ServerMessage::WorkerEvent {
+                worker_id,
+                event:
+                    AgentStreamEvent::BackgroundActivity {
+                        active_subagents: 0,
+                        active_jobs: 1,
+                        ..
+                    },
+            }) = rx.recv().await
+                && worker_id == worker.id
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("BackgroundActivity (0, 1)");
+
+    let snap2 = manager.get_worker_status(&worker.id, 10).unwrap();
+    assert_eq!(snap2.worker.status, WorkerStatus::Running);
+    assert!(
+        snap2.worker.latest_summary.contains("1 job")
+            && !snap2.worker.latest_summary.contains("subagent"),
+        "expected job-only background summary, got: {}",
+        snap2.worker.latest_summary
+    );
+    let (_sid, chat_msgs, _, _) = manager.chat_history(None, 50).unwrap();
+    assert!(chat_msgs.is_empty());
+
+    // 3. Last job finishes -> transitions to Idle and emits central 'terminó turno' notice.
+    session.emit(AgentStreamEvent::BackgroundActivity {
+        active_subagents: 0,
+        active_jobs: 0,
+        summary: None,
+    });
+    let mut saw_idle = false;
+    let mut saw_notice = None;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !saw_idle || saw_notice.is_none() {
+            match rx.recv().await {
+                Ok(ServerMessage::WorkerUpdated { worker: w })
+                    if w.id == worker.id && w.status == WorkerStatus::Idle =>
+                {
+                    saw_idle = true;
+                }
+                Ok(ServerMessage::ChatEvent {
+                    event:
+                        AgentStreamEvent::MessageEnd {
+                            role: ChatRole::SystemNotice,
+                            text,
+                        },
+                }) => {
+                    saw_notice = Some(text);
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("Idle transition and central milestone notice");
+
+    let notice = saw_notice.unwrap();
+    assert!(
+        notice.starts_with("✓ Worker 'Async worker' (coder) terminó turno"),
+        "unexpected notice: {notice}"
+    );
+
+    // 4. Worker is now Idle; a self-triggered RunStart must flip it back to Running.
+    session.emit(AgentStreamEvent::RunStart);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(ServerMessage::WorkerUpdated { worker: w }) = rx.recv().await
+                && w.id == worker.id
+                && w.status == WorkerStatus::Running
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("RunStart flips Idle -> Running");
+
+    assert_eq!(
+        manager.get_worker_status(&worker.id, 10).unwrap().worker.status,
+        WorkerStatus::Running
+    );
+
+    // 5. Normal TurnSettled with no background activity transitions back to Idle.
+    session.emit(AgentStreamEvent::TurnSettled { aborted: false });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(ServerMessage::WorkerUpdated { worker: w }) = rx.recv().await
+                && w.id == worker.id
+                && w.status == WorkerStatus::Idle
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("second Idle transition");
+
+    manager.stop_worker(&worker.id).await.unwrap();
 }
