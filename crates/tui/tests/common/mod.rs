@@ -179,6 +179,7 @@ impl AgentRuntime for StubRuntime {
             sent: Mutex::new(Vec::new()),
             images: Mutex::new(Vec::new()),
             aborts: Mutex::new(0),
+            responses: Mutex::new(Vec::new()),
         });
         self.sessions.lock().unwrap().push(Arc::clone(&session));
         Ok(session)
@@ -191,6 +192,15 @@ pub struct StubSession {
     /// Images received with each `send`, in order.
     pub images: Mutex<Vec<Vec<ImageAttachment>>>,
     pub aborts: Mutex<usize>,
+    /// `respond_ui_request` calls, in order.
+    pub responses: Mutex<Vec<(String, InputResponse)>>,
+}
+
+impl StubSession {
+    /// Emits an event as if the agent produced it (e.g. `NeedsInput`).
+    pub fn emit(&self, event: AgentStreamEvent) {
+        let _ = self.tx.send(event);
+    }
 }
 
 #[async_trait]
@@ -252,7 +262,11 @@ impl AgentSession for StubSession {
         Ok(())
     }
 
-    async fn respond_ui_request(&self, _request_id: &str, _response: InputResponse) -> Result<()> {
+    async fn respond_ui_request(&self, request_id: &str, response: InputResponse) -> Result<()> {
+        self.responses
+            .lock()
+            .unwrap()
+            .push((request_id.to_string(), response));
         Ok(())
     }
 

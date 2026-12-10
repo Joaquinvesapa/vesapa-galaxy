@@ -60,8 +60,43 @@ the way back and which worker it is:
   cancels it. The view stays open on the stopped worker.
 - If the worker is dismissed elsewhere, the view closes by itself.
 
-Answering a worker's input request from here arrives in sub-phase 2.5; for
-now requests show as `◇ input requested: …` notices.
+## Input requests (`needs_input`)
+
+When a worker or Central asks for something (confirm, pick an option, or
+type an answer), an ask box takes the keyboard, like the gentle-shell
+question box. It sits above the status strip, in place of the worker drawer:
+
+```
+▌ ▲ NEEDS INPUT · auth tests  [coder]                         2/2 · Tab next
+▌ The fixture shares one SQLite file. Which isolation should I use?
+▌ › TempDir per test
+▌   in-memory
+▌   Cancel request
+```
+
+- The central chat shows Central's requests first, then every worker's. The
+  direct worker view shows only that worker's requests.
+- `↑`/`↓` or `j`/`k` choose, `Enter` answers. A confirm offers `Approve` /
+  `Reject`, a select lists its options, and an input has an answer field
+  where you type (there `j`/`k` are text, so use the arrows). Every request
+  can be cancelled with `Cancel request`.
+- Answers go out as `worker.respond_input` (workers) or
+  `chat.respond_input` (Central). The request stays pending until the
+  daemon resolves it. If the daemon rejects the answer, the box shows the
+  request again with the error.
+- `Tab` / `Shift+Tab` move between open requests.
+- `Ctrl+]` (or `Esc`) hides the box so you can read the stream and type in
+  the composer. The status strip then shows `▲ N input pending · Ctrl+]
+  answer`, and `Ctrl+]` brings the box back. A request that has never been
+  shown opens the box again.
+- A request answered or cancelled somewhere else (the herdr-app mod, or
+  Central through MCP) closes by itself. The stream notes
+  `◇ <who>: input answered elsewhere: …`.
+- The stream marks where each request happened (`▲ asked: …`). The worker
+  history also shows what was answered (`◇ input approved`, `◇ input
+  answered: …`). The drawer keeps the `▲ N input` marker per worker. In
+  the worker view, requests waiting elsewhere show as `▲ N input pending ·
+  Ctrl+O central`.
 
 ## Run
 
@@ -86,7 +121,8 @@ the token is never sent to another host.
 
 ## Keys
 
-The composer always has focus: every printable key is typed into it.
+The composer has focus (every printable key is typed into it) unless an
+input request's ask box is open; see the end of this section.
 
 | Key | Action |
 | --- | --- |
@@ -98,6 +134,7 @@ The composer always has focus: every printable key is typed into it.
 | `Ctrl+O` | Open the selected worker's direct view; inside it, go back to the central chat |
 | `Ctrl+K` `Ctrl+K` | In the worker view: stop the worker (`worker.stop`); any other key after the first press cancels |
 | `Tab` | Expand / collapse the worker drawer |
+| `Ctrl+]` | Hide / show the ask box of an input request (`Esc` also hides it) |
 | `↑` / `↓` | Select a worker while the drawer is open |
 | Mouse wheel | Scroll the chat stream (3 lines per tick) |
 | `PgUp` / `PgDn` | Scroll the chat stream (10 lines) |
@@ -105,7 +142,13 @@ The composer always has focus: every printable key is typed into it.
 | `Ctrl-R` | Refresh workers and chat (`worker.list` + `chat.history`), and the open worker's history |
 | `Ctrl-C` | Quit |
 
-Pasted text (bracketed paste) goes into the composer as-is, newlines included.
+While the ask box has the keyboard, `↑`/`↓` `j`/`k` choose, `Enter`
+answers, `Tab`/`Shift+Tab` move between requests, and `Esc`/`Ctrl+]` hide
+it. `Ctrl+O`, `Ctrl+K`, `Ctrl-R`, `Ctrl-C`, the wheel and `PgUp`/`PgDn` keep
+working. The footer shows these keys instead of the composer's.
+
+Pasted text (bracketed paste) goes into the composer as-is, newlines
+included. While an answer field has focus, it goes into the field instead.
 
 ### Images
 
