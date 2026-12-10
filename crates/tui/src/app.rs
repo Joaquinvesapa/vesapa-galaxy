@@ -5,7 +5,11 @@ use orchestrator_protocol::{
     ClientMessage, DeliveryMode, PendingInputRecord, PendingInputStatus, ServerMessage,
     WorkerRecord,
 };
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use std::cell::Cell;
+
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind,
+};
 
 use crate::chat::{ChatEntry, ChatStream};
 use crate::client::{AuthInfo, ServerEvent};
@@ -13,6 +17,8 @@ use crate::composer::Composer;
 
 /// Lines moved per PageUp/PageDown in the chat stream.
 pub const SCROLL_PAGE: u16 = 10;
+/// Lines moved per mouse-wheel tick in the chat stream.
+pub const SCROLL_WHEEL: u16 = 3;
 
 /// Snapshots requested on connect and on Ctrl-R: the daemon pushes none on its own.
 pub fn refresh_requests() -> Vec<ClientMessage> {
@@ -47,6 +53,9 @@ pub struct App {
     pub drawer_open: bool,
     /// Lines scrolled up from the newest chat output; 0 follows the stream.
     pub stream_scroll: u16,
+    /// Highest useful `stream_scroll`, recorded by the last render (the
+    /// stream's line count is only known there). `u16::MAX` until then.
+    pub stream_max_scroll: Cell<u16>,
     pub last_error: Option<String>,
     pub should_quit: bool,
 }
@@ -62,6 +71,7 @@ impl App {
             composer: Composer::default(),
             drawer_open: false,
             stream_scroll: 0,
+            stream_max_scroll: Cell::new(u16::MAX),
             last_error: None,
             should_quit: false,
         }
@@ -198,10 +208,8 @@ impl App {
             KeyCode::Tab => self.drawer_open = !self.drawer_open,
             KeyCode::Down if self.drawer_open => self.move_selection(1),
             KeyCode::Up if self.drawer_open => self.move_selection(-1),
-            KeyCode::PageUp => self.stream_scroll = self.stream_scroll.saturating_add(SCROLL_PAGE),
-            KeyCode::PageDown => {
-                self.stream_scroll = self.stream_scroll.saturating_sub(SCROLL_PAGE);
-            }
+            KeyCode::PageUp => self.scroll_up(SCROLL_PAGE),
+            KeyCode::PageDown => self.scroll_down(SCROLL_PAGE),
             KeyCode::Backspace => self.composer.backspace(),
             KeyCode::Delete => self.composer.delete(),
             KeyCode::Left => self.composer.left(),
@@ -212,6 +220,31 @@ impl App {
             _ => {}
         }
         Vec::new()
+    }
+
+    /// Handles a mouse event: the wheel scrolls the chat stream; everything
+    /// else is ignored. Returns the messages to send (none today), like `on_key`.
+    pub fn on_mouse(&mut self, mouse: MouseEvent) -> Vec<ClientMessage> {
+        match mouse.kind {
+            MouseEventKind::ScrollUp => self.scroll_up(SCROLL_WHEEL),
+            MouseEventKind::ScrollDown => self.scroll_down(SCROLL_WHEEL),
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    /// Scrolls back, never past the top of the rendered stream, so scrolling
+    /// down again moves the view on the first tick.
+    fn scroll_up(&mut self, lines: u16) {
+        self.stream_scroll = self
+            .stream_scroll
+            .saturating_add(lines)
+            .min(self.stream_max_scroll.get());
+    }
+
+    /// Scrolls toward the newest output; 0 follows the stream again.
+    fn scroll_down(&mut self, lines: u16) {
+        self.stream_scroll = self.stream_scroll.saturating_sub(lines);
     }
 
     /// Bracketed paste goes into the composer verbatim (newlines included).
@@ -283,6 +316,7 @@ pub(crate) mod tests {
     use orchestrator_protocol::{
         AgentStreamEvent, ChatMessage, ChatRole, DeliveryMode, PendingInputKind, WorkerStatus,
     };
+    use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 
     pub(crate) fn worker(id: &str, status: WorkerStatus, updated_at: i64) -> WorkerRecord {
         WorkerRecord {
@@ -601,6 +635,63 @@ pub(crate) mod tests {
         app.on_key(press(KeyCode::PageDown));
         app.on_key(press(KeyCode::PageDown));
         assert_eq!(app.stream_scroll, 0);
+    }
+
+    fn mouse(kind: MouseEventKind) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column: 10,
+            row: 3,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn mouse_wheel_scrolls_the_stream_and_clamps_at_the_bottom() {
+        let mut app = connected();
+        assert_eq!(app.on_mouse(mouse(MouseEventKind::ScrollUp)), vec![]);
+        app.on_mouse(mouse(MouseEventKind::ScrollUp));
+        assert_eq!(app.stream_scroll, 2 * SCROLL_WHEEL);
+        assert_eq!(SCROLL_WHEEL, 3);
+
+        app.on_mouse(mouse(MouseEventKind::ScrollDown));
+        assert_eq!(app.stream_scroll, SCROLL_WHEEL);
+        app.on_mouse(mouse(MouseEventKind::ScrollDown));
+        app.on_mouse(mouse(MouseEventKind::ScrollDown));
+        assert_eq!(app.stream_scroll, 0, "back to following the stream");
+    }
+
+    #[test]
+    fn other_mouse_events_change_nothing() {
+        let mut app = connected();
+        type_text(&mut app, "draft");
+        app.stream_scroll = 4;
+        let before = app.clone();
+        for kind in [
+            MouseEventKind::Moved,
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+            MouseEventKind::Drag(MouseButton::Left),
+            MouseEventKind::ScrollLeft,
+            MouseEventKind::ScrollRight,
+        ] {
+            assert_eq!(app.on_mouse(mouse(kind)), vec![]);
+        }
+        assert_eq!(app, before);
+    }
+
+    #[test]
+    fn scrolling_up_stops_at_the_rendered_top() {
+        let mut app = connected();
+        app.stream_max_scroll.set(7);
+        for _ in 0..5 {
+            app.on_mouse(mouse(MouseEventKind::ScrollUp));
+        }
+        assert_eq!(app.stream_scroll, 7, "wheel never scrolls past the top");
+        app.on_key(press(KeyCode::PageUp));
+        assert_eq!(app.stream_scroll, 7, "PgUp never scrolls past the top");
+        app.on_mouse(mouse(MouseEventKind::ScrollDown));
+        assert_eq!(app.stream_scroll, 4, "one tick down moves the view at once");
     }
 
     #[test]

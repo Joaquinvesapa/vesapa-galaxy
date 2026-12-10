@@ -59,7 +59,7 @@ pub fn status_badge(status: WorkerStatus) -> StatusBadge {
     }
 }
 
-pub const KEY_HINTS: &str = "Enter send · Shift/Alt+Enter newline · Esc abort · PgUp/PgDn scroll · Ctrl-R refresh · Ctrl-C quit";
+pub const KEY_HINTS: &str = "Enter send · Shift/Alt+Enter newline · Esc abort · Wheel/PgUp/PgDn scroll · Shift+drag select · Ctrl-R refresh · Ctrl-C quit";
 pub const COMPOSER_PLACEHOLDER: &str = "Ask for a task, check status, or direct a worker…";
 
 /// Composer rows shown before it scrolls.
@@ -146,6 +146,8 @@ fn render_stream(frame: &mut Frame, area: Rect, app: &App) {
     let lines = stream_lines(app, width);
     let height = area.height as usize;
     let max_top = lines.len().saturating_sub(height);
+    app.stream_max_scroll
+        .set(u16::try_from(max_top).unwrap_or(u16::MAX));
     let top = max_top.saturating_sub(app.stream_scroll as usize);
     let visible: Vec<Line> = lines.into_iter().skip(top).take(height).collect();
     frame.render_widget(Paragraph::new(visible), area);
@@ -625,7 +627,7 @@ mod tests {
         });
         app.drawer_open = true;
 
-        let screen = render_to_string(&app, 110, 14);
+        let screen = render_to_string(&app, 140, 14);
 
         assert!(
             screen.contains("daemon daemon-abc · protocol v1"),
@@ -777,7 +779,7 @@ mod tests {
     #[test]
     fn empty_stream_shows_the_orchestrator_banner_and_composer_placeholder() {
         let app = connected_app();
-        let screen = render_to_string(&app, 100, 12);
+        let screen = render_to_string(&app, 140, 12);
         assert!(screen.contains("Central orchestrator"), "{screen}");
         assert!(
             line_with(&screen, COMPOSER_PLACEHOLDER).contains("› "),
@@ -897,6 +899,36 @@ mod tests {
         assert!(text.starts_with("▌  second line"), "{text}");
         assert_eq!(buffer[(0, second)].fg, noir::ROSE);
         assert_eq!(buffer[(38, second)].bg, noir::OVERLAY);
+    }
+
+    #[test]
+    fn render_records_the_scroll_limit_so_the_wheel_stops_at_the_top() {
+        use ratatui::crossterm::event::{KeyModifiers, MouseEvent, MouseEventKind};
+
+        let mut app = connected_app();
+        for n in 0..40 {
+            app.chat.push_user(format!("message {n:02}"));
+        }
+        let wheel = |kind| MouseEvent {
+            kind,
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        };
+        let at_bottom = render_to_string(&app, 60, 16);
+        for _ in 0..200 {
+            app.on_mouse(wheel(MouseEventKind::ScrollUp));
+        }
+        let at_top = render_to_string(&app, 60, 16);
+        assert!(at_top.contains("message 00"), "{at_top}");
+        assert_ne!(at_top, at_bottom);
+
+        app.on_mouse(wheel(MouseEventKind::ScrollDown));
+        let after_one_tick = render_to_string(&app, 60, 16);
+        assert_ne!(
+            after_one_tick, at_top,
+            "one tick down moves the view right after hitting the top"
+        );
     }
 
     #[test]

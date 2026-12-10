@@ -54,11 +54,16 @@ The composer always has focus: every printable key is typed into it.
 | `Esc` | Abort the running turn (`chat.abort`); when idle, clear the composer |
 | `Tab` | Expand / collapse the worker drawer |
 | `↑` / `↓` | Select a worker while the drawer is open |
-| `PgUp` / `PgDn` | Scroll the chat stream |
+| Mouse wheel | Scroll the chat stream (3 lines per tick) |
+| `PgUp` / `PgDn` | Scroll the chat stream (10 lines) |
+| `Shift+drag` | Select text with the terminal (mouse capture is on, so a plain drag does not select) |
 | `Ctrl-R` | Refresh workers and chat (`worker.list` + `chat.history`) |
 | `Ctrl-C` | Quit |
 
 Pasted text (bracketed paste) goes into the composer as-is, newlines included.
+
+Scrolling up stops at the oldest loaded message; scrolling (or sending) back
+to the bottom follows new output again.
 
 ## Status badges
 

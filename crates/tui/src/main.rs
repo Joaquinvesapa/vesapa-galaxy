@@ -8,8 +8,9 @@ use orchestrator_tui::client::{self, AuthInfo, ServerEvent};
 use orchestrator_tui::config::{self, DiscoveryInput};
 use orchestrator_tui::ui;
 use ratatui::crossterm::event::{
-    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyboardEnhancementFlags,
-    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event, KeyboardEnhancementFlags, MouseEventKind, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
 };
 use ratatui::crossterm::execute;
 use tokio::sync::mpsc;
@@ -54,6 +55,13 @@ async fn main() -> Result<()> {
 
     let mut terminal = ratatui::init();
     enable_input_extensions();
+    // ratatui's hook restores raw mode and the alternate screen; undo our
+    // extensions first so a panic never leaves mouse reporting on.
+    let restore_terminal = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        disable_input_extensions();
+        restore_terminal(info);
+    }));
 
     let (tx, rx) = mpsc::unbounded_channel::<AppEvent>();
     spawn_input_reader(tx.clone());
@@ -70,18 +78,26 @@ async fn main() -> Result<()> {
 /// Enter; terminals without it ignore the request, and Alt+Enter remains the
 /// portable newline key. The flags are pushed without querying support first:
 /// the query blocks for seconds on terminals that never answer it.
+/// Mouse capture makes the wheel scroll the chat stream; while it is on, the
+/// terminal's own text selection needs Shift+drag.
 fn enable_input_extensions() {
     let mut stdout = std::io::stdout();
     let _ = execute!(
         stdout,
         EnableBracketedPaste,
-        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES),
+        EnableMouseCapture
     );
 }
 
 fn disable_input_extensions() {
     let mut stdout = std::io::stdout();
-    let _ = execute!(stdout, PopKeyboardEnhancementFlags, DisableBracketedPaste);
+    let _ = execute!(
+        stdout,
+        DisableMouseCapture,
+        PopKeyboardEnhancementFlags,
+        DisableBracketedPaste
+    );
 }
 
 async fn run(
@@ -105,6 +121,9 @@ async fn run(
                 }
             }
             AppEvent::Input(Event::Paste(text)) => app.on_paste(&text),
+            AppEvent::Input(Event::Mouse(mouse)) => {
+                app.on_mouse(mouse);
+            }
             AppEvent::Input(_) => {}
             AppEvent::Connected(auth, sender) => {
                 app.on_connected(auth);
@@ -125,9 +144,19 @@ async fn run(
 }
 
 /// crossterm's `event::read` blocks, so it lives on its own OS thread.
+/// Mouse events other than the vertical wheel are dropped here: mouse capture
+/// reports every pointer move, and each forwarded event triggers a redraw.
 fn spawn_input_reader(tx: mpsc::UnboundedSender<AppEvent>) {
     std::thread::spawn(move || {
         while let Ok(event) = event::read() {
+            if let Event::Mouse(mouse) = &event
+                && !matches!(
+                    mouse.kind,
+                    MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                )
+            {
+                continue;
+            }
             if tx.send(AppEvent::Input(event)).is_err() {
                 break;
             }
