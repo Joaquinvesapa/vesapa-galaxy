@@ -4,6 +4,8 @@
 //! orchestration state of its own.
 
 pub mod app;
+pub mod chat;
 pub mod client;
+pub mod composer;
 pub mod config;
 pub mod ui;
