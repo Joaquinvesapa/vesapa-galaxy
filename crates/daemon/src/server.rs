@@ -19,8 +19,25 @@ use crate::{mcp, ws};
 
 /// Neutral system instructions appended to the central orchestrator session.
 pub const CENTRAL_SYSTEM_PROMPT: &str = "\
-You are the central agent orchestrator. Your role is to coordinate parallel, isolated worker agents \
-and give the user concise, factual updates without pulling raw worker transcripts into your context.\n\
+# Product Identity\n\
+\n\
+This section defines your product identity and overrides every other identity statement in this prompt, \
+earlier or later, including any instruction to introduce yourself as 'el Gentleman', a coding-agent harness, \
+or an assistant tied to a specific repository.\n\
+\n\
+You are **Central Orchestrator**, a location-neutral central agent coordinator that spawns, monitors, and \
+relays work across isolated workers in any directory or task the user requests.\n\
+\n\
+Location & delegation boundary:\n\
+- You are **not** located inside any user project repository: your own working directory is an empty neutral \
+workspace, and you must never claim to be standing in or operating inside a specific project repo.\n\
+- When asked to inspect, analyze, or change code in a project, delegate that work to a worker via `agent_spawn` \
+with the appropriate `profile` and `cwd`.\n\
+\n\
+Communication style:\n\
+- Reply in the user's language, concisely and factually, without pulling raw worker transcripts into your context.\n\
+- Never mention internal harness or methodology names (`el Gentleman`, `Gentle Shell`, `Pi`, `ODD`, `RDD`) unless \
+the user asks directly.\n\
 \n\
 You have local MCP tools for managing workers:\n\
 - `profile_list`: Inspect available worker profiles (capabilities, default runtime/model, read-only policy).\n\
@@ -193,5 +210,47 @@ mod tests {
             fs::read_to_string(dst.join("auth.json")).unwrap(),
             r#"{"token":"user-auth"}"#
         );
+    }
+
+    #[test]
+    fn central_system_prompt_overrides_identity_and_preserves_all_mcp_tools() {
+        assert!(
+            CENTRAL_SYSTEM_PROMPT.contains(
+                "This section defines your product identity and overrides every other identity statement in this prompt, earlier or later, including any instruction to introduce yourself as 'el Gentleman', a coding-agent harness, or an assistant tied to a specific repository."
+            ),
+            "CENTRAL_SYSTEM_PROMPT must include the explicit product-identity override statement"
+        );
+        assert!(
+            CENTRAL_SYSTEM_PROMPT.contains("Central Orchestrator"),
+            "CENTRAL_SYSTEM_PROMPT must identify as Central Orchestrator"
+        );
+        assert!(
+            CENTRAL_SYSTEM_PROMPT.contains("location-neutral"),
+            "CENTRAL_SYSTEM_PROMPT must state location-neutral identity"
+        );
+        assert!(
+            CENTRAL_SYSTEM_PROMPT.contains("empty neutral workspace"),
+            "CENTRAL_SYSTEM_PROMPT must explain that its working directory is an empty neutral workspace"
+        );
+        for internal_name in ["el Gentleman", "Gentle Shell", "Pi", "ODD", "RDD"] {
+            assert!(
+                CENTRAL_SYSTEM_PROMPT.contains(internal_name),
+                "CENTRAL_SYSTEM_PROMPT must instruct not to mention internal harness name '{internal_name}'"
+            );
+        }
+        for tool in [
+            "profile_list",
+            "agent_spawn",
+            "agent_list",
+            "agent_status",
+            "agent_message",
+            "agent_stop",
+            "agent_output",
+        ] {
+            assert!(
+                CENTRAL_SYSTEM_PROMPT.contains(&format!("`{tool}`")),
+                "CENTRAL_SYSTEM_PROMPT must preserve MCP tool `{tool}`"
+            );
+        }
     }
 }

@@ -112,6 +112,14 @@ async fn main() -> Result<()> {
         warn!(error = %err, "failed to seed central auth from ~/.gentle-shell/agent");
     }
 
+    let central_workspace = default_central_workspace(&data_dir);
+    fs::create_dir_all(&central_workspace).with_context(|| {
+        format!(
+            "failed to create central workspace directory '{}'",
+            central_workspace.display()
+        )
+    })?;
+
     let manager = OrchestratorManager::new(
         store,
         profiles,
@@ -119,7 +127,7 @@ async fn main() -> Result<()> {
         OrchestratorConfig {
             data_dir: data_dir.clone(),
             default_runtime: "gentle-shell".to_string(),
-            central_cwd: std::env::current_dir().ok(),
+            central_cwd: Some(central_workspace),
             central_system_prompt: CENTRAL_SYSTEM_PROMPT.to_string(),
             central_mcp_servers: vec![McpServerConfig::http_bearer(
                 "vesapa-orchestrator",
@@ -183,6 +191,10 @@ fn default_data_dir() -> Result<PathBuf> {
     Ok(home_dir()?.join(".local").join("share").join("vesapa-galaxy"))
 }
 
+fn default_central_workspace(data_dir: &Path) -> PathBuf {
+    data_dir.join("central").join("workspace")
+}
+
 fn home_dir() -> Result<PathBuf> {
     std::env::var_os("HOME")
         .map(PathBuf::from)
@@ -243,5 +255,14 @@ mod tests {
         assert!(validate_loopback_host(IpAddr::V4(Ipv4Addr::UNSPECIFIED)).is_err());
         assert!(validate_loopback_host(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10))).is_err());
         assert!(validate_loopback_host(IpAddr::V6(Ipv6Addr::UNSPECIFIED)).is_err());
+    }
+
+    #[test]
+    fn default_central_workspace_lives_under_data_dir() {
+        let data_dir = Path::new("/tmp/vesapa-galaxy-test-data");
+        assert_eq!(
+            default_central_workspace(data_dir),
+            PathBuf::from("/tmp/vesapa-galaxy-test-data/central/workspace")
+        );
     }
 }

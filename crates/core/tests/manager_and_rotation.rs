@@ -448,6 +448,12 @@ async fn orchestrator_manager_handles_central_chat_and_persists_messages() {
         .await
         .unwrap();
     assert_eq!(disposition, PromptDisposition::Started);
+    {
+        let specs = mock_runtime.spawned_specs.lock().unwrap();
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].cwd.as_deref(), Some(dir.path()));
+        assert!(!specs[0].load_context_files);
+    }
 
     let central = mock_runtime.latest_session();
     central.emit(AgentStreamEvent::TextDelta {
@@ -479,4 +485,96 @@ async fn orchestrator_manager_handles_central_chat_and_persists_messages() {
     assert_eq!(messages[0].content["text"], "List active workers");
     assert_eq!(messages[1].role, ChatRole::Assistant);
     assert_eq!(messages[1].content["text"], "No active workers.");
+}
+
+#[tokio::test]
+async fn central_session_uses_neutral_workspace_and_disables_context_files() {
+    // 1. When central_cwd is None, defaults to <data_dir>/central/workspace, creates it,
+    //    and disables context file loading (--no-context-files).
+    let dir = TempDir::new().unwrap();
+    let expected_workspace = dir.path().join("central").join("workspace");
+    assert!(!expected_workspace.exists());
+
+    let store = StateStore::open_in_memory().unwrap();
+    let profiles = ProfileRegistry::built_in();
+    let mock_runtime = MockRuntime::new("gentle-shell");
+
+    let mut runtimes: HashMap<String, Arc<dyn AgentRuntime>> = HashMap::new();
+    runtimes.insert("gentle-shell".into(), mock_runtime.clone());
+
+    let manager = OrchestratorManager::new(
+        store,
+        profiles,
+        runtimes,
+        OrchestratorConfig {
+            data_dir: dir.path().to_path_buf(),
+            default_runtime: "gentle-shell".into(),
+            central_cwd: None,
+            central_system_prompt: "Central prompt".into(),
+            central_mcp_servers: vec![],
+            rotation_limits: RotationLimits::default(),
+        },
+    )
+    .unwrap();
+
+    manager
+        .send_chat("Who are you?", &[], DeliveryMode::Default)
+        .await
+        .unwrap();
+
+    let specs = mock_runtime.spawned_specs.lock().unwrap().clone();
+    assert_eq!(specs.len(), 1);
+    assert!(
+        !specs[0].load_context_files,
+        "central SpawnSpec must set load_context_files = false"
+    );
+    assert_eq!(
+        specs[0].cwd.as_deref(),
+        Some(expected_workspace.as_path()),
+        "central_cwd=None must default to <data_dir>/central/workspace"
+    );
+    assert!(
+        expected_workspace.is_dir(),
+        "default neutral central workspace directory must be created automatically"
+    );
+
+    // 2. When central_cwd is explicitly set inside <data_dir>/central/workspace and does not
+    //    exist yet, ensure_central_session creates it and still sets load_context_files = false.
+    let dir2 = TempDir::new().unwrap();
+    let nested_workspace = dir2.path().join("central").join("workspace").join("nested");
+    assert!(!nested_workspace.exists());
+
+    let store2 = StateStore::open_in_memory().unwrap();
+    let mock_runtime2 = MockRuntime::new("gentle-shell");
+    let mut runtimes2: HashMap<String, Arc<dyn AgentRuntime>> = HashMap::new();
+    runtimes2.insert("gentle-shell".into(), mock_runtime2.clone());
+
+    let manager2 = OrchestratorManager::new(
+        store2,
+        ProfileRegistry::built_in(),
+        runtimes2,
+        OrchestratorConfig {
+            data_dir: dir2.path().to_path_buf(),
+            default_runtime: "gentle-shell".into(),
+            central_cwd: Some(nested_workspace.clone()),
+            central_system_prompt: "Central prompt".into(),
+            central_mcp_servers: vec![],
+            rotation_limits: RotationLimits::default(),
+        },
+    )
+    .unwrap();
+
+    manager2
+        .send_chat("Status?", &[], DeliveryMode::Default)
+        .await
+        .unwrap();
+
+    let specs2 = mock_runtime2.spawned_specs.lock().unwrap().clone();
+    assert_eq!(specs2.len(), 1);
+    assert!(!specs2[0].load_context_files);
+    assert_eq!(specs2[0].cwd.as_deref(), Some(nested_workspace.as_path()));
+    assert!(
+        nested_workspace.is_dir(),
+        "central_cwd inside <data_dir>/central/workspace must be created automatically"
+    );
 }

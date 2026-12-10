@@ -508,6 +508,7 @@ impl OrchestratorManager {
         let central_dir = self.config.data_dir.join("central");
         let home_dir = central_dir.join("home");
         let session_dir = central_dir.join("sessions");
+        let default_workspace = central_dir.join("workspace");
 
         match std::fs::symlink_metadata(&home_dir) {
             Ok(meta) => {
@@ -566,6 +567,29 @@ impl OrchestratorManager {
         }
         std::fs::create_dir_all(&session_dir)?;
 
+        let central_cwd = match &self.config.central_cwd {
+            Some(cwd) => {
+                if cwd.starts_with(&default_workspace) {
+                    std::fs::create_dir_all(cwd).with_context(|| {
+                        format!(
+                            "failed to create central workspace directory '{}'",
+                            cwd.display()
+                        )
+                    })?;
+                }
+                cwd.clone()
+            }
+            None => {
+                std::fs::create_dir_all(&default_workspace).with_context(|| {
+                    format!(
+                        "failed to create central workspace directory '{}'",
+                        default_workspace.display()
+                    )
+                })?;
+                default_workspace
+            }
+        };
+
         let active = self
             .store
             .ensure_active_chat_session(&self.config.default_runtime)?;
@@ -577,7 +601,7 @@ impl OrchestratorManager {
 
         let spec = SpawnSpec {
             runtime_id: self.config.default_runtime.clone(),
-            cwd: self.config.central_cwd.clone(),
+            cwd: Some(central_cwd),
             home_dir: Some(home_dir),
             session_dir: Some(session_dir),
             session_file: resume_file,
@@ -586,6 +610,7 @@ impl OrchestratorManager {
             } else {
                 vec![self.config.central_system_prompt.clone()]
             },
+            load_context_files: false,
             mcp_servers: self.config.central_mcp_servers.clone(),
             ..SpawnSpec::default()
         };
@@ -656,7 +681,7 @@ impl OrchestratorManager {
                         .config
                         .central_cwd
                         .clone()
-                        .unwrap_or_else(|| self.config.data_dir.clone());
+                        .unwrap_or_else(|| self.config.data_dir.join("central").join("workspace"));
                     match self
                         .rotator
                         .maybe_rotate(
