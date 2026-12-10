@@ -1,0 +1,31 @@
+{
+  "place": "none",
+  "title": "Vesapa Orchestrator",
+  "focusable": true,
+  "overlay": {
+    "kind": "dialog",
+    "width": 0.86,
+    "height": 0.86
+  },
+  "palette": [
+    {
+      "title": "Vesapa Orchestrator (Overlay)",
+      "command": "mod.open",
+      "args": {
+        "name": "vesapa-orchestrator"
+      },
+      "group": "Orchestrator",
+      "words": "vesapa orchestrator agents workers chat galaxy overlay"
+    },
+    {
+      "title": "Vesapa Orchestrator (Tab)",
+      "command": "tab.new",
+      "args": {
+        "name": "Orchestrator",
+        "mod": "vesapa-orchestrator"
+      },
+      "group": "Orchestrator",
+      "words": "vesapa orchestrator agents workers chat galaxy tab"
+    }
+  ]
+}
