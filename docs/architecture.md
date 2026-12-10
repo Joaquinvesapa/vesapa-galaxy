@@ -162,6 +162,10 @@ description = "Implements scoped changes, runs tests, and reports concise status
 runtime = "gentle-shell"
 # model = "provider/model-id"
 # thinking = "medium"
+instructions = """
+Work methodically in the assigned directory. Keep updates concise and factual.
+If a product decision or risky action requires human approval, ask clearly and wait.
+"""
 
 [isolation]
 read_only = false
@@ -175,11 +179,6 @@ mcp_servers = []
 [progress]
 report_every_seconds = 60
 report_on_tool_milestone = true
-
-instructions = """
-Work methodically in the assigned directory. Keep updates concise and factual.
-If a product decision or risky action requires human approval, ask clearly and wait.
-"""
 ```
 
 ### Worker States
