@@ -4,15 +4,18 @@
 //! writer task (fed by [`Connection::outgoing`]) and a reader task that
 //! forwards decoded [`ServerMessage`]s into [`Connection::incoming`].
 
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use orchestrator_protocol::{ClientMessage, ServerMessage};
 use thiserror::Error;
+use tokio::net::lookup_host;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::http::Uri;
 
 use crate::config::{Endpoint, validate_loopback_ws_url};
 
@@ -71,6 +74,7 @@ pub fn bootstrap_requests() -> Vec<ClientMessage> {
 pub async fn connect(endpoint: &Endpoint) -> Result<Connection, ClientError> {
     validate_loopback_ws_url(&endpoint.url)
         .map_err(|err| ClientError::InvalidEndpoint(err.to_string()))?;
+    ensure_host_resolves_to_loopback(&endpoint.url).await?;
 
     let (socket, _response) = timeout(CONNECT_TIMEOUT, connect_async(endpoint.url.as_str()))
         .await
@@ -172,6 +176,37 @@ pub async fn connect(endpoint: &Endpoint) -> Result<Connection, ClientError> {
         outgoing: outgoing_tx,
         incoming: incoming_rx,
     })
+}
+
+/// `localhost` goes through the system resolver; refuse to send the token if
+/// it maps to anything but loopback (e.g. a tampered `/etc/hosts`).
+async fn ensure_host_resolves_to_loopback(url: &str) -> Result<(), ClientError> {
+    let invalid = |reason: String| ClientError::InvalidEndpoint(format!("{url}: {reason}"));
+    let uri: Uri = url.parse().map_err(|_| invalid("not a valid URL".into()))?;
+    let host = uri.host().unwrap_or_default();
+    if !host.eq_ignore_ascii_case("localhost") {
+        return Ok(()); // IP literals were already checked by validate_loopback_ws_url.
+    }
+    let port = uri.port_u16().unwrap_or(80);
+    let addrs: Vec<SocketAddr> = lookup_host((host, port))
+        .await
+        .map_err(|err| invalid(format!("could not resolve localhost: {err}")))?
+        .collect();
+    ensure_loopback_addrs(&addrs).map_err(invalid)
+}
+
+/// Every resolved address must be loopback; an empty resolution is refused.
+pub fn ensure_loopback_addrs(addrs: &[SocketAddr]) -> Result<(), String> {
+    if addrs.is_empty() {
+        return Err("localhost resolved to no address".into());
+    }
+    match addrs.iter().find(|addr| !addr.ip().is_loopback()) {
+        Some(addr) => Err(format!(
+            "localhost resolves to non-loopback address {}; refusing to send the token",
+            addr.ip()
+        )),
+        None => Ok(()),
+    }
 }
 
 fn encode(message: &ClientMessage) -> String {
