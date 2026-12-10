@@ -2,11 +2,9 @@
 //! -> streamed `chat.event`, and Esc -> `chat.abort`, against a real
 //! in-process daemon router with a stub agent runtime.
 
-mod common;
-
 use std::time::Duration;
 
-use common::{Seed, StubRuntime, read_until, start_daemon};
+use crate::common::{self, Seed, StubRuntime, read_until, start_daemon};
 use orchestrator_protocol::{AgentStreamEvent, ChatRole, ServerMessage};
 use orchestrator_tui::app::App;
 use orchestrator_tui::chat::ChatEntry;

@@ -525,7 +525,8 @@ pub(crate) mod tests {
             max_dimension: 512,
             max_encoded_bytes: 6 * 1024,
         };
-        let attachment = prepare_with("noise.png", &noise_png(300, 300), &limits).unwrap();
+        let noise = noise_png(300, 300);
+        let attachment = prepare_with("noise.png", &noise, &limits).unwrap();
         assert!(attachment.bytes.len() <= 6 * 1024);
         assert_eq!(attachment.mime_type, "image/jpeg");
         assert_eq!(
@@ -538,7 +539,7 @@ pub(crate) mod tests {
             ..limits
         };
         assert_eq!(
-            prepare_with("noise.png", &noise_png(300, 300), &impossible),
+            prepare_with("noise.png", &noise, &impossible),
             Err(AttachError::TooLarge("noise.png".into()))
         );
     }

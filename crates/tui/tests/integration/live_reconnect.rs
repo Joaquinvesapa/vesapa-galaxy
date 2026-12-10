@@ -3,13 +3,11 @@
 //! snapshots plus a fresh `worker.subscribe` bring the open worker back.
 //! A local TCP proxy in front of the in-process daemon plays the outage.
 
-mod common;
-
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::{Seed, StubRuntime, start_daemon};
+use crate::common::{self, Seed, StubRuntime, start_daemon};
 use orchestrator_core::manager::SpawnWorkerRequest;
 use orchestrator_protocol::{ClientMessage, ServerMessage, WorkerEventKind};
 use orchestrator_tui::app::{App, ConnectionState};

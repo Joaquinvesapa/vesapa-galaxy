@@ -3,12 +3,10 @@
 //! `worker.subscribe`, rendered in the header, drawer rows and worker banner,
 //! against a real in-process daemon router with a stub runtime.
 
-mod common;
-
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{Seed, StubRuntime, read_until, start_daemon};
+use crate::common::{self, Seed, StubRuntime, read_until, start_daemon};
 use orchestrator_core::manager::SpawnWorkerRequest;
 use orchestrator_protocol::{ContextUsage, ServerMessage, WorkerEventKind};
 use orchestrator_tui::app::App;

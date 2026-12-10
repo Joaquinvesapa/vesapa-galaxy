@@ -39,3 +39,32 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 unicode-width = "0.2"
 uuid = { version = "1", features = ["v4", "v7"] }
+
+[profile.dev]
+# Keep file:line backtraces while dropping full DWARF symbols that inflate test binaries (~84%).
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0
+
+# Optimize image and compression codecs in dev/test builds so image normalization tests stay fast.
+[profile.dev.package.image]
+opt-level = 2
+
+[profile.dev.package.png]
+opt-level = 2
+
+[profile.dev.package.flate2]
+opt-level = 2
+
+[profile.dev.package.fdeflate]
+opt-level = 2
+
+[profile.dev.package.miniz_oxide]
+opt-level = 2
+
+[profile.dev.package.crc32fast]
+opt-level = 2
+
+[profile.dev.package.zune-jpeg]
+opt-level = 2

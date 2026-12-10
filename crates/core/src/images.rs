@@ -134,7 +134,7 @@ mod tests {
         let small = make_png(32, 16);
         assert!(normalize_images(&vec![small.clone(); MAX_IMAGES_PER_MESSAGE + 1]).is_err());
 
-        let big = make_png(2400, 1200);
+        let big = make_png(1800, 64);
         let normalized = normalize_images(&[big]).unwrap();
         assert_eq!(normalized.len(), 1);
         let bytes = base64::engine::general_purpose::STANDARD
@@ -142,5 +142,6 @@ mod tests {
             .unwrap();
         let img = image::load_from_memory(&bytes).unwrap();
         assert!(img.width() <= MAX_IMAGE_DIMENSION && img.height() <= MAX_IMAGE_DIMENSION);
+        assert_eq!(img.width(), MAX_IMAGE_DIMENSION);
     }
 }

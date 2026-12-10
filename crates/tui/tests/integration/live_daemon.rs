@@ -1,9 +1,7 @@
 //! End-to-end: discovery files -> WS handshake -> worker snapshot -> rendered
 //! screen, against a real in-process daemon router (no agent runtime needed).
 
-mod common;
-
-use common::{Seed, next_message, read_until, seeded_worker, start_daemon};
+use crate::common::{Seed, next_message, read_until, seeded_worker, start_daemon};
 use orchestrator_protocol::{ServerMessage, WorkerStatus};
 use orchestrator_tui::app::{App, ConnectionState};
 use orchestrator_tui::client::{self, ClientError};

@@ -3,12 +3,10 @@
 //! `worker.abort`, leaving -> `worker.unsubscribe`, and Ctrl+K twice ->
 //! `worker.stop`, against a real in-process daemon router with a stub runtime.
 
-mod common;
-
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{Seed, StubRuntime, read_until, start_daemon};
+use crate::common::{self, Seed, StubRuntime, read_until, start_daemon};
 use orchestrator_core::manager::SpawnWorkerRequest;
 use orchestrator_protocol::{
     AgentStreamEvent, ClientMessage, DeliveryMode, ServerMessage, WorkerEventKind, WorkerStatus,
