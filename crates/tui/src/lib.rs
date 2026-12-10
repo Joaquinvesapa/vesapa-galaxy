@@ -8,4 +8,6 @@ pub mod chat;
 pub mod client;
 pub mod composer;
 pub mod config;
+pub mod highlight;
+pub mod markdown;
 pub mod ui;
