@@ -1,0 +1,6 @@
+/target
+.atl/
+*.db
+*.db-shm
+*.db-wal
+.DS_Store
