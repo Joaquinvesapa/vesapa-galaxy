@@ -10,12 +10,14 @@ use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
 
 use crate::app::{App, ConnectionState};
 use crate::chat::{ChatEntry, ToolState};
+use crate::markdown;
 
 /// Noir palette tokens used by the TUI.
 pub mod noir {
     use ratatui::style::Color;
 
     pub const BASE: Color = Color::Rgb(0x07, 0x04, 0x0e);
+    pub const SURFACE: Color = Color::Rgb(0x0f, 0x0a, 0x17);
     pub const OVERLAY: Color = Color::Rgb(0x1a, 0x15, 0x23);
     pub const BORDER: Color = Color::Rgb(0x25, 0x20, 0x2e);
     pub const SELECTION: Color = Color::Rgb(0x38, 0x2f, 0x48);
@@ -27,6 +29,7 @@ pub mod noir {
     pub const GOLD: Color = Color::Rgb(0xf6, 0xc1, 0x77);
     pub const GREEN: Color = Color::Rgb(0x8e, 0xcf, 0xa4);
     pub const BLUE: Color = Color::Rgb(0x8e, 0xb1, 0xf1);
+    pub const FOAM: Color = Color::Rgb(0x9c, 0xcf, 0xd8);
     pub const IRIS: Color = Color::Rgb(0xc4, 0xa7, 0xe7);
 }
 
@@ -184,13 +187,7 @@ fn stream_lines(app: &App, width: usize) -> Vec<Line<'static>> {
         previous_was_tool = is_tool;
         match entry {
             ChatEntry::User(text) => push_user_band(&mut out, text, width),
-            ChatEntry::Assistant(text) => push_prefixed(
-                &mut out,
-                text,
-                width,
-                Span::styled("◆ ", Style::default().fg(noir::IRIS)),
-                Style::default().fg(noir::TEXT),
-            ),
+            ChatEntry::Assistant(text) => push_markdown(&mut out, text, width),
             ChatEntry::Thinking(text) => push_prefixed(
                 &mut out,
                 text,
@@ -257,6 +254,23 @@ fn push_user_band(out: &mut Vec<Line<'static>>, text: &str, width: usize) {
             Span::styled(chunk, band.fg(noir::TEXT)),
             Span::styled(" ".repeat(pad), band),
         ]));
+    }
+}
+
+/// An assistant reply: `◆` marker, then the markdown rendering (S9),
+/// re-rendered on every delta while it streams (cached per text and width).
+fn push_markdown(out: &mut Vec<Line<'static>>, text: &str, width: usize) {
+    let lines = markdown::render_cached(text, width.saturating_sub(2).max(1));
+    for (idx, line) in lines.iter().enumerate() {
+        let lead = if idx == 0 {
+            Span::styled("◆ ", Style::default().fg(noir::IRIS))
+        } else {
+            Span::raw("  ")
+        };
+        let mut spans = Vec::with_capacity(line.spans.len() + 1);
+        spans.push(lead);
+        spans.extend(line.spans.iter().cloned());
+        out.push(Line::from(spans));
     }
 }
 
@@ -886,6 +900,33 @@ mod tests {
         assert_eq!(buffer[(0, notice)].fg, noir::MUTED);
         let note = &buffer[(col_of(&text, "worker"), notice)];
         assert_eq!((note.fg, note.bg), (noir::SUBTLE, noir::BASE));
+    }
+
+    #[test]
+    fn assistant_replies_render_markdown_and_user_messages_stay_plain() {
+        let mut app = connected_app();
+        app.chat.push_user("use **bold** please");
+        app.apply(ServerMessage::ChatEvent {
+            event: AgentStreamEvent::MessageEnd {
+                role: ChatRole::Assistant,
+                text: "**Plan**\n- run `cargo test`\n\n```rust\nlet x = 1;\n```".into(),
+            },
+        });
+        let buffer = render_buffer(&app, 50, 24);
+
+        let (_, user) = row_with(&buffer, "please");
+        assert!(user.contains("› use **bold** please"), "{user}");
+
+        let (plan, text) = row_with(&buffer, "Plan");
+        assert!(text.starts_with("◆ Plan"), "{text}");
+        assert!(buffer[(2, plan)].modifier.contains(Modifier::BOLD));
+        let (item, text) = row_with(&buffer, "run cargo test");
+        assert!(text.starts_with("  • run cargo test"), "{text}");
+        assert_eq!(buffer[(col_of(&text, "cargo"), item)].fg, noir::FOAM);
+        let (code, text) = row_with(&buffer, "let x = 1;");
+        assert!(text.starts_with("  │ let x = 1;"), "{text}");
+        assert_eq!(buffer[(4, code)].bg, noir::SURFACE);
+        assert!(row_with(&buffer, "╭─ rust").1.starts_with("  ╭─ rust"));
     }
 
     #[test]

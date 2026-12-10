@@ -18,6 +18,12 @@ Top to bottom, following design `01-terminal-stream`:
    `∴` thinking, `▸ tool  args … ok · 180ms` tool calls, dimmed `◇` system
    notices, `■` errors, and `◐ working… Esc to abort` while a turn runs. It loads the
    `chat.history` snapshot on connect and then follows `chat.event`.
+   Assistant replies are rendered as markdown: bold/italic, `inline code`,
+   headings, lists with hanging indents, tables with thin borders (cells cut
+   with `…` when too wide), `┃` blockquotes, links followed by their URL, and
+   fenced code blocks on a framed slab with the language label and Noir
+   syntax highlighting. While a reply streams, an unclosed fence already
+   renders as code. Your own messages stay plain text.
 3. Worker drawer (collapsed by default, `Tab` toggles it).
 4. Status strip: worker count and per-status totals, or the last daemon error.
 5. Composer and key hints.
