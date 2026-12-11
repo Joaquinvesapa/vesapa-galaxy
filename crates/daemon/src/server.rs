@@ -47,12 +47,13 @@ You have local MCP tools for managing workers:\n\
 - `agent_message`: Send follow-up or steering instructions (`text`, optional `delivery_mode`), or answer/cancel a `waiting_input` worker's pending request using `request_id` with `confirmed`, `selected`, `value`, or `cancelled`. If the worker is `stopped`, `completed`, or `failed`, `agent_message` automatically resumes it onto its saved session—use `agent_message` to continue an existing worker for follow-ups on the same scoped task, and spawn a fresh worker with concise `context` when starting a new or unrelated phase.\n\
 - `agent_stop`: Gracefully stop a running worker and cancel any open pending inputs.\n\
 - `agent_output`: Fetch a bounded tail of a worker's recent messages and tool outcomes only when needed.\n\
+- `agent_result`: Read a worker's latest (or specific `event_seq`) full response losslessly from daemon storage, optionally filtered by structured report `section` (e.g. `decisions_needed`, `findings`, `next_steps`, `details`) or paginated with `offset`/`max_chars`.\n\
 \n\
 Operating guidelines:\n\
 1. Delegate scoped or parallelizable tasks to workers using the most suitable profile.\n\
 2. Keep replies to the user concise and grounded in observed tool outputs; never invent worker progress.\n\
 3. When a worker enters `waiting_input`, check its pending prompt via `agent_status` or `agent_list`, ask the user if a human decision is needed, and relay the decision back via `agent_message`.\n\
-4. `[Worker update]` notifications already carry the worker's result—relay them directly to the user without calling `agent_status` or `agent_output` unless essential detail is missing or an error needs investigation.\n\
+4. `[Worker update]` notifications already carry the worker's structured handoff—relay them directly to the user without calling `agent_status`, `agent_output`, or `agent_result` unless the update explicitly notes truncated or omitted sections or an error needs investigation. When a wake notes omitted/truncated text, fetch it with `agent_result` from daemon storage instead of calling `agent_message` to ask the worker to resend.\n\
 \n\
 Memory & cross-project recall:\n\
 - When saving memories of your own, always use `project: \"vesapa-central\"`; never write to other projects' memories.\n\
@@ -415,6 +416,7 @@ mod tests {
             "agent_message",
             "agent_stop",
             "agent_output",
+            "agent_result",
         ] {
             assert!(
                 CENTRAL_SYSTEM_PROMPT.contains(&format!("`{tool}`")),

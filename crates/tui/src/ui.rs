@@ -6,7 +6,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Padding, Paragraph};
 
 use crate::app::{App, ConnectionState, ModelPicker, ModelPickerTarget};
 use crate::ask::Choice;
@@ -173,12 +173,12 @@ pub fn render(frame: &mut Frame, app: &App) {
         0
     };
     let [header, banner, stream, drawer, strip, composer, hints] = Layout::vertical([
-        Constraint::Length(1),
+        Constraint::Length(2),
         Constraint::Length(u16::from(app.worker_view.is_some())),
         Constraint::Min(1),
         Constraint::Length(drawer_height),
-        Constraint::Length(1),
-        Constraint::Length(composer_lines as u16 + 1 + u16::from(!app.attachments.is_empty())),
+        Constraint::Length(2),
+        Constraint::Length(composer_lines as u16 + 2 + u16::from(!app.attachments.is_empty())),
         Constraint::Length(1),
     ])
     .areas(area);
@@ -203,9 +203,12 @@ pub fn render(frame: &mut Frame, app: &App) {
         KEY_HINTS
     };
     frame.render_widget(
-        Paragraph::new(Span::styled(
-            format!(" {key_hints}"),
-            Style::default().fg(noir::MUTED),
+        Paragraph::new(fit_spans(
+            vec![Span::styled(
+                format!(" {key_hints}"),
+                Style::default().fg(noir::MUTED),
+            )],
+            hints.width as usize,
         )),
         hints,
     );
@@ -468,6 +471,52 @@ fn spans_width(spans: &[Span]) -> usize {
     spans.iter().map(|s| s.content.chars().count()).sum()
 }
 
+/// Clips `spans` to `width` cells, ending in `…` when anything was cut, so a
+/// row never runs into the right edge mid-word.
+fn fit_spans(spans: Vec<Span<'static>>, width: usize) -> Line<'static> {
+    if spans_width(&spans) <= width {
+        return Line::from(spans);
+    }
+    let mut room = width.saturating_sub(1);
+    let mut out = Vec::new();
+    let mut last_style = Style::default();
+    for span in spans {
+        if room == 0 {
+            break;
+        }
+        let len = span.content.chars().count();
+        last_style = span.style;
+        if len <= room {
+            room -= len;
+            out.push(span);
+        } else {
+            let cut: String = span.content.chars().take(room).collect();
+            out.push(Span::styled(cut, span.style));
+            room = 0;
+        }
+    }
+    if width > 0 {
+        // Drop trailing blanks and separators so the ellipsis hugs a word.
+        if let Some(last) = out.last_mut() {
+            let trimmed = last.content.trim_end_matches([' ', '·']).to_string();
+            last.content = trimmed.into();
+        }
+        out.push(Span::styled("…", last_style));
+    }
+    Line::from(out)
+}
+
+/// Horizontal rule in the border color, one row tall.
+fn rule(frame: &mut Frame, area: Rect) {
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            "─".repeat(area.width as usize),
+            Style::default().fg(noir::BORDER),
+        )),
+        area,
+    );
+}
+
 fn usage_color(level: Level) -> Color {
     match level {
         Level::Normal => noir::FOAM,
@@ -615,7 +664,12 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
         }
         None => spans.push(Span::styled(text, Style::default().fg(noir::TEXT))),
     }
-    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    let [bar, below] = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(area);
+    frame.render_widget(
+        Paragraph::new(fit_spans(spans, width)).style(Style::default().bg(noir::SURFACE)),
+        bar,
+    );
+    rule(frame, below);
 }
 
 fn render_stream(frame: &mut Frame, area: Rect, app: &App) {
@@ -1124,6 +1178,7 @@ fn render_workers(frame: &mut Frame, area: Rect, app: &App) {
                 app.pending_count(&worker.id),
                 app.worker_usage(&worker.id),
                 label_width,
+                (area.width as usize).saturating_sub(1),
             ))
         })
         .collect();
@@ -1138,8 +1193,8 @@ fn render_workers(frame: &mut Frame, area: Rect, app: &App) {
 
 fn render_composer(frame: &mut Frame, area: Rect, app: &App) {
     let block = Block::default()
-        .borders(Borders::TOP)
-        .border_style(Style::default().fg(noir::BORDER));
+        .style(Style::default().bg(noir::SURFACE))
+        .padding(Padding::new(1, 1, 1, 1));
     let mut inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -1222,6 +1277,7 @@ fn worker_line(
     pending: usize,
     usage: Option<&ContextUsage>,
     label_width: usize,
+    width: usize,
 ) -> Line<'static> {
     let badge = status_badge(worker.status);
     let mut spans = vec![
@@ -1264,7 +1320,7 @@ fn worker_line(
             .to_string(),
         Style::default().fg(noir::SUBTLE),
     ));
-    Line::from(spans)
+    fit_spans(spans, width)
 }
 
 fn render_status_strip(frame: &mut Frame, area: Rect, app: &App) {
@@ -1359,7 +1415,9 @@ fn render_status_strip(frame: &mut Frame, area: Rect, app: &App) {
             Style::default().fg(noir::MUTED),
         ));
     }
-    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    let [above, row] = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(area);
+    rule(frame, above);
+    frame.render_widget(Paragraph::new(fit_spans(spans, row.width as usize)), row);
 }
 
 fn truncate(text: &str, max: usize) -> String {
@@ -1874,6 +1932,77 @@ mod tests {
     }
 
     #[test]
+    fn header_is_a_surface_bar_ruled_off_from_the_chat() {
+        let app = connected_app();
+        let buffer = render_buffer(&app, 80, 24);
+        assert_eq!(buffer[(0, 0)].bg, noir::SURFACE);
+        assert_eq!(buffer[(79, 0)].bg, noir::SURFACE);
+        for x in 0..80 {
+            assert_eq!(buffer[(x, 1)].symbol(), "─");
+            assert_eq!(buffer[(x, 1)].fg, noir::BORDER);
+        }
+        let screen = render_to_string(&app, 80, 24);
+        let header = screen.lines().next().unwrap();
+        assert!(header.trim_end().ends_with('…'), "{header}");
+    }
+
+    #[test]
+    fn bottom_zone_separates_chat_strip_composer_and_hints() {
+        let app = connected_app();
+        let screen = render_to_string(&app, 80, 24);
+        let lines: Vec<&str> = screen.lines().collect();
+        let n = lines.len();
+        // rule · strip · pad · prompt · pad · hints
+        assert!(lines[n - 6].chars().all(|c| c == '─'), "{screen}");
+        assert!(lines[n - 5].contains("Workers (0)"), "{screen}");
+        assert!(lines[n - 4].trim().is_empty(), "{screen}");
+        assert!(lines[n - 3].starts_with(" › "), "{screen}");
+        assert!(lines[n - 2].trim().is_empty(), "{screen}");
+        assert!(lines[n - 1].contains("Enter send"), "{screen}");
+        let buffer = render_buffer(&app, 80, 24);
+        for y in [21u16, 20, 22] {
+            assert_eq!(buffer[(40, y)].bg, noir::SURFACE);
+        }
+    }
+
+    #[test]
+    fn rows_are_clipped_with_an_ellipsis_at_80_columns() {
+        let mut app = connected_app();
+        app.drawer_open = true;
+        let mut worker = worker("w1", WorkerStatus::Running, 30);
+        worker.latest_summary = "a very long summary ".repeat(10);
+        app.apply(ServerMessage::WorkerSnapshot {
+            workers: vec![worker],
+            pending_inputs: vec![],
+        });
+        let screen = render_to_string(&app, 80, 24);
+        let lines: Vec<&str> = screen.lines().collect();
+        let n = lines.len();
+        for row in [
+            line_with(&screen, "a very long"),
+            lines[n - 5],
+            lines[n - 1],
+        ] {
+            assert!(row.trim_end().ends_with('…'), "{screen}");
+            assert!(row.chars().count() <= 80, "{screen}");
+        }
+    }
+
+    #[test]
+    fn fit_spans_keeps_short_rows_and_cuts_long_ones() {
+        let short = fit_spans(vec![Span::raw("abc")], 5);
+        assert_eq!(short.to_string(), "abc");
+        let long = fit_spans(vec![Span::raw("abc "), Span::raw("defgh")], 6);
+        assert_eq!(long.to_string(), "abc d…");
+        let at_blank = fit_spans(vec![Span::raw("abc   xyz")], 6);
+        assert_eq!(at_blank.to_string(), "abc…");
+        let at_dot = fit_spans(vec![Span::raw("ab · cd")], 6);
+        assert_eq!(at_dot.to_string(), "ab…");
+        let at_dot = fit_spans(vec![Span::raw("ab · cd")], 6);
+        assert_eq!(at_dot.to_string(), "ab…");
+    }
+
+    #[test]
     fn composer_shows_typed_multiline_text() {
         let mut app = connected_app();
         app.on_paste("first line\nsecond line");
@@ -1883,7 +2012,7 @@ mod tests {
             "{screen}"
         );
         assert!(
-            line_with(&screen, "second line").starts_with("  second line"),
+            line_with(&screen, "second line").starts_with("   second line"),
             "{screen}"
         );
         assert!(!screen.contains(COMPOSER_PLACEHOLDER), "{screen}");
@@ -1967,7 +2096,7 @@ mod tests {
         );
         let screen = render_to_string(&app, 160, 24);
 
-        let banner = screen.lines().nth(1).unwrap();
+        let banner = screen.lines().nth(2).unwrap();
         assert!(banner.starts_with(" ← Central (Esc · Ctrl+O)"), "{banner}");
         assert!(
             banner.contains("◐ running  auth tests  [coder]  /home/me/work/pharo-api"),

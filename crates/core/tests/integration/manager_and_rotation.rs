@@ -3852,3 +3852,220 @@ fn usage_ledger_accumulates_across_worker_rotations_and_cleans_up_on_delete() {
     assert_eq!(after_delete.turns, 0);
     assert_eq!(after_delete.cost_usd, 0.0);
 }
+
+#[tokio::test]
+async fn worker_reporting_contract_is_injected_and_wakes_prioritize_decisions_with_agent_result_hints()
+ {
+    let dir = TempDir::new().unwrap();
+    let mock_runtime = MockRuntime::new("gentle-shell");
+    let manager = new_test_manager(&dir, &mock_runtime);
+    manager.set_wake_debounce(Duration::from_millis(30));
+
+    // Start Central and settle it.
+    manager
+        .send_chat("Coordinate launcher survey", &[], DeliveryMode::Default)
+        .await
+        .unwrap();
+    let central = mock_runtime.latest_session();
+    central.emit(AgentStreamEvent::TurnSettled { aborted: false });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // 1. Spawn a researcher worker and verify reporting contract is appended while staying --no-mcp.
+    let w1 = manager
+        .spawn_worker(SpawnWorkerRequest {
+            profile: "researcher".into(),
+            task: "Survey launcher architecture".into(),
+            cwd: Some(dir.path().to_string_lossy().into_owned()),
+            label: Some("Launcher survey".into()),
+            runtime: None,
+            model: None,
+            thinking: None,
+            context: None,
+        })
+        .await
+        .unwrap();
+    let s1 = mock_runtime.latest_session();
+    {
+        let specs = mock_runtime.spawned_specs.lock().unwrap();
+        let worker_spec = specs.last().unwrap();
+        assert_eq!(worker_spec.append_system_prompt.len(), 2);
+        assert!(
+            worker_spec.append_system_prompt[1].contains("# Reporting Contract"),
+            "spawn_worker must inject WORKER_REPORT_INSTRUCTIONS"
+        );
+        assert!(
+            !worker_spec.tool_policy.allow_mcp,
+            "workers must remain free of MCP overhead"
+        );
+    }
+
+    // 2. Emit a large structured report (>4500 chars) with huge Findings & Details and critical Decisions Needed.
+    let huge_findings = (0..60)
+        .map(|i| {
+            format!("- Finding {i}: verified daemon startup invariant in crates/daemon/src/main.rs")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let huge_details =
+        "Detailed walkthrough line explaining socket lockfile edge cases.\n".repeat(60);
+    let long_structured = format!(
+        "## Status\nneeds_decision\n\n\
+         ## Summary\n- Recommend a single `vesapa-galaxy` launcher binary.\n- Missing daemon lockfile can leave stale `daemon.json`.\n\n\
+         ## Findings / Changes\n{huge_findings}\n\n\
+         ## Decisions Needed\n1. Should `vesapa-galaxy` auto-start the daemon in background?\n2. Keep default port 4390?\n\n\
+         ## Next Steps\n- Add lockfile guard and live `/health` probe.\n\n\
+         ## Artifacts\n- `odd/tasks/launcher.md`\n\n\
+         ## Details\n{huge_details}"
+    );
+    s1.emit(AgentStreamEvent::MessageEnd {
+        role: ChatRole::Assistant,
+        text: long_structured.clone(),
+    });
+    s1.emit(AgentStreamEvent::TurnSettled { aborted: false });
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if central.state.lock().unwrap().sent_prompts.len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("structured wake delivered");
+
+    // Verify latest_summary extracts clean Summary + actionable status (never raw headings).
+    let snap = manager.get_worker_status(&w1.id, 10).unwrap();
+    assert!(
+        snap.worker
+            .latest_summary
+            .starts_with("[needs_decision] Recommend a single `vesapa-galaxy`"),
+        "unexpected latest_summary: {}",
+        snap.worker.latest_summary
+    );
+
+    // Verify Central wake preserved Decisions Needed, Next Steps, Artifacts, omitted Details,
+    // and included an explicit agent_result hint warning against agent_message.
+    {
+        let st = central.state.lock().unwrap();
+        let (prompt, _) = &st.sent_prompts[1];
+        assert!(
+            prompt.contains("Should `vesapa-galaxy` auto-start the daemon in background?"),
+            "wake must preserve Decisions Needed:\n{prompt}"
+        );
+        assert!(
+            prompt.contains("Add lockfile guard and live `/health` probe."),
+            "wake must preserve Next Steps:\n{prompt}"
+        );
+        assert!(
+            prompt.contains("odd/tasks/launcher.md"),
+            "wake must preserve Artifacts:\n{prompt}"
+        );
+        assert!(
+            !prompt.contains("## Details"),
+            "wake must omit Details when over budget:\n{prompt}"
+        );
+        assert!(
+            prompt.contains("agent_result(") && prompt.contains("Do NOT call `agent_message`"),
+            "truncated wake must instruct Central to use agent_result instead of agent_message:\n{prompt}"
+        );
+    }
+
+    // 3. Verify get_worker_result_event returns the full persisted assistant message even after tool events.
+    s1.emit(AgentStreamEvent::ToolEnd {
+        call_id: "t-after".into(),
+        tool_name: "read".into(),
+        is_error: false,
+        output: "file contents".into(),
+        duration_ms: Some(12),
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let (_, latest_ev) = manager.get_worker_result_event(&w1.id, None).unwrap();
+    let latest_ev = latest_ev.expect("latest assistant event found");
+    assert_eq!(
+        latest_ev.payload["text"].as_str(),
+        Some(long_structured.as_str())
+    );
+    let (_, by_seq) = manager
+        .get_worker_result_event(&w1.id, Some(latest_ev.seq))
+        .unwrap();
+    assert_eq!(by_seq.unwrap().seq, latest_ev.seq);
+
+    // 4. Unstructured long reply clips cleanly and gives an offset hint that continues losslessly.
+    central.emit(AgentStreamEvent::TurnSettled { aborted: false });
+    let w2 = manager
+        .spawn_worker(SpawnWorkerRequest {
+            profile: "general".into(),
+            task: "Write plain essay".into(),
+            cwd: None,
+            label: Some("Plain worker".into()),
+            runtime: None,
+            model: None,
+            thinking: None,
+            context: None,
+        })
+        .await
+        .unwrap();
+    let s2 = mock_runtime.latest_session();
+    let plain_long = (0..120)
+        .map(|i| {
+            format!("Line {i:03}: plain narrative observation without markdown report headings.")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    s2.emit(AgentStreamEvent::MessageEnd {
+        role: ChatRole::Assistant,
+        text: plain_long.clone(),
+    });
+    s2.emit(AgentStreamEvent::TurnSettled { aborted: false });
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if central.state.lock().unwrap().sent_prompts.len() >= 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("plain wake delivered");
+
+    {
+        let st = central.state.lock().unwrap();
+        let (prompt, _) = &st.sent_prompts[2];
+        let expected_prefix = format!("agent_result(worker_id=\"{}\", offset=", w2.id);
+        let offset_start = prompt
+            .find(&expected_prefix)
+            .expect("unstructured truncated wake must include worker-scoped offset hint")
+            + expected_prefix.len();
+        let offset_digits: String = prompt[offset_start..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        let offset: usize = offset_digits.parse().expect("numeric offset in wake hint");
+        assert!(offset > 0 && offset < plain_long.chars().count());
+        let tail = orchestrator_core::report::paginate_chars(&plain_long, offset, 20_000);
+        let head: String = plain_long.chars().take(offset).collect();
+        assert_eq!(
+            format!("{head}{}", tail.text),
+            plain_long,
+            "offset advertised in wake hint must resume the raw message losslessly"
+        );
+    }
+
+    // 5. Stop + resume_worker also injects WORKER_REPORT_INSTRUCTIONS.
+    manager.stop_worker(&w1.id).await.unwrap();
+    manager.resume_worker(&w1.id).await.unwrap();
+    {
+        let specs = mock_runtime.spawned_specs.lock().unwrap();
+        let resumed_spec = specs.last().unwrap();
+        assert_eq!(resumed_spec.append_system_prompt.len(), 2);
+        assert!(
+            resumed_spec.append_system_prompt[1].contains("# Reporting Contract"),
+            "resume_worker must inject WORKER_REPORT_INSTRUCTIONS"
+        );
+    }
+
+    manager.shutdown().await;
+}
