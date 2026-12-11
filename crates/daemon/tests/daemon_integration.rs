@@ -566,6 +566,7 @@ async fn mcp_endpoint_requires_bearer_rejects_origin_and_exposes_all_orchestrato
         "agent_message",
         "agent_stop",
         "agent_output",
+        "agent_result",
     ] {
         assert!(names.contains(&expected), "missing tool {expected}");
     }
@@ -2679,4 +2680,282 @@ async fn websocket_model_list_and_set_model_for_central_and_workers() {
     })
     .await
     .expect("WorkerUpdated after worker.set_model");
+}
+
+#[tokio::test]
+async fn mcp_agent_result_reads_structured_sections_and_paginates_losslessly() {
+    let (_dir, host, _ws_token, mcp_token, runtime) = start_test_server().await;
+    let http = reqwest::Client::new();
+
+    async fn call_mcp(
+        http: &reqwest::Client,
+        host: &str,
+        token: &str,
+        id: u64,
+        name: &str,
+        arguments: Value,
+    ) -> (bool, Value) {
+        let resp: Value = http
+            .post(format!("http://{host}/mcp"))
+            .bearer_auth(token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": arguments }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let is_err = resp["result"]["isError"].as_bool().unwrap_or(false);
+        let payload: Value =
+            serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        (is_err, payload)
+    }
+
+    // 1. Spawn worker and verify initial agent_result after the stub echo exists.
+    let (is_err, worker_val) = call_mcp(
+        &http,
+        &host,
+        &mcp_token,
+        1,
+        "agent_spawn",
+        json!({ "profile": "researcher", "task": "Investigate daemon launcher" }),
+    )
+    .await;
+    assert!(!is_err);
+    let worker_id = worker_val["id"].as_str().unwrap().to_string();
+    let worker_session = runtime.latest();
+
+    // Wait briefly for the initial StubSession echo turn to persist.
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let (is_err, first_res) = call_mcp(
+        &http,
+        &host,
+        &mcp_token,
+        2,
+        "agent_result",
+        json!({ "worker_id": worker_id }),
+    )
+    .await;
+    assert!(!is_err);
+    let first_seq = first_res["event_seq"]
+        .as_i64()
+        .expect("first assistant seq");
+    assert_eq!(first_res["structured"], false);
+    assert!(
+        first_res["text"]
+            .as_str()
+            .unwrap()
+            .contains("Investigate daemon launcher")
+    );
+
+    // 2. Emit a long structured report (~6500 chars) + a trailing ToolEnd event.
+    let details_body = (0..80)
+        .map(|i| format!("Detail line {i:02}: Ñandú — lockfile lifecycle verification."))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let full_report = format!(
+        "## Status\nneeds_decision\n\n\
+         ## Summary\n- Add a dedicated `vesapa-galaxy` launcher binary.\n\n\
+         ## Decisions Needed\n1. Auto-start daemon on launch?\n2. Default port 4390?\n\n\
+         ## Findings / Changes\n- Checked `crates/daemon/src/main.rs:29-55`.\n\n\
+         ## Details\n{details_body}"
+    );
+    worker_session
+        .tx
+        .send(AgentStreamEvent::MessageEnd {
+            role: ChatRole::Assistant,
+            text: full_report.clone(),
+        })
+        .unwrap();
+    worker_session
+        .tx
+        .send(AgentStreamEvent::ToolEnd {
+            call_id: "c-tail".into(),
+            tool_name: "read".into(),
+            is_error: false,
+            output: "trailing tool output".into(),
+            duration_ms: Some(5),
+        })
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // 3. agent_status stays compact and exposes lightweight latest_result metadata.
+    let (is_err, status_json) = call_mcp(
+        &http,
+        &host,
+        &mcp_token,
+        3,
+        "agent_status",
+        json!({ "worker_id": worker_id }),
+    )
+    .await;
+    assert!(!is_err);
+    let latest_meta = &status_json["latest_result"];
+    assert_eq!(latest_meta["structured"], true);
+    assert_eq!(latest_meta["report_status"], "needs_decision");
+    let report_seq = latest_meta["event_seq"].as_i64().unwrap();
+    assert!(report_seq > first_seq);
+    assert!(
+        latest_meta["sections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s == "decisions_needed")
+    );
+
+    // 4. agent_output clips the long message AND flags truncated + total_chars.
+    let (is_err, out_json) = call_mcp(
+        &http,
+        &host,
+        &mcp_token,
+        4,
+        "agent_output",
+        json!({ "worker_id": worker_id, "limit": 5 }),
+    )
+    .await;
+    assert!(!is_err);
+    let msg_ev = out_json["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["seq"] == report_seq)
+        .expect("report event present in agent_output");
+    assert_eq!(msg_ev["payload"]["truncated"], true);
+    assert_eq!(
+        msg_ev["payload"]["total_chars"].as_u64(),
+        Some(full_report.chars().count() as u64)
+    );
+
+    // 5. agent_result fetches specific sections by canonical ID or alias.
+    let (is_err, decisions_res) = call_mcp(
+        &http,
+        &host,
+        &mcp_token,
+        5,
+        "agent_result",
+        json!({ "worker_id": worker_id, "section": "questions" }),
+    )
+    .await;
+    assert!(!is_err);
+    assert_eq!(decisions_res["section"], "decisions_needed");
+    assert_eq!(decisions_res["has_more"], false);
+    assert_eq!(
+        decisions_res["text"].as_str().unwrap(),
+        "1. Auto-start daemon on launch?\n2. Default port 4390?"
+    );
+
+    // Unknown section returns a clear error listing available sections.
+    let (is_err, missing_sec) = call_mcp(
+        &http,
+        &host,
+        &mcp_token,
+        6,
+        "agent_result",
+        json!({ "worker_id": worker_id, "section": "nonexistent" }),
+    )
+    .await;
+    assert!(is_err);
+    assert!(
+        missing_sec["error"]
+            .as_str()
+            .unwrap()
+            .contains("available sections:")
+    );
+
+    // 6. Paginating the full report via offset/max_chars reassembles it losslessly.
+    let mut reassembled = String::new();
+    let mut offset = 0u64;
+    let mut pages = 0usize;
+    loop {
+        pages += 1;
+        let (is_err, page) = call_mcp(
+            &http,
+            &host,
+            &mcp_token,
+            10 + pages as u64,
+            "agent_result",
+            json!({
+                "worker_id": worker_id,
+                "offset": offset,
+                "max_chars": 1500
+            }),
+        )
+        .await;
+        assert!(!is_err);
+        reassembled.push_str(page["text"].as_str().unwrap());
+        if page["has_more"].as_bool() == Some(true) {
+            offset = page["next_offset"].as_u64().expect("next_offset");
+        } else {
+            assert!(page["next_offset"].is_null());
+            break;
+        }
+    }
+    assert!(pages >= 3, "expected multiple pages, got {pages}");
+    assert_eq!(reassembled, full_report.trim());
+
+    // 7. Explicit event_seq reads an earlier assistant message, and rejects Tool events cleanly.
+    let (is_err, old_msg) = call_mcp(
+        &http,
+        &host,
+        &mcp_token,
+        30,
+        "agent_result",
+        json!({ "worker_id": worker_id, "event_seq": first_seq }),
+    )
+    .await;
+    assert!(!is_err);
+    assert_eq!(old_msg["event_seq"], first_seq);
+    assert!(
+        old_msg["text"]
+            .as_str()
+            .unwrap()
+            .contains("Investigate daemon launcher")
+    );
+
+    let tool_seq = report_seq + 1;
+    let (is_err, tool_err) = call_mcp(
+        &http,
+        &host,
+        &mcp_token,
+        31,
+        "agent_result",
+        json!({ "worker_id": worker_id, "event_seq": tool_seq }),
+    )
+    .await;
+    assert!(is_err);
+    assert!(
+        tool_err["error"]
+            .as_str()
+            .unwrap()
+            .contains("not a message")
+    );
+
+    // 8. Stopping the worker preserves full agent_result access from SQLite.
+    let (is_err, _) = call_mcp(
+        &http,
+        &host,
+        &mcp_token,
+        32,
+        "agent_stop",
+        json!({ "worker_id": worker_id }),
+    )
+    .await;
+    assert!(!is_err);
+    let (is_err, after_stop) = call_mcp(
+        &http,
+        &host,
+        &mcp_token,
+        33,
+        "agent_result",
+        json!({ "worker_id": worker_id, "section": "details" }),
+    )
+    .await;
+    assert!(!is_err);
+    assert_eq!(after_stop["worker_status"], "stopped");
+    assert_eq!(after_stop["text"].as_str().unwrap(), details_body);
 }

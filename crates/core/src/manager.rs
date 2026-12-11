@@ -23,6 +23,7 @@ use uuid::Uuid;
 
 use crate::images;
 use crate::profiles::ProfileRegistry;
+use crate::report::{self, WORKER_REPORT_INSTRUCTIONS};
 use crate::rotation::{RotationLimits, SessionRotator};
 use crate::runtime::{
     AgentRole, AgentRuntime, AgentSession, McpServerConfig, PromptDisposition, RuntimeCapabilities,
@@ -32,7 +33,8 @@ use crate::store::StateStore;
 
 const SUMMARY_MAX_CHARS: usize = 240;
 const SUMMARY_MAX_LINES: usize = 3;
-const WAKE_RESULT_MAX_CHARS: usize = 1_000;
+const WAKE_RESULT_MAX_CHARS: usize = 3_200;
+const WAKE_BATCH_ITEM_MAX_CHARS: usize = 2_000;
 const NOTICE_MAX_CHARS: usize = 280;
 const BROADCAST_CAPACITY: usize = 512;
 const MAX_CONSECUTIVE_WAKE_TURNS: usize = 6;
@@ -68,7 +70,9 @@ struct PendingWake {
     profile_id: String,
     status: WorkerStatus,
     outcome: String,
-    detail: String,
+    raw_result: Option<String>,
+    fallback_summary: String,
+    event_seq: Option<i64>,
 }
 
 #[derive(Debug, Default)]
@@ -136,7 +140,8 @@ struct WorkerRuntimeActivity {
     active_jobs: usize,
     idle_debounce_gen: u64,
     last_assistant_summary: Option<String>,
-    last_assistant_detail: Option<String>,
+    last_assistant_raw: Option<String>,
+    last_assistant_event_seq: Option<i64>,
     last_turn_origin: TurnOrigin,
 }
 
@@ -995,7 +1000,10 @@ impl OrchestratorManager {
             cwd: req.cwd.as_ref().map(PathBuf::from),
             home_dir: Some(worker_home),
             session_dir: Some(session_dir),
-            append_system_prompt: vec![profile.instructions.clone()],
+            append_system_prompt: vec![
+                profile.instructions.clone(),
+                WORKER_REPORT_INSTRUCTIONS.to_string(),
+            ],
             model,
             thinking,
             read_only: profile.isolation.read_only,
@@ -1151,6 +1159,26 @@ impl OrchestratorManager {
         Ok(self.store.list_worker_events(worker_id, limit)?)
     }
 
+    /// Fetches the worker record along with either the requested `event_seq` or the
+    /// latest `assistant` message event persisted in SQLite.
+    pub fn get_worker_result_event(
+        &self,
+        worker_id: &str,
+        event_seq: Option<i64>,
+    ) -> Result<(WorkerRecord, Option<WorkerEventRecord>)> {
+        let worker = self
+            .store
+            .get_worker(worker_id)?
+            .ok_or_else(|| anyhow!("worker '{worker_id}' not found"))?;
+        let event = match event_seq {
+            Some(seq) => self.store.get_worker_event_by_seq(worker_id, seq)?,
+            None => self
+                .store
+                .get_latest_worker_message_event(worker_id, ChatRole::Assistant.as_str())?,
+        };
+        Ok((worker, event))
+    }
+
     /// Resumes a stopped, completed, or failed worker onto its saved session file.
     ///
     /// Idempotent: if the worker already has a live session, returns its current record.
@@ -1226,7 +1254,10 @@ impl OrchestratorManager {
             home_dir: Some(worker_home),
             session_dir: Some(session_dir),
             session_file,
-            append_system_prompt: vec![profile.instructions.clone()],
+            append_system_prompt: vec![
+                profile.instructions.clone(),
+                WORKER_REPORT_INSTRUCTIONS.to_string(),
+            ],
             model: worker.model.clone().or_else(|| profile.model.clone()),
             thinking: worker.thinking.clone().or_else(|| profile.thinking.clone()),
             read_only: profile.isolation.read_only,
@@ -2042,8 +2073,9 @@ impl OrchestratorManager {
                     let entry = map.entry(worker_id.to_string()).or_default();
                     entry.turn_active = true;
                     entry.idle_debounce_gen = entry.idle_debounce_gen.wrapping_add(1);
-                    // Clear prior turn's detail so an empty/errored turn never replays stale text.
-                    entry.last_assistant_detail = None;
+                    // Clear prior turn's raw response so an empty/errored turn never replays stale text.
+                    entry.last_assistant_raw = None;
+                    entry.last_assistant_event_seq = None;
                 }
                 if let Ok(Some(current)) = self.store.get_worker(worker_id)
                     && matches!(current.status, WorkerStatus::Idle | WorkerStatus::Starting)
@@ -2065,20 +2097,26 @@ impl OrchestratorManager {
             }
             AgentStreamEvent::MessageEnd { role, text } => {
                 if !text.trim().is_empty() {
-                    let _ = self.store.append_worker_event(
-                        worker_id,
-                        WorkerEventKind::Message,
-                        &json!({ "role": role.as_str(), "text": text }),
-                    );
+                    let persisted_seq = self
+                        .store
+                        .append_worker_event(
+                            worker_id,
+                            WorkerEventKind::Message,
+                            &json!({ "role": role.as_str(), "text": text }),
+                        )
+                        .ok()
+                        .map(|ev| ev.seq);
                     if *role == ChatRole::Assistant {
-                        let summary = summarize_concisely(text);
-                        let detail = clip_wake_detail(text);
+                        let parsed = report::parse_worker_report(text);
+                        let summary =
+                            parsed.concise_summary(text, SUMMARY_MAX_LINES, SUMMARY_MAX_CHARS);
                         {
                             let mut map =
                                 self.worker_activity.write().expect("worker_activity lock");
                             let entry = map.entry(worker_id.to_string()).or_default();
                             entry.last_assistant_summary = Some(summary.clone());
-                            entry.last_assistant_detail = Some(detail);
+                            entry.last_assistant_raw = Some(text.clone());
+                            entry.last_assistant_event_seq = persisted_seq;
                         }
                         let status = self
                             .store
@@ -2266,7 +2304,8 @@ impl OrchestratorManager {
                     active_jobs,
                     bg_total,
                     last_assistant_summary,
-                    last_assistant_detail,
+                    last_assistant_raw,
+                    last_assistant_event_seq,
                     last_turn_origin,
                 ) = {
                     let mut map = self.worker_activity.write().expect("worker_activity lock");
@@ -2281,7 +2320,8 @@ impl OrchestratorManager {
                         entry.active_jobs,
                         bg_total,
                         entry.last_assistant_summary.clone(),
-                        entry.last_assistant_detail.clone(),
+                        entry.last_assistant_raw.clone(),
+                        entry.last_assistant_event_seq,
                         entry.last_turn_origin,
                     )
                 };
@@ -2334,7 +2374,8 @@ impl OrchestratorManager {
                                 self.wake_central_for_worker(
                                     &updated,
                                     "finished its turn",
-                                    last_assistant_detail.as_deref(),
+                                    last_assistant_raw.as_deref(),
+                                    last_assistant_event_seq,
                                 );
                             }
                         }
@@ -2366,7 +2407,7 @@ impl OrchestratorManager {
                 }
             }
             AgentStreamEvent::Exited { code } => {
-                let (last_assistant_detail, last_turn_origin) = {
+                let (last_assistant_raw, last_assistant_event_seq, last_turn_origin) = {
                     let mut map = self.live_workers.write().expect("live_workers lock");
                     if map.get(worker_id).is_some_and(|s| Arc::ptr_eq(s, session)) {
                         map.remove(worker_id);
@@ -2374,10 +2415,16 @@ impl OrchestratorManager {
                             .write()
                             .expect("worker_activity lock")
                             .remove(worker_id)
-                            .map(|e| (e.last_assistant_detail, e.last_turn_origin))
-                            .unwrap_or((None, TurnOrigin::Central))
+                            .map(|e| {
+                                (
+                                    e.last_assistant_raw,
+                                    e.last_assistant_event_seq,
+                                    e.last_turn_origin,
+                                )
+                            })
+                            .unwrap_or((None, None, TurnOrigin::Central))
                     } else {
-                        (None, TurnOrigin::Central)
+                        (None, None, TurnOrigin::Central)
                     }
                 };
                 let _ = self.store.append_worker_event(
@@ -2426,7 +2473,7 @@ impl OrchestratorManager {
                                     ),
                                 );
                                 // Always inform Central on worker failure so crashes never go silently unobserved.
-                                self.wake_central_for_worker(&updated, "failed", None);
+                                self.wake_central_for_worker(&updated, "failed", None, None);
                             } else if next_status == WorkerStatus::Completed
                                 && current.status != WorkerStatus::Idle
                             {
@@ -2442,7 +2489,8 @@ impl OrchestratorManager {
                                     self.wake_central_for_worker(
                                         &updated,
                                         "completed",
-                                        last_assistant_detail.as_deref(),
+                                        last_assistant_raw.as_deref(),
+                                        last_assistant_event_seq,
                                     );
                                 }
                             }
@@ -2469,7 +2517,12 @@ impl OrchestratorManager {
         if self.shutting_down.load(Ordering::SeqCst) {
             return;
         }
-        let (last_assistant_summary, last_assistant_detail, last_turn_origin) = {
+        let (
+            last_assistant_summary,
+            last_assistant_raw,
+            last_assistant_event_seq,
+            last_turn_origin,
+        ) = {
             let map = self.worker_activity.read().expect("worker_activity lock");
             let Some(entry) = map.get(worker_id) else {
                 return;
@@ -2482,7 +2535,8 @@ impl OrchestratorManager {
             }
             (
                 entry.last_assistant_summary.clone(),
-                entry.last_assistant_detail.clone(),
+                entry.last_assistant_raw.clone(),
+                entry.last_assistant_event_seq,
                 entry.last_turn_origin,
             )
         };
@@ -2509,7 +2563,8 @@ impl OrchestratorManager {
                 self.wake_central_for_worker(
                     &updated,
                     "finished its turn",
-                    last_assistant_detail.as_deref(),
+                    last_assistant_raw.as_deref(),
+                    last_assistant_event_seq,
                 );
             }
             if let Ok(session) = self.get_live_worker(worker_id) {
@@ -2522,19 +2577,20 @@ impl OrchestratorManager {
         self: &Arc<Self>,
         worker: &WorkerRecord,
         outcome: &str,
-        detail_override: Option<&str>,
+        raw_result: Option<&str>,
+        event_seq: Option<i64>,
     ) {
         if self.shutting_down.load(Ordering::SeqCst) {
             return;
         }
-        let detail = detail_override
+        let cleaned_raw = raw_result
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(clip_wake_detail)
-            .unwrap_or_else(|| {
-                let s = summarize_concisely(&worker.latest_summary);
-                if s.is_empty() { "none".to_string() } else { s }
-            });
+            .map(str::to_string);
+        let fallback_summary = {
+            let s = summarize_concisely(&worker.latest_summary);
+            if s.is_empty() { "none".to_string() } else { s }
+        };
 
         let pending = PendingWake {
             worker_id: worker.id.clone(),
@@ -2542,7 +2598,9 @@ impl OrchestratorManager {
             profile_id: worker.profile_id.clone(),
             status: worker.status,
             outcome: outcome.to_string(),
-            detail,
+            raw_result: cleaned_raw,
+            fallback_summary,
+            event_seq,
         };
 
         let flush_gen = {
@@ -3068,33 +3126,67 @@ pub fn summarize_concisely(text: &str) -> String {
     }
 }
 
-fn clip_wake_detail(text: &str) -> String {
-    let trimmed = text.trim();
-    let mut chars = trimmed.chars();
-    let head: String = chars.by_ref().take(WAKE_RESULT_MAX_CHARS).collect();
-    if chars.next().is_some() {
-        format!("{head}…")
-    } else {
-        head
+fn render_pending_wake_body(w: &PendingWake, max_chars: usize) -> (String, Option<String>) {
+    let Some(raw) = w.raw_result.as_deref() else {
+        return (w.fallback_summary.clone(), None);
+    };
+    let rendered = report::render_for_wake(raw, max_chars);
+    if !rendered.truncated {
+        return (rendered.body, None);
     }
+
+    let seq_suffix = w
+        .event_seq
+        .map(|s| format!(", event_seq={s}"))
+        .unwrap_or_default();
+    let fetch_hint = if let Some(first_omitted) = rendered.omitted_sections.first() {
+        let example_section = first_omitted
+            .strip_suffix(" (partial)")
+            .unwrap_or(first_omitted);
+        format!(
+            "omitted/partial sections: {}. Call `agent_result(worker_id=\"{}\", section=\"{}\")` (or omit `section` with `offset`)",
+            rendered.omitted_sections.join(", "),
+            w.worker_id,
+            example_section,
+        )
+    } else if let Some(next_offset) = rendered.next_offset {
+        format!(
+            "call `agent_result(worker_id=\"{}\", offset={})`",
+            w.worker_id, next_offset
+        )
+    } else {
+        format!("call `agent_result(worker_id=\"{}\")`", w.worker_id)
+    };
+
+    let note = format!(
+        "[Truncated: full worker response is {} chars{seq_suffix}; {fetch_hint} to read the rest from daemon storage. Do NOT call `agent_message` to ask the worker to resend it.]",
+        rendered.total_chars
+    );
+    (rendered.body, Some(note))
 }
 
 fn format_batched_wake_prompt(batch: &[PendingWake]) -> String {
     if batch.len() == 1 {
         let w = &batch[0];
+        let (body, truncation_note) = render_pending_wake_body(w, WAKE_RESULT_MAX_CHARS);
+        let note_block = truncation_note
+            .map(|n| format!("\n\n{n}"))
+            .unwrap_or_default();
         return format!(
-            "[Worker update] Worker '{}' (id={}, profile={}, status={}) {}.\nResult:\n{}\n\nRelay this concisely to the user in their language without calling agent_status or agent_output unless essential details are missing or an error needs investigation.",
+            "[Worker update] Worker '{}' (id={}, profile={}, status={}) {}.\nResult:\n{}{}\n\nRelay this concisely to the user in their language without calling agent_status or agent_output unless essential details are missing or an error needs investigation.",
             w.label,
             w.worker_id,
             w.profile_id,
             w.status.as_str(),
             w.outcome,
-            w.detail,
+            body,
+            note_block,
         );
     }
 
     let mut out = format!("[Worker update] {} worker updates:\n", batch.len());
     for w in batch {
+        let (body, truncation_note) = render_pending_wake_body(w, WAKE_BATCH_ITEM_MAX_CHARS);
         out.push_str(&format!(
             "\n- Worker '{}' (id={}, profile={}, status={}) {}:\n  {}\n",
             w.label,
@@ -3102,8 +3194,11 @@ fn format_batched_wake_prompt(batch: &[PendingWake]) -> String {
             w.profile_id,
             w.status.as_str(),
             w.outcome,
-            w.detail.replace('\n', "\n  "),
+            body.replace('\n', "\n  "),
         ));
+        if let Some(note) = truncation_note {
+            out.push_str(&format!("  {note}\n"));
+        }
     }
     out.push_str("\nRelay these updates concisely to the user in their language without calling agent_status or agent_output unless essential details are missing.");
     out

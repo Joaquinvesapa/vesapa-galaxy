@@ -11,6 +11,7 @@ use axum::http::header::{AUTHORIZATION, ORIGIN};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use orchestrator_core::manager::{SpawnWorkerRequest, TurnOrigin};
+use orchestrator_core::report;
 use orchestrator_protocol::{
     DeliveryMode, InputResponse, WorkerEventKind, WorkerEventRecord, WorkerRecord,
 };
@@ -34,6 +35,10 @@ const OUTPUT_MAX_BYTES: usize = 8_000;
 const OUTPUT_TOOL_ARGS_MAX_CHARS: usize = 160;
 const OUTPUT_TOOL_RESULT_MAX_CHARS: usize = 500;
 const OUTPUT_MESSAGE_MAX_CHARS: usize = 1_500;
+
+const DEFAULT_RESULT_MAX_CHARS: usize = 6_000;
+const MIN_RESULT_MAX_CHARS: usize = 200;
+const MAX_RESULT_MAX_CHARS: usize = 16_000;
 
 const DEFAULT_LIST_TERMINAL_LIMIT: usize = 10;
 const MAX_LIST_LIMIT: usize = 50;
@@ -239,6 +244,7 @@ async fn dispatch_tool_call(state: &DaemonState, name: &str, args: Value) -> Too
         "agent_message" => handle_agent_message(state, args).await,
         "agent_stop" => handle_agent_stop(state, args).await,
         "agent_output" => handle_agent_output(state, args),
+        "agent_result" => handle_agent_result(state, args),
         other => return ToolDispatch::UnknownTool(other.to_string()),
     };
 
@@ -327,10 +333,34 @@ fn handle_agent_status(state: &DaemonState, args: Value) -> Result<Value> {
     let snapshot = state.manager.get_worker_status(worker_id, fetch_limit)?;
     let (recent_events, truncated) = compact_status_events(&snapshot.recent_events, limit);
 
+    let latest_result = state
+        .manager
+        .get_worker_result_event(worker_id, None)
+        .ok()
+        .and_then(|(_, ev)| ev)
+        .and_then(|ev| {
+            let text = ev.payload.get("text").and_then(Value::as_str)?;
+            let parsed = report::parse_worker_report(text);
+            let section_ids: Vec<&str> = parsed
+                .sections
+                .iter()
+                .take(12)
+                .map(|s| s.id.as_str())
+                .collect();
+            Some(json!({
+                "event_seq": ev.seq,
+                "structured": parsed.structured,
+                "report_status": parsed.status.map(|s| s.as_str()),
+                "total_chars": parsed.total_chars,
+                "sections": section_ids,
+            }))
+        });
+
     Ok(json!({
         "worker": compact_worker_json(&snapshot.worker),
         "open_inputs": snapshot.open_inputs,
         "recent_events": recent_events,
+        "latest_result": latest_result,
         "truncated": truncated,
     }))
 }
@@ -491,6 +521,130 @@ fn handle_agent_output(state: &DaemonState, args: Value) -> Result<Value> {
         "events": bounded_events,
         "truncated": truncated,
         "omitted_events": omitted_events,
+    }))
+}
+
+fn handle_agent_result(state: &DaemonState, args: Value) -> Result<Value> {
+    let worker_id = required_string(&args, "worker_id")?;
+
+    let event_seq = match args.get("event_seq") {
+        None | Some(Value::Null) => None,
+        Some(val) => {
+            let seq = val
+                .as_i64()
+                .filter(|&n| n >= 1)
+                .ok_or_else(|| anyhow!("'event_seq' must be a positive integer"))?;
+            Some(seq)
+        }
+    };
+
+    let offset = match args.get("offset") {
+        None | Some(Value::Null) => 0usize,
+        Some(val) => val
+            .as_u64()
+            .ok_or_else(|| anyhow!("'offset' must be a non-negative integer"))?
+            as usize,
+    };
+
+    let max_chars = match args.get("max_chars") {
+        None | Some(Value::Null) => DEFAULT_RESULT_MAX_CHARS,
+        Some(val) => {
+            let n = val
+                .as_u64()
+                .ok_or_else(|| anyhow!("'max_chars' must be a positive integer"))?;
+            (n as usize).clamp(MIN_RESULT_MAX_CHARS, MAX_RESULT_MAX_CHARS)
+        }
+    };
+
+    let section_query = args
+        .get("section")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let (worker, maybe_event) = state
+        .manager
+        .get_worker_result_event(worker_id, event_seq)?;
+
+    let Some(event) = maybe_event else {
+        if let Some(seq) = event_seq {
+            return Err(anyhow!(
+                "event seq {seq} not found for worker '{worker_id}'"
+            ));
+        }
+        return Ok(json!({
+            "worker_id": worker.id,
+            "worker_status": worker.status.as_str(),
+            "event_seq": Value::Null,
+            "structured": false,
+            "report_status": Value::Null,
+            "sections": [],
+            "section": section_query,
+            "offset": offset,
+            "returned_chars": 0,
+            "total_chars": 0,
+            "has_more": false,
+            "next_offset": Value::Null,
+            "text": "",
+        }));
+    };
+
+    if event.kind != WorkerEventKind::Message {
+        return Err(anyhow!(
+            "event seq {} for worker '{}' is a '{}' event, not a message; use agent_output to inspect tool events",
+            event.seq,
+            worker_id,
+            event.kind.as_str()
+        ));
+    }
+
+    let raw_text = event
+        .payload
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    let parsed = report::parse_worker_report(raw_text);
+    let sections_meta = parsed.section_metadata();
+
+    let (selected_section_id, target_text) = match section_query {
+        Some(query) => {
+            let Some(found) = parsed.find_section(query) else {
+                if sections_meta.is_empty() {
+                    return Err(anyhow!(
+                        "message seq {} is not a structured report (no sections); omit 'section' and paginate with 'offset' instead",
+                        event.seq
+                    ));
+                }
+                let available: Vec<&str> = sections_meta.iter().map(|s| s.id.as_str()).collect();
+                return Err(anyhow!(
+                    "section '{}' not found in message seq {}; available sections: {}",
+                    query,
+                    event.seq,
+                    available.join(", ")
+                ));
+            };
+            (Some(found.id.clone()), found.content.as_str())
+        }
+        None => (None, raw_text),
+    };
+
+    let page = report::paginate_chars(target_text, offset, max_chars);
+
+    Ok(json!({
+        "worker_id": worker.id,
+        "worker_status": worker.status.as_str(),
+        "event_seq": event.seq,
+        "structured": parsed.structured,
+        "report_status": parsed.status.map(|s| s.as_str()),
+        "sections": sections_meta,
+        "section": selected_section_id,
+        "offset": page.offset,
+        "returned_chars": page.returned_chars,
+        "total_chars": page.total_chars,
+        "has_more": page.has_more,
+        "next_offset": page.next_offset,
+        "text": page.text,
     }))
 }
 
@@ -655,6 +809,10 @@ fn compact_output_events(events: &[WorkerEventRecord]) -> (Vec<Value>, bool, usi
                     "role": event.payload.get("role"),
                     "text": clipped,
                 });
+                if was_clipped {
+                    msg["truncated"] = Value::Bool(true);
+                    msg["total_chars"] = Value::from(raw_text.chars().count());
+                }
                 if let Some(count) = event.payload.get("image_count") {
                     msg["image_count"] = count.clone();
                 }
@@ -905,7 +1063,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "agent_output",
-            "description": "Fetch a bounded, byte-capped tail of a worker's recent messages and truncated tool outcomes on demand.",
+            "description": "Fetch a bounded, byte-capped tail of a worker's recent messages and truncated tool outcomes on demand. For full untruncated assistant responses, use agent_result.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -918,6 +1076,40 @@ fn tool_definitions() -> Value {
                         "minimum": 1,
                         "maximum": 20,
                         "description": "Maximum number of recent events to return (default 5, max 20)."
+                    }
+                },
+                "required": ["worker_id"]
+            }
+        },
+        {
+            "name": "agent_result",
+            "description": "Read a worker's latest (or specific event_seq) full assistant response losslessly from daemon storage, with parsed structured report sections, optional section filtering, and character-offset pagination. Prefer this over asking the worker via agent_message to resend truncated output.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "worker_id": {
+                        "type": "string",
+                        "description": "ID of the worker."
+                    },
+                    "event_seq": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Optional specific message event seq to fetch; defaults to the latest assistant message."
+                    },
+                    "section": {
+                        "type": "string",
+                        "description": "Optional structured report section id or title (e.g. summary, decisions_needed, findings, next_steps, artifacts, details)."
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Character offset into the selected text for lossless pagination (default 0)."
+                    },
+                    "max_chars": {
+                        "type": "integer",
+                        "minimum": 200,
+                        "maximum": 16000,
+                        "description": "Maximum characters to return per call (default 6000, max 16000)."
                     }
                 },
                 "required": ["worker_id"]

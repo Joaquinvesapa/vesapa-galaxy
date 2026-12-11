@@ -86,14 +86,18 @@ An LLM has no intrinsic memory; everything inside the prompt window is re-billed
 | **3. Daemon registry (SQLite)** | Worker metadata, status, concise progress summaries (1–3 lines), pending input prompts, full event logs | **Never automatically** — queried on demand via MCP tools |
 | **4. Long-term memory (Engram)** | Durable decisions, conventions, and cross-session knowledge | Only on explicit search |
 
-### Strict Isolation Rule
+### Strict Isolation Rule & Worker Reporting Protocol
 
 **The central orchestrator never receives raw worker transcripts.**
 
 - Each worker runs in its own isolated session and context window.
 - Worker activity updates the daemon's registry continuously.
-- Only compact, high-signal events surface to the orchestrator/user: milestone summaries, `waiting_input` requests, `completed`, and `failed`.
-- When the user asks "how is worker X doing?", the orchestrator calls `agent_status(id)` and gets a concise structured snapshot instead of thousands of transcript tokens.
+- Only compact, high-signal events surface to the orchestrator/user: structured handoff reports, milestone summaries, `waiting_input` requests, `completed`, and `failed`.
+- Every worker receives a shared **Reporting Contract** via `SpawnSpec::append_system_prompt` (`orchestrator_core::report::WORKER_REPORT_INSTRUCTIONS`), structuring final replies with level-2 Markdown headings (`Status`, `Summary`, `Decisions Needed`, `Findings / Changes`, `Next Steps`, `Artifacts`, and optional `Details`).
+  - Keeping the contract in human-readable Markdown preserves Direct Worker View readability and avoids adding MCP startup/token overhead to workers (`--no-mcp`).
+  - `orchestrator_core::report` parses those sections tolerantly (handling code fences, numbered headings, and common aliases with plain-text fallback), extracts clean `latest_summary` lines, and priority-budgets proactive `[Worker update]` wakes so `Status`, `Summary`, `Decisions Needed`, `Artifacts`, and `Next Steps` are preserved ahead of verbose `Findings` or `Details`.
+  - Whenever a wake exceeds its character budget or omits `Details`, the daemon persists the full untruncated message in SQLite (`worker_events`) and tells Central the exact `agent_result(...)` call (`section` or `offset`) to pull remaining content losslessly instead of messaging the worker to repeat itself.
+- When the user asks "how is worker X doing?", the orchestrator calls `agent_status(id)` and gets a concise structured snapshot (plus `latest_result` metadata) instead of thousands of transcript tokens.
 
 ---
 
@@ -108,10 +112,11 @@ Instead of binding orchestration tools to Pi-specific extensions, the daemon exp
 | `profile_list` | List available worker profiles (id, description, default runtime/model, capabilities) |
 | `agent_spawn` | Launch a worker with `{ profile, task, cwd?, label?, runtime?, model?, context? }` |
 | `agent_list` | List active and recent workers with status, profile, label, and 1-line progress |
-| `agent_status` | Return structured status, latest summary, pending input prompt, and recent milestones for one worker |
+| `agent_status` | Return structured status, latest summary, `latest_result` metadata, pending input prompt, and recent milestones for one worker |
 | `agent_message` | Send a follow-up instruction, steering message, or answer to a `waiting_input` worker |
 | `agent_stop` | Gracefully abort/stop a worker |
 | `agent_output` | Fetch a bounded tail of a worker's recent messages or tool outcomes on demand |
+| `agent_result` | Read a worker's latest (or specific `event_seq`) full response losslessly from SQLite, with parsed report sections, `section` filtering, and `offset`/`max_chars` pagination |
 
 ---
 
@@ -146,6 +151,8 @@ Verified against `@earendil-works/pi-coding-agent` v1.8.0 and `gentle-dot`'s sup
 - **Claude Code:** wrap the official Agent SDK (preferable over undocumented raw stdin `stream-json` framing). Differences handled inside the adapter:
   - No native `steer` vs `followUp` queueing → daemon implements a fallback message queue.
   - No live `switch_session` → `open_session` respawns with `--resume <session_id>`.
+  - System prompt appending (`SpawnSpec::append_system_prompt`, carrying profile instructions + `WORKER_REPORT_INSTRUCTIONS`) maps directly by joining entries with `\n\n` into `--append-system-prompt` / Agent SDK `systemPrompt: { type: "preset", preset: "claude_code", append }`. Workers emit Markdown rather than Claude-only `outputFormat: json_schema` so Direct Worker View and multi-turn chats stay natural while `orchestrator_core::report` and `agent_result` work identically across engines.
+  - Emit the turn's final assistant output (`ResultMessage.result` / final assistant text block) as `AgentStreamEvent::MessageEnd { role: ChatRole::Assistant, text }` before `TurnSettled` so wake rendering and SQLite `agent_result` work without runtime-specific logic in core.
 
 ---
 

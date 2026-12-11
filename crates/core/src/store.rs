@@ -470,6 +470,54 @@ impl StateStore {
         Ok(events)
     }
 
+    /// Fetches a single worker event by its unique `(worker_id, seq)` key.
+    pub fn get_worker_event_by_seq(
+        &self,
+        worker_id: &str,
+        seq: i64,
+    ) -> StoreResult<Option<WorkerEventRecord>> {
+        let conn = self.lock()?;
+        let raw = conn
+            .query_row(
+                "SELECT id, worker_id, seq, kind, payload_json, created_at
+                 FROM worker_events
+                 WHERE worker_id = ?1 AND seq = ?2",
+                params![worker_id, seq],
+                read_worker_event_raw,
+            )
+            .optional()?;
+        match raw {
+            Some(row) => Ok(Some(row.into_record()?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Fetches the latest `message` event for `worker_id` whose `payload.role` matches `role`.
+    pub fn get_latest_worker_message_event(
+        &self,
+        worker_id: &str,
+        role: &str,
+    ) -> StoreResult<Option<WorkerEventRecord>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, worker_id, seq, kind, payload_json, created_at
+             FROM worker_events
+             WHERE worker_id = ?1 AND kind = ?2
+             ORDER BY seq DESC",
+        )?;
+        let rows = stmt.query_map(
+            params![worker_id, WorkerEventKind::Message.as_str()],
+            read_worker_event_raw,
+        )?;
+        for row in rows {
+            let record = row?.into_record()?;
+            if record.payload.get("role").and_then(Value::as_str) == Some(role) {
+                return Ok(Some(record));
+            }
+        }
+        Ok(None)
+    }
+
     // -------------------------------------------------------------------------
     // Pending inputs
     // -------------------------------------------------------------------------
