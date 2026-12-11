@@ -3,7 +3,7 @@
 
 use anyhow::{Result, bail, ensure};
 
-const GUIDE: &str = "docs/herdr-app-install.md";
+pub const GUIDE: &str = "docs/herdr-app-install.md";
 const BEGIN: &str = "/* vesapa-galaxy:begin ";
 const END: &str = "/* vesapa-galaxy:end ";
 /// What every marker has, also a damaged one.
