@@ -4,6 +4,7 @@
 mod control;
 mod ensure;
 mod health;
+mod herdr;
 mod paths;
 
 use anyhow::Result;
