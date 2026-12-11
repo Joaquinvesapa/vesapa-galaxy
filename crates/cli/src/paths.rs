@@ -127,7 +127,7 @@ pub fn read_metadata(path: &Path) -> Option<Metadata> {
     })
 }
 
-fn home() -> Result<PathBuf> {
+pub fn home() -> Result<PathBuf> {
     std::env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|p| !p.as_os_str().is_empty())

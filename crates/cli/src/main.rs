@@ -4,6 +4,7 @@
 mod control;
 mod ensure;
 mod health;
+mod herdr;
 mod paths;
 
 use anyhow::Result;
@@ -43,6 +44,8 @@ enum Command {
         #[arg(short, long)]
         follow: bool,
     },
+    /// Add the Central to herdr-app.
+    Herdr(herdr::HerdrArgs),
 }
 
 fn main() -> Result<()> {
@@ -55,6 +58,7 @@ fn main() -> Result<()> {
         Some(Command::Status) => exit_with(control::status(&paths)?),
         Some(Command::Stop) => control::stop(&paths),
         Some(Command::Logs { lines, follow }) => exit_with(control::logs(&paths, lines, follow)?),
+        Some(Command::Herdr(args)) => exit_with(herdr::run(&args, &paths)?),
     }
 }
 
