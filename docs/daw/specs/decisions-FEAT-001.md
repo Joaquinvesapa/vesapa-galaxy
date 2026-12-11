@@ -14,3 +14,4 @@ Tomadas durante CODE, en modo `minimal` (sin revisión paso a paso del usuario).
 | Antes de cada escritura se compara el archivo con lo leído: si otro programa lo cambió, se aborta | Claude (modo `minimal`), por la auditoría | 2026-12-11 | 3 |
 | Al revertir una desinstalación fallida, los archivos del panel vuelven con los permisos por defecto | Claude (modo `minimal`) | 2026-12-11 | 3 |
 | El symlink del panel queda como opción de desarrollo | Claude (modo `minimal`) | 2026-12-11 | 4 |
+| Los tests de este ticket llevan el prefijo `test_`, que exige la verificación de DAW | Claude (modo `minimal`) | 2026-12-11 | cierre |
