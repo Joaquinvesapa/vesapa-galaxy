@@ -12,6 +12,16 @@ cargo install --path crates/cli --locked
 fish_add_path ~/.cargo/bin
 ```
 
+## herdr-app
+
+```sh
+vesapa-galaxy herdr install
+```
+
+adds the Central panel and its button to herdr-app. See
+[docs/herdr-app-install.md](docs/herdr-app-install.md) for a new machine, how to
+check it, how to undo it, and what to do when a file does not match.
+
 ## Use
 
 ```sh

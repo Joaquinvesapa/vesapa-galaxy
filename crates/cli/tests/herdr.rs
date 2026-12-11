@@ -759,3 +759,19 @@ fn write_error_rolls_back() {
     env.ok("install");
     env.assert_status(0, ["panel: installed", "button: installed"]);
 }
+
+#[test]
+fn guide_names_every_command() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/herdr-app-install.md");
+    let guide = fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    for part in [
+        "vesapa-galaxy herdr install",
+        "vesapa-galaxy herdr status",
+        "vesapa-galaxy herdr uninstall",
+        "herdr-app status",
+        "does not match",
+        "was edited by hand",
+    ] {
+        assert_contains(&guide, part);
+    }
+}

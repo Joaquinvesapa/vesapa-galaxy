@@ -16,17 +16,24 @@ All orchestration state, worker lifecycles, context rotation, and persistence li
 
 ## Install into `herdr-app`
 
-Symlink this directory into `~/.config/herdr-app/mods/vesapa-orchestrator`:
+```sh
+vesapa-galaxy herdr install
+```
+
+It adds this panel and its button in the `noir` layout. See [docs/herdr-app-install.md](../../docs/herdr-app-install.md).
+
+### Development
+
+To run the panel straight from the checkout, link it from the root of the repository. If the installer already added its own, run `vesapa-galaxy herdr uninstall` first, and `install` again after linking: it keeps the link.
 
 ```sh
-ln -s /home/joaquinvesapa/work/vesapa-galaxy/clients/herdr-app-mod \
-  ~/.config/herdr-app/mods/vesapa-orchestrator
+ln -sT "$PWD/clients/herdr-app-mod" ~/.config/herdr-app/mods/vesapa-orchestrator
 ```
 
 Validate the mod before opening it:
 
 ```sh
-herdr-app check /home/joaquinvesapa/work/vesapa-galaxy/clients/herdr-app-mod
+herdr-app check "$PWD/clients/herdr-app-mod"
 ```
 
 ## Opening & Embedding
