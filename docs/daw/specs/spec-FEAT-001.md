@@ -6,8 +6,8 @@
 | PRD | docs/daw/prd/prd-FEAT-001.md |
 | Tier | FEATURE |
 | Date | 2026-12-11 |
-| Spec loops | 1 |
-| Loops since last human decision | 1 |
+| Spec loops | 2 |
+| Loops since last human decision | 2 |
 
 ## Summary
 
@@ -86,13 +86,13 @@ Hasta Block 3 el módulo lleva `allow(dead_code)` fuera de los tests.
 - Botón puesto a mano (`centralRow(` u otra huella fuera de los marcadores) — error `was edited by hand` con el archivo y la ruta de la guía.
 
 **Required tests**
-- [ ] apply_then_strip_restores_the_original_bytes — validates AC-06
-- [ ] apply_only_inserts_marked_text — validates AC-02
-- [ ] apply_twice_gives_the_same_bytes — validates AC-03
-- [ ] missing_anchor_is_an_error — ancla faltante (sad path), validates AC-04
-- [ ] duplicate_anchor_is_an_error — ancla repetida (sad path), validates AC-04
-- [ ] unbalanced_markers_are_invalid — marcadores inválidos o cruzados (sad path)
-- [ ] hand_made_button_is_rejected — botón puesto a mano, rechazado (sad path)
+- [ ] test_apply_then_strip_restores_the_original_bytes — validates AC-06
+- [ ] test_apply_only_inserts_marked_text — validates AC-02
+- [ ] test_apply_twice_gives_the_same_bytes — validates AC-03
+- [ ] test_missing_anchor_is_an_error — ancla faltante (sad path), validates AC-04
+- [ ] test_duplicate_anchor_is_an_error — ancla repetida (sad path), validates AC-04
+- [ ] test_unbalanced_markers_are_invalid — marcadores inválidos o cruzados (sad path)
+- [ ] test_hand_made_button_is_rejected — botón puesto a mano, rechazado (sad path)
 
 **Completion criterion**
 Los siete tests pasan, y `strip(apply(x)) == x` para los cuatro archivos en sus variantes VSP y PHARO.
@@ -124,13 +124,13 @@ Implementa FR-01, FR-02, FR-03, FR-04 y FR-07 para `layouts/noir.json`.
 - Un nodo `stage` o `central` ajeno o modificado — error de conflicto con el archivo, al envolver y al desenvolver.
 
 **Required tests**
-- [ ] wrap_adds_the_central_next_to_work — validates AC-01
-- [ ] wrap_keeps_every_other_value_and_the_key_order — validates AC-02
-- [ ] wrap_twice_keeps_the_bytes — validates AC-03
-- [ ] unwrap_restores_every_value — validates AC-06
-- [ ] invalid_json_is_an_error — JSON inválido (sad path), validates AC-04
-- [ ] missing_work_node_is_an_error — nodo faltante (sad path), validates AC-04
-- [ ] foreign_stage_is_a_conflict — conflict con un `stage` ajeno o modificado, en `wrap` y `unwrap` (sad path)
+- [ ] test_wrap_adds_the_central_next_to_work — validates AC-01
+- [ ] test_wrap_keeps_every_other_value_and_the_key_order — validates AC-02
+- [ ] test_wrap_twice_keeps_the_bytes — validates AC-03
+- [ ] test_unwrap_restores_every_value — validates AC-06
+- [ ] test_invalid_json_is_an_error — JSON inválido (sad path), validates AC-04
+- [ ] test_missing_work_node_is_an_error — nodo faltante (sad path), validates AC-04
+- [ ] test_foreign_stage_is_a_conflict — conflict con un `stage` ajeno o modificado, en `wrap` y `unwrap` (sad path)
 
 **Completion criterion**
 Los siete tests pasan y `unwrap(wrap(x))` es igual en valores a `x`.
@@ -177,21 +177,21 @@ Implementa FR-01, FR-03, FR-04, FR-05, FR-06 y FR-07.
 - Falla al escribir — error con la ruta; se restaura lo escrito.
 
 **Required tests**
-- [ ] install_adds_panel_and_button_with_a_backup — validates AC-01, NFR-01
-- [ ] install_keeps_local_changes_of_both_machines — validates AC-02
-- [ ] install_twice_changes_nothing — validates AC-03
-- [ ] mismatched_file_error_leaves_everything_untouched — error (sad path), validates AC-04
-- [ ] status_reports_panel_and_button — validates AC-05
-- [ ] uninstall_restores_the_original_files — validates AC-06
-- [ ] install_updates_an_outdated_panel — panel propio viejo con archivos generados por herdr-app
-- [ ] uninstall_removes_files_generated_by_herdr_app — validates AC-06
-- [ ] uninstall_of_a_hand_made_button_is_rejected — error, nada cambia (sad path)
-- [ ] symlinked_file_is_written_through — el symlink sigue siendo symlink
-- [ ] install_without_noir_layout_adds_only_the_panel — layout ausente
-- [ ] linked_panel_is_kept — panel enlazado por symlink
-- [ ] missing_herdr_home_is_an_error — carpeta faltante (sad path)
-- [ ] foreign_panel_is_a_conflict — conflict con un panel ajeno (sad path)
-- [ ] write_error_rolls_back — error al escribir (sad path)
+- [ ] test_install_adds_panel_and_button_with_a_backup — validates AC-01, NFR-01
+- [ ] test_install_keeps_local_changes_of_both_machines — validates AC-02
+- [ ] test_install_twice_changes_nothing — validates AC-03
+- [ ] test_mismatched_file_error_leaves_everything_untouched — error (sad path), validates AC-04
+- [ ] test_status_reports_panel_and_button — validates AC-05
+- [ ] test_uninstall_restores_the_original_files — validates AC-06
+- [ ] test_install_updates_an_outdated_panel — panel propio viejo con archivos generados por herdr-app
+- [ ] test_uninstall_removes_files_generated_by_herdr_app — validates AC-06
+- [ ] test_uninstall_of_a_hand_made_button_is_rejected — error, nada cambia (sad path)
+- [ ] test_symlinked_file_is_written_through — el symlink sigue siendo symlink
+- [ ] test_install_without_noir_layout_adds_only_the_panel — layout ausente
+- [ ] test_linked_panel_is_kept — panel enlazado por symlink
+- [ ] test_missing_herdr_home_is_an_error — carpeta faltante (sad path)
+- [ ] test_foreign_panel_is_a_conflict — conflict con un panel ajeno (sad path)
+- [ ] test_write_error_rolls_back — error al escribir (sad path)
 
 **Completion criterion**
 Los quince tests pasan y `vesapa-galaxy herdr status` sale con 3 antes de instalar y con 0 después.
@@ -215,7 +215,7 @@ puesto a mano a la versión del instalador.
 - None — es documentación.
 
 **Required tests**
-- [ ] guide_names_every_command — validates AC-07
+- [ ] test_guide_names_every_command — validates AC-07
 
 **Completion criterion**
 El test pasa y la guía nombra `herdr install`, `herdr status`, `herdr uninstall` y el caso de un archivo que no coincide.

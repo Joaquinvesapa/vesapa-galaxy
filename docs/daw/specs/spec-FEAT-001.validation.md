@@ -17,7 +17,7 @@
   ⚠️ W-SPEC-02: large block, consider splitting: Block 1 (Inserciones marcadas en los mods noir) (6 files, 585 words), Block 3 (Comandos install, status y uninstall) (6 files, 532 words)
   👁  F-SPEC-12 (contradicts the PRD) and F-SPEC-13 (terminology diverging from
       the PRD) are MANUAL: judge them and say so explicitly in your report.
-  ✅ F-SPEC-LOOP: 1 loop(s) since a human decided, under the ceiling of 3; 1 in total for this document
+  ✅ F-SPEC-LOOP: 2 loop(s) since a human decided, under the ceiling of 3; 2 in total for this document
 ────────────────────────────────────────────────────────────────
 Total: 13 passed, 0 failed, 1 warnings
 Result: PASSED
