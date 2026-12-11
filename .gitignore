@@ -4,3 +4,9 @@
 *.db-shm
 *.db-wal
 .DS_Store
+.daw-state.json
+.daw-paused/
+.daw-sessions/
+.daw-work/
+.daw-journal.jsonl
+.daw/**/__pycache__/
