@@ -353,7 +353,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_then_strip_restores_the_original_bytes() {
+    fn test_apply_then_strip_restores_the_original_bytes() {
         each_variant(|file, original| {
             let applied = apply(file, original).unwrap();
             assert!(applied != original, "{} did not change", file.path);
@@ -363,7 +363,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_only_inserts_marked_text() {
+    fn test_apply_only_inserts_marked_text() {
         each_variant(|file, original| {
             let applied = apply(file, original).unwrap();
             let expected = match file.path {
@@ -398,7 +398,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_twice_gives_the_same_bytes() {
+    fn test_apply_twice_gives_the_same_bytes() {
         each_variant(|file, original| {
             let once = apply(file, original).unwrap();
             assert!(once != original, "{} did not change", file.path);
@@ -407,7 +407,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_anchor_is_an_error() {
+    fn test_missing_anchor_is_an_error() {
         for (path, anchor) in ANCHORS {
             let file = mod_file(path);
             for original in variants(file) {
@@ -419,7 +419,7 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_anchor_is_an_error() {
+    fn test_duplicate_anchor_is_an_error() {
         for (path, anchor) in ANCHORS {
             let file = mod_file(path);
             for original in variants(file) {
@@ -430,7 +430,7 @@ mod tests {
     }
 
     #[test]
-    fn unbalanced_markers_are_invalid() {
+    fn test_unbalanced_markers_are_invalid() {
         let file = mod_file(RAIL);
         let original = &variants(file)[0];
         for markers in [
@@ -450,7 +450,7 @@ mod tests {
     }
 
     #[test]
-    fn hand_made_button_is_rejected() {
+    fn test_hand_made_button_is_rejected() {
         for (path, button) in HAND_MADE {
             let file = mod_file(path);
             for original in variants(file) {

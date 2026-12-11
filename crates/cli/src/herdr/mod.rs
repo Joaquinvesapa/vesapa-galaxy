@@ -395,7 +395,7 @@ mod tests {
     }
 
     #[test]
-    fn a_file_changed_meanwhile_is_not_overwritten() {
+    fn test_a_file_changed_meanwhile_is_not_overwritten() {
         let (_root, home, state) = dirs();
         let change = |path: &str| Change {
             path: path.into(),
@@ -414,7 +414,7 @@ mod tests {
     }
 
     #[test]
-    fn a_panel_folder_that_appears_meanwhile_is_left_alone() {
+    fn test_a_panel_folder_that_appears_meanwhile_is_left_alone() {
         for content in [
             "// not ours",
             include_str!("../../../../clients/herdr-app-mod/main.js"),

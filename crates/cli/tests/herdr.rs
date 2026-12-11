@@ -220,7 +220,7 @@ fn unmarked(content: &str) -> String {
 }
 
 #[test]
-fn install_adds_panel_and_button_with_a_backup() {
+fn test_install_adds_panel_and_button_with_a_backup() {
     let env = Env::new(VSP);
     env.write("mods/other/main.js", "// other\n");
     chmod(&env.path(TABS), 0o600);
@@ -310,7 +310,7 @@ fn install_adds_panel_and_button_with_a_backup() {
 }
 
 #[test]
-fn install_keeps_local_changes_of_both_machines() {
+fn test_install_keeps_local_changes_of_both_machines() {
     for machines in [VSP, PHARO] {
         let env = Env::new(machines);
         for file in [RAIL, INBOX, TABS, PICKER] {
@@ -335,7 +335,7 @@ fn install_keeps_local_changes_of_both_machines() {
 }
 
 #[test]
-fn install_twice_changes_nothing() {
+fn test_install_twice_changes_nothing() {
     let env = Env::new(VSP);
     env.ok("install");
     let (before, backups) = (env.tree(), env.backups());
@@ -351,7 +351,7 @@ fn install_twice_changes_nothing() {
 }
 
 #[test]
-fn mismatched_file_error_leaves_everything_untouched() {
+fn test_mismatched_file_error_leaves_everything_untouched() {
     let cases: &[(&str, &str, &str, &str)] = &[
         (RAIL, "const on = w.active;", "", "does not match"),
         (INBOX, "agent.focus", "agent.show", "does not match"),
@@ -387,7 +387,7 @@ fn mismatched_file_error_leaves_everything_untouched() {
 }
 
 #[test]
-fn status_reports_panel_and_button() {
+fn test_status_reports_panel_and_button() {
     let env = Env::new(VSP);
     let before = env.tree();
     env.assert_status(3, ["panel: missing", "button: missing"]);
@@ -428,7 +428,7 @@ fn fixture(file: &str) -> PathBuf {
 }
 
 #[test]
-fn uninstall_restores_the_original_files() {
+fn test_uninstall_restores_the_original_files() {
     for machines in [VSP, PHARO] {
         let env = Env::new(machines);
         // One line: the printed layout is not this one.
@@ -470,7 +470,7 @@ fn uninstall_restores_the_original_files() {
 }
 
 #[test]
-fn install_updates_an_outdated_panel() {
+fn test_install_updates_an_outdated_panel() {
     let env = Env::installed();
     let old = "// old\n";
     env.write("mods/vesapa-orchestrator/main.js", old);
@@ -499,7 +499,7 @@ fn install_updates_an_outdated_panel() {
 }
 
 #[test]
-fn uninstall_removes_files_generated_by_herdr_app() {
+fn test_uninstall_removes_files_generated_by_herdr_app() {
     let env = Env::installed();
     for name in GENERATED {
         env.write(&format!("{PANEL}/{name}"), name);
@@ -520,7 +520,7 @@ fn uninstall_removes_files_generated_by_herdr_app() {
 }
 
 #[test]
-fn uninstall_of_a_hand_made_button_is_rejected() {
+fn test_uninstall_of_a_hand_made_button_is_rejected() {
     let reasons = ["was edited by hand", RAIL, "docs/herdr-app-install.md"];
     let button = "// .child(this.centralRow(open))\n";
     let env = Env::installed();
@@ -544,7 +544,7 @@ fn uninstall_of_a_hand_made_button_is_rejected() {
 }
 
 #[test]
-fn symlinked_file_is_written_through() {
+fn test_symlinked_file_is_written_through() {
     let env = Env::new(VSP);
     let dotfiles = env.root.path().join("dotfiles");
     fs::create_dir(&dotfiles).unwrap();
@@ -571,7 +571,7 @@ fn symlinked_file_is_written_through() {
 }
 
 #[test]
-fn install_without_noir_layout_adds_only_the_panel() {
+fn test_install_without_noir_layout_adds_only_the_panel() {
     for machines in [VSP, &[]] {
         let env = Env::new(machines);
         let _ = fs::remove_file(env.path(LAYOUT));
@@ -593,7 +593,7 @@ fn install_without_noir_layout_adds_only_the_panel() {
 }
 
 #[test]
-fn uninstall_without_noir_layout_restores_the_mods() {
+fn test_uninstall_without_noir_layout_restores_the_mods() {
     let env = Env::installed();
     fs::remove_file(env.path(LAYOUT)).unwrap();
     fs::remove_file(env.path(PICKER)).unwrap();
@@ -610,7 +610,7 @@ fn uninstall_without_noir_layout_restores_the_mods() {
 }
 
 #[test]
-fn linked_panel_is_kept() {
+fn test_linked_panel_is_kept() {
     let env = Env::new(VSP);
     let checkout = env.root.path().join("checkout");
     fs::create_dir(&checkout).unwrap();
@@ -633,7 +633,7 @@ fn linked_panel_is_kept() {
 }
 
 #[test]
-fn missing_herdr_home_is_an_error() {
+fn test_missing_herdr_home_is_an_error() {
     let env = Env::new(VSP);
     let file = env.root.path().join("file");
     fs::write(&file, "").unwrap();
@@ -666,7 +666,7 @@ fn missing_herdr_home_is_an_error() {
 }
 
 #[test]
-fn foreign_panel_is_a_conflict() {
+fn test_foreign_panel_is_a_conflict() {
     let setups: &[fn(&Env)] = &[
         // A folder without our file, also when the file is a symlink.
         |env| env.write("mods/vesapa-orchestrator/main.js", MAIN_JS),
@@ -700,7 +700,7 @@ fn foreign_panel_is_a_conflict() {
 }
 
 #[test]
-fn write_error_rolls_back() {
+fn test_write_error_rolls_back() {
     // The command fails because it cannot write in `locked`.
     let check = |env: &Env, command: &str, locked: &str, reason: &str| {
         let dir = env.path(locked);
@@ -761,7 +761,7 @@ fn write_error_rolls_back() {
 }
 
 #[test]
-fn guide_names_every_command() {
+fn test_guide_names_every_command() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/herdr-app-install.md");
     let guide = fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     for part in [

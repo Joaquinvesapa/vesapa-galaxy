@@ -167,7 +167,7 @@ mod tests {
     }
 
     #[test]
-    fn wrap_adds_the_central_next_to_work() {
+    fn test_wrap_adds_the_central_next_to_work() {
         let after = json!({ "id": "after", "type": "block" });
         let json = edited(LAYOUT, |l| push(&mut l["children"], after.clone()));
         let (old, new) = (parse(&json), parse(&wrapped(&json)));
@@ -208,7 +208,7 @@ mod tests {
     }
 
     #[test]
-    fn wrap_keeps_every_other_value_and_the_key_order() {
+    fn test_wrap_keeps_every_other_value_and_the_key_order() {
         for original in [LAYOUT.to_string(), customized()] {
             let at = original.find("    {\n      \"id\": \"work\"").unwrap();
             let (before, work) = original.split_at(at);
@@ -224,7 +224,7 @@ mod tests {
     }
 
     #[test]
-    fn wrap_twice_keeps_the_bytes() {
+    fn test_wrap_twice_keeps_the_bytes() {
         for original in [LAYOUT.to_string(), customized()] {
             let once = wrapped(&original);
             assert_eq!(wrap(&once).unwrap(), once);
@@ -245,7 +245,7 @@ mod tests {
     }
 
     #[test]
-    fn unwrap_restores_every_value() {
+    fn test_unwrap_restores_every_value() {
         assert_eq!(unwrap(&wrapped(LAYOUT)).unwrap(), LAYOUT);
 
         let custom = customized();
@@ -261,14 +261,14 @@ mod tests {
     }
 
     #[test]
-    fn invalid_json_is_an_error() {
+    fn test_invalid_json_is_an_error() {
         let broken = "{\n  \"id\": \"root\",\n}\n";
         assert_error(wrap(broken), &["invalid JSON", "line 3"]);
         assert_error(unwrap(broken), &["invalid JSON", "line 3"]);
     }
 
     #[test]
-    fn missing_work_node_is_an_error() {
+    fn test_missing_work_node_is_an_error() {
         let work = || json!({ "id": "work" });
         for broken in [
             "[]".to_string(),
@@ -282,7 +282,7 @@ mod tests {
     }
 
     #[test]
-    fn foreign_stage_is_a_conflict() {
+    fn test_foreign_stage_is_a_conflict() {
         let installed = wrapped(LAYOUT);
         let edits: &[fn(&mut Value)] = &[
             |stage| stage["gap"] = json!(8),
