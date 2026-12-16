@@ -43,6 +43,8 @@ pub struct HcTerminalSummary {
     pub agent: Option<String>,
     #[serde(default)]
     pub cwd: Option<String>,
+    /// Empty when the terminal is unnamed (`hc` omits the field).
+    #[serde(default)]
     pub name: String,
     #[serde(default)]
     pub parent: Option<String>,
@@ -71,6 +73,8 @@ pub struct HcTerminalDetail {
     pub agent: Option<String>,
     #[serde(default)]
     pub cwd: Option<String>,
+    /// Empty when the terminal is unnamed (`hc` omits the field).
+    #[serde(default)]
     pub name: String,
     #[serde(default)]
     pub parent: Option<String>,

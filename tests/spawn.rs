@@ -820,6 +820,37 @@ fn test_spawn_rejects_invalid_slug_missing_task_duplicate_terminal_and_non_git_r
 }
 
 #[test]
+fn test_spawn_ignores_unnamed_live_hc_terminals() {
+    let env = SpawnTestEnv::new();
+    let repo_str = env.repo_dir.to_string_lossy().into_owned();
+
+    // Real `hc ls --json` omits `name` for terminals started without one.
+    fs::write(
+        env.hc_state_dir.join("ls.json"),
+        r#"{"terminals":[{"address":"t9v","agent":"fish","cwd":"/tmp","state":"live","turn":0,"where":"demo / 1"}]}"#,
+    )
+    .unwrap();
+
+    let out = env.run(&[
+        "spawn",
+        "--name",
+        "beside-unnamed",
+        "--repo",
+        &repo_str,
+        "--runtime",
+        "claude",
+        "--task",
+        "run beside unnamed terminals",
+    ]);
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(env.repo_dir.join(".orq/beside-unnamed").is_dir());
+}
+
+#[test]
 fn test_spawn_guards_existing_branch_worktree_dir_and_exclude_idempotency() {
     let env = SpawnTestEnv::new();
     let repo_str = env.repo_dir.to_string_lossy().into_owned();
