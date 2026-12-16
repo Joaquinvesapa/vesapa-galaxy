@@ -20,7 +20,6 @@ const PRESERVED_ENV_FALLBACKS: &[(&str, &str)] = &[
     ("RUSTUP_HOME", ".rustup"),
     ("GOPATH", "go"),
     ("NPM_CONFIG_CACHE", ".npm"),
-    ("GIT_CONFIG_GLOBAL", ".gitconfig"),
     ("GNUPGHOME", ".gnupg"),
 ];
 
@@ -119,7 +118,7 @@ fn build_isolated_env_with<F>(
 where
     F: FnMut(&str) -> Option<OsString>,
 {
-    let mut env = Vec::with_capacity(2 + PRESERVED_ENV_FALLBACKS.len());
+    let mut env = Vec::with_capacity(3 + PRESERVED_ENV_FALLBACKS.len());
     env.push((
         "HOME".to_string(),
         account_dir.to_string_lossy().into_owned(),
@@ -130,15 +129,41 @@ where
     ));
 
     for (key, rel_fallback) in PRESERVED_ENV_FALLBACKS {
-        let val = match get_env(key) {
-            Some(existing) if !existing.is_empty() => existing.to_string_lossy().into_owned(),
-            _ => paths
+        let existing = get_env(key).filter(|v| !v.is_empty()).filter(|v| {
+            // Per the XDG Base Directory Specification, relative XDG_* paths are ignored.
+            if key.starts_with("XDG_") {
+                Path::new(v).is_absolute()
+            } else {
+                true
+            }
+        });
+        let val = match existing {
+            Some(v) => v.to_string_lossy().into_owned(),
+            None => paths
                 .real_home
                 .join(rel_fallback)
                 .to_string_lossy()
                 .into_owned(),
         };
         env.push(((*key).to_string(), val));
+    }
+
+    // Only set GIT_CONFIG_GLOBAL when inherited or when ~/.gitconfig actually exists;
+    // setting it unconditionally to a missing ~/.gitconfig makes git ignore
+    // $XDG_CONFIG_HOME/git/config and fail `git config --global --list`.
+    if let Some(existing) = get_env("GIT_CONFIG_GLOBAL").filter(|v| !v.is_empty()) {
+        env.push((
+            "GIT_CONFIG_GLOBAL".to_string(),
+            existing.to_string_lossy().into_owned(),
+        ));
+    } else {
+        let dot_gitconfig = paths.real_home.join(".gitconfig");
+        if dot_gitconfig.exists() {
+            env.push((
+                "GIT_CONFIG_GLOBAL".to_string(),
+                dot_gitconfig.to_string_lossy().into_owned(),
+            ));
+        }
     }
 
     env
@@ -330,6 +355,9 @@ pub fn list_accounts(paths: &Paths) -> Result<Vec<AccountInfo>> {
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
+        if validate_account_name(&name).is_err() {
+            continue;
+        }
         isolated.push(AccountInfo {
             name,
             kind: "isolated".to_string(),
@@ -964,13 +992,39 @@ mod tests {
             env_map.get("NPM_CONFIG_CACHE").map(String::as_str),
             Some("/real/home/.npm")
         );
-        assert_eq!(
-            env_map.get("GIT_CONFIG_GLOBAL").map(String::as_str),
-            Some("/real/home/.gitconfig")
+        assert!(
+            !env_map.contains_key("GIT_CONFIG_GLOBAL"),
+            "GIT_CONFIG_GLOBAL must be omitted when ~/.gitconfig does not exist"
         );
         assert_eq!(
             env_map.get("GNUPGHOME").map(String::as_str),
             Some("/real/home/.gnupg")
+        );
+
+        // When ~/.gitconfig exists, GIT_CONFIG_GLOBAL points at it; relative XDG_* values fall back.
+        let tmp = TempDir::new().unwrap();
+        let real_home = tmp.path().join("home");
+        fs::create_dir_all(&real_home).unwrap();
+        fs::write(real_home.join(".gitconfig"), "[user]\n\tname = Dot\n").unwrap();
+        let tmp_paths = Paths {
+            real_home: real_home.clone(),
+            config_dir: tmp.path().join("config"),
+            data_dir: tmp.path().join("data"),
+        };
+        let env_with_dot: HashMap<String, String> =
+            build_isolated_env_with(&tmp_paths, &tmp.path().join("acct"), |k| match k {
+                "XDG_CONFIG_HOME" => Some(OsString::from("relative/config")),
+                _ => None,
+            })
+            .into_iter()
+            .collect();
+        assert_eq!(
+            env_with_dot.get("GIT_CONFIG_GLOBAL").map(String::as_str),
+            Some(real_home.join(".gitconfig").to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            env_with_dot.get("XDG_CONFIG_HOME").map(String::as_str),
+            Some(real_home.join(".config").to_string_lossy().as_ref())
         );
     }
 

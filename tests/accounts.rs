@@ -495,3 +495,125 @@ fn test_accounts_human_tables_and_symlinks_local_cache() {
     assert!(usage_stdout.contains("92%"));
     assert!(usage_stdout.contains("Recommended account: acct-a"));
 }
+
+#[test]
+fn test_accounts_isolated_env_preserves_xdg_git_config_without_dot_gitconfig() {
+    let probe_git_agy = r#"#!/usr/bin/env sh
+set -eu
+if [ "${1:-}" = "acp" ] && [ "${2:-}" = "--login" ]; then
+  name="$(git config --get user.name)"
+  if [ "$name" != "XDG Git User" ]; then
+    echo "unexpected git user.name: $name" >&2
+    exit 10
+  fi
+  git config --global --list >/dev/null
+  exit 0
+fi
+exit 1
+"#;
+    let env = TestEnv::new(probe_git_agy);
+    fs::remove_file(env.real_home.join(".gitconfig")).unwrap();
+    fs::create_dir_all(env.real_home.join(".config/git")).unwrap();
+    fs::write(
+        env.real_home.join(".config/git/config"),
+        "[user]\n\tname = XDG Git User\n\temail = xdg@example.com\n",
+    )
+    .unwrap();
+
+    let out = env.run(&["accounts", "add", "git-xdg"]);
+    assert!(
+        out.status.success(),
+        "isolated env should preserve XDG git config when ~/.gitconfig is absent: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn test_accounts_list_and_usage_ignore_invalid_or_reserved_directories() {
+    let env = TestEnv::new(DEFAULT_FAKE_AGY);
+    assert!(
+        env.run(&["accounts", "add", "acct-a", "--no-login"])
+            .status
+            .success()
+    );
+
+    let accounts_dir = env.data_dir.join("agy-accounts");
+    fs::create_dir_all(accounts_dir.join("default")).unwrap();
+    fs::create_dir_all(accounts_dir.join("auto")).unwrap();
+    fs::create_dir_all(accounts_dir.join(".hidden")).unwrap();
+    fs::create_dir_all(accounts_dir.join("BadName")).unwrap();
+
+    let list_out = env.run(&["accounts", "list", "--json"]);
+    assert!(list_out.status.success());
+    let items: Value = serde_json::from_slice(&list_out.stdout).unwrap();
+    let names: Vec<&str> = items
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["default", "acct-a"]);
+
+    let usage_out = env.run(&["accounts", "usage", "--json"]);
+    assert!(usage_out.status.success());
+    let reports: Value = serde_json::from_slice(&usage_out.stdout).unwrap();
+    let report_names: Vec<&str> = reports
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(report_names, vec!["default", "acct-a"]);
+}
+
+#[test]
+fn test_accounts_remove_nested_default_data_dir_does_not_follow_local_cycle() {
+    let env = TestEnv::new(DEFAULT_FAKE_AGY);
+    let sentinel = env.real_home.join(".local/share/other-app/important.txt");
+    fs::create_dir_all(sentinel.parent().unwrap()).unwrap();
+    fs::write(&sentinel, "do-not-delete").unwrap();
+
+    let run_default_data = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_vesapa-galaxy"))
+            .env("HOME", &env.real_home)
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("XDG_CONFIG_HOME")
+            .args(args)
+            .output()
+            .expect("run vesapa-galaxy")
+    };
+
+    assert!(
+        run_default_data(&["accounts", "add", "acct-other", "--no-login"])
+            .status
+            .success()
+    );
+    assert!(
+        run_default_data(&["accounts", "add", "acct-cycle", "--no-login"])
+            .status
+            .success()
+    );
+
+    let acct_cycle = env
+        .real_home
+        .join(".local/share/vesapa-galaxy/agy-accounts/acct-cycle");
+    assert!(
+        fs::symlink_metadata(acct_cycle.join(".local"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+
+    assert!(
+        run_default_data(&["accounts", "remove", "acct-cycle"])
+            .status
+            .success()
+    );
+    assert!(!acct_cycle.exists());
+    assert!(
+        env.real_home
+            .join(".local/share/vesapa-galaxy/agy-accounts/acct-other")
+            .is_dir()
+    );
+    assert_eq!(fs::read_to_string(&sentinel).unwrap(), "do-not-delete");
+}
