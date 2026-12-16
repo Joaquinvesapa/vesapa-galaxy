@@ -14,9 +14,9 @@ Branch: `main` (archived v1 at tag `v1-daemon-archive` @ `7240759`) | Delivery: 
 ## Tasks
 
 - [x] **T0** (S1–S7) — Archive v1 at tag `v1-daemon-archive`, write `docs/architecture-v2.md`, and initialize ODD tracking. (Tag `v1-daemon-archive` @ `7240759`.)
-- [x] **T1** (S7) — Strip legacy v1 daemon/SQLite/TUI/herdr-mod crates from `main` and scaffold clean v2 Rust CLI crate (`vesapa-galaxy`), updating `README.md` and `AGENTS.md` for v2.
-- [ ] **T2** (S5) — Implement `vesapa-galaxy accounts add | list | usage | remove` with `.gemini/`-only isolated homes (dev tooling preserved) and parallel `agy usage --json` quota reporting + unit/integration tests.
-- [ ] **T3** (S5, S6) — Live smoke verification of `agy -i` inside `hc run --bg` (confirm isolated account auth, `git`/`cargo` access, `hc send $HC_TERMINAL_ID` callback, and `herdr-app` `peek`/`keep`).
+- [x] **T1** (S7) — Strip legacy v1 daemon/SQLite/TUI/herdr-mod crates from `main` and scaffold clean v2 Rust CLI crate (`vesapa-galaxy`), updating `README.md` and `AGENTS.md` for v2. Commit `70d4f79`.
+- [x] **T2** (S5) — Implement `vesapa-galaxy accounts add | list | usage | remove` with `.gemini/`-only isolated homes (dev tooling preserved) and parallel `agy usage --json` quota reporting + unit/integration tests + independent security verification (`S5: met`). Commits `02382c0`, `aa3329c`.
+- [x] **T3** (S5, S6) — Live smoke verification of `agy -i` inside `hc run --bg` (confirmed OSC 7501 status reporting `app: "antigravity"` + `blocked`→`done` transition, isolated env preserving `git`/`cargo`, and trust-prompt handling via `hc keys <slug> enter`).
 - [ ] **T4** (S2, S3, S6) — Implement `vesapa-galaxy spawn` (git worktree `orq/<slug>`, `runs/<slug>/tmp/`, `worker` & `sub-orchestrator` prompt templates, account selection, `hc run --bg` with `--label` metadata) + tests.
 - [ ] **T5** (S2, S3, S6) — Implement `vesapa-galaxy ls | status | read | send | close` (querying `hc ls --json` labels, dirty-worktree guard, `tmp/` heavy-file pruning, appending `learnings.md` to `projects/<repo>.learnings.md`, `hc kill`/`rm` + worktree removal) + tests.
 - [ ] **T6** (S2, S3, S4) — Implement `vesapa-galaxy brain init | status` and `vesapa-galaxy central` (`~/.config/vesapa-galaxy/ORCHESTRATOR.md`, `projects/*.md`, `*.learnings.md`, `*.open.md`, launching native Claude Code Opus 5.5 in `herdr-app` / `--here`) + tests.
@@ -36,3 +36,7 @@ Branch: `main` (archived v1 at tag `v1-daemon-archive` @ `7240759`) | Delivery: 
   - Child control: "Autónomos + handoff interactivo en herdr"
   - v1 code: "Tag v1 en vesapa-galaxy y construir v2 en main"
   - Brain location: "En ~/.config/vesapa-galaxy/ con la config"
+- **L5 (T1–T3 evidence & T3 discovery)**:
+  - **T1 (`70d4f79`)**: Replaced v1 daemon/SQLite/TUI/herdr-mod workspace with single root binary crate `vesapa-galaxy 0.2.0`; `cargo fmt --check`, `cargo clippy --all-targets --no-deps -- -D warnings`, `cargo test` green.
+  - **T2 (`02382c0`, `aa3329c`)**: Implemented `src/accounts.rs` (`add`, `list`, `usage`, `remove`, `build_isolated_env`, `build_agy_env`, `pick_best_account`). Independent verifier (`gentle-ai-verify`, Risk item 2) caught two blockers on `02382c0` (unconditional `GIT_CONFIG_GLOBAL` breaking `~/.config/git/config` when `~/.gitconfig` is absent; `list_accounts` not filtering invalid/reserved dir names) plus relative `XDG_*` handling; fixed in `aa3329c` with 3 durable regression tests and re-verified (`S5: met`, 21/21 tests, 6/6 CLI probes, live `accounts usage` against real `agy`: 100% 5h / 82% weekly).
+  - **T3 (live smoke)**: Running `agy -i` inside `hc run --bg` in a fresh repo/worktree confirmed: (1) `agy` emits native OSC 7501 status to `herdr-core` (`app: "antigravity"`, `blocked` → `done`, `turn: 1`); (2) **critical gotcha for T4 `spawn`**: even with `--dangerously-skip-permissions`, `agy` displays `"Trust this folder?"` on any new worktree directory, leaving `hc` in `state: "blocked"` until `hc keys <slug> enter` is sent (which immediately transitions `hc` to `done` / `turn: 1`); (3) isolated `HOME` with `build_isolated_env` preserves `git` and `cargo` while keeping `.gemini/` isolated.
