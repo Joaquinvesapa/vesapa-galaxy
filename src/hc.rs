@@ -81,6 +81,8 @@ pub struct HcTerminalDetail {
     #[serde(default)]
     pub turn: Option<u64>,
     #[serde(default)]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
     pub labels: BTreeMap<String, String>,
 }
 

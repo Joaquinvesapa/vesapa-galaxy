@@ -91,6 +91,41 @@ wait via `VESAPA_GALAXY_TRUST_WAIT_MS`).
 Override binary paths with `--hc-bin`/`VESAPA_GALAXY_HC_BIN`,
 `--agy-bin`/`VESAPA_GALAXY_AGY_BIN`, and `--claude-bin`/`VESAPA_GALAXY_CLAUDE_BIN`.
 
+## Managing Children (`ls`, `status`, `read`, `send`, `close`)
+
+Inspect, message, and safely clean up spawned children over `hc`:
+
+```sh
+# List active galaxy children (add --all to include finished/gone runs on disk)
+vesapa-galaxy ls
+vesapa-galaxy ls --all --json
+
+# Inspect combined hc status, Git worktree state, and report/learnings metadata
+vesapa-galaxy status auth-fix
+vesapa-galaxy status auth-fix --json
+
+# Read final report.md (falls back to live `hc read` screen if report.md is empty/missing)
+vesapa-galaxy read auth-fix
+vesapa-galaxy read auth-fix --report
+vesapa-galaxy read auth-fix --learnings
+vesapa-galaxy read auth-fix --screen --lines 200
+
+# Forward a follow-up message to a running child via `hc send`
+vesapa-galaxy send auth-fix "Add a regression test for expired refresh tokens"
+vesapa-galaxy send auth-fix "Wrap up and write report.md" --force
+
+# Safely close a child:
+# - refuses dirty worktrees before mutating anything unless --force or --keep-worktree
+# - captures runs/<slug>/learnings.md into ~/.config/vesapa-galaxy/projects/<repo>.learnings.md
+# - prunes binary or >64 KiB files from runs/<slug>/tmp/ (keeping small text & tmp/.keep)
+# - stops & removes the hc terminal and removes the worktree while preserving branch orq/<slug>
+vesapa-galaxy close auth-fix
+vesapa-galaxy close auth-fix --keep-worktree --json
+vesapa-galaxy close auth-fix --force --delete-branch
+```
+
+All lifecycle commands accept `--hc-bin <bin>` / `VESAPA_GALAXY_HC_BIN` (default `hc`).
+
 ## Development
 
 ```sh

@@ -3,6 +3,7 @@ use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use vesapa_galaxy::accounts;
 use vesapa_galaxy::hc::HcClient;
+use vesapa_galaxy::lifecycle::{self, CloseArgs, LsArgs, ReadArgs, SendArgs, StatusArgs};
 use vesapa_galaxy::paths::Paths;
 use vesapa_galaxy::spawn::{self, SpawnArgs};
 
@@ -42,15 +43,15 @@ enum Commands {
     /// Spawn a child worker or sub-orchestrator in an isolated git worktree via hc
     Spawn(Box<SpawnArgs>),
     /// List active vesapa-galaxy children from hc labels
-    Ls,
+    Ls(LsArgs),
     /// Inspect status of a child task (hc + worktree + report)
-    Status,
+    Status(StatusArgs),
     /// Read a child's report, learnings, or live screen
-    Read,
+    Read(ReadArgs),
     /// Send a follow-up message to a child via hc
-    Send,
+    Send(SendArgs),
     /// Capture learnings, prune tmp, stop hc terminal, and clean up worktree
-    Close,
+    Close(CloseArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -109,13 +110,63 @@ fn main() -> Result<()> {
     match cli.command {
         Commands::Accounts { action } => handle_accounts(&paths, action),
         Commands::Spawn(args) => handle_spawn(&paths, *args),
+        Commands::Ls(args) => handle_ls(&paths, args),
+        Commands::Status(args) => handle_status(&paths, args),
+        Commands::Read(args) => handle_read(&paths, args),
+        Commands::Send(args) => handle_send(args),
+        Commands::Close(args) => handle_close(&paths, args),
         Commands::Brain { .. } | Commands::Central => {
             bail!("`brain` and `central` are scheduled for Phase 3 (T6)")
         }
-        Commands::Ls | Commands::Status | Commands::Read | Commands::Send | Commands::Close => {
-            bail!("`ls`/`status`/`read`/`send`/`close` are scheduled for Phase 2 (T5)")
-        }
     }
+}
+
+fn handle_ls(paths: &Paths, args: LsArgs) -> Result<()> {
+    let hc = HcClient::new(args.hc_bin);
+    let entries = lifecycle::list_runs(paths, &hc, args.all)?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&entries)?);
+    } else {
+        print!("{}", lifecycle::format_runs_table(&entries));
+    }
+    Ok(())
+}
+
+fn handle_status(paths: &Paths, args: StatusArgs) -> Result<()> {
+    let hc = HcClient::new(args.hc_bin);
+    let status = lifecycle::status_run(paths, &hc, &args.slug)?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&status)?);
+    } else {
+        print!("{}", lifecycle::format_status_summary(&status));
+    }
+    Ok(())
+}
+
+fn handle_read(paths: &Paths, args: ReadArgs) -> Result<()> {
+    let hc = HcClient::new(args.hc_bin.clone());
+    let content = lifecycle::read_run(paths, &hc, &args)?;
+    print!("{content}");
+    Ok(())
+}
+
+fn handle_send(args: SendArgs) -> Result<()> {
+    let hc = HcClient::new(args.hc_bin.clone());
+    lifecycle::send_message(&hc, &args)?;
+    println!("Sent message to '{}'", args.slug);
+    Ok(())
+}
+
+fn handle_close(paths: &Paths, args: CloseArgs) -> Result<()> {
+    let json = args.json;
+    let hc = HcClient::new(args.hc_bin.clone());
+    let result = lifecycle::close_run(paths, &hc, &args)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&result)?);
+    } else {
+        print!("{}", lifecycle::format_close_summary(&result));
+    }
+    Ok(())
 }
 
 fn handle_spawn(paths: &Paths, args: SpawnArgs) -> Result<()> {

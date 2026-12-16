@@ -67,3 +67,41 @@ fn test_cli_spawn_help_lists_expected_options() {
         );
     }
 }
+
+#[test]
+fn test_cli_lifecycle_subcommands_help_list_expected_options() {
+    let cases: &[(&[&str], &[&str])] = &[
+        (&["ls", "--help"], &["--all", "--json", "--hc-bin"]),
+        (&["status", "--help"], &["--json", "--hc-bin"]),
+        (
+            &["read", "--help"],
+            &["--report", "--learnings", "--screen", "--lines", "--hc-bin"],
+        ),
+        (&["send", "--help"], &["--force", "--hc-bin"]),
+        (
+            &["close", "--help"],
+            &[
+                "--keep-worktree",
+                "--delete-branch",
+                "--force",
+                "--json",
+                "--hc-bin",
+            ],
+        ),
+    ];
+
+    for (args, flags) in cases {
+        let output = Command::new(env!("CARGO_BIN_EXE_vesapa-galaxy"))
+            .args(*args)
+            .output()
+            .expect("run subcommand --help");
+        assert!(output.status.success(), "{args:?} should exit 0");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        for flag in *flags {
+            assert!(
+                stdout.contains(flag),
+                "expected {args:?} to mention '{flag}', got:\n{stdout}"
+            );
+        }
+    }
+}

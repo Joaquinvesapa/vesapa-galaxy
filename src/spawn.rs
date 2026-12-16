@@ -176,6 +176,8 @@ pub struct RunMeta {
     pub machine: Option<String>,
     pub parent_terminal: Option<String>,
     pub created_at: String,
+    #[serde(default)]
+    pub closed_at: Option<String>,
     pub prompt_file: PathBuf,
     pub report_file: PathBuf,
     pub learnings_file: PathBuf,
@@ -437,6 +439,7 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
         machine: args.on,
         parent_terminal,
         created_at: utc_now_rfc3339(),
+        closed_at: None,
         prompt_file,
         report_file,
         learnings_file,
@@ -929,7 +932,7 @@ fn set_mode_0700(path: &Path) -> Result<()> {
         .with_context(|| format!("failed to set 0700 permissions on {}", path.display()))
 }
 
-fn write_file_atomic_0600(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_file_atomic_0600(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path
         .parent()
         .with_context(|| format!("path has no parent directory: {}", path.display()))?;
@@ -1181,7 +1184,7 @@ fn resolve_bin<'a>(bin: &'a str, default: &'a str) -> &'a str {
 }
 
 /// Formats the current UTC system time as an ISO-8601 / RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SSZ`).
-fn utc_now_rfc3339() -> String {
+pub(crate) fn utc_now_rfc3339() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
