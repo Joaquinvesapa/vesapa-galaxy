@@ -1,0 +1,914 @@
+use serde_json::Value;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use tempfile::TempDir;
+
+struct SpawnTestEnv {
+    _root: TempDir,
+    real_home: PathBuf,
+    config_dir: PathBuf,
+    data_dir: PathBuf,
+    repo_dir: PathBuf,
+    hc_state_dir: PathBuf,
+    fake_hc: PathBuf,
+    fake_agy: PathBuf,
+    fake_claude: PathBuf,
+}
+
+impl SpawnTestEnv {
+    fn new() -> Self {
+        let root = TempDir::new().expect("create tempdir");
+        let real_home = root.path().join("real-home");
+        let config_dir = root.path().join("config");
+        let data_dir = root.path().join("data");
+        let repo_dir = root.path().join("demo-repo");
+        let hc_state_dir = root.path().join("hc-state");
+
+        fs::create_dir_all(&real_home).unwrap();
+        fs::create_dir_all(real_home.join(".ssh")).unwrap();
+        fs::create_dir_all(real_home.join(".config")).unwrap();
+        fs::write(
+            real_home.join(".gitconfig"),
+            "[user]\n\tname = Test User\n\temail = test@example.com\n",
+        )
+        .unwrap();
+        fs::create_dir_all(&repo_dir).unwrap();
+        fs::create_dir_all(&hc_state_dir).unwrap();
+
+        init_git_repo(&repo_dir, &real_home);
+
+        let fake_hc = write_executable(&root.path().join("fake-hc"), FAKE_HC_SCRIPT);
+        let fake_agy = write_executable(&root.path().join("fake-agy"), FAKE_AGY_SCRIPT);
+        let fake_claude = write_executable(
+            &root.path().join("fake-claude"),
+            "#!/usr/bin/env sh\nexit 0\n",
+        );
+
+        Self {
+            _root: root,
+            real_home,
+            config_dir,
+            data_dir,
+            repo_dir,
+            hc_state_dir,
+            fake_hc,
+            fake_agy,
+            fake_claude,
+        }
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.run_with_env(args, &[])
+    }
+
+    fn run_with_env(&self, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_vesapa-galaxy"));
+        cmd.env("HOME", &self.real_home)
+            .env("VESAPA_GALAXY_HC_BIN", &self.fake_hc)
+            .env("VESAPA_GALAXY_AGY_BIN", &self.fake_agy)
+            .env("VESAPA_GALAXY_CLAUDE_BIN", &self.fake_claude)
+            .env("FAKE_HC_STATE_DIR", &self.hc_state_dir)
+            .env("VESAPA_GALAXY_TRUST_WAIT_MS", "1000")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("XDG_CACHE_HOME")
+            .env_remove("XDG_STATE_HOME")
+            .env_remove("CARGO_HOME")
+            .env_remove("RUSTUP_HOME")
+            .env_remove("GIT_CONFIG_GLOBAL")
+            .env_remove("HC_TERMINAL_ID")
+            .arg("--config-dir")
+            .arg(&self.config_dir)
+            .arg("--data-dir")
+            .arg(&self.data_dir)
+            .args(args);
+
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+
+        cmd.output().expect("run vesapa-galaxy")
+    }
+
+    fn read_hc_run_args(&self) -> Vec<String> {
+        let dir = self.hc_state_dir.join("run-args");
+        let mut entries: Vec<_> = fs::read_dir(&dir)
+            .expect("read hc run-args dir")
+            .map(|e| e.unwrap().path())
+            .collect();
+        entries.sort();
+        entries
+            .into_iter()
+            .map(|p| fs::read_to_string(p).unwrap())
+            .collect()
+    }
+
+    fn read_keys_log(&self) -> String {
+        fs::read_to_string(self.hc_state_dir.join("keys-log.txt")).unwrap_or_default()
+    }
+}
+
+fn write_executable(path: &Path, content: &str) -> PathBuf {
+    fs::write(path, content).unwrap();
+    let mut perms = fs::metadata(path).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(path, perms).unwrap();
+    path.to_path_buf()
+}
+
+fn init_git_repo(repo_dir: &Path, real_home: &Path) {
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(repo_dir)
+            .env("HOME", real_home)
+            .env("GIT_CONFIG_GLOBAL", real_home.join(".gitconfig"))
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    run_git(&["init", "-b", "main"]);
+    fs::write(repo_dir.join("README.md"), "# Demo Repo\n").unwrap();
+    run_git(&["add", "README.md"]);
+    run_git(&["commit", "-m", "initial commit"]);
+}
+
+fn git_stdout(repo_dir: &Path, real_home: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(repo_dir)
+        .env("HOME", real_home)
+        .env("GIT_CONFIG_GLOBAL", real_home.join(".gitconfig"))
+        .args(args)
+        .output()
+        .expect("run git");
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
+
+fn git_branch_exists(repo_dir: &Path, branch: &str) -> bool {
+    Command::new("git")
+        .current_dir(repo_dir)
+        .args([
+            "show-ref",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{branch}"),
+        ])
+        .status()
+        .expect("run git show-ref")
+        .success()
+}
+
+const FAKE_HC_SCRIPT: &str = r#"#!/usr/bin/env sh
+set -eu
+state_dir="${FAKE_HC_STATE_DIR:?FAKE_HC_STATE_DIR must be set}"
+sub="${1:-}"
+shift || true
+
+case "$sub" in
+  ls)
+    if [ -f "$state_dir/ls.json" ]; then
+      cat "$state_dir/ls.json"
+    else
+      printf '{"terminals":[]}\n'
+    fi
+    exit 0
+    ;;
+  run)
+    rm -rf "$state_dir/run-args"
+    mkdir -p "$state_dir/run-args"
+    idx=0
+    name=""
+    cwd=""
+    prev=""
+    for arg in "$@"; do
+      fname=$(printf '%04d' "$idx")
+      printf '%s' "$arg" > "$state_dir/run-args/$fname"
+      if [ "$prev" = "--name" ]; then
+        name="$arg"
+      elif [ "$prev" = "--cwd" ]; then
+        cwd="$arg"
+      fi
+      prev="$arg"
+      idx=$((idx + 1))
+    done
+
+    if [ -f "$state_dir/fail-run" ]; then
+      echo "simulated hc run failure" >&2
+      exit 1
+    fi
+
+    printf '%s' "$name" > "$state_dir/last-name"
+    printf '{"address":"t10f","agent":"agy","cwd":"%s","name":"%s","parent":"t74","state":"live","turn":0}\n' "$cwd" "$name"
+    exit 0
+    ;;
+  get)
+    target=""
+    for arg in "$@"; do
+      case "$arg" in
+        --json) ;;
+        *) target="$arg" ;;
+      esac
+    done
+
+    count=0
+    if [ -f "$state_dir/get-count" ]; then
+      count=$(cat "$state_dir/get-count")
+    fi
+    count=$((count + 1))
+    printf '%s' "$count" > "$state_dir/get-count"
+
+    if [ -f "$state_dir/keys-called" ]; then
+      printf '{"address":"t10f","agent":"agy","name":"%s","parent":"t74","state":"live","status":{"app":"antigravity","msg":"","state":"done"},"turn":1,"labels":{"galaxy":"1"}}\n' "$target"
+      exit 0
+    fi
+
+    if [ -f "$state_dir/trust-on-poll" ]; then
+      trigger=$(cat "$state_dir/trust-on-poll")
+      if [ "$count" -ge "$trigger" ]; then
+        printf '{"address":"t10f","agent":"agy","name":"%s","parent":"t74","state":"live","status":{"app":"antigravity","msg":"Trust this folder?","state":"blocked"},"turn":0,"labels":{"galaxy":"1"}}\n' "$target"
+        exit 0
+      fi
+    fi
+
+    printf '{"address":"t10f","agent":"agy","name":"%s","parent":"t74","state":"live","status":null,"turn":0,"labels":{"galaxy":"1"}}\n' "$target"
+    exit 0
+    ;;
+  keys)
+    printf '%s\n' "$*" >> "$state_dir/keys-log.txt"
+    touch "$state_dir/keys-called"
+    exit 0
+    ;;
+  send|kill|rm)
+    printf '%s %s\n' "$sub" "$*" >> "$state_dir/cmd-log.txt"
+    exit 0
+    ;;
+  read)
+    printf 'screen output\n'
+    exit 0
+    ;;
+  *)
+    echo "unexpected hc subcommand: $sub" >&2
+    exit 99
+    ;;
+esac
+"#;
+
+const FAKE_AGY_SCRIPT: &str = r#"#!/usr/bin/env sh
+set -eu
+if [ "${1:-}" = "usage" ] && [ "${2:-}" = "--json" ]; then
+  case "$HOME" in
+    */agy-accounts/acct-high)
+      echo '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.95,"reset_time":"2026-12-17T05:00:00Z"},{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.88,"reset_time":"2026-12-20T00:00:00Z"}]}]}}}'
+      exit 0
+      ;;
+    */agy-accounts/acct-low)
+      echo '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.25,"reset_time":"2026-12-17T05:00:00Z"},{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.99,"reset_time":"2026-12-20T00:00:00Z"}]}]}}}'
+      exit 0
+      ;;
+    *)
+      echo '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.40,"reset_time":"2026-12-17T05:00:00Z"},{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.50,"reset_time":"2026-12-20T00:00:00Z"}]}]}}}'
+      exit 0
+      ;;
+  esac
+fi
+exit 0
+"#;
+
+#[test]
+fn test_spawn_agy_isolated_account_creates_worktree_meta_prompt_and_auto_trusts() {
+    let env = SpawnTestEnv::new();
+
+    // Create isolated agy account first
+    assert!(
+        env.run(&["accounts", "add", "acct-high", "--no-login"])
+            .status
+            .success()
+    );
+
+    // Trigger "Trust this folder?" on the 2nd hc get poll
+    fs::write(env.hc_state_dir.join("trust-on-poll"), "2").unwrap();
+
+    let repo_str = env.repo_dir.to_string_lossy().into_owned();
+    let out = env.run_with_env(
+        &[
+            "spawn",
+            "--name",
+            "auth-fix",
+            "--repo",
+            &repo_str,
+            "--runtime",
+            "agy",
+            "--account",
+            "acct-high",
+            "--model",
+            "gemini-2.5-pro",
+            "--effort",
+            "high",
+            "--mode",
+            "auto",
+            "--task",
+            "Fix token refresh race condition",
+            "--json",
+        ],
+        &[("HC_TERMINAL_ID", "t74")],
+    );
+
+    assert!(
+        out.status.success(),
+        "spawn should succeed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let json: Value = serde_json::from_slice(&out.stdout).expect("valid JSON output");
+    assert_eq!(json["slug"], "auth-fix");
+    assert_eq!(json["repo_name"], "demo-repo");
+    assert_eq!(json["branch"], "orq/auth-fix");
+    assert_eq!(json["runtime"], "agy");
+    assert_eq!(json["role"], "worker");
+    assert_eq!(json["account"], "acct-high");
+    assert_eq!(json["model"], "gemini-2.5-pro");
+    assert_eq!(json["effort"], "high");
+    assert_eq!(json["mode"], "auto");
+    assert_eq!(json["hc_address"], "t10f");
+    assert_eq!(json["hc_name"], "auth-fix");
+    assert_eq!(json["parent_terminal"], "t74");
+    assert_eq!(json["auto_trusted"], true);
+    assert!(
+        json["created_at"].as_str().unwrap().ends_with('Z'),
+        "created_at should be ISO-8601 UTC: {:?}",
+        json["created_at"]
+    );
+
+    // Worktree & branch exist, and main repo stays clean (because .orq/ is in .git/info/exclude)
+    let worktree = env.repo_dir.join(".orq/auth-fix");
+    assert!(worktree.is_dir(), "worktree should exist");
+    assert!(git_branch_exists(&env.repo_dir, "orq/auth-fix"));
+    let status = git_stdout(&env.repo_dir, &env.real_home, &["status", "--short"]);
+    assert!(
+        status.trim().is_empty(),
+        "main repo should remain clean via .git/info/exclude, got: {status}"
+    );
+    let exclude = fs::read_to_string(env.repo_dir.join(".git/info/exclude")).unwrap();
+    assert!(exclude.lines().any(|l| l.trim() == ".orq/"));
+
+    // Run dir, tmp dir, prompt.md, meta.json permissions & contents
+    let run_dir = env.data_dir.join("runs/auth-fix");
+    let tmp_dir = run_dir.join("tmp");
+    let prompt_file = run_dir.join("prompt.md");
+    let meta_file = run_dir.join("meta.json");
+
+    assert_eq!(
+        fs::metadata(&run_dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::metadata(&tmp_dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::metadata(&prompt_file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::metadata(&meta_file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    let prompt_text = fs::read_to_string(&prompt_file).unwrap();
+    assert!(prompt_text.contains("Fix token refresh race condition"));
+    assert!(prompt_text.contains("orq/auth-fix"));
+    assert!(prompt_text.contains(&tmp_dir.to_string_lossy().to_string()));
+    assert!(prompt_text.contains(&run_dir.join("report.md").to_string_lossy().to_string()));
+    assert!(prompt_text.contains(&run_dir.join("learnings.md").to_string_lossy().to_string()));
+    assert!(prompt_text.contains("hc send"));
+    assert!(prompt_text.contains("t74"));
+
+    let meta_on_disk: Value =
+        serde_json::from_str(&fs::read_to_string(&meta_file).unwrap()).unwrap();
+    assert_eq!(meta_on_disk["slug"], "auth-fix");
+    assert_eq!(meta_on_disk["hc_address"], "t10f");
+    assert_eq!(meta_on_disk["account"], "acct-high");
+
+    // Verify hc run argv includes labels, isolated env, and agy flags
+    let hc_args = env.read_hc_run_args();
+    assert!(hc_args.contains(&"--bg".to_string()));
+    assert!(hc_args.contains(&"galaxy=1".to_string()));
+    assert!(hc_args.contains(&"slug=auth-fix".to_string()));
+    assert!(hc_args.contains(&"repo=demo-repo".to_string()));
+    assert!(hc_args.contains(&"role=worker".to_string()));
+    assert!(hc_args.contains(&"runtime=agy".to_string()));
+    assert!(hc_args.contains(&"account=acct-high".to_string()));
+    assert!(hc_args.contains(&"branch=orq/auth-fix".to_string()));
+    assert!(!hc_args.contains(&"--no-notify".to_string()));
+
+    let sep_pos = hc_args.iter().position(|a| a == "--").expect("missing --");
+    let child_argv = &hc_args[sep_pos + 1..];
+    assert_eq!(child_argv[0], "env");
+    let expected_home = format!(
+        "HOME={}",
+        env.data_dir.join("agy-accounts/acct-high").display()
+    );
+    assert!(child_argv.contains(&expected_home));
+    assert!(child_argv.contains(&"AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1".to_string()));
+    assert!(child_argv.contains(&env.fake_agy.to_string_lossy().to_string()));
+    assert!(child_argv.contains(&"--model".to_string()));
+    assert!(child_argv.contains(&"gemini-2.5-pro".to_string()));
+    assert!(child_argv.contains(&"--effort".to_string()));
+    assert!(child_argv.contains(&"high".to_string()));
+    assert!(child_argv.contains(&"--mode".to_string()));
+    assert!(child_argv.contains(&"auto".to_string()));
+    assert!(child_argv.contains(&"-i".to_string()));
+    assert!(child_argv.contains(&prompt_text));
+
+    // Verify auto-trust sent `hc keys auth-fix enter` exactly once
+    let keys_log = env.read_keys_log();
+    let lines: Vec<_> = keys_log.lines().collect();
+    assert_eq!(lines, vec!["auth-fix enter"]);
+}
+
+#[test]
+fn test_spawn_agy_default_unsets_force_file_token_storage() {
+    let env = SpawnTestEnv::new();
+    let repo_str = env.repo_dir.to_string_lossy().into_owned();
+
+    let out = env.run(&[
+        "spawn",
+        "--name",
+        "default-run",
+        "--repo",
+        &repo_str,
+        "--runtime",
+        "agy",
+        "--account",
+        "default",
+        "--no-auto-trust",
+        "--task",
+        "Inspect default keyring launch",
+        "--json",
+    ]);
+
+    assert!(
+        out.status.success(),
+        "spawn default should succeed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["account"], "default");
+    assert_eq!(json["auto_trusted"], false);
+
+    let hc_args = env.read_hc_run_args();
+    let sep_pos = hc_args.iter().position(|a| a == "--").unwrap();
+    let child_argv = &hc_args[sep_pos + 1..];
+
+    assert_eq!(child_argv[0], "env");
+    assert_eq!(child_argv[1], "-u");
+    assert_eq!(child_argv[2], "AGY_CLI_FORCE_FILE_TOKEN_STORAGE");
+    assert_eq!(child_argv[3], format!("HOME={}", env.real_home.display()));
+    assert_eq!(child_argv[4], env.fake_agy.to_string_lossy());
+    assert!(
+        !child_argv.contains(&"AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1".to_string()),
+        "default account must NOT set AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1"
+    );
+}
+
+#[test]
+fn test_spawn_agy_auto_account_picks_highest_quota() {
+    let env = SpawnTestEnv::new();
+    assert!(
+        env.run(&["accounts", "add", "acct-low", "--no-login"])
+            .status
+            .success()
+    );
+    assert!(
+        env.run(&["accounts", "add", "acct-high", "--no-login"])
+            .status
+            .success()
+    );
+
+    let repo_str = env.repo_dir.to_string_lossy().into_owned();
+    let out = env.run(&[
+        "spawn",
+        "--name",
+        "auto-pick",
+        "--repo",
+        &repo_str,
+        "--runtime",
+        "agy",
+        "--account",
+        "auto",
+        "--no-auto-trust",
+        "--task",
+        "Auto-select healthiest agy account",
+        "--json",
+    ]);
+
+    assert!(
+        out.status.success(),
+        "spawn --account auto should succeed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["account"], "acct-high");
+
+    let hc_args = env.read_hc_run_args();
+    assert!(hc_args.contains(&"account=acct-high".to_string()));
+    let sep_pos = hc_args.iter().position(|a| a == "--").unwrap();
+    let child_argv = &hc_args[sep_pos + 1..];
+    assert!(child_argv.contains(&format!(
+        "HOME={}",
+        env.data_dir.join("agy-accounts/acct-high").display()
+    )));
+}
+
+#[test]
+fn test_spawn_claude_sub_orchestrator_uses_role_template_and_flags() {
+    let env = SpawnTestEnv::new();
+    let task_file = env._root.path().join("task.md");
+    fs::write(&task_file, "Lead the multi-step refactor across modules.\n").unwrap();
+
+    let repo_str = env.repo_dir.to_string_lossy().into_owned();
+    let task_file_str = task_file.to_string_lossy().into_owned();
+    let out = env.run(&[
+        "spawn",
+        "--name",
+        "refactor-lead",
+        "--repo",
+        &repo_str,
+        "--runtime",
+        "claude",
+        "--role",
+        "sub-orchestrator",
+        "--model",
+        "opus",
+        "--effort",
+        "xhigh",
+        "--mode",
+        "accept-edits",
+        "--on",
+        "gpu-box",
+        "--task-file",
+        &task_file_str,
+        "--json",
+    ]);
+
+    assert!(
+        out.status.success(),
+        "claude spawn should succeed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["runtime"], "claude");
+    assert_eq!(json["role"], "sub-orchestrator");
+    assert!(json["account"].is_null());
+    assert_eq!(json["machine"], "gpu-box");
+    assert_eq!(json["auto_trusted"], false);
+
+    let prompt = fs::read_to_string(env.data_dir.join("runs/refactor-lead/prompt.md")).unwrap();
+    assert!(prompt.contains("Lead the multi-step refactor across modules."));
+    assert!(
+        prompt.to_ascii_lowercase().contains("sub-orchestrator")
+            && prompt.to_ascii_lowercase().contains("subagent"),
+        "expected sub-orchestrator template text in prompt:\n{prompt}"
+    );
+
+    let hc_args = env.read_hc_run_args();
+    assert!(hc_args.contains(&"--on".to_string()));
+    assert!(hc_args.contains(&"gpu-box".to_string()));
+    assert!(hc_args.contains(&"role=sub-orchestrator".to_string()));
+    assert!(hc_args.contains(&"runtime=claude".to_string()));
+    assert!(hc_args.contains(&"account=none".to_string()));
+
+    let sep_pos = hc_args.iter().position(|a| a == "--").unwrap();
+    let child_argv = &hc_args[sep_pos + 1..];
+    assert_eq!(child_argv[0], env.fake_claude.to_string_lossy());
+    assert!(child_argv.contains(&"--name".to_string()));
+    assert!(child_argv.contains(&"refactor-lead".to_string()));
+    assert!(child_argv.contains(&"--model".to_string()));
+    assert!(child_argv.contains(&"opus".to_string()));
+    assert!(child_argv.contains(&"--effort".to_string()));
+    assert!(child_argv.contains(&"xhigh".to_string()));
+    assert!(child_argv.contains(&"--permission-mode".to_string()));
+    assert!(child_argv.contains(&"acceptEdits".to_string()));
+    assert_eq!(child_argv.last().unwrap(), &prompt);
+
+    // Claude spawns must never trigger agy trust-dialog polling
+    assert!(!env.hc_state_dir.join("get-count").exists());
+}
+
+#[test]
+fn test_spawn_custom_template_override_from_config_dir() {
+    let env = SpawnTestEnv::new();
+    let templates_dir = env.config_dir.join("templates");
+    fs::create_dir_all(&templates_dir).unwrap();
+    fs::write(
+        templates_dir.join("worker.md"),
+        "CUSTOM_WORKER_RULE_MARKER: Always run cargo clippy before reporting.\n",
+    )
+    .unwrap();
+
+    let repo_str = env.repo_dir.to_string_lossy().into_owned();
+    let out = env.run(&[
+        "spawn",
+        "--name",
+        "custom-tpl",
+        "--repo",
+        &repo_str,
+        "--runtime",
+        "claude",
+        "--task",
+        "Verify template override",
+    ]);
+
+    assert!(
+        out.status.success(),
+        "spawn with custom template should succeed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let prompt = fs::read_to_string(env.data_dir.join("runs/custom-tpl/prompt.md")).unwrap();
+    assert!(prompt.contains("CUSTOM_WORKER_RULE_MARKER"));
+    assert!(prompt.contains("Verify template override"));
+}
+
+#[test]
+fn test_spawn_rolls_back_worktree_branch_and_run_dir_when_hc_fails() {
+    let env = SpawnTestEnv::new();
+    fs::write(env.hc_state_dir.join("fail-run"), "1").unwrap();
+
+    let repo_str = env.repo_dir.to_string_lossy().into_owned();
+    let out = env.run(&[
+        "spawn",
+        "--name",
+        "rollback-me",
+        "--repo",
+        &repo_str,
+        "--runtime",
+        "claude",
+        "--task",
+        "Trigger hc failure",
+    ]);
+
+    assert!(!out.status.success(), "spawn must fail when hc run fails");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("simulated hc run failure"),
+        "stderr should surface hc failure: {stderr}"
+    );
+
+    // Worktree, branch, and runs/<slug> must all be rolled back cleanly
+    assert!(
+        !env.repo_dir.join(".orq/rollback-me").exists(),
+        "worktree directory must be removed on rollback"
+    );
+    assert!(
+        !git_branch_exists(&env.repo_dir, "orq/rollback-me"),
+        "branch orq/rollback-me must be deleted on rollback"
+    );
+    assert!(
+        !env.data_dir.join("runs/rollback-me").exists(),
+        "runs/rollback-me must be removed on rollback"
+    );
+
+    let wt_list = git_stdout(&env.repo_dir, &env.real_home, &["worktree", "list"]);
+    assert!(
+        !wt_list.contains("rollback-me"),
+        "git worktree list should not contain rolled-back worktree: {wt_list}"
+    );
+}
+
+#[test]
+fn test_spawn_rejects_invalid_slug_missing_task_duplicate_terminal_and_non_git_repo() {
+    let env = SpawnTestEnv::new();
+    let repo_str = env.repo_dir.to_string_lossy().into_owned();
+
+    // 1. Invalid slug
+    let bad_slug = env.run(&[
+        "spawn",
+        "--name",
+        "BadSlug!",
+        "--repo",
+        &repo_str,
+        "--runtime",
+        "claude",
+        "--task",
+        "hello",
+    ]);
+    assert!(!bad_slug.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_slug.stderr).contains("invalid slug"),
+        "stderr={}",
+        String::from_utf8_lossy(&bad_slug.stderr)
+    );
+
+    // 2. Missing task (neither --task nor --task-file)
+    let missing_task = env.run(&[
+        "spawn",
+        "--name",
+        "no-task",
+        "--repo",
+        &repo_str,
+        "--runtime",
+        "claude",
+    ]);
+    assert!(!missing_task.status.success());
+    assert!(!env.repo_dir.join(".orq/no-task").exists());
+    assert!(!env.data_dir.join("runs/no-task").exists());
+
+    // 3. Both --task and --task-file rejected
+    let tf = env._root.path().join("both.md");
+    fs::write(&tf, "file task").unwrap();
+    let both_tasks = env.run(&[
+        "spawn",
+        "--name",
+        "both-task",
+        "--repo",
+        &repo_str,
+        "--runtime",
+        "claude",
+        "--task",
+        "inline task",
+        "--task-file",
+        &tf.to_string_lossy(),
+    ]);
+    assert!(!both_tasks.status.success());
+
+    // 4. --account rejected for claude runtime
+    let claude_acct = env.run(&[
+        "spawn",
+        "--name",
+        "bad-acct",
+        "--repo",
+        &repo_str,
+        "--runtime",
+        "claude",
+        "--account",
+        "default",
+        "--task",
+        "should fail",
+    ]);
+    assert!(!claude_acct.status.success());
+    assert!(
+        String::from_utf8_lossy(&claude_acct.stderr).contains("--account"),
+        "stderr={}",
+        String::from_utf8_lossy(&claude_acct.stderr)
+    );
+
+    // 5. Non-git repo rejected cleanly without mutating anything
+    let non_git = env._root.path().join("not-a-repo");
+    fs::create_dir_all(&non_git).unwrap();
+    let non_git_out = env.run(&[
+        "spawn",
+        "--name",
+        "non-git",
+        "--repo",
+        &non_git.to_string_lossy(),
+        "--runtime",
+        "claude",
+        "--task",
+        "should fail",
+    ]);
+    assert!(!non_git_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&non_git_out.stderr).contains("not-a-repo"),
+        "error should name the invalid repo path: {}",
+        String::from_utf8_lossy(&non_git_out.stderr)
+    );
+
+    // 6. Duplicate live hc terminal rejected without creating worktree or runs dir
+    fs::write(
+        env.hc_state_dir.join("ls.json"),
+        r#"{"terminals":[{"address":"t99","agent":"agy","cwd":"/tmp","name":"dup-live","parent":"t1","state":"live","status":"working","turn":1}]}"#,
+    )
+    .unwrap();
+    let dup_out = env.run(&[
+        "spawn",
+        "--name",
+        "dup-live",
+        "--repo",
+        &repo_str,
+        "--runtime",
+        "claude",
+        "--task",
+        "should reject duplicate",
+    ]);
+    assert!(!dup_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&dup_out.stderr).contains("dup-live"),
+        "stderr={}",
+        String::from_utf8_lossy(&dup_out.stderr)
+    );
+    assert!(!env.repo_dir.join(".orq/dup-live").exists());
+    assert!(!git_branch_exists(&env.repo_dir, "orq/dup-live"));
+    assert!(!env.data_dir.join("runs/dup-live").exists());
+}
+
+#[test]
+fn test_spawn_guards_existing_branch_worktree_dir_and_exclude_idempotency() {
+    let env = SpawnTestEnv::new();
+    let repo_str = env.repo_dir.to_string_lossy().into_owned();
+
+    // First spawn creates .orq/ and adds .orq/ to .git/info/exclude
+    let first = env.run(&[
+        "spawn",
+        "--name",
+        "first-wt",
+        "--repo",
+        &repo_str,
+        "--runtime",
+        "claude",
+        "--task",
+        "first task",
+    ]);
+    assert!(
+        first.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+
+    // Second spawn does not duplicate .orq/ in .git/info/exclude
+    let second = env.run(&[
+        "spawn",
+        "--name",
+        "second-wt",
+        "--repo",
+        &repo_str,
+        "--runtime",
+        "claude",
+        "--task",
+        "second task",
+    ]);
+    assert!(
+        second.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    let exclude = fs::read_to_string(env.repo_dir.join(".git/info/exclude")).unwrap();
+    let orq_count = exclude.lines().filter(|l| l.trim() == ".orq/").count();
+    assert_eq!(
+        orq_count, 1,
+        ".orq/ must not be duplicated in exclude:\n{exclude}"
+    );
+
+    // Reusing a slug whose git branch orq/<slug> already exists fails cleanly without clobbering
+    let branch_collision = env.run(&[
+        "spawn",
+        "--name",
+        "first-wt",
+        "--repo",
+        &repo_str,
+        "--runtime",
+        "claude",
+        "--task",
+        "collision task",
+    ]);
+    assert!(!branch_collision.status.success());
+    assert!(
+        String::from_utf8_lossy(&branch_collision.stderr).contains("orq/first-wt"),
+        "stderr={}",
+        String::from_utf8_lossy(&branch_collision.stderr)
+    );
+
+    // Custom --worktree-dir override and --no-notify flag
+    let custom_wt = env._root.path().join("custom-worktrees/third-wt");
+    let custom_wt_str = custom_wt.to_string_lossy().into_owned();
+    let third = env.run(&[
+        "spawn",
+        "--name",
+        "third-wt",
+        "--repo",
+        &repo_str,
+        "--runtime",
+        "claude",
+        "--worktree-dir",
+        &custom_wt_str,
+        "--no-notify",
+        "--task",
+        "custom worktree task",
+        "--json",
+    ]);
+    assert!(
+        third.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&third.stderr)
+    );
+    assert!(custom_wt.is_dir());
+    let hc_args = env.read_hc_run_args();
+    assert!(hc_args.contains(&"--no-notify".to_string()));
+}

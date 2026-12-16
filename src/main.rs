@@ -2,7 +2,9 @@ use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use vesapa_galaxy::accounts;
+use vesapa_galaxy::hc::HcClient;
 use vesapa_galaxy::paths::Paths;
+use vesapa_galaxy::spawn::{self, SpawnArgs};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -38,7 +40,7 @@ enum Commands {
     /// Launch or attach the Central Claude Code Opus orchestrator
     Central,
     /// Spawn a child worker or sub-orchestrator in an isolated git worktree via hc
-    Spawn,
+    Spawn(Box<SpawnArgs>),
     /// List active vesapa-galaxy children from hc labels
     Ls,
     /// Inspect status of a child task (hc + worktree + report)
@@ -106,18 +108,26 @@ fn main() -> Result<()> {
 
     match cli.command {
         Commands::Accounts { action } => handle_accounts(&paths, action),
+        Commands::Spawn(args) => handle_spawn(&paths, *args),
         Commands::Brain { .. } | Commands::Central => {
             bail!("`brain` and `central` are scheduled for Phase 3 (T6)")
         }
-        Commands::Spawn
-        | Commands::Ls
-        | Commands::Status
-        | Commands::Read
-        | Commands::Send
-        | Commands::Close => {
-            bail!("child lifecycle commands are scheduled for Phase 2 (T4-T5)")
+        Commands::Ls | Commands::Status | Commands::Read | Commands::Send | Commands::Close => {
+            bail!("`ls`/`status`/`read`/`send`/`close` are scheduled for Phase 2 (T5)")
         }
     }
+}
+
+fn handle_spawn(paths: &Paths, args: SpawnArgs) -> Result<()> {
+    let json = args.json;
+    let hc = HcClient::new(args.hc_bin.clone());
+    let output = spawn::spawn(paths, &hc, args)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&output)?);
+    } else {
+        print!("{}", spawn::format_spawn_summary(&output));
+    }
+    Ok(())
 }
 
 fn handle_accounts(paths: &Paths, action: AccountsAction) -> Result<()> {

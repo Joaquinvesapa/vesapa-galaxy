@@ -1,0 +1,1252 @@
+use crate::accounts;
+use crate::hc::{HcClient, HcRunSpec, HcTerminalSummary};
+use crate::paths::{Paths, validate_slug};
+use anyhow::{Context, Result, bail};
+use clap::{Args, ValueEnum};
+use serde::{Deserialize, Serialize};
+use std::fmt::Write as _;
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::{self, Write as _};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const DEFAULT_TRUST_WAIT_MS: u64 = 4_000;
+const TRUST_POLL_MAX_INTERVAL_MS: u64 = 250;
+
+pub const DEFAULT_WORKER_TEMPLATE: &str = r#"You are a scoped **worker** child session launched by `vesapa-galaxy`.
+
+Rules:
+- Follow only the assigned task. Do not expand scope or perform unrelated refactors.
+- Do NOT launch subagents, nested orchestrators, or other workers.
+- Never touch the main repository checkout. Confine all code edits to your assigned worktree and branch.
+- Write any temporary or scratch files inside your assigned `tmp/` directory (shared build and package caches stay in their standard system locations).
+- Never `git push`, open a PR, or merge unless the task explicitly authorizes it.
+- Before finishing, write a concise structured final report to your assigned `report.md` path.
+- If you discover reusable codebase gotchas, conventions, or automation ideas, record them in your assigned `learnings.md` path.
+- When finished or blocked, notify your parent terminal via:
+  `hc send $HC_TERMINAL_ID "<one-line status + report path>"`
+"#;
+
+pub const DEFAULT_SUB_ORCHESTRATOR_TEMPLATE: &str = r#"You are an autonomous **sub-orchestrator** child session launched by `vesapa-galaxy`.
+
+Rules:
+- You MAY use your own skills, tools, and nested subagents to plan, implement, and verify the assigned task inside your assigned worktree and branch.
+- Never touch the main repository checkout. Confine all code edits to your assigned worktree and branch.
+- Write any temporary or scratch files inside your assigned `tmp/` directory (shared build and package caches stay in their standard system locations).
+- Never `git push`, open a PR, or merge unless the task explicitly authorizes it.
+- Before finishing, write a concise structured final report to your assigned `report.md` path summarizing changes, verification evidence, and remaining risks.
+- Record reusable codebase discoveries, architecture notes, or automation ideas in your assigned `learnings.md` path for Central triage.
+- When finished or blocked, notify your parent terminal via:
+  `hc send $HC_TERMINAL_ID "<one-line status + report path>"`
+"#;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RuntimeKind {
+    #[value(name = "agy")]
+    Agy,
+    #[value(name = "claude")]
+    Claude,
+}
+
+impl RuntimeKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Agy => "agy",
+            Self::Claude => "claude",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RoleKind {
+    #[default]
+    #[value(name = "worker")]
+    Worker,
+    #[value(name = "sub-orchestrator")]
+    SubOrchestrator,
+}
+
+impl RoleKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Worker => "worker",
+            Self::SubOrchestrator => "sub-orchestrator",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct SpawnArgs {
+    /// Unique child slug ([a-z0-9-_], 1..=32 chars, starting with a-z or 0-9)
+    #[arg(long)]
+    pub name: String,
+
+    /// Path to target Git repository (or subdirectory inside a Git repository)
+    #[arg(long)]
+    pub repo: PathBuf,
+
+    /// Agent runtime to launch (`agy` or `claude`)
+    #[arg(long, value_enum)]
+    pub runtime: RuntimeKind,
+
+    /// Child autonomy profile (`worker` or `sub-orchestrator`)
+    #[arg(long, value_enum, default_value_t = RoleKind::Worker)]
+    pub role: RoleKind,
+
+    /// Antigravity (`agy`) account selector: `default`, `auto`, or isolated profile name
+    #[arg(long)]
+    pub account: Option<String>,
+
+    /// Model override passed to the child runtime
+    #[arg(long)]
+    pub model: Option<String>,
+
+    /// Reasoning effort level passed to the child runtime (low|medium|high|xhigh|max)
+    #[arg(long)]
+    pub effort: Option<String>,
+
+    /// Execution/permission mode passed to the child runtime (e.g. accept-edits, auto, plan)
+    #[arg(long)]
+    pub mode: Option<String>,
+
+    /// Base Git ref for the new `orq/<slug>` worktree branch
+    #[arg(long, default_value = "HEAD")]
+    pub base_ref: String,
+
+    /// Override worktree directory path (default: <repo_root>/.orq/<slug>)
+    #[arg(long)]
+    pub worktree_dir: Option<PathBuf>,
+
+    /// Optional `hc` target machine (`hc run --on <machine>`)
+    #[arg(long)]
+    pub on: Option<String>,
+
+    /// Inline task text (mutually exclusive with --task-file)
+    #[arg(long)]
+    pub task: Option<String>,
+
+    /// Path to a file containing the task text (mutually exclusive with --task)
+    #[arg(long)]
+    pub task_file: Option<PathBuf>,
+
+    /// Pass `--no-notify` to `hc run` (suppress parent terminal notifications)
+    #[arg(long)]
+    pub no_notify: bool,
+
+    /// Skip the post-spawn `agy` "Trust this folder?" watcher
+    #[arg(long)]
+    pub no_auto_trust: bool,
+
+    /// Output JSON instead of human summary
+    #[arg(long)]
+    pub json: bool,
+
+    /// Path or command name for `herdr-core` (`hc`) binary
+    #[arg(long, env = "VESAPA_GALAXY_HC_BIN", default_value = "hc")]
+    pub hc_bin: String,
+
+    /// Path or command name for Antigravity (`agy`) binary
+    #[arg(long, env = "VESAPA_GALAXY_AGY_BIN", default_value = "agy")]
+    pub agy_bin: String,
+
+    /// Path or command name for Claude Code (`claude`) binary
+    #[arg(long, env = "VESAPA_GALAXY_CLAUDE_BIN", default_value = "claude")]
+    pub claude_bin: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunMeta {
+    pub slug: String,
+    pub repo_name: String,
+    pub repo_root: PathBuf,
+    pub worktree: PathBuf,
+    pub branch: String,
+    pub runtime: RuntimeKind,
+    pub role: RoleKind,
+    pub account: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub mode: Option<String>,
+    pub hc_address: String,
+    pub hc_name: String,
+    pub machine: Option<String>,
+    pub parent_terminal: Option<String>,
+    pub created_at: String,
+    pub prompt_file: PathBuf,
+    pub report_file: PathBuf,
+    pub learnings_file: PathBuf,
+    pub tmp_dir: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SpawnOutput {
+    #[serde(flatten)]
+    pub meta: RunMeta,
+    pub auto_trusted: bool,
+}
+
+struct RepoContext {
+    repo_name: String,
+    repo_root: PathBuf,
+    git_common_dir: PathBuf,
+}
+
+struct RollbackGuard<'a> {
+    hc: &'a HcClient,
+    slug: String,
+    repo_root: PathBuf,
+    worktree: PathBuf,
+    branch: String,
+    run_dir: PathBuf,
+    created_worktree: bool,
+    created_run_dir: bool,
+    launched_hc: bool,
+    armed: bool,
+}
+
+impl<'a> RollbackGuard<'a> {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    fn rollback(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+
+        if self.launched_hc {
+            let _ = self.hc.kill(&self.slug);
+            let _ = self.hc.rm(&self.slug);
+        }
+
+        if self.created_worktree {
+            let wt_removed = Command::new("git")
+                .arg("-C")
+                .arg(&self.repo_root)
+                .args(["worktree", "remove", "--force"])
+                .arg(&self.worktree)
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+
+            if !wt_removed {
+                let _ = fs::remove_dir_all(&self.worktree);
+                let _ = Command::new("git")
+                    .arg("-C")
+                    .arg(&self.repo_root)
+                    .args(["worktree", "prune"])
+                    .status();
+            }
+
+            let _ = Command::new("git")
+                .arg("-C")
+                .arg(&self.repo_root)
+                .args(["branch", "-D", &self.branch])
+                .status();
+        }
+
+        if self.created_run_dir {
+            let _ = fs::remove_dir_all(&self.run_dir);
+        }
+    }
+}
+
+impl Drop for RollbackGuard<'_> {
+    fn drop(&mut self) {
+        self.rollback();
+    }
+}
+
+/// Spawns a child worker or sub-orchestrator in an isolated git worktree via `hc run --bg`.
+pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutput> {
+    // 1. Validate slug
+    let slug = args.name.clone();
+    validate_slug(&slug)?;
+
+    // 2. Validate task (--task vs --task-file)
+    let task_text = resolve_task_text(args.task.as_deref(), args.task_file.as_deref())?;
+
+    // Validate runtime-specific flags early before mutating any state
+    if args.runtime == RuntimeKind::Claude && args.account.is_some() {
+        bail!("--account is only valid for --runtime agy (not claude)");
+    }
+
+    // 3. Resolve target git repository
+    let repo_ctx = resolve_repo(&args.repo)?;
+
+    // 4. Reject if a live terminal already exists for <slug> or existing meta.json
+    let run_dir = paths.run_dir(&slug)?;
+    check_no_duplicate_live_terminal(paths, hc, &slug, &run_dir)?;
+
+    // 5. Resolve agy account (if applicable) before creating worktree
+    let agy_bin = resolve_bin(&args.agy_bin, "agy");
+    let claude_bin = resolve_bin(&args.claude_bin, "claude");
+    let (resolved_account, agy_env_vars) = match args.runtime {
+        RuntimeKind::Agy => {
+            let acct = resolve_agy_account(paths, args.account.as_deref(), agy_bin)?;
+            let env_vars = accounts::build_agy_env(paths, &acct)?;
+            (Some(acct), env_vars)
+        }
+        RuntimeKind::Claude => (None, Vec::new()),
+    };
+
+    // 6. Compute worktree & branch paths and verify no collision
+    let branch = format!("orq/{slug}");
+    if git_branch_exists(&repo_ctx.repo_root, &branch)? {
+        bail!(
+            "git branch '{branch}' already exists in {}; choose a different --name or delete the branch first",
+            repo_ctx.repo_root.display()
+        );
+    }
+
+    let (worktree_path, using_default_orq_dir) =
+        compute_worktree_path(&repo_ctx.repo_root, &slug, args.worktree_dir.as_deref())?;
+    if fs::symlink_metadata(&worktree_path).is_ok() {
+        bail!("worktree path already exists: {}", worktree_path.display());
+    }
+
+    // Load role template before mutating git so template read errors fail cleanly
+    let template_text = load_role_template(paths, args.role)?;
+
+    // Create worktree (and ensure .orq/ is locally excluded)
+    if using_default_orq_dir {
+        ensure_orq_dir(&repo_ctx.repo_root)?;
+        ensure_orq_git_exclude(&repo_ctx.git_common_dir)?;
+    } else if let Some(parent) = worktree_path.parent() {
+        fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "failed to create parent directory for worktree {}",
+                worktree_path.display()
+            )
+        })?;
+    }
+
+    create_git_worktree(&repo_ctx.repo_root, &branch, &worktree_path, &args.base_ref)?;
+    let canonical_worktree = fs::canonicalize(&worktree_path).unwrap_or(worktree_path);
+
+    let mut guard = RollbackGuard {
+        hc,
+        slug: slug.clone(),
+        repo_root: repo_ctx.repo_root.clone(),
+        worktree: canonical_worktree.clone(),
+        branch: branch.clone(),
+        run_dir: run_dir.clone(),
+        created_worktree: true,
+        created_run_dir: false,
+        launched_hc: false,
+        armed: true,
+    };
+
+    // 7. Create runs/<slug> (0700) and runs/<slug>/tmp (0700) and render prompt.md (0600)
+    let created_run_dir = prepare_run_dirs(paths, &run_dir)?;
+    guard.created_run_dir = created_run_dir;
+
+    let tmp_dir = run_dir.join("tmp");
+    let prompt_file = run_dir.join("prompt.md");
+    let report_file = run_dir.join("report.md");
+    let learnings_file = run_dir.join("learnings.md");
+    let meta_file = run_dir.join("meta.json");
+
+    let env_parent_terminal = std::env::var("HC_TERMINAL_ID")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let prompt_text = render_prompt(&PromptContext {
+        slug: &slug,
+        repo_name: &repo_ctx.repo_name,
+        repo_root: &repo_ctx.repo_root,
+        worktree: &canonical_worktree,
+        branch: &branch,
+        role: args.role,
+        task_text: &task_text,
+        template_text: &template_text,
+        tmp_dir: &tmp_dir,
+        report_file: &report_file,
+        learnings_file: &learnings_file,
+        parent_terminal: env_parent_terminal.as_deref(),
+    });
+
+    write_file_atomic_0600(&prompt_file, prompt_text.as_bytes())?;
+
+    // 8. Build child command argv and call hc.run_bg
+    let child_argv = build_child_argv(
+        paths,
+        &args,
+        resolved_account.as_deref(),
+        &agy_env_vars,
+        agy_bin,
+        claude_bin,
+        &prompt_text,
+    );
+
+    let labels = vec![
+        ("galaxy".to_string(), "1".to_string()),
+        ("slug".to_string(), slug.clone()),
+        ("repo".to_string(), repo_ctx.repo_name.clone()),
+        ("role".to_string(), args.role.as_str().to_string()),
+        ("runtime".to_string(), args.runtime.as_str().to_string()),
+        (
+            "account".to_string(),
+            resolved_account
+                .clone()
+                .unwrap_or_else(|| "none".to_string()),
+        ),
+        ("branch".to_string(), branch.clone()),
+    ];
+
+    let hc_result = hc
+        .run_bg(&HcRunSpec {
+            name: slug.clone(),
+            cwd: canonical_worktree.clone(),
+            machine: args.on.clone(),
+            labels,
+            no_notify: args.no_notify,
+            argv: child_argv,
+        })
+        .with_context(|| format!("failed to launch child '{slug}' via `{}`", hc.bin()))?;
+
+    guard.launched_hc = true;
+
+    // 9. Write runs/<slug>/meta.json (0600, atomic)
+    let parent_terminal = hc_result
+        .parent
+        .clone()
+        .filter(|s| !s.is_empty())
+        .or(env_parent_terminal);
+
+    let meta = RunMeta {
+        slug: slug.clone(),
+        repo_name: repo_ctx.repo_name,
+        repo_root: repo_ctx.repo_root,
+        worktree: canonical_worktree,
+        branch,
+        runtime: args.runtime,
+        role: args.role,
+        account: resolved_account,
+        model: args.model,
+        effort: args.effort,
+        mode: args.mode,
+        hc_address: hc_result.address,
+        hc_name: hc_result.name,
+        machine: args.on,
+        parent_terminal,
+        created_at: utc_now_rfc3339(),
+        prompt_file,
+        report_file,
+        learnings_file,
+        tmp_dir,
+    };
+
+    let meta_bytes =
+        serde_json::to_vec_pretty(&meta).context("failed to serialize run metadata")?;
+    write_file_atomic_0600(&meta_file, &meta_bytes)?;
+
+    // Child is live and metadata is durably persisted; disarm rollback.
+    guard.disarm();
+
+    // 10. Bounded agy "Trust this folder?" watcher
+    let auto_trusted = if args.runtime == RuntimeKind::Agy && !args.no_auto_trust {
+        watch_and_auto_trust(hc, &slug)
+    } else {
+        false
+    };
+
+    Ok(SpawnOutput { meta, auto_trusted })
+}
+
+pub fn format_spawn_summary(output: &SpawnOutput) -> String {
+    let m = &output.meta;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Spawned '{}' ({}/{}) -> hc {} ({})",
+        m.slug,
+        m.runtime.as_str(),
+        m.role.as_str(),
+        m.hc_address,
+        m.hc_name
+    );
+    if let Some(acct) = m.account.as_deref() {
+        let _ = writeln!(out, "  account:   {acct}");
+    }
+    if let Some(machine) = m.machine.as_deref() {
+        let _ = writeln!(out, "  machine:   {machine}");
+    }
+    let _ = writeln!(
+        out,
+        "  repo:      {} ({})",
+        m.repo_name,
+        m.repo_root.display()
+    );
+    let _ = writeln!(out, "  branch:    {}", m.branch);
+    let _ = writeln!(out, "  worktree:  {}", m.worktree.display());
+    let _ = writeln!(out, "  prompt:    {}", m.prompt_file.display());
+    let _ = writeln!(out, "  report:    {}", m.report_file.display());
+    let _ = writeln!(out, "  learnings: {}", m.learnings_file.display());
+    let _ = writeln!(out, "  tmp:       {}", m.tmp_dir.display());
+    if m.runtime == RuntimeKind::Agy {
+        let _ = writeln!(
+            out,
+            "  trust:     {}",
+            if output.auto_trusted {
+                "auto-accepted"
+            } else {
+                "not prompted / skipped"
+            }
+        );
+    }
+    out
+}
+
+fn resolve_task_text(task: Option<&str>, task_file: Option<&Path>) -> Result<String> {
+    match (task, task_file) {
+        (Some(_), Some(_)) => bail!("specify either --task or --task-file, not both"),
+        (None, None) => bail!("a task is required: pass --task <text> or --task-file <path>"),
+        (Some(inline), None) => {
+            if inline.trim().is_empty() {
+                bail!("--task cannot be empty");
+            }
+            Ok(inline.to_string())
+        }
+        (None, Some(path)) => {
+            let content = fs::read_to_string(path)
+                .with_context(|| format!("failed to read --task-file {}", path.display()))?;
+            if content.trim().is_empty() {
+                bail!("--task-file {} is empty", path.display());
+            }
+            Ok(content)
+        }
+    }
+}
+
+fn resolve_repo(repo: &Path) -> Result<RepoContext> {
+    if !repo.exists() {
+        bail!("repository path does not exist: {}", repo.display());
+    }
+    if !repo.is_dir() {
+        bail!("repository path is not a directory: {}", repo.display());
+    }
+    let canonical_input = fs::canonicalize(repo)
+        .with_context(|| format!("failed to canonicalize repository path {}", repo.display()))?;
+
+    let toplevel_out = Command::new("git")
+        .arg("-C")
+        .arg(&canonical_input)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .with_context(|| format!("failed to execute `git` for {}", canonical_input.display()))?;
+
+    if !toplevel_out.status.success() {
+        let stderr = String::from_utf8_lossy(&toplevel_out.stderr)
+            .trim()
+            .to_string();
+        bail!(
+            "path is not inside a Git repository: {} ({stderr})",
+            repo.display()
+        );
+    }
+
+    let raw_toplevel = String::from_utf8_lossy(&toplevel_out.stdout)
+        .trim()
+        .to_string();
+    let repo_root =
+        fs::canonicalize(&raw_toplevel).unwrap_or_else(|_| PathBuf::from(&raw_toplevel));
+
+    let repo_name = repo_root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .with_context(|| {
+            format!(
+                "failed to derive repository name from {}",
+                repo_root.display()
+            )
+        })?;
+
+    let common_out = Command::new("git")
+        .arg("-C")
+        .arg(&repo_root)
+        .args(["rev-parse", "--git-common-dir"])
+        .output()
+        .with_context(|| {
+            format!(
+                "failed to resolve git common dir for {}",
+                repo_root.display()
+            )
+        })?;
+
+    if !common_out.status.success() {
+        let stderr = String::from_utf8_lossy(&common_out.stderr)
+            .trim()
+            .to_string();
+        bail!(
+            "failed to resolve git common dir for {}: {stderr}",
+            repo_root.display()
+        );
+    }
+
+    let common_raw = PathBuf::from(String::from_utf8_lossy(&common_out.stdout).trim());
+    let git_common_dir = if common_raw.is_absolute() {
+        common_raw
+    } else {
+        repo_root.join(common_raw)
+    };
+
+    Ok(RepoContext {
+        repo_name,
+        repo_root,
+        git_common_dir,
+    })
+}
+
+fn check_no_duplicate_live_terminal(
+    paths: &Paths,
+    hc: &HcClient,
+    slug: &str,
+    run_dir: &Path,
+) -> Result<()> {
+    // Reject symlinks on runs/ or runs/<slug> before inspecting metadata
+    let runs_dir = paths.runs_dir();
+    if let Ok(meta) = fs::symlink_metadata(&runs_dir) {
+        if meta.file_type().is_symlink() {
+            bail!(
+                "refusing to use symlinked runs directory: {}",
+                runs_dir.display()
+            );
+        }
+        if !meta.is_dir() {
+            bail!(
+                "runs path exists and is not a directory: {}",
+                runs_dir.display()
+            );
+        }
+    }
+    if let Ok(meta) = fs::symlink_metadata(run_dir) {
+        if meta.file_type().is_symlink() {
+            bail!(
+                "refusing to use symlinked run directory: {}",
+                run_dir.display()
+            );
+        }
+        if !meta.is_dir() {
+            bail!(
+                "run path exists and is not a directory: {}",
+                run_dir.display()
+            );
+        }
+    }
+
+    let terminals = hc.ls(true, &[])?;
+
+    if let Some(existing) = terminals
+        .iter()
+        .find(|t| t.name == slug && is_terminal_live(t))
+    {
+        bail!(
+            "a live hc terminal named '{slug}' already exists (address: {})",
+            existing.address
+        );
+    }
+
+    let meta_file = run_dir.join("meta.json");
+    if meta_file.is_file()
+        && let Ok(content) = fs::read_to_string(&meta_file)
+        && let Ok(existing_meta) = serde_json::from_str::<RunMeta>(&content)
+        && let Some(live) = terminals.iter().find(|t| {
+            is_terminal_live(t)
+                && (t.name == existing_meta.hc_name || t.address == existing_meta.hc_address)
+        })
+    {
+        bail!(
+            "run '{slug}' ({}) is already tracked by a live hc terminal '{}' ({})",
+            meta_file.display(),
+            live.name,
+            live.address
+        );
+    }
+
+    Ok(())
+}
+
+fn is_terminal_live(term: &HcTerminalSummary) -> bool {
+    term.state.as_deref() != Some("finished")
+}
+
+fn resolve_agy_account(paths: &Paths, requested: Option<&str>, agy_bin: &str) -> Result<String> {
+    match requested.unwrap_or("default") {
+        "default" => Ok("default".to_string()),
+        "auto" => {
+            let reports = accounts::query_usage(paths, None, agy_bin)?;
+            if let Some(best) = accounts::pick_best_account(&reports) {
+                return Ok(best.to_string());
+            }
+            if !reports.is_empty() && reports.iter().all(|r| r.error.is_some()) {
+                let details: Vec<String> = reports
+                    .iter()
+                    .map(|r| {
+                        format!(
+                            "{}: {}",
+                            r.name,
+                            r.error.as_deref().unwrap_or("unknown error")
+                        )
+                    })
+                    .collect();
+                bail!(
+                    "failed to auto-select an agy account (all usage checks failed): {}",
+                    details.join("; ")
+                );
+            }
+            Ok("default".to_string())
+        }
+        other => Ok(other.to_string()),
+    }
+}
+
+fn git_branch_exists(repo_root: &Path, branch: &str) -> Result<bool> {
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args([
+            "show-ref",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{branch}"),
+        ])
+        .status()
+        .with_context(|| {
+            format!(
+                "failed to check git branch '{branch}' in {}",
+                repo_root.display()
+            )
+        })?;
+    Ok(status.success())
+}
+
+fn compute_worktree_path(
+    repo_root: &Path,
+    slug: &str,
+    worktree_override: Option<&Path>,
+) -> Result<(PathBuf, bool)> {
+    match worktree_override {
+        Some(custom) => {
+            let resolved = if custom.is_absolute() {
+                custom.to_path_buf()
+            } else {
+                std::env::current_dir()
+                    .context("failed to determine current working directory")?
+                    .join(custom)
+            };
+            Ok((resolved, false))
+        }
+        None => Ok((repo_root.join(".orq").join(slug), true)),
+    }
+}
+
+fn ensure_orq_dir(repo_root: &Path) -> Result<()> {
+    let orq_dir = repo_root.join(".orq");
+    match fs::symlink_metadata(&orq_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!(
+                    "refusing to use symlinked .orq directory: {}",
+                    orq_dir.display()
+                );
+            }
+            if !meta.is_dir() {
+                bail!(
+                    ".orq path exists and is not a directory: {}",
+                    orq_dir.display()
+                );
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            DirBuilder::new()
+                .mode(0o755)
+                .create(&orq_dir)
+                .with_context(|| {
+                    format!("failed to create .orq directory {}", orq_dir.display())
+                })?;
+            fs::set_permissions(&orq_dir, fs::Permissions::from_mode(0o755)).with_context(
+                || format!("failed to set 0755 permissions on {}", orq_dir.display()),
+            )?;
+            Ok(())
+        }
+        Err(err) => Err(err)
+            .with_context(|| format!("failed to inspect .orq directory {}", orq_dir.display())),
+    }
+}
+
+fn ensure_orq_git_exclude(git_common_dir: &Path) -> Result<()> {
+    let info_dir = git_common_dir.join("info");
+    fs::create_dir_all(&info_dir)
+        .with_context(|| format!("failed to create git info directory {}", info_dir.display()))?;
+
+    let exclude_path = info_dir.join("exclude");
+    let existing = match fs::read_to_string(&exclude_path) {
+        Ok(content) => content,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!("failed to read git exclude file {}", exclude_path.display())
+            });
+        }
+    };
+
+    if existing
+        .lines()
+        .any(|line| matches!(line.trim(), ".orq/" | ".orq"))
+    {
+        return Ok(());
+    }
+
+    let mut updated = existing;
+    if !updated.is_empty() && !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    updated.push_str(".orq/\n");
+
+    fs::write(&exclude_path, updated).with_context(|| {
+        format!(
+            "failed to update git exclude file {}",
+            exclude_path.display()
+        )
+    })?;
+    Ok(())
+}
+
+fn create_git_worktree(
+    repo_root: &Path,
+    branch: &str,
+    worktree_path: &Path,
+    base_ref: &str,
+) -> Result<()> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["worktree", "add", "-b", branch])
+        .arg(worktree_path)
+        .arg(base_ref)
+        .output()
+        .with_context(|| {
+            format!(
+                "failed to run `git worktree add` for branch '{branch}' in {}",
+                repo_root.display()
+            )
+        })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        bail!(
+            "`git -C {} worktree add -b {branch} {} {base_ref}` failed: {stderr}",
+            repo_root.display(),
+            worktree_path.display()
+        );
+    }
+
+    Ok(())
+}
+
+fn prepare_run_dirs(paths: &Paths, run_dir: &Path) -> Result<bool> {
+    fs::create_dir_all(&paths.data_dir).with_context(|| {
+        format!(
+            "failed to create data directory {}",
+            paths.data_dir.display()
+        )
+    })?;
+
+    let runs_dir = paths.runs_dir();
+    ensure_private_dir(&runs_dir)?;
+
+    let created_run_dir = match fs::symlink_metadata(run_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!(
+                    "refusing to use symlinked run directory: {}",
+                    run_dir.display()
+                );
+            }
+            if !meta.is_dir() {
+                bail!(
+                    "run path exists and is not a directory: {}",
+                    run_dir.display()
+                );
+            }
+            set_mode_0700(run_dir)?;
+            false
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            DirBuilder::new()
+                .mode(0o700)
+                .create(run_dir)
+                .with_context(|| format!("failed to create run directory {}", run_dir.display()))?;
+            set_mode_0700(run_dir)?;
+            true
+        }
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("failed to inspect run directory {}", run_dir.display()));
+        }
+    };
+
+    let tmp_dir = run_dir.join("tmp");
+    ensure_private_dir(&tmp_dir)?;
+
+    Ok(created_run_dir)
+}
+
+fn ensure_private_dir(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!("refusing to use symlinked directory: {}", path.display());
+            }
+            if !meta.is_dir() {
+                bail!("path exists and is not a directory: {}", path.display());
+            }
+            set_mode_0700(path)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            DirBuilder::new()
+                .mode(0o700)
+                .create(path)
+                .with_context(|| format!("failed to create directory {}", path.display()))?;
+            set_mode_0700(path)
+        }
+        Err(err) => Err(err).with_context(|| format!("failed to inspect {}", path.display())),
+    }
+}
+
+fn set_mode_0700(path: &Path) -> Result<()> {
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+        .with_context(|| format!("failed to set 0700 permissions on {}", path.display()))
+}
+
+fn write_file_atomic_0600(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path
+        .parent()
+        .with_context(|| format!("path has no parent directory: {}", path.display()))?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("artifact");
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{pid}.{nanos}"));
+
+    let write_res: Result<()> = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp_path)
+            .with_context(|| format!("failed to create temp file {}", tmp_path.display()))?;
+        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("failed to set 0600 permissions on {}", tmp_path.display()))?;
+        file.write_all(bytes)
+            .with_context(|| format!("failed to write temp file {}", tmp_path.display()))?;
+        file.flush()
+            .with_context(|| format!("failed to flush temp file {}", tmp_path.display()))?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| {
+            format!(
+                "failed to atomically rename {} -> {}",
+                tmp_path.display(),
+                path.display()
+            )
+        });
+    }
+
+    Ok(())
+}
+
+fn load_role_template(paths: &Paths, role: RoleKind) -> Result<String> {
+    let template_path = paths.templates_dir().join(format!("{}.md", role.as_str()));
+    match fs::read_to_string(&template_path) {
+        Ok(custom) => Ok(custom),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(match role {
+            RoleKind::Worker => DEFAULT_WORKER_TEMPLATE.to_string(),
+            RoleKind::SubOrchestrator => DEFAULT_SUB_ORCHESTRATOR_TEMPLATE.to_string(),
+        }),
+        Err(err) => Err(err)
+            .with_context(|| format!("failed to read role template {}", template_path.display())),
+    }
+}
+
+struct PromptContext<'a> {
+    slug: &'a str,
+    repo_name: &'a str,
+    repo_root: &'a Path,
+    worktree: &'a Path,
+    branch: &'a str,
+    role: RoleKind,
+    task_text: &'a str,
+    template_text: &'a str,
+    tmp_dir: &'a Path,
+    report_file: &'a Path,
+    learnings_file: &'a Path,
+    parent_terminal: Option<&'a str>,
+}
+
+fn render_prompt(ctx: &PromptContext<'_>) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "# Task: {}", ctx.slug);
+    let _ = writeln!(out);
+    let _ = writeln!(out, "{}", ctx.task_text.trim_end());
+    let _ = writeln!(out);
+    let _ = writeln!(out, "## Role Rules ({})", ctx.role.as_str());
+    let _ = writeln!(out);
+    let _ = writeln!(out, "{}", ctx.template_text.trim_end());
+    let _ = writeln!(out);
+    let _ = writeln!(out, "## Execution Environment & Paths");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "- Slug: `{}`", ctx.slug);
+    let _ = writeln!(
+        out,
+        "- Repository: `{}` (main checkout: `{}` — DO NOT edit main checkout)",
+        ctx.repo_name,
+        ctx.repo_root.display()
+    );
+    let _ = writeln!(out, "- Assigned worktree: `{}`", ctx.worktree.display());
+    let _ = writeln!(out, "- Assigned branch: `{}`", ctx.branch);
+    let _ = writeln!(
+        out,
+        "- Scratch `tmp/` directory: `{}`",
+        ctx.tmp_dir.display()
+    );
+    let _ = writeln!(out, "- Final report file: `{}`", ctx.report_file.display());
+    let _ = writeln!(
+        out,
+        "- Optional learnings file: `{}`",
+        ctx.learnings_file.display()
+    );
+    match ctx.parent_terminal {
+        Some(parent) => {
+            let _ = writeln!(
+                out,
+                "- Parent terminal: `{parent}` (report completion or blockers via `hc send {parent} \"<status + report path>\"` or `hc send $HC_TERMINAL_ID \"...\"`)"
+            );
+        }
+        None => {
+            let _ = writeln!(
+                out,
+                "- Parent terminal: `$HC_TERMINAL_ID` when set (report completion or blockers via `hc send $HC_TERMINAL_ID \"<status + report path>\"`)"
+            );
+        }
+    }
+    out
+}
+
+fn build_child_argv(
+    paths: &Paths,
+    args: &SpawnArgs,
+    resolved_account: Option<&str>,
+    agy_env_vars: &[(String, String)],
+    agy_bin: &str,
+    claude_bin: &str,
+    prompt_text: &str,
+) -> Vec<String> {
+    match args.runtime {
+        RuntimeKind::Agy => {
+            let mut argv = Vec::new();
+            argv.push("env".to_string());
+            if resolved_account == Some("default") {
+                argv.push("-u".to_string());
+                argv.push("AGY_CLI_FORCE_FILE_TOKEN_STORAGE".to_string());
+                argv.push(format!("HOME={}", paths.real_home.display()));
+            } else {
+                for (k, v) in agy_env_vars {
+                    argv.push(format!("{k}={v}"));
+                }
+            }
+
+            argv.push(agy_bin.to_string());
+            if let Some(model) = args.model.as_deref() {
+                argv.push("--model".to_string());
+                argv.push(model.to_string());
+            }
+            if let Some(effort) = args.effort.as_deref() {
+                argv.push("--effort".to_string());
+                argv.push(effort.to_string());
+            }
+            if let Some(mode) = args.mode.as_deref() {
+                argv.push("--mode".to_string());
+                argv.push(mode.to_string());
+            }
+            argv.push("-i".to_string());
+            argv.push(prompt_text.to_string());
+            argv
+        }
+        RuntimeKind::Claude => {
+            let mut argv = vec![
+                claude_bin.to_string(),
+                "--name".to_string(),
+                args.name.clone(),
+            ];
+            if let Some(model) = args.model.as_deref() {
+                argv.push("--model".to_string());
+                argv.push(model.to_string());
+            }
+            if let Some(effort) = args.effort.as_deref() {
+                argv.push("--effort".to_string());
+                argv.push(effort.to_string());
+            }
+            if let Some(mode) = args.mode.as_deref() {
+                argv.push("--permission-mode".to_string());
+                argv.push(normalize_claude_permission_mode(mode).to_string());
+            }
+            argv.push(prompt_text.to_string());
+            argv
+        }
+    }
+}
+
+fn normalize_claude_permission_mode(mode: &str) -> &str {
+    match mode {
+        "accept-edits" => "acceptEdits",
+        "bypass-permissions" => "bypassPermissions",
+        "dont-ask" => "dontAsk",
+        other => other,
+    }
+}
+
+fn watch_and_auto_trust(hc: &HcClient, slug: &str) -> bool {
+    let wait_ms = std::env::var("VESAPA_GALAXY_TRUST_WAIT_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_TRUST_WAIT_MS);
+
+    if wait_ms == 0 {
+        return false;
+    }
+
+    let deadline = Instant::now() + Duration::from_millis(wait_ms);
+    let poll_interval = Duration::from_millis((wait_ms / 4).clamp(25, TRUST_POLL_MAX_INTERVAL_MS));
+
+    loop {
+        if let Ok(detail) = hc.get(slug) {
+            if let Some(status) = detail.status.as_ref()
+                && status.state.as_deref() == Some("blocked")
+                && status
+                    .msg
+                    .as_deref()
+                    .is_some_and(|m| m.to_ascii_lowercase().contains("trust this folder"))
+            {
+                match hc.keys(slug, &["enter"]) {
+                    Ok(()) => return true,
+                    Err(err) => {
+                        eprintln!(
+                            "warning: failed to auto-accept trust prompt for '{slug}': {err}"
+                        );
+                        return false;
+                    }
+                }
+            }
+            if detail.state.as_deref() == Some("finished") {
+                return false;
+            }
+        }
+
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let sleep_for = poll_interval.min(deadline - now);
+        std::thread::sleep(sleep_for);
+    }
+}
+
+fn resolve_bin<'a>(bin: &'a str, default: &'a str) -> &'a str {
+    let trimmed = bin.trim();
+    if trimmed.is_empty() { default } else { trimmed }
+}
+
+/// Formats the current UTC system time as an ISO-8601 / RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SSZ`).
+fn utc_now_rfc3339() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format_unix_secs_rfc3339(secs)
+}
+
+fn format_unix_secs_rfc3339(unix_secs: u64) -> String {
+    let days = (unix_secs / 86_400) as i64;
+    let secs_of_day = unix_secs % 86_400;
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+/// Howard Hinnant's `civil_from_days` algorithm: days since 1970-01-01 -> (year, month, day).
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    (year, m as u32, d as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_format_unix_secs_rfc3339_known_dates_and_leap_years() {
+        assert_eq!(format_unix_secs_rfc3339(0), "1970-01-01T00:00:00Z");
+        assert_eq!(
+            format_unix_secs_rfc3339(951_868_799),
+            "2000-02-29T23:59:59Z"
+        );
+        assert_eq!(
+            format_unix_secs_rfc3339(1_709_210_096),
+            "2024-02-29T12:34:56Z"
+        );
+        assert_eq!(
+            format_unix_secs_rfc3339(1_797_483_600),
+            "2026-12-17T05:00:00Z"
+        );
+    }
+
+    #[test]
+    fn test_normalize_claude_permission_mode() {
+        assert_eq!(
+            normalize_claude_permission_mode("accept-edits"),
+            "acceptEdits"
+        );
+        assert_eq!(
+            normalize_claude_permission_mode("bypass-permissions"),
+            "bypassPermissions"
+        );
+        assert_eq!(normalize_claude_permission_mode("dont-ask"), "dontAsk");
+        assert_eq!(normalize_claude_permission_mode("auto"), "auto");
+        assert_eq!(normalize_claude_permission_mode("plan"), "plan");
+    }
+}

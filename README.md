@@ -51,6 +51,46 @@ vesapa-galaxy accounts remove work-1 --force
 
 Override the `agy` binary path with `--agy-bin <bin>` or `VESAPA_GALAXY_AGY_BIN`.
 
+## Spawning Children (`vesapa-galaxy spawn`)
+
+Launch an isolated `agy` or `claude` child (`worker` or `sub-orchestrator`) inside
+a fresh Git worktree (`<repo>/.orq/<slug>` on branch `orq/<slug>`, ignored locally
+via `.git/info/exclude`) and a persistent background `hc` terminal:
+
+```sh
+# Spawn a scoped Antigravity worker on the highest-quota account
+vesapa-galaxy spawn \
+  --name auth-fix \
+  --repo /path/to/repo \
+  --runtime agy \
+  --account auto \
+  --mode auto \
+  --task "Fix token refresh race condition and add regression tests"
+
+# Spawn an autonomous Claude Code sub-orchestrator from a task file
+vesapa-galaxy spawn \
+  --name api-refactor \
+  --repo /path/to/repo \
+  --runtime claude \
+  --role sub-orchestrator \
+  --model opus \
+  --effort high \
+  --mode accept-edits \
+  --task-file ./task.md \
+  --json
+```
+
+Role templates default to built-in `worker` and `sub-orchestrator` rules and can be
+overridden at `~/.config/vesapa-galaxy/templates/{worker,sub-orchestrator}.md`.
+Run artifacts (`prompt.md`, `meta.json`, `tmp/`, `report.md`, `learnings.md`) are
+stored under `~/.local/share/vesapa-galaxy/runs/<slug>/` (`0700` dirs, `0600` files).
+For `agy` spawns, `spawn` briefly watches `hc get <slug>` and auto-accepts the
+initial `"Trust this folder?"` prompt once (skip with `--no-auto-trust` or tune
+wait via `VESAPA_GALAXY_TRUST_WAIT_MS`).
+
+Override binary paths with `--hc-bin`/`VESAPA_GALAXY_HC_BIN`,
+`--agy-bin`/`VESAPA_GALAXY_AGY_BIN`, and `--claude-bin`/`VESAPA_GALAXY_CLAUDE_BIN`.
+
 ## Development
 
 ```sh

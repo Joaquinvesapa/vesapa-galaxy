@@ -33,3 +33,37 @@ fn test_cli_version_reports_v2() {
         "unexpected version output: {stdout}"
     );
 }
+
+#[test]
+fn test_cli_spawn_help_lists_expected_options() {
+    let output = Command::new(env!("CARGO_BIN_EXE_vesapa-galaxy"))
+        .args(["spawn", "--help"])
+        .output()
+        .expect("run vesapa-galaxy spawn --help");
+
+    assert!(output.status.success(), "spawn --help should exit 0");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for flag in [
+        "--name",
+        "--repo",
+        "--runtime",
+        "--role",
+        "--account",
+        "--model",
+        "--effort",
+        "--mode",
+        "--base-ref",
+        "--worktree-dir",
+        "--on",
+        "--task",
+        "--task-file",
+        "--no-notify",
+        "--no-auto-trust",
+        "--json",
+    ] {
+        assert!(
+            stdout.contains(flag),
+            "expected spawn --help to mention '{flag}', got:\n{stdout}"
+        );
+    }
+}
