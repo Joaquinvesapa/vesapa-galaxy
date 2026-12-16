@@ -26,6 +26,31 @@ See [docs/architecture-v2.md](docs/architecture-v2.md) for the full design.
 cargo install --path . --locked
 ```
 
+## Multi-Account `agy` Profiles
+
+Manage isolated Antigravity (`agy`) profiles that isolate only `.gemini/`
+(`HOME=<isolated-home> AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`) while keeping your
+existing `git`, `ssh`, `cargo`, `rustup`, `go`, `npm`, and `XDG` tooling intact:
+
+```sh
+# Create an isolated profile and run interactive Google login
+vesapa-galaxy accounts add work-1
+vesapa-galaxy accounts add work-2 --no-login
+
+# List configured accounts (system `default` + isolated profiles)
+vesapa-galaxy accounts list
+vesapa-galaxy accounts list --json
+
+# Check 5h and weekly quota buckets in parallel across accounts
+vesapa-galaxy accounts usage
+vesapa-galaxy accounts usage --account work-1 --json
+
+# Remove an isolated profile (refuses when tokens/conversations exist unless --force)
+vesapa-galaxy accounts remove work-1 --force
+```
+
+Override the `agy` binary path with `--agy-bin <bin>` or `VESAPA_GALAXY_AGY_BIN`.
+
 ## Development
 
 ```sh

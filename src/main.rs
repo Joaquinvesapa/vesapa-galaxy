@@ -1,6 +1,7 @@
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
+use vesapa_galaxy::accounts;
 use vesapa_galaxy::paths::Paths;
 
 #[derive(Debug, Parser)]
@@ -53,20 +54,39 @@ enum Commands {
 #[derive(Debug, Subcommand)]
 enum AccountsAction {
     /// Create an isolated agy profile and run interactive Google login
-    Add { name: String },
+    Add {
+        /// Isolated profile name ([a-z0-9-_], 1..=32 chars; cannot be `default` or `auto`)
+        name: String,
+        /// Create the isolated profile directory without launching `agy acp --login`
+        #[arg(long)]
+        no_login: bool,
+        /// Path or command name for the Antigravity (`agy`) binary
+        #[arg(long, env = "VESAPA_GALAXY_AGY_BIN", default_value = "agy")]
+        agy_bin: String,
+    },
     /// List configured agy accounts (system default + isolated profiles)
     List {
+        /// Output JSON array
         #[arg(long)]
         json: bool,
     },
     /// Query 5h and weekly quota usage across configured agy accounts
     Usage {
+        /// Query only a single account (`default` or an isolated profile name)
+        #[arg(long)]
+        account: Option<String>,
+        /// Output JSON array
         #[arg(long)]
         json: bool,
+        /// Path or command name for the Antigravity (`agy`) binary
+        #[arg(long, env = "VESAPA_GALAXY_AGY_BIN", default_value = "agy")]
+        agy_bin: String,
     },
     /// Remove an isolated agy profile
     Remove {
+        /// Isolated profile name to remove
         name: String,
+        /// Remove even when saved OAuth credentials or conversations exist
         #[arg(long)]
         force: bool,
     },
@@ -82,10 +102,10 @@ enum BrainAction {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let _paths = Paths::resolve(cli.config_dir, cli.data_dir, None)?;
+    let paths = Paths::resolve(cli.config_dir, cli.data_dir, None)?;
 
     match cli.command {
-        Commands::Accounts { .. } => bail!("`accounts` is scheduled for T2"),
+        Commands::Accounts { action } => handle_accounts(&paths, action),
         Commands::Brain { .. } | Commands::Central => {
             bail!("`brain` and `central` are scheduled for Phase 3 (T6)")
         }
@@ -96,6 +116,52 @@ fn main() -> Result<()> {
         | Commands::Send
         | Commands::Close => {
             bail!("child lifecycle commands are scheduled for Phase 2 (T4-T5)")
+        }
+    }
+}
+
+fn handle_accounts(paths: &Paths, action: AccountsAction) -> Result<()> {
+    match action {
+        AccountsAction::Add {
+            name,
+            no_login,
+            agy_bin,
+        } => {
+            let info = accounts::add_account(paths, &name, no_login, &agy_bin)?;
+            println!(
+                "Added agy account '{}' at {} (token: {})",
+                info.name,
+                info.home.display(),
+                if info.has_token { "present" } else { "none" }
+            );
+            Ok(())
+        }
+        AccountsAction::List { json } => {
+            let list = accounts::list_accounts(paths)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&list)?);
+            } else {
+                print!("{}", accounts::format_accounts_table(&list));
+            }
+            Ok(())
+        }
+        AccountsAction::Usage {
+            account,
+            json,
+            agy_bin,
+        } => {
+            let reports = accounts::query_usage(paths, account.as_deref(), &agy_bin)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&reports)?);
+            } else {
+                print!("{}", accounts::format_usage_table(&reports));
+            }
+            Ok(())
+        }
+        AccountsAction::Remove { name, force } => {
+            let removed = accounts::remove_account(paths, &name, force)?;
+            println!("Removed agy account '{name}' at {}", removed.display());
+            Ok(())
         }
     }
 }
