@@ -95,7 +95,7 @@ pub struct CloseArgs {
     pub slug: String,
 
     /// Keep the Git worktree on disk (skips dirty-worktree removal)
-    #[arg(long)]
+    #[arg(long, conflicts_with = "delete_branch")]
     pub keep_worktree: bool,
 
     /// Delete the `orq/<slug>` Git branch after removing the worktree
