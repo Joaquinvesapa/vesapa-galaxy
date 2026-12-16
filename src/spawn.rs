@@ -25,8 +25,7 @@ Rules:
 - Never `git push`, open a PR, or merge unless the task explicitly authorizes it.
 - Before finishing, write a concise structured final report to your assigned `report.md` path.
 - If you discover reusable codebase gotchas, conventions, or automation ideas, record them in your assigned `learnings.md` path.
-- When finished or blocked, notify your parent terminal via:
-  `hc send $HC_TERMINAL_ID "<one-line status + report path>"`
+- When finished or blocked, notify your parent terminal using the exact command in the "Parent terminal" line of "Execution Environment & Paths" below. Do NOT use `$HC_TERMINAL_ID`, which refers to your own child terminal.
 "#;
 
 pub(crate) const DEFAULT_SUB_ORCHESTRATOR_TEMPLATE: &str = r#"You are an autonomous **sub-orchestrator** child session launched by `vesapa-galaxy`.
@@ -38,8 +37,7 @@ Rules:
 - Never `git push`, open a PR, or merge unless the task explicitly authorizes it.
 - Before finishing, write a concise structured final report to your assigned `report.md` path summarizing changes, verification evidence, and remaining risks.
 - Record reusable codebase discoveries, architecture notes, or automation ideas in your assigned `learnings.md` path for Central triage.
-- When finished or blocked, notify your parent terminal via:
-  `hc send $HC_TERMINAL_ID "<one-line status + report path>"`
+- When finished or blocked, notify your parent terminal using the exact command in the "Parent terminal" line of "Execution Environment & Paths" below. Do NOT use `$HC_TERMINAL_ID`, which refers to your own child terminal.
 "#;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
@@ -1046,13 +1044,13 @@ fn render_prompt(ctx: &PromptContext<'_>) -> String {
         Some(parent) => {
             let _ = writeln!(
                 out,
-                "- Parent terminal: `{parent}` (report completion or blockers via `hc send {parent} \"<status + report path>\"` or `hc send $HC_TERMINAL_ID \"...\"`)"
+                "- Parent terminal: `{parent}` (report completion or blockers via `hc send {parent} \"<status + report path>\"`)"
             );
         }
         None => {
             let _ = writeln!(
                 out,
-                "- Parent terminal: `$HC_TERMINAL_ID` when set (report completion or blockers via `hc send $HC_TERMINAL_ID \"<status + report path>\"`)"
+                "- Parent terminal: none (no parent terminal to notify; writing the final report file is enough)"
             );
         }
     }
@@ -1251,5 +1249,48 @@ mod tests {
         assert_eq!(normalize_claude_permission_mode("dont-ask"), "dontAsk");
         assert_eq!(normalize_claude_permission_mode("auto"), "auto");
         assert_eq!(normalize_claude_permission_mode("plan"), "plan");
+    }
+
+    #[test]
+    fn test_render_prompt_parent_terminal_notification() {
+        let base_ctx = |role, template_text, parent_terminal| PromptContext {
+            slug: "parent-notify",
+            repo_name: "demo-repo",
+            repo_root: Path::new("/tmp/demo-repo"),
+            worktree: Path::new("/tmp/demo-repo/.orq/parent-notify"),
+            branch: "orq/parent-notify",
+            role,
+            task_text: "Fix parent notification",
+            template_text,
+            tmp_dir: Path::new("/tmp/runs/parent-notify/tmp"),
+            report_file: Path::new("/tmp/runs/parent-notify/report.md"),
+            learnings_file: Path::new("/tmp/runs/parent-notify/learnings.md"),
+            parent_terminal,
+        };
+
+        for (role, template) in [
+            (RoleKind::Worker, DEFAULT_WORKER_TEMPLATE),
+            (RoleKind::SubOrchestrator, DEFAULT_SUB_ORCHESTRATOR_TEMPLATE),
+        ] {
+            let with_parent = render_prompt(&base_ctx(role, template, Some("t74")));
+            assert!(
+                with_parent.contains("hc send t74"),
+                "prompt with parent t74 should include `hc send t74`:\n{with_parent}"
+            );
+            assert!(
+                !with_parent.contains("hc send $HC_TERMINAL_ID"),
+                "prompt must never tell children to run `hc send $HC_TERMINAL_ID`:\n{with_parent}"
+            );
+
+            let without_parent = render_prompt(&base_ctx(role, template, None));
+            assert!(
+                without_parent.contains("Parent terminal: none"),
+                "prompt without parent should state there is no parent terminal:\n{without_parent}"
+            );
+            assert!(
+                !without_parent.contains("hc send $HC_TERMINAL_ID"),
+                "prompt without parent must never tell children to run `hc send $HC_TERMINAL_ID`:\n{without_parent}"
+            );
+        }
     }
 }

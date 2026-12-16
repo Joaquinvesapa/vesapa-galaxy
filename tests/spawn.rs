@@ -396,6 +396,8 @@ fn test_spawn_agy_isolated_account_creates_worktree_meta_prompt_and_auto_trusts(
     assert!(prompt_text.contains(&run_dir.join("learnings.md").to_string_lossy().to_string()));
     assert!(prompt_text.contains("hc send"));
     assert!(prompt_text.contains("t74"));
+    assert!(prompt_text.contains("hc send t74"));
+    assert!(!prompt_text.contains("hc send $HC_TERMINAL_ID"));
 
     let meta_on_disk: Value =
         serde_json::from_str(&fs::read_to_string(&meta_file).unwrap()).unwrap();
