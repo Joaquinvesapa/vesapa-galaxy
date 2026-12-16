@@ -15,7 +15,7 @@
    - **Antigravity (`agy`)** uses an implicit server-side KV cache with a **~5-minute retention cliff**, which fits bursty child execution (turns seconds apart) across multiple Google accounts, not an idle Central waiting between human replies.
    - Therefore: **Central holds the full project brain (`.md`)** and passes only the exact task slice, rules, and relevant open items to each child.
 3. **No custom daemon, no SQLite, no custom chat UI.**
-   `herdr-core` (`hc`) already provides persistent background terminals, bidirectional child-to-parent messaging (`hc send $HC_TERMINAL_ID`), non-polling waits (`hc wait --children all|any`), metadata labels (`--label k=v`), and multi-machine execution. `herdr-app` already provides native instant interactive handoff (`terminal.peek`, `terminal.keep`, `terminal.park`, `hc attach`) without killing/resuming headless processes.
+   `herdr-core` (`hc`) already provides persistent background terminals, bidirectional child-to-parent messaging (`hc send <parent terminal id>`), non-polling waits (`hc wait --children all|any`), metadata labels (`--label k=v`), and multi-machine execution. `herdr-app` already provides native instant interactive handoff (`terminal.peek`, `terminal.keep`, `terminal.park`, `hc attach`) without killing/resuming headless processes.
 4. **Native CLIs only — no `gentle-shell`, no HTTP OAuth proxies (CPA/ECPA).**
    - Central runs native `claude` directly inside `herdr-app` (native `/context`, `/compact`, `/usage`, zero translation bugs).
    - Children run native `claude` or native `agy -i` (interactive mode, ToS-compliant unmodified harness, zero stateless proxy bugs).
@@ -157,7 +157,7 @@ What `spawn` executes deterministically:
    - Task specification from Central
    - Role template (`worker.md` or `sub-orchestrator.md`)
    - Worktree/branch/tmp guardrails (never touch main checkout, never push/PR/merge unless explicitly authorized)
-   - Explicit reporting contract: write final structured findings to `runs/<slug>/report.md`, optional discoveries to `runs/<slug>/learnings.md`, and notify parent via `hc send $HC_TERMINAL_ID "<one-line status + report path>"` when done or blocked.
+   - Explicit reporting contract: write final structured findings to `runs/<slug>/report.md`, optional discoveries to `runs/<slug>/learnings.md`, and notify parent via `hc send <parent terminal id> "<one-line status + report path>"` when done or blocked.
 4. Launches the interactive agent via `hc run --bg`:
    - Labels attached: `galaxy=1`, `slug=<slug>`, `repo=<repo>`, `role=<role>`, `runtime=<runtime>`, `account=<acct>`, `worktree=<path>`, `run_dir=<path>`, `branch=orq/<slug>`.
    - For `claude`: `hc run --bg --name <slug> --cwd <worktree> --label ... claude --model <m> --effort <e> --permission-mode <mode> "<prompt>"`
@@ -201,7 +201,7 @@ No headless-to-interactive teardown/resume state machine is needed.
   - Strip legacy v1 daemon/SQLite/TUI crates from `main` (keep clean Rust workspace for v2 CLI).
 - **Phase 1 — Multi-Account `agy` Profiles & Live `hc` Verification**
   - Implement `vesapa-galaxy accounts add | list | usage | remove` with `.gemini/`-only isolation and dev-tool env/symlink preservation.
-  - Smoke-test `agy -i` inside `hc run --bg` end-to-end (verify startup, `git`/`ssh`/`cargo` access, `hc send $HC_TERMINAL_ID` callback, and `herdr-app` `peek`/`keep`).
+  - Smoke-test `agy -i` inside `hc run --bg` end-to-end (verify startup, `git`/`ssh`/`cargo` access, `hc send <parent terminal id>` callback, and `herdr-app` `peek`/`keep`).
 - **Phase 2 — Child Lifecycle CLI over `hc`**
   - Implement `spawn`, `ls`, `status`, `read`, `send`, `close` (worktree lifecycle, `runs/<slug>/tmp/` pruning, `worker` vs `sub-orchestrator` templates, `hc` label registry, safety guards on dirty worktrees).
 - **Phase 3 — Markdown Brain & Central Launcher**
