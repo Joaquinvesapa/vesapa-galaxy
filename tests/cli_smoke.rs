@@ -88,6 +88,30 @@ fn test_cli_lifecycle_subcommands_help_list_expected_options() {
                 "--hc-bin",
             ],
         ),
+        (&["brain", "--help"], &["init", "add-project", "status"]),
+        (&["brain", "init", "--help"], &["--force", "--json"]),
+        (
+            &["brain", "add-project", "--help"],
+            &["--repo", "--force", "--json"],
+        ),
+        (&["brain", "status", "--help"], &["--json"]),
+        (
+            &["central", "--help"],
+            &[
+                "--here",
+                "--init",
+                "--model",
+                "--effort",
+                "--autocompact",
+                "--name",
+                "--space",
+                "--resume",
+                "--claude-bin",
+                "--herdr-app-bin",
+                "--dry-run",
+                "--json",
+            ],
+        ),
     ];
 
     for (args, flags) in cases {

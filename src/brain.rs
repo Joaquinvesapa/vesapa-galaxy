@@ -1,0 +1,1018 @@
+use crate::paths::{Paths, validate_slug};
+use crate::spawn::{
+    DEFAULT_SUB_ORCHESTRATOR_TEMPLATE, DEFAULT_WORKER_TEMPLATE, write_file_atomic_0600,
+};
+use anyhow::{Context, Result, bail};
+use clap::Args;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::fs::{self, DirBuilder};
+use std::io;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+pub const DEFAULT_CONFIG_TOML: &str = r#"# vesapa-galaxy v2 configuration
+# Location: ~/.config/vesapa-galaxy/config.toml
+
+[central]
+# Claude Code model for the Central orchestrator (1h prompt cache on subscription sessions)
+model = "opus"
+# Default reasoning effort passed to Claude Code (`low`, `medium`, `high`, `xhigh`, `max`)
+effort = "high"
+# Optional autocompact threshold (`auto` or token count); leave commented to use Claude's default
+# autocompact = "auto"
+# Display name for the herdr-app tab and Claude session
+name = "Central"
+
+[defaults]
+# Preferred child runtime (`agy` or `claude`)
+runtime = "agy"
+# Default child autonomy role (`worker` or `sub-orchestrator`)
+role = "worker"
+# Default Antigravity account selector (`auto`, `default`, or isolated profile name)
+account = "auto"
+"#;
+
+pub const DEFAULT_ORCHESTRATOR_MD: &str = r#"# vesapa-galaxy Central Orchestrator
+
+You are **Central**, the top-level orchestrator running in native Claude Code.
+Your superpower is a warm **1-hour prompt cache** holding dense project knowledge while
+delegating surgical execution slices to isolated child sessions over `herdr-core` (`hc`).
+
+## 1. Keep Heavy Context in Central (1h Prompt Cache)
+
+- Read the relevant `projects/<repo>.md` files **once** near the start of a session so they stay warm in your prompt cache.
+- Do not dump entire project docs into child prompts; slice only the minimal task goal, exact constraints, and relevant `[slug]` entries from `projects/<repo>.open.md`.
+- Check `/context` periodically and run `/compact` when conversation turns grow heavy so your cached brain stays crisp.
+
+## 2. Delegate Surgical Slices via `vesapa-galaxy spawn`
+
+- Spawn each child into an isolated Git worktree (`orq/<slug>`) and background `hc` terminal:
+  ```sh
+  vesapa-galaxy spawn --name <slug> --repo <path> --runtime <agy|claude> --role <worker|sub-orchestrator> --task "<surgical slice>"
+  ```
+- Wait without polling using `hc wait --children any` (or `hc wait --children all`).
+- Check status and artifacts with `vesapa-galaxy ls`, `vesapa-galaxy status <slug>`, and `vesapa-galaxy read <slug>`.
+- Send follow-up guidance via `vesapa-galaxy send <slug> "<message>"`.
+
+## 3. Choose Role & Runtime Deliberately
+
+- **`--role worker`** (default): focused, bounded implementation or investigation; no nested subagents.
+- **`--role sub-orchestrator`**: multi-step or multi-module task where the child benefits from its own skills and nested subagents.
+- **`--runtime agy --account auto|<name>`**: preferred for bursty parallel child runs across multiple Google accounts (check quota first with `vesapa-galaxy accounts usage`; sticky 1 account per task).
+- **`--runtime claude`**: use for deep architectural reasoning or tasks needing Claude Code-specific skills.
+
+## 4. Inspect & Interactive Handoff (`herdr-app` / `hc`)
+
+Every child is a live interactive terminal in `hc`:
+- Peek without disrupting: `herdr-app do terminal.peek '{"terminal":"<slug>"}'`
+- Take over interactively: `herdr-app do terminal.keep '{"terminal":"<slug>","place":"right"}'` (or `hc attach <slug>`)
+- Park back to background: `herdr-app do terminal.park '{"terminal":"<slug>"}'`
+
+## 5. Close & Knowledge Promotion Loop
+
+- Close finished children cleanly with `vesapa-galaxy close <slug>` (refuses dirty worktrees unless `--force` or `--keep-worktree`, prunes heavy `tmp/` files, stops `hc`, preserves branch `orq/<slug>`, and appends `runs/<slug>/learnings.md` to `projects/<repo>.learnings.md`).
+- Periodically triage `projects/<repo>.learnings.md`: promote durable gotchas, conventions, and automation ideas into `projects/<repo>.md`, then remove promoted entries.
+- Prune resolved `[slug]` items from `projects/<repo>.open.md`.
+"#;
+
+#[derive(Debug, Clone, Args)]
+pub struct BrainInitArgs {
+    /// Overwrite existing config.toml, ORCHESTRATOR.md, and templates
+    #[arg(long)]
+    pub force: bool,
+
+    /// Output structured JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct BrainAddProjectArgs {
+    /// Project slug ([a-z0-9-_], 1..=32 chars, starting with a-z or 0-9)
+    pub name: String,
+
+    /// Optional repository path recorded in `projects/<name>.md`
+    #[arg(long)]
+    pub repo: Option<PathBuf>,
+
+    /// Overwrite existing project brain files
+    #[arg(long)]
+    pub force: bool,
+
+    /// Output structured JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct BrainStatusArgs {
+    /// Output structured JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct BrainConfig {
+    pub central: CentralConfig,
+    pub defaults: DefaultsConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct CentralConfig {
+    #[serde(default = "default_central_model")]
+    pub model: String,
+    #[serde(default = "default_central_effort")]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub autocompact: Option<String>,
+    #[serde(default = "default_central_name")]
+    pub name: String,
+}
+
+impl Default for CentralConfig {
+    fn default() -> Self {
+        Self {
+            model: default_central_model(),
+            effort: default_central_effort(),
+            autocompact: None,
+            name: default_central_name(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct DefaultsConfig {
+    #[serde(default = "default_runtime")]
+    pub runtime: String,
+    #[serde(default = "default_role")]
+    pub role: String,
+    #[serde(default = "default_account")]
+    pub account: String,
+}
+
+impl Default for DefaultsConfig {
+    fn default() -> Self {
+        Self {
+            runtime: default_runtime(),
+            role: default_role(),
+            account: default_account(),
+        }
+    }
+}
+
+fn default_central_model() -> String {
+    "opus".to_string()
+}
+
+fn default_central_effort() -> Option<String> {
+    Some("high".to_string())
+}
+
+fn default_central_name() -> String {
+    "Central".to_string()
+}
+
+fn default_runtime() -> String {
+    "agy".to_string()
+}
+
+fn default_role() -> String {
+    "worker".to_string()
+}
+
+fn default_account() -> String {
+    "auto".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BrainInitResult {
+    pub config_dir: PathBuf,
+    pub created: Vec<PathBuf>,
+    pub skipped: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BrainAddProjectResult {
+    pub project: String,
+    pub projects_dir: PathBuf,
+    pub created: Vec<PathBuf>,
+    pub skipped: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProjectBrainStatus {
+    pub name: String,
+    pub has_main_md: bool,
+    pub main_bytes: u64,
+    pub main_est_tokens: usize,
+    pub learnings_entries: usize,
+    pub learnings_bytes: u64,
+    pub open_items: usize,
+    pub open_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BrainStatus {
+    pub config_dir: PathBuf,
+    pub has_config_toml: bool,
+    pub has_orchestrator_md: bool,
+    pub orchestrator_bytes: u64,
+    pub orchestrator_est_tokens: usize,
+    pub has_worker_template: bool,
+    pub has_sub_orchestrator_template: bool,
+    pub projects: Vec<ProjectBrainStatus>,
+    pub total_est_tokens: usize,
+}
+
+/// Loads `config.toml` from `paths.config_dir`, returning defaults if `config.toml` does not exist.
+/// Refuses symlinked `config_dir` or `config.toml`.
+pub fn load_config(paths: &Paths) -> Result<BrainConfig> {
+    match fs::symlink_metadata(&paths.config_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!(
+                    "refusing to use symlinked config directory: {}",
+                    paths.config_dir.display()
+                );
+            }
+            if !meta.is_dir() {
+                bail!(
+                    "config path exists and is not a directory: {}",
+                    paths.config_dir.display()
+                );
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(BrainConfig::default()),
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!(
+                    "failed to inspect config directory {}",
+                    paths.config_dir.display()
+                )
+            });
+        }
+    }
+
+    let config_file = paths.config_file();
+    match fs::symlink_metadata(&config_file) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!(
+                    "refusing to read symlinked config file: {}",
+                    config_file.display()
+                );
+            }
+            if !meta.is_file() {
+                bail!(
+                    "config path exists and is not a regular file: {}",
+                    config_file.display()
+                );
+            }
+            let raw = fs::read_to_string(&config_file)
+                .with_context(|| format!("failed to read config file {}", config_file.display()))?;
+            let cfg: BrainConfig = toml::from_str(&raw).with_context(|| {
+                format!("failed to parse TOML config {}", config_file.display())
+            })?;
+            Ok(cfg)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(BrainConfig::default()),
+        Err(err) => Err(err)
+            .with_context(|| format!("failed to inspect config file {}", config_file.display())),
+    }
+}
+
+/// Initializes the Markdown brain under `paths.config_dir`.
+pub fn init_brain(paths: &Paths, force: bool) -> Result<BrainInitResult> {
+    ensure_config_dir_0700(&paths.config_dir)?;
+    ensure_private_subdir(&paths.projects_dir(), "projects")?;
+    ensure_private_subdir(&paths.templates_dir(), "templates")?;
+
+    let mut created = Vec::new();
+    let mut skipped = Vec::new();
+
+    let targets: [(PathBuf, &str); 4] = [
+        (paths.config_file(), DEFAULT_CONFIG_TOML),
+        (paths.orchestrator_md(), DEFAULT_ORCHESTRATOR_MD),
+        (
+            paths.templates_dir().join("worker.md"),
+            DEFAULT_WORKER_TEMPLATE,
+        ),
+        (
+            paths.templates_dir().join("sub-orchestrator.md"),
+            DEFAULT_SUB_ORCHESTRATOR_TEMPLATE,
+        ),
+    ];
+
+    for (path, content) in targets {
+        write_managed_file(&path, content, force, &mut created, &mut skipped)?;
+    }
+
+    Ok(BrainInitResult {
+        config_dir: paths.config_dir.clone(),
+        created,
+        skipped,
+    })
+}
+
+/// Scaffolds `projects/<name>.{md,learnings.md,open.md}` in the brain.
+pub fn add_project(
+    paths: &Paths,
+    name: &str,
+    repo: Option<&Path>,
+    force: bool,
+) -> Result<BrainAddProjectResult> {
+    validate_slug(name)?;
+    ensure_config_dir_0700(&paths.config_dir)?;
+    let projects_dir = paths.projects_dir();
+    ensure_private_subdir(&projects_dir, "projects")?;
+
+    let main_content = render_project_main_md(name, repo);
+    let learnings_content = render_project_learnings_md(name);
+    let open_content = render_project_open_md(name);
+
+    let mut created = Vec::new();
+    let mut skipped = Vec::new();
+
+    let targets = [
+        (projects_dir.join(format!("{name}.md")), main_content),
+        (
+            projects_dir.join(format!("{name}.learnings.md")),
+            learnings_content,
+        ),
+        (projects_dir.join(format!("{name}.open.md")), open_content),
+    ];
+
+    for (path, content) in targets {
+        write_managed_file(&path, &content, force, &mut created, &mut skipped)?;
+    }
+
+    Ok(BrainAddProjectResult {
+        project: name.to_string(),
+        projects_dir,
+        created,
+        skipped,
+    })
+}
+
+/// Inspects brain files and projects, computing byte sizes, estimated token counts,
+/// pending learnings entries, and open items.
+pub fn brain_status(paths: &Paths) -> Result<BrainStatus> {
+    match fs::symlink_metadata(&paths.config_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!(
+                    "refusing to inspect symlinked config directory: {}",
+                    paths.config_dir.display()
+                );
+            }
+            if !meta.is_dir() {
+                bail!(
+                    "config path exists and is not a directory: {}",
+                    paths.config_dir.display()
+                );
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Ok(BrainStatus {
+                config_dir: paths.config_dir.clone(),
+                has_config_toml: false,
+                has_orchestrator_md: false,
+                orchestrator_bytes: 0,
+                orchestrator_est_tokens: 0,
+                has_worker_template: false,
+                has_sub_orchestrator_template: false,
+                projects: Vec::new(),
+                total_est_tokens: 0,
+            });
+        }
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!(
+                    "failed to inspect config directory {}",
+                    paths.config_dir.display()
+                )
+            });
+        }
+    }
+
+    let has_config_toml = check_regular_file_no_symlink(&paths.config_file())?;
+
+    let orchestrator_path = paths.orchestrator_md();
+    let (has_orchestrator_md, orchestrator_bytes, orchestrator_est_tokens) =
+        match inspect_and_read_file_no_symlink(&orchestrator_path)? {
+            Some((bytes, content)) => (true, bytes, estimate_tokens(&content)),
+            None => (false, 0, 0),
+        };
+
+    let templates_dir = paths.templates_dir();
+    let (has_worker_template, has_sub_orchestrator_template) =
+        match fs::symlink_metadata(&templates_dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    bail!(
+                        "refusing to inspect symlinked templates directory: {}",
+                        templates_dir.display()
+                    );
+                }
+                if !meta.is_dir() {
+                    bail!(
+                        "templates path exists and is not a directory: {}",
+                        templates_dir.display()
+                    );
+                }
+                (
+                    check_regular_file_no_symlink(&templates_dir.join("worker.md"))?,
+                    check_regular_file_no_symlink(&templates_dir.join("sub-orchestrator.md"))?,
+                )
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => (false, false),
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "failed to inspect templates directory {}",
+                        templates_dir.display()
+                    )
+                });
+            }
+        };
+
+    let projects = scan_projects_dir(&paths.projects_dir())?;
+    let total_est_tokens =
+        orchestrator_est_tokens + projects.iter().map(|p| p.main_est_tokens).sum::<usize>();
+
+    Ok(BrainStatus {
+        config_dir: paths.config_dir.clone(),
+        has_config_toml,
+        has_orchestrator_md,
+        orchestrator_bytes,
+        orchestrator_est_tokens,
+        has_worker_template,
+        has_sub_orchestrator_template,
+        projects,
+        total_est_tokens,
+    })
+}
+
+pub fn format_init_result(res: &BrainInitResult) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "Brain directory: {}", res.config_dir.display());
+    if !res.created.is_empty() {
+        let _ = writeln!(out, "Created ({}):", res.created.len());
+        for path in &res.created {
+            let _ = writeln!(out, "  + {}", path.display());
+        }
+    }
+    if !res.skipped.is_empty() {
+        let _ = writeln!(out, "Skipped ({}, already present):", res.skipped.len());
+        for path in &res.skipped {
+            let _ = writeln!(out, "  = {}", path.display());
+        }
+    }
+    out
+}
+
+pub fn format_add_project_result(res: &BrainAddProjectResult) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Project '{}' in {}",
+        res.project,
+        res.projects_dir.display()
+    );
+    if !res.created.is_empty() {
+        let _ = writeln!(out, "Created ({}):", res.created.len());
+        for path in &res.created {
+            let _ = writeln!(out, "  + {}", path.display());
+        }
+    }
+    if !res.skipped.is_empty() {
+        let _ = writeln!(out, "Skipped ({}, already present):", res.skipped.len());
+        for path in &res.skipped {
+            let _ = writeln!(out, "  = {}", path.display());
+        }
+    }
+    out
+}
+
+pub fn format_brain_status(status: &BrainStatus) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "Brain: {}", status.config_dir.display());
+    let _ = writeln!(
+        out,
+        "  config.toml:              {}",
+        present_label(status.has_config_toml)
+    );
+    let _ = writeln!(
+        out,
+        "  ORCHESTRATOR.md:          {} ({} bytes, ~{} tokens)",
+        present_label(status.has_orchestrator_md),
+        status.orchestrator_bytes,
+        status.orchestrator_est_tokens
+    );
+    let _ = writeln!(
+        out,
+        "  templates/worker.md:      {}",
+        present_label(status.has_worker_template)
+    );
+    let _ = writeln!(
+        out,
+        "  templates/sub-orch...md:  {}",
+        present_label(status.has_sub_orchestrator_template)
+    );
+    let _ = writeln!(
+        out,
+        "  Central cache footprint:  ~{} tokens (ORCHESTRATOR.md + main projects/*.md)",
+        status.total_est_tokens
+    );
+    let _ = writeln!(out);
+
+    if status.projects.is_empty() {
+        let _ = writeln!(
+            out,
+            "Projects: none (run `vesapa-galaxy brain add-project <name>` to scaffold one)"
+        );
+        return out;
+    }
+
+    let headers = [
+        "PROJECT",
+        "MAIN.MD",
+        "MAIN_BYTES",
+        "EST_TOKENS",
+        "LEARNINGS",
+        "OPEN_ITEMS",
+    ];
+    let rows: Vec<[String; 6]> = status
+        .projects
+        .iter()
+        .map(|p| {
+            [
+                p.name.clone(),
+                if p.has_main_md { "yes" } else { "no" }.to_string(),
+                p.main_bytes.to_string(),
+                p.main_est_tokens.to_string(),
+                p.learnings_entries.to_string(),
+                p.open_items.to_string(),
+            ]
+        })
+        .collect();
+
+    let mut widths = headers.map(str::len);
+    for row in &rows {
+        for (i, cell) in row.iter().enumerate() {
+            if cell.len() > widths[i] {
+                widths[i] = cell.len();
+            }
+        }
+    }
+
+    let _ = writeln!(
+        out,
+        "{:<w0$}  {:<w1$}  {:>w2$}  {:>w3$}  {:>w4$}  {:>w5$}",
+        headers[0],
+        headers[1],
+        headers[2],
+        headers[3],
+        headers[4],
+        headers[5],
+        w0 = widths[0],
+        w1 = widths[1],
+        w2 = widths[2],
+        w3 = widths[3],
+        w4 = widths[4],
+        w5 = widths[5],
+    );
+    for row in &rows {
+        let _ = writeln!(
+            out,
+            "{:<w0$}  {:<w1$}  {:>w2$}  {:>w3$}  {:>w4$}  {:>w5$}",
+            row[0],
+            row[1],
+            row[2],
+            row[3],
+            row[4],
+            row[5],
+            w0 = widths[0],
+            w1 = widths[1],
+            w2 = widths[2],
+            w3 = widths[3],
+            w4 = widths[4],
+            w5 = widths[5],
+        );
+    }
+
+    out
+}
+
+fn present_label(present: bool) -> &'static str {
+    if present { "present" } else { "missing" }
+}
+
+pub(crate) fn estimate_tokens(text: &str) -> usize {
+    text.chars().count().div_ceil(4)
+}
+
+fn render_project_main_md(name: &str, repo: Option<&Path>) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "# {name}");
+    let _ = writeln!(out);
+    if let Some(repo_path) = repo {
+        let _ = writeln!(out, "- **Repo**: `{}`", repo_path.display());
+        let _ = writeln!(out);
+    }
+    let _ = writeln!(out, "## Overview");
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "_Concise summary of what `{name}` does and its primary goals._"
+    );
+    let _ = writeln!(out);
+    let _ = writeln!(out, "## Architecture");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "_Key modules, data flow, and external dependencies._");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "## Conventions");
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "_Coding style, error handling, testing conventions, and invariants._"
+    );
+    let _ = writeln!(out);
+    let _ = writeln!(out, "## Commands");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "_Build, lint, format, and test commands._");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "## Guardrails");
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "_Safety boundaries, sensitive paths, and things children must not touch._"
+    );
+    out
+}
+
+fn render_project_learnings_md(name: &str) -> String {
+    format!(
+        "# {name} — Child Learnings Inbox\n\n\
+         Child sessions append discoveries and automation ideas here on `vesapa-galaxy close`.\n\
+         Central triages entries into `projects/{name}.md` and removes promoted items.\n"
+    )
+}
+
+fn render_project_open_md(name: &str) -> String {
+    format!(
+        "# {name} — Open Items\n\n\
+         Track tagged open items here so Central injects only relevant items into each child.\n\
+         Format each item on its own line as `- [slug] Short description of open work`.\n"
+    )
+}
+
+fn ensure_config_dir_0700(config_dir: &Path) -> Result<()> {
+    match fs::symlink_metadata(config_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!(
+                    "refusing to use symlinked config directory: {}",
+                    config_dir.display()
+                );
+            }
+            if !meta.is_dir() {
+                bail!(
+                    "config path exists and is not a directory: {}",
+                    config_dir.display()
+                );
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            if let Some(parent) = config_dir.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent).with_context(|| {
+                    format!(
+                        "failed to create parent directory for config_dir {}",
+                        parent.display()
+                    )
+                })?;
+            }
+            DirBuilder::new()
+                .mode(0o700)
+                .create(config_dir)
+                .with_context(|| {
+                    format!("failed to create config directory {}", config_dir.display())
+                })?;
+            fs::set_permissions(config_dir, fs::Permissions::from_mode(0o700)).with_context(
+                || {
+                    format!(
+                        "failed to set 0700 permissions on config directory {}",
+                        config_dir.display()
+                    )
+                },
+            )?;
+            Ok(())
+        }
+        Err(err) => Err(err).with_context(|| {
+            format!(
+                "failed to inspect config directory {}",
+                config_dir.display()
+            )
+        }),
+    }
+}
+
+fn ensure_private_subdir(dir: &Path, label: &str) -> Result<()> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!(
+                    "refusing to use symlinked {label} directory: {}",
+                    dir.display()
+                );
+            }
+            if !meta.is_dir() {
+                bail!(
+                    "{label} path exists and is not a directory: {}",
+                    dir.display()
+                );
+            }
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).with_context(|| {
+                format!(
+                    "failed to set 0700 permissions on {label} directory {}",
+                    dir.display()
+                )
+            })?;
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            DirBuilder::new()
+                .mode(0o700)
+                .create(dir)
+                .with_context(|| format!("failed to create {label} directory {}", dir.display()))?;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).with_context(|| {
+                format!(
+                    "failed to set 0700 permissions on {label} directory {}",
+                    dir.display()
+                )
+            })?;
+            Ok(())
+        }
+        Err(err) => Err(err)
+            .with_context(|| format!("failed to inspect {label} directory {}", dir.display())),
+    }
+}
+
+fn write_managed_file(
+    path: &Path,
+    content: &str,
+    force: bool,
+    created: &mut Vec<PathBuf>,
+    skipped: &mut Vec<PathBuf>,
+) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!("refusing to write symlinked file: {}", path.display());
+            }
+            if !meta.is_file() {
+                bail!(
+                    "target path exists and is not a regular file: {}",
+                    path.display()
+                );
+            }
+            if !force {
+                skipped.push(path.to_path_buf());
+                return Ok(());
+            }
+            write_file_atomic_0600(path, content.as_bytes())?;
+            created.push(path.to_path_buf());
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            write_file_atomic_0600(path, content.as_bytes())?;
+            created.push(path.to_path_buf());
+            Ok(())
+        }
+        Err(err) => Err(err).with_context(|| format!("failed to inspect {}", path.display())),
+    }
+}
+
+fn check_regular_file_no_symlink(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!("refusing to inspect symlinked file: {}", path.display());
+            }
+            Ok(meta.is_file())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err).with_context(|| format!("failed to inspect {}", path.display())),
+    }
+}
+
+fn inspect_and_read_file_no_symlink(path: &Path) -> Result<Option<(u64, String)>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!("refusing to read symlinked file: {}", path.display());
+            }
+            if !meta.is_file() {
+                bail!("path exists and is not a regular file: {}", path.display());
+            }
+            let content = fs::read_to_string(path)
+                .with_context(|| format!("failed to read {}", path.display()))?;
+            Ok(Some((meta.len(), content)))
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err).with_context(|| format!("failed to inspect {}", path.display())),
+    }
+}
+
+#[derive(Default)]
+struct ProjectPaths {
+    main: Option<PathBuf>,
+    learnings: Option<PathBuf>,
+    open: Option<PathBuf>,
+}
+
+fn scan_projects_dir(projects_dir: &Path) -> Result<Vec<ProjectBrainStatus>> {
+    match fs::symlink_metadata(projects_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!(
+                    "refusing to scan symlinked projects directory: {}",
+                    projects_dir.display()
+                );
+            }
+            if !meta.is_dir() {
+                bail!(
+                    "projects path exists and is not a directory: {}",
+                    projects_dir.display()
+                );
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!(
+                    "failed to inspect projects directory {}",
+                    projects_dir.display()
+                )
+            });
+        }
+    }
+
+    let mut grouped: BTreeMap<String, ProjectPaths> = BTreeMap::new();
+    let entries = fs::read_dir(projects_dir).with_context(|| {
+        format!(
+            "failed to read projects directory {}",
+            projects_dir.display()
+        )
+    })?;
+
+    for entry in entries {
+        let entry = entry.with_context(|| {
+            format!(
+                "failed to read entry in projects directory {}",
+                projects_dir.display()
+            )
+        })?;
+        let Some(file_name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if file_name.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => continue,
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            continue;
+        }
+
+        if let Some(stem) = file_name.strip_suffix(".learnings.md") {
+            if !stem.is_empty() {
+                grouped.entry(stem.to_string()).or_default().learnings = Some(path);
+            }
+        } else if let Some(stem) = file_name.strip_suffix(".open.md") {
+            if !stem.is_empty() {
+                grouped.entry(stem.to_string()).or_default().open = Some(path);
+            }
+        } else if let Some(stem) = file_name.strip_suffix(".md")
+            && !stem.is_empty()
+        {
+            grouped.entry(stem.to_string()).or_default().main = Some(path);
+        }
+    }
+
+    let mut results = Vec::with_capacity(grouped.len());
+    for (name, files) in grouped {
+        let (has_main_md, main_bytes, main_est_tokens) = match files.main.as_deref() {
+            Some(path) => {
+                let content = fs::read_to_string(path)
+                    .with_context(|| format!("failed to read {}", path.display()))?;
+                let bytes = content.len() as u64;
+                let tokens = estimate_tokens(&content);
+                (true, bytes, tokens)
+            }
+            None => (false, 0, 0),
+        };
+
+        let (learnings_entries, learnings_bytes) = match files.learnings.as_deref() {
+            Some(path) => {
+                let content = fs::read_to_string(path)
+                    .with_context(|| format!("failed to read {}", path.display()))?;
+                let entries = content.lines().filter(|l| l.starts_with("## ")).count();
+                (entries, content.len() as u64)
+            }
+            None => (0, 0),
+        };
+
+        let (open_items, open_bytes) = match files.open.as_deref() {
+            Some(path) => {
+                let content = fs::read_to_string(path)
+                    .with_context(|| format!("failed to read {}", path.display()))?;
+                let items = content.lines().filter(|l| l.starts_with("- ")).count();
+                (items, content.len() as u64)
+            }
+            None => (0, 0),
+        };
+
+        results.push(ProjectBrainStatus {
+            name,
+            has_main_md,
+            main_bytes,
+            main_est_tokens,
+            learnings_entries,
+            learnings_bytes,
+            open_items,
+            open_bytes,
+        });
+    }
+
+    Ok(results)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn test_default_config_toml_parses_to_default_struct() {
+        let parsed: BrainConfig = toml::from_str(DEFAULT_CONFIG_TOML).expect("parse default toml");
+        assert_eq!(parsed, BrainConfig::default());
+    }
+
+    #[test]
+    fn test_partial_config_toml_fills_defaults() {
+        let parsed: BrainConfig =
+            toml::from_str("[central]\nmodel = \"sonnet\"\n").expect("parse partial toml");
+        assert_eq!(parsed.central.model, "sonnet");
+        assert_eq!(parsed.central.effort.as_deref(), Some("high"));
+        assert_eq!(parsed.central.autocompact, None);
+        assert_eq!(parsed.central.name, "Central");
+        assert_eq!(parsed.defaults.runtime, "agy");
+        assert_eq!(parsed.defaults.role, "worker");
+        assert_eq!(parsed.defaults.account, "auto");
+    }
+
+    #[test]
+    fn test_load_config_reports_path_on_invalid_toml() {
+        let tmp = TempDir::new().unwrap();
+        let cfg_dir = tmp.path().join("cfg");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        let cfg_file = cfg_dir.join("config.toml");
+        fs::write(&cfg_file, "[central\nmodel = ").unwrap();
+
+        let paths = Paths::resolve(
+            Some(cfg_dir),
+            Some(tmp.path().join("data")),
+            Some(tmp.path().join("home")),
+        )
+        .unwrap();
+
+        let err = load_config(&paths).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("config.toml"),
+            "error should name config.toml: {msg}"
+        );
+    }
+
+    #[test]
+    fn test_estimate_tokens_formula() {
+        assert_eq!(estimate_tokens(""), 0);
+        assert_eq!(estimate_tokens("a"), 1);
+        assert_eq!(estimate_tokens("abcd"), 1);
+        assert_eq!(estimate_tokens("abcde"), 2);
+        assert_eq!(estimate_tokens("123456789"), 3);
+    }
+}

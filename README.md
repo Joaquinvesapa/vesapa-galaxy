@@ -26,6 +26,51 @@ See [docs/architecture-v2.md](docs/architecture-v2.md) for the full design.
 cargo install --path . --locked
 ```
 
+## Markdown Brain (`vesapa-galaxy brain`)
+
+Initialize and inspect the portable Markdown brain under `~/.config/vesapa-galaxy/`
+(`config.toml`, `ORCHESTRATOR.md`, `templates/{worker,sub-orchestrator}.md`, and
+`projects/<name>.{md,learnings.md,open.md}`):
+
+```sh
+# Initialize the brain directory (idempotent; add --force to reset defaults)
+vesapa-galaxy brain init
+vesapa-galaxy brain init --json
+
+# Scaffold project docs, learnings inbox, and tagged open items
+vesapa-galaxy brain add-project my-service --repo /path/to/my-service
+vesapa-galaxy brain add-project my-service --force --json
+
+# Inspect brain health, estimated Central prompt-cache tokens, pending learnings, and open items
+vesapa-galaxy brain status
+vesapa-galaxy brain status --json
+```
+
+## Central Orchestrator (`vesapa-galaxy central`)
+
+Launch native Claude Code (Opus 5.5 by default) pointed at your Markdown brain
+with `--append-system-prompt` (combining `ORCHESTRATOR.md` and a live `## Brain Index`)
+inside a new `herdr-app` tab or directly in the current terminal:
+
+```sh
+# Open Central in a new herdr-app tab (auto-initializing the brain on first run)
+vesapa-galaxy central --init
+
+# Open Central in a specific herdr-app space with overrides
+vesapa-galaxy central --space galaxy --model opus --effort high --autocompact auto
+
+# Launch directly in the current terminal (no herdr-app required)
+vesapa-galaxy central --here
+
+# Resume an existing Claude session or inspect the exact launch plan first
+vesapa-galaxy central --resume Central --here
+vesapa-galaxy central --dry-run --json
+```
+
+Defaults are read from `~/.config/vesapa-galaxy/config.toml` (`[central]` and `[defaults]`).
+Override binary paths with `--claude-bin`/`VESAPA_GALAXY_CLAUDE_BIN` and
+`--herdr-app-bin`/`VESAPA_GALAXY_HERDR_APP_BIN`.
+
 ## Multi-Account `agy` Profiles
 
 Manage isolated Antigravity (`agy`) profiles that isolate only `.gemini/`

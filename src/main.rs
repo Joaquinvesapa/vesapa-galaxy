@@ -1,7 +1,9 @@
-use anyhow::{Result, bail};
+use anyhow::Result;
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use vesapa_galaxy::accounts;
+use vesapa_galaxy::brain::{self, BrainAddProjectArgs, BrainInitArgs, BrainStatusArgs};
+use vesapa_galaxy::central::{self, CentralArgs};
 use vesapa_galaxy::hc::HcClient;
 use vesapa_galaxy::lifecycle::{self, CloseArgs, LsArgs, ReadArgs, SendArgs, StatusArgs};
 use vesapa_galaxy::paths::Paths;
@@ -39,7 +41,7 @@ enum Commands {
         action: BrainAction,
     },
     /// Launch or attach the Central Claude Code Opus orchestrator
-    Central,
+    Central(Box<CentralArgs>),
     /// Spawn a child worker or sub-orchestrator in an isolated git worktree via hc
     Spawn(Box<SpawnArgs>),
     /// List active vesapa-galaxy children from hc labels
@@ -97,10 +99,12 @@ enum AccountsAction {
 
 #[derive(Debug, Subcommand)]
 enum BrainAction {
-    /// Initialize ~/.config/vesapa-galaxy/ with default ORCHESTRATOR.md and templates
-    Init,
-    /// Show brain projects, estimated sizes, and pending learnings
-    Status,
+    /// Initialize ~/.config/vesapa-galaxy/ with default config.toml, ORCHESTRATOR.md, and templates
+    Init(BrainInitArgs),
+    /// Scaffold projects/<name>.{md,learnings.md,open.md} in the Markdown brain
+    AddProject(BrainAddProjectArgs),
+    /// Show brain projects, estimated token sizes, and pending learnings
+    Status(BrainStatusArgs),
 }
 
 fn main() -> Result<()> {
@@ -109,16 +113,59 @@ fn main() -> Result<()> {
 
     match cli.command {
         Commands::Accounts { action } => handle_accounts(&paths, action),
+        Commands::Brain { action } => handle_brain(&paths, action),
+        Commands::Central(args) => handle_central(&paths, *args),
         Commands::Spawn(args) => handle_spawn(&paths, *args),
         Commands::Ls(args) => handle_ls(&paths, args),
         Commands::Status(args) => handle_status(&paths, args),
         Commands::Read(args) => handle_read(&paths, args),
         Commands::Send(args) => handle_send(args),
         Commands::Close(args) => handle_close(&paths, args),
-        Commands::Brain { .. } | Commands::Central => {
-            bail!("`brain` and `central` are scheduled for Phase 3 (T6)")
+    }
+}
+
+fn handle_brain(paths: &Paths, action: BrainAction) -> Result<()> {
+    match action {
+        BrainAction::Init(args) => {
+            let result = brain::init_brain(paths, args.force)?;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            } else {
+                print!("{}", brain::format_init_result(&result));
+            }
+            Ok(())
+        }
+        BrainAction::AddProject(args) => {
+            let result = brain::add_project(paths, &args.name, args.repo.as_deref(), args.force)?;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            } else {
+                print!("{}", brain::format_add_project_result(&result));
+            }
+            Ok(())
+        }
+        BrainAction::Status(args) => {
+            let status = brain::brain_status(paths)?;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&status)?);
+            } else {
+                print!("{}", brain::format_brain_status(&status));
+            }
+            Ok(())
         }
     }
+}
+
+fn handle_central(paths: &Paths, args: CentralArgs) -> Result<()> {
+    let result = central::run_central(paths, &args)?;
+    if args.dry_run || !args.here {
+        if args.json {
+            println!("{}", serde_json::to_string_pretty(&result)?);
+        } else {
+            print!("{}", central::format_central_result(&result));
+        }
+    }
+    Ok(())
 }
 
 fn handle_ls(paths: &Paths, args: LsArgs) -> Result<()> {

@@ -15,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const DEFAULT_TRUST_WAIT_MS: u64 = 4_000;
 const TRUST_POLL_MAX_INTERVAL_MS: u64 = 250;
 
-pub const DEFAULT_WORKER_TEMPLATE: &str = r#"You are a scoped **worker** child session launched by `vesapa-galaxy`.
+pub(crate) const DEFAULT_WORKER_TEMPLATE: &str = r#"You are a scoped **worker** child session launched by `vesapa-galaxy`.
 
 Rules:
 - Follow only the assigned task. Do not expand scope or perform unrelated refactors.
@@ -29,7 +29,7 @@ Rules:
   `hc send $HC_TERMINAL_ID "<one-line status + report path>"`
 "#;
 
-pub const DEFAULT_SUB_ORCHESTRATOR_TEMPLATE: &str = r#"You are an autonomous **sub-orchestrator** child session launched by `vesapa-galaxy`.
+pub(crate) const DEFAULT_SUB_ORCHESTRATOR_TEMPLATE: &str = r#"You are an autonomous **sub-orchestrator** child session launched by `vesapa-galaxy`.
 
 Rules:
 - You MAY use your own skills, tools, and nested subagents to plan, implement, and verify the assigned task inside your assigned worktree and branch.
