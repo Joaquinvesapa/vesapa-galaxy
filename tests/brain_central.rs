@@ -528,11 +528,9 @@ fn test_central_here_runs_claude_directly_in_config_dir() {
     assert!(captured.windows(2).any(|w| w == ["--name", "Central"]));
     assert!(captured.iter().any(|a| a == "--append-system-prompt"));
 
-    // Non-zero claude exit code propagates as failure
+    // Non-zero claude exit code propagates exact numeric exit code
     let fail = env.run_with_env(&["central", "--here"], &[("FAKE_CLAUDE_EXIT_CODE", "7")]);
-    assert!(!fail.status.success());
-    let stderr = String::from_utf8_lossy(&fail.stderr);
-    assert!(stderr.contains("7"), "expected exit code 7 in: {stderr}");
+    assert_eq!(fail.status.code(), Some(7));
 
     // Dry-run in --here mode reports mode="here" and null herdr_payload
     let dry_here = env.run(&["central", "--here", "--dry-run", "--json"]);
@@ -600,4 +598,245 @@ fn test_brain_add_project_validates_slug_idempotency_and_fresh_zero_counts() {
     let second_json: Value = serde_json::from_slice(&second.stdout).unwrap();
     assert_eq!(second_json["created"].as_array().unwrap().len(), 0);
     assert_eq!(second_json["skipped"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn test_brain_init_and_add_project_set_0600_file_permissions() {
+    let env = BrainCentralTestEnv::new();
+
+    let init = env.run(&["brain", "init"]);
+    assert!(
+        init.status.success(),
+        "brain init failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+
+    for rel in [
+        "config.toml",
+        "ORCHESTRATOR.md",
+        "templates/worker.md",
+        "templates/sub-orchestrator.md",
+    ] {
+        let path = env.config_dir.join(rel);
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "expected 0600 on {}", path.display());
+    }
+
+    let add = env.run(&["brain", "add-project", "perm-check"]);
+    assert!(
+        add.status.success(),
+        "brain add-project failed: {}",
+        String::from_utf8_lossy(&add.stderr)
+    );
+
+    for rel in [
+        "projects/perm-check.md",
+        "projects/perm-check.learnings.md",
+        "projects/perm-check.open.md",
+    ] {
+        let path = env.config_dir.join(rel);
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "expected 0600 on {}", path.display());
+    }
+}
+
+#[test]
+fn test_brain_init_and_add_project_force_do_not_mutate_on_symlink_failure() {
+    let env = BrainCentralTestEnv::new();
+    assert!(env.run(&["brain", "init"]).status.success());
+
+    // Customize earlier init targets
+    let config_path = env.config_dir.join("config.toml");
+    let orch_path = env.config_dir.join("ORCHESTRATOR.md");
+    let worker_tpl_path = env.config_dir.join("templates/worker.md");
+    let sub_tpl_path = env.config_dir.join("templates/sub-orchestrator.md");
+
+    let custom_config = "# custom config sentinel\n[central]\nmodel = \"opus\"\n";
+    let custom_orch = "# Custom Orchestrator Sentinel\n";
+    let custom_worker = "# Custom Worker Template Sentinel\n";
+    fs::write(&config_path, custom_config).unwrap();
+    fs::write(&orch_path, custom_orch).unwrap();
+    fs::write(&worker_tpl_path, custom_worker).unwrap();
+
+    // Replace the last init target with a symlink
+    let ext_sub = env._root.path().join("external-sub.md");
+    fs::write(&ext_sub, "EXTERNAL SUB DO NOT TOUCH\n").unwrap();
+    fs::remove_file(&sub_tpl_path).unwrap();
+    symlink(&ext_sub, &sub_tpl_path).unwrap();
+
+    let init_fail = env.run(&["brain", "init", "--force"]);
+    assert!(
+        !init_fail.status.success(),
+        "brain init --force must fail when a later target is a symlink"
+    );
+    let init_stderr = String::from_utf8_lossy(&init_fail.stderr);
+    assert!(
+        init_stderr.contains("symlink"),
+        "expected symlink error, got: {init_stderr}"
+    );
+    assert_eq!(fs::read_to_string(&config_path).unwrap(), custom_config);
+    assert_eq!(fs::read_to_string(&orch_path).unwrap(), custom_orch);
+    assert_eq!(fs::read_to_string(&worker_tpl_path).unwrap(), custom_worker);
+    assert_eq!(
+        fs::read_to_string(&ext_sub).unwrap(),
+        "EXTERNAL SUB DO NOT TOUCH\n"
+    );
+
+    // Replace the symlink with a directory on the last target -> also must not mutate earlier files
+    fs::remove_file(&sub_tpl_path).unwrap();
+    fs::create_dir(&sub_tpl_path).unwrap();
+    let dir_fail = env.run(&["brain", "init", "--force"]);
+    assert!(
+        !dir_fail.status.success(),
+        "brain init --force must fail when a later target is a directory"
+    );
+    assert_eq!(fs::read_to_string(&config_path).unwrap(), custom_config);
+    assert_eq!(fs::read_to_string(&orch_path).unwrap(), custom_orch);
+    assert_eq!(fs::read_to_string(&worker_tpl_path).unwrap(), custom_worker);
+    fs::remove_dir(&sub_tpl_path).unwrap();
+
+    // Now test add-project --force atomicity when the last project file is a symlink
+    assert!(env.run(&["brain", "add-project", "alpha"]).status.success());
+    let main_md = env.config_dir.join("projects/alpha.md");
+    let learnings_md = env.config_dir.join("projects/alpha.learnings.md");
+    let open_md = env.config_dir.join("projects/alpha.open.md");
+
+    let custom_main = "# Custom Alpha Main\n";
+    let custom_learnings = "# Custom Alpha Learnings\n";
+    fs::write(&main_md, custom_main).unwrap();
+    fs::write(&learnings_md, custom_learnings).unwrap();
+
+    let ext_open = env._root.path().join("external-open.md");
+    fs::write(&ext_open, "EXTERNAL OPEN DO NOT TOUCH\n").unwrap();
+    fs::remove_file(&open_md).unwrap();
+    symlink(&ext_open, &open_md).unwrap();
+
+    let add_fail = env.run(&["brain", "add-project", "alpha", "--force"]);
+    assert!(
+        !add_fail.status.success(),
+        "brain add-project --force must fail when a later target is a symlink"
+    );
+    let add_stderr = String::from_utf8_lossy(&add_fail.stderr);
+    assert!(
+        add_stderr.contains("symlink"),
+        "expected symlink error, got: {add_stderr}"
+    );
+    assert_eq!(fs::read_to_string(&main_md).unwrap(), custom_main);
+    assert_eq!(fs::read_to_string(&learnings_md).unwrap(), custom_learnings);
+    assert_eq!(
+        fs::read_to_string(&ext_open).unwrap(),
+        "EXTERNAL OPEN DO NOT TOUCH\n"
+    );
+}
+
+#[test]
+fn test_central_here_propagates_exact_exit_code() {
+    let env = BrainCentralTestEnv::new();
+    assert!(env.run(&["brain", "init"]).status.success());
+
+    for expected in [42, 7, 0] {
+        let code_str = expected.to_string();
+        let out = env.run_with_env(
+            &["central", "--here"],
+            &[("FAKE_CLAUDE_EXIT_CODE", &code_str)],
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(expected),
+            "expected exact exit code {expected}, got {:?}; stderr: {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn test_central_rejects_conflicting_and_empty_cli_flags() {
+    let env = BrainCentralTestEnv::new();
+
+    // Validation must fail BEFORE --init creates brain files
+    let pre_init_conflict = env.run(&["central", "--init", "--here", "--json"]);
+    assert!(!pre_init_conflict.status.success());
+    let pre_stderr = String::from_utf8_lossy(&pre_init_conflict.stderr);
+    assert!(
+        pre_stderr.contains("--json cannot be used with --here unless --dry-run is also set"),
+        "unexpected stderr: {pre_stderr}"
+    );
+    assert!(
+        !env.config_dir.join("ORCHESTRATOR.md").exists(),
+        "--init must not mutate config_dir when CLI flags are invalid"
+    );
+
+    assert!(env.run(&["brain", "init"]).status.success());
+
+    // --here conflicts with --space
+    let here_space = env.run(&["central", "--here", "--space", "galaxy"]);
+    assert!(!here_space.status.success());
+    let hs_stderr = String::from_utf8_lossy(&here_space.stderr);
+    assert!(
+        hs_stderr.contains("--space") && hs_stderr.contains("--here"),
+        "expected conflict error mentioning --space and --here, got: {hs_stderr}"
+    );
+
+    // --here + --json without --dry-run is rejected
+    let here_json = env.run(&["central", "--here", "--json"]);
+    assert!(!here_json.status.success());
+    let hj_stderr = String::from_utf8_lossy(&here_json.stderr);
+    assert!(
+        hj_stderr.contains("--json cannot be used with --here unless --dry-run is also set"),
+        "unexpected stderr: {hj_stderr}"
+    );
+
+    // --here + --json + --dry-run remains allowed
+    let here_json_dry = env.run(&["central", "--here", "--json", "--dry-run"]);
+    assert!(
+        here_json_dry.status.success(),
+        "--here --json --dry-run should succeed: {}",
+        String::from_utf8_lossy(&here_json_dry.stderr)
+    );
+
+    // Empty / whitespace-only values for string flags are rejected
+    for (flag, value) in [
+        ("--model", ""),
+        ("--effort", "   "),
+        ("--autocompact", ""),
+        ("--name", "   "),
+        ("--resume", ""),
+        ("--space", ""),
+    ] {
+        let out = env.run(&["central", "--dry-run", flag, value]);
+        assert!(
+            !out.status.success(),
+            "expected `central --dry-run {flag} {value:?}` to fail"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(flag),
+            "expected stderr to mention {flag}, got: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn test_config_toml_rejects_unknown_fields() {
+    let env = BrainCentralTestEnv::new();
+    assert!(env.run(&["brain", "init"]).status.success());
+
+    for (toml_body, expected_field) in [
+        ("unknown_top = true\n", "unknown_top"),
+        ("[central]\nmodle = \"opus\"\n", "modle"),
+        ("[defaults]\nrol = \"worker\"\n", "rol"),
+    ] {
+        fs::write(env.config_dir.join("config.toml"), toml_body).unwrap();
+        let out = env.run(&["central", "--dry-run"]);
+        assert!(
+            !out.status.success(),
+            "expected unknown field `{expected_field}` to fail config parsing"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("config.toml") && stderr.contains(expected_field),
+            "expected config.toml and `{expected_field}` in stderr, got: {stderr}"
+        );
+    }
 }

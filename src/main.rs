@@ -1,6 +1,7 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
+use std::process::ExitCode;
 use vesapa_galaxy::accounts;
 use vesapa_galaxy::brain::{self, BrainAddProjectArgs, BrainInitArgs, BrainStatusArgs};
 use vesapa_galaxy::central::{self, CentralArgs};
@@ -107,20 +108,54 @@ enum BrainAction {
     Status(BrainStatusArgs),
 }
 
-fn main() -> Result<()> {
+fn main() -> ExitCode {
+    match run() {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("Error: {err:?}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<ExitCode> {
     let cli = Cli::parse();
     let paths = Paths::resolve(cli.config_dir, cli.data_dir, None)?;
 
     match cli.command {
-        Commands::Accounts { action } => handle_accounts(&paths, action),
-        Commands::Brain { action } => handle_brain(&paths, action),
+        Commands::Accounts { action } => {
+            handle_accounts(&paths, action)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Brain { action } => {
+            handle_brain(&paths, action)?;
+            Ok(ExitCode::SUCCESS)
+        }
         Commands::Central(args) => handle_central(&paths, *args),
-        Commands::Spawn(args) => handle_spawn(&paths, *args),
-        Commands::Ls(args) => handle_ls(&paths, args),
-        Commands::Status(args) => handle_status(&paths, args),
-        Commands::Read(args) => handle_read(&paths, args),
-        Commands::Send(args) => handle_send(args),
-        Commands::Close(args) => handle_close(&paths, args),
+        Commands::Spawn(args) => {
+            handle_spawn(&paths, *args)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Ls(args) => {
+            handle_ls(&paths, args)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Status(args) => {
+            handle_status(&paths, args)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Read(args) => {
+            handle_read(&paths, args)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Send(args) => {
+            handle_send(args)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Close(args) => {
+            handle_close(&paths, args)?;
+            Ok(ExitCode::SUCCESS)
+        }
     }
 }
 
@@ -156,7 +191,7 @@ fn handle_brain(paths: &Paths, action: BrainAction) -> Result<()> {
     }
 }
 
-fn handle_central(paths: &Paths, args: CentralArgs) -> Result<()> {
+fn handle_central(paths: &Paths, args: CentralArgs) -> Result<ExitCode> {
     let result = central::run_central(paths, &args)?;
     if args.dry_run || !args.here {
         if args.json {
@@ -164,8 +199,14 @@ fn handle_central(paths: &Paths, args: CentralArgs) -> Result<()> {
         } else {
             print!("{}", central::format_central_result(&result));
         }
+        return Ok(ExitCode::SUCCESS);
     }
-    Ok(())
+
+    Ok(match result.exit_code {
+        Some(0) | None => ExitCode::SUCCESS,
+        Some(code) if (1..=255).contains(&code) => ExitCode::from(code as u8),
+        Some(code) => ExitCode::from((code as u8).max(1)),
+    })
 }
 
 fn handle_ls(paths: &Paths, args: LsArgs) -> Result<()> {

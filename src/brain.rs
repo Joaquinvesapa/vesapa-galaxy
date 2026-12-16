@@ -114,14 +114,14 @@ pub struct BrainStatusArgs {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct BrainConfig {
     pub central: CentralConfig,
     pub defaults: DefaultsConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct CentralConfig {
     #[serde(default = "default_central_model")]
     pub model: String,
@@ -145,7 +145,7 @@ impl Default for CentralConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct DefaultsConfig {
     #[serde(default = "default_runtime")]
     pub runtime: String,
@@ -292,10 +292,7 @@ pub fn init_brain(paths: &Paths, force: bool) -> Result<BrainInitResult> {
     ensure_private_subdir(&paths.projects_dir(), "projects")?;
     ensure_private_subdir(&paths.templates_dir(), "templates")?;
 
-    let mut created = Vec::new();
-    let mut skipped = Vec::new();
-
-    let targets: [(PathBuf, &str); 4] = [
+    let targets = vec![
         (paths.config_file(), DEFAULT_CONFIG_TOML),
         (paths.orchestrator_md(), DEFAULT_ORCHESTRATOR_MD),
         (
@@ -308,9 +305,7 @@ pub fn init_brain(paths: &Paths, force: bool) -> Result<BrainInitResult> {
         ),
     ];
 
-    for (path, content) in targets {
-        write_managed_file(&path, content, force, &mut created, &mut skipped)?;
-    }
+    let (created, skipped) = write_managed_files(targets, force)?;
 
     Ok(BrainInitResult {
         config_dir: paths.config_dir.clone(),
@@ -335,10 +330,7 @@ pub fn add_project(
     let learnings_content = render_project_learnings_md(name);
     let open_content = render_project_open_md(name);
 
-    let mut created = Vec::new();
-    let mut skipped = Vec::new();
-
-    let targets = [
+    let targets = vec![
         (projects_dir.join(format!("{name}.md")), main_content),
         (
             projects_dir.join(format!("{name}.learnings.md")),
@@ -347,9 +339,7 @@ pub fn add_project(
         (projects_dir.join(format!("{name}.open.md")), open_content),
     ];
 
-    for (path, content) in targets {
-        write_managed_file(&path, &content, force, &mut created, &mut skipped)?;
-    }
+    let (created, skipped) = write_managed_files(targets, force)?;
 
     Ok(BrainAddProjectResult {
         project: name.to_string(),
@@ -766,13 +756,7 @@ fn ensure_private_subdir(dir: &Path, label: &str) -> Result<()> {
     }
 }
 
-fn write_managed_file(
-    path: &Path,
-    content: &str,
-    force: bool,
-    created: &mut Vec<PathBuf>,
-    skipped: &mut Vec<PathBuf>,
-) -> Result<()> {
+fn validate_managed_target(path: &Path) -> Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -784,21 +768,36 @@ fn write_managed_file(
                     path.display()
                 );
             }
-            if !force {
-                skipped.push(path.to_path_buf());
-                return Ok(());
-            }
-            write_file_atomic_0600(path, content.as_bytes())?;
-            created.push(path.to_path_buf());
-            Ok(())
+            Ok(true)
         }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            write_file_atomic_0600(path, content.as_bytes())?;
-            created.push(path.to_path_buf());
-            Ok(())
-        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(err) => Err(err).with_context(|| format!("failed to inspect {}", path.display())),
     }
+}
+
+fn write_managed_files<S: AsRef<str>>(
+    targets: Vec<(PathBuf, S)>,
+    force: bool,
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+    // Pre-validate every target path before mutating any file on disk.
+    let mut planned = Vec::with_capacity(targets.len());
+    for (path, content) in targets {
+        let exists = validate_managed_target(&path)?;
+        planned.push((path, content, exists));
+    }
+
+    let mut created = Vec::new();
+    let mut skipped = Vec::new();
+    for (path, content, exists) in planned {
+        if exists && !force {
+            skipped.push(path);
+        } else {
+            write_file_atomic_0600(&path, content.as_ref().as_bytes())?;
+            created.push(path);
+        }
+    }
+
+    Ok((created, skipped))
 }
 
 fn check_regular_file_no_symlink(path: &Path) -> Result<bool> {

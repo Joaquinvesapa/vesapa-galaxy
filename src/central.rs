@@ -37,7 +37,7 @@ pub struct CentralArgs {
     pub name: Option<String>,
 
     /// Optional `herdr-app` space id or name for `tab.new`
-    #[arg(long)]
+    #[arg(long, conflicts_with = "here")]
     pub space: Option<String>,
 
     /// Optional Claude session id or name to pass `--resume <session>`
@@ -77,10 +77,26 @@ pub struct CentralLaunchResult {
     pub launched: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub herdr_output: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
 }
 
 /// Resolves and launches (or dry-runs) the Central Claude Code orchestrator.
 pub fn run_central(paths: &Paths, args: &CentralArgs) -> Result<CentralLaunchResult> {
+    if args.here && args.space.is_some() {
+        bail!("--space cannot be used with --here");
+    }
+    if args.here && args.json && !args.dry_run {
+        bail!("--json cannot be used with --here unless --dry-run is also set");
+    }
+
+    let cli_model = validate_optional_non_empty("--model", &args.model)?;
+    let cli_effort = validate_optional_non_empty("--effort", &args.effort)?;
+    let cli_autocompact = validate_optional_non_empty("--autocompact", &args.autocompact)?;
+    let cli_name = validate_optional_non_empty("--name", &args.name)?;
+    let cli_resume = validate_optional_non_empty("--resume", &args.resume)?;
+    let cli_space = validate_optional_non_empty("--space", &args.space)?;
+
     ensure_orchestrator_ready(paths, args.init)?;
 
     let config = brain::load_config(paths)?;
@@ -99,27 +115,17 @@ pub fn run_central(paths: &Paths, args: &CentralArgs) -> Result<CentralLaunchRes
     let claude_bin = resolve_bin(&args.claude_bin, "claude");
     let herdr_app_bin = resolve_bin(&args.herdr_app_bin, "herdr-app");
 
-    let model = pick_non_empty(args.model.as_deref(), Some(config.central.model.as_str()))
+    let model = cli_model
+        .or_else(|| non_empty_trimmed(Some(config.central.model.as_str())))
         .unwrap_or_else(|| "opus".to_string());
-    let effort = pick_non_empty(args.effort.as_deref(), config.central.effort.as_deref());
-    let autocompact = pick_non_empty(
-        args.autocompact.as_deref(),
-        config.central.autocompact.as_deref(),
-    );
-    let name = pick_non_empty(args.name.as_deref(), Some(config.central.name.as_str()))
+    let effort = cli_effort.or_else(|| non_empty_trimmed(config.central.effort.as_deref()));
+    let autocompact =
+        cli_autocompact.or_else(|| non_empty_trimmed(config.central.autocompact.as_deref()));
+    let name = cli_name
+        .or_else(|| non_empty_trimmed(Some(config.central.name.as_str())))
         .unwrap_or_else(|| "Central".to_string());
-    let resume = args
-        .resume
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let space = args
-        .space
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+    let resume = cli_resume;
+    let space = cli_space;
 
     let config_dir_str = paths.config_dir.to_string_lossy().into_owned();
     let mut argv = vec![
@@ -181,6 +187,7 @@ pub fn run_central(paths: &Paths, args: &CentralArgs) -> Result<CentralLaunchRes
             dry_run: true,
             launched: false,
             herdr_output: None,
+            exit_code: None,
         });
     }
 
@@ -193,18 +200,30 @@ pub fn run_central(paths: &Paths, args: &CentralArgs) -> Result<CentralLaunchRes
                 format!("failed to execute `{claude_bin}` in {}", plan.cwd.display())
             })?;
 
-        if !status.success() {
-            match status.code() {
-                Some(code) => bail!("`{claude_bin}` exited with code {code}"),
-                None => bail!("`{claude_bin}` terminated by signal"),
+        let exit_code = match status.code() {
+            Some(code) => code,
+            None => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::process::ExitStatusExt;
+                    match status.signal() {
+                        Some(sig) => 128 + sig,
+                        None => bail!("`{claude_bin}` terminated by signal"),
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    bail!("`{claude_bin}` terminated by signal");
+                }
             }
-        }
+        };
 
         return Ok(CentralLaunchResult {
             plan,
             dry_run: false,
             launched: true,
             herdr_output: None,
+            exit_code: Some(exit_code),
         });
     }
 
@@ -240,6 +259,7 @@ pub fn run_central(paths: &Paths, args: &CentralArgs) -> Result<CentralLaunchRes
         dry_run: false,
         launched: true,
         herdr_output: (!herdr_stdout.is_empty()).then_some(herdr_stdout),
+        exit_code: None,
     })
 }
 
@@ -386,10 +406,21 @@ fn render_central_system_prompt(
     out
 }
 
-fn pick_non_empty(override_val: Option<&str>, fallback: Option<&str>) -> Option<String> {
-    override_val
-        .or(fallback)
-        .map(str::trim)
+fn validate_optional_non_empty(flag_name: &str, value: &Option<String>) -> Result<Option<String>> {
+    match value.as_deref() {
+        None => Ok(None),
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                bail!("{flag_name} cannot be empty or whitespace-only");
+            }
+            Ok(Some(trimmed.to_string()))
+        }
+    }
+}
+
+fn non_empty_trimmed(val: Option<&str>) -> Option<String> {
+    val.map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
 }
