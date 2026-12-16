@@ -161,7 +161,7 @@ What `spawn` executes deterministically:
 4. Launches the interactive agent via `hc run --bg`:
    - Labels attached: `galaxy=1`, `slug=<slug>`, `repo=<repo>`, `role=<role>`, `runtime=<runtime>`, `account=<acct>`, `worktree=<path>`, `run_dir=<path>`, `branch=orq/<slug>`.
    - For `claude`: `hc run --bg --name <slug> --cwd <worktree> --label ... claude --model <m> --effort <e> --permission-mode <mode> "<prompt>"`
-   - For `agy`: `hc run --bg --name <slug> --cwd <worktree> --label ... env HOME=<isolated> AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 <preserved-env...> agy -i "<prompt>" --model <m> --effort <e> --mode <mode>`
+   - For `agy`: `hc run --bg --name <slug> --cwd <worktree> --label ... env HOME=<isolated> AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 <preserved-env...> agy --add-dir <run_dir> --model <m> --effort <e> --mode <mode> -i "<prompt>"` (`--add-dir` lets the child write its report, learnings and `tmp/` without approval prompts)
 5. Prints structured JSON (when piped) or concise status with `hc` address, worktree path, branch, account, and `report.md` path.
 
 ### `vesapa-galaxy ls | status | read | send | close`

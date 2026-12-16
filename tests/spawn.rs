@@ -435,6 +435,13 @@ fn test_spawn_agy_isolated_account_creates_worktree_meta_prompt_and_auto_trusts(
     assert!(child_argv.contains(&"auto".to_string()));
     assert!(child_argv.contains(&"-i".to_string()));
     assert!(child_argv.contains(&prompt_text));
+    // The run dir must be in the agy workspace so the child can write its report
+    assert!(
+        child_argv
+            .windows(2)
+            .any(|w| w[0] == "--add-dir" && w[1] == run_dir.to_string_lossy()),
+        "agy argv should add the run dir to the workspace: {child_argv:?}"
+    );
 
     // Verify auto-trust sent `hc keys auth-fix enter` exactly once
     let keys_log = env.read_keys_log();
