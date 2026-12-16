@@ -1,0 +1,210 @@
+# vesapa-galaxy v2 — Architecture (Orchestrator of Orchestrators, No Daemon)
+
+> **v1 Archive:** The original daemon + SQLite + Ratatui TUI + `gentle-shell` architecture is preserved at Git tag `v1-daemon-archive`.
+
+## 1. Purpose & Core Shift
+
+`vesapa-galaxy` v2 is a **no-daemon, CLI-first orchestration layer** built on top of **`herdr-core` (`hc`)**, **`herdr-app`**, **native Claude Code**, and **native Antigravity (`agy`)**.
+
+### Why this shift (v1 → v2)
+
+1. **Orchestrator of Orchestrators, not only shallow workers.**
+   The Central session (Claude Opus 5.5) coordinates independent child sessions that can run either as scoped **workers** (focused execution, no nested subagents) or full **sub-orchestrators** (own skills, MCPs, and nested subagents) inside isolated Git worktrees.
+2. **Heavy knowledge in Central, surgical slices in children (Prompt Cache economics).**
+   - **Claude Code (Opus 5.5)** keeps a **1-hour prompt cache TTL** on the main conversation with `--system-prompt-snapshot on` (~90%+ cache hit rate). Loading curated Markdown project knowledge once into Central makes subsequent turns cheap.
+   - **Antigravity (`agy`)** uses an implicit server-side KV cache with a **~5-minute retention cliff**, which fits bursty child execution (turns seconds apart) across multiple Google accounts, not an idle Central waiting between human replies.
+   - Therefore: **Central holds the full project brain (`.md`)** and passes only the exact task slice, rules, and relevant open items to each child.
+3. **No custom daemon, no SQLite, no custom chat UI.**
+   `herdr-core` (`hc`) already provides persistent background terminals, bidirectional child-to-parent messaging (`hc send $HC_TERMINAL_ID`), non-polling waits (`hc wait --children all|any`), metadata labels (`--label k=v`), and multi-machine execution. `herdr-app` already provides native instant interactive handoff (`terminal.peek`, `terminal.keep`, `terminal.park`, `hc attach`) without killing/resuming headless processes.
+4. **Native CLIs only — no `gentle-shell`, no HTTP OAuth proxies (CPA/ECPA).**
+   - Central runs native `claude` directly inside `herdr-app` (native `/context`, `/compact`, `/usage`, zero translation bugs).
+   - Children run native `claude` or native `agy -i` (interactive mode, ToS-compliant unmodified harness, zero stateless proxy bugs).
+
+---
+
+## 2. High-Level Topology
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│  herdr-app (window & native interactive handoff: peek / keep / park)    │
+│                                                                         │
+│  ┌───────────────────────────────┐   ┌────────────────────────────────┐ │
+│  │ Central: Claude Code (Opus)   │   │ Live Children in hc (--bg)     │ │
+│  │ • Native /context /compact    │   │ • claude  (isolated worktree)  │ │
+│  │ • 1h cache over ~/.config/... │   │ • agy -i  (isolated .gemini/)  │ │
+│  │ • Runs `vesapa-galaxy` + `hc` │   │ • Reports via hc send + .md    │ │
+│  └───────────────┬───────────────┘   └────────────────▲───────────────┘ │
+└──────────────────┼────────────────────────────────────┼─────────────────┘
+                   │                                    │
+                   ▼                                    │
+    ┌──────────────────────────────┐       ┌────────────┴──────────────┐
+    │  vesapa-galaxy CLI (Rust)    │──────▶│  herdr-core (`hc`)        │
+    │  • central                   │       │  • persistent PTYs        │
+    │  • accounts (add/list/usage) │       │  • hc wait / hc send      │
+    │  • spawn / ls / status/close │       │  • labels = live registry │
+    │  • brain (init/status)       │       │  • multi-machine support  │
+    └──────────────┬───────────────┘       └───────────────────────────┘
+                   │
+                   ▼
+    ┌──────────────────────────────────────────────────────┐
+    │  ~/.config/vesapa-galaxy/  (Config + Markdown Brain) │
+    │  ~/.local/share/vesapa-galaxy/ (Runtime State)       │
+    └──────────────────────────────────────────────────────┘
+```
+
+---
+
+## 3. Filesystem Layout
+
+### Configuration & Markdown Brain (`~/.config/vesapa-galaxy/`)
+
+Can be tracked in a private Git repo or dotfiles sync directly:
+
+```
+~/.config/vesapa-galaxy/
+├── config.toml                   # Defaults: central model, worktree root, default runtime/role
+├── ORCHESTRATOR.md               # Central operating manual (delegation, rules, promotion loop)
+├── templates/
+│   ├── worker.md                 # Scoped child rules (no nested subagents, strict boundaries)
+│   └── sub-orchestrator.md       # Autonomous child rules (may use skills/subagents, structured report)
+└── projects/
+    ├── <project>.md              # Dense project summary, architecture, conventions (loaded into Central cache)
+    ├── <project>.learnings.md    # Sub-.md: discoveries & automation ideas captured from children for Central triage
+    └── <project>.open.md         # Tagged open items `[slug]` so Central injects only relevant ones into a child
+```
+
+### Runtime State (`~/.local/share/vesapa-galaxy/`)
+
+Machine-local, ephemeral or credential-bearing (never committed):
+
+```
+~/.local/share/vesapa-galaxy/
+├── agy-accounts/
+│   └── <account-name>/           # Isolated HOME for `agy` (0700)
+│       ├── .gemini/              # Isolated per-account Antigravity token & conversations
+│       └── <symlinks>            # Tooling links to real user config (see §4)
+└── runs/
+    └── <slug>/
+        ├── prompt.md             # Exact rendered prompt dispatched to the child
+        ├── report.md             # Structured final report written by the child
+        ├── learnings.md          # Candidate learnings written by the child (triaged on close)
+        └── tmp/                  # Child scratch space (heavy artifacts pruned on close; small text kept)
+```
+
+Worktrees live either inside `<repo>/.orq/<slug>` (matching `.gitignore` / repo-local isolation) or under `~/.local/share/vesapa-galaxy/worktrees/<repo>/<slug>` (configurable in `config.toml`), always on branch `orq/<slug>` so the user's primary working copy is never touched.
+
+---
+
+## 4. Multi-Account Antigravity (`agy`) Isolation Strategy
+
+Verified facts on `agy 1.5.25`:
+- Top-level interactive `agy` **does not accept `--gemini-dir`** (only `agy acp` does).
+- `HOME=<isolated-home> AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy ...` isolates Google account authentication cleanly without touching the OS keyring or logging out other accounts.
+- `agy usage --json` returns exact `remaining_fraction` and `reset_time` for both `5h` and `weekly` buckets.
+
+### Preserving developer tooling inside an isolated `HOME`
+
+Because a coding child running under `agy` spawns `git`, `ssh`, `gh`, `cargo`, `rustup`, `npm`, `go`, etc., setting `HOME=<isolated-home>` naively would break those tools. `vesapa-galaxy accounts add <name>` prepares each account directory (`0700`) so **only `.gemini/` is isolated**:
+
+1. Real environment variables forwarded explicitly at spawn time (when unset or pointing to real `$HOME`):
+   - `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`
+   - `CARGO_HOME`, `RUSTUP_HOME`, `GOPATH`, `NPM_CONFIG_CACHE`, `GIT_CONFIG_GLOBAL`, `GNUPGHOME`
+2. Read-only convenience symlinks inside `<isolated-home>` pointing to the real user home (never copying private material):
+   - `.gitconfig`, `.ssh`, `.config`, `.local`, `.cache` (only when present in real `$HOME`).
+3. **Never symlinked**: `.gemini/` is a real directory owned exclusively by `<isolated-home>`.
+
+### Account Selection Policy (ToS-conscious)
+
+- **Sticky 1 account per child task**: once a child starts on account `X`, all turns and interactive handoffs for that child stay on account `X`.
+- No request-level round-robin pooling across accounts.
+- `vesapa-galaxy accounts usage` queries `agy usage --json` per configured account in parallel so either the human or Central can pick the healthiest account explicitly (or `--account auto` picks the highest remaining `5h`/`weekly` bucket at spawn time, sticky for the whole run).
+
+---
+
+## 5. CLI Surface (`vesapa-galaxy`)
+
+Single Rust crate/binary (`crates/cli` or workspace root crate) with zero background daemon:
+
+### `vesapa-galaxy brain`
+- `brain init`: scaffolds `~/.config/vesapa-galaxy/` with default `config.toml`, `ORCHESTRATOR.md`, `templates/{worker,sub-orchestrator}.md`, and `projects/`.
+- `brain status`: lists projects, sizes (chars/est. tokens) of `.md` / `.learnings.md` / `.open.md`, and pending unpromoted learnings.
+
+### `vesapa-galaxy accounts`
+- `accounts add <name>`: initializes `<isolated-home>` (preserving dev tooling) and runs interactive `agy` login (`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`) once.
+- `accounts list`: lists registered `agy` accounts (`default` keyring + isolated profiles).
+- `accounts usage [--json]`: runs `agy usage --json` per account in parallel and prints `5h` / `weekly` remaining % and reset times.
+- `accounts remove <name>`: removes an isolated profile directory after confirmation.
+
+### `vesapa-galaxy spawn`
+```sh
+vesapa-galaxy spawn \
+  --name <slug> \
+  --repo <path-or-project-name> \
+  --runtime <agy|claude> \
+  [--role <worker|sub-orchestrator>] \
+  [--account <name|auto>] \
+  [--model <model>] \
+  [--effort <low|medium|high|xhigh|max>] \
+  [--mode <accept-edits|auto|plan>] \
+  [--base-ref <branch-or-commit>] \
+  [--on <hc-machine>] \
+  [--task <text> | --task-file <path>]
+```
+What `spawn` executes deterministically:
+1. Validates repo, slug (`[a-z0-9-_]{1,32}`), and ensures no active `hc` terminal uses `<slug>`.
+2. Creates an isolated Git worktree (`git worktree add -b orq/<slug> <worktree-path> <base-ref>`) and `~/.local/share/vesapa-galaxy/runs/<slug>/tmp/`.
+3. Resolves account (for `agy`) and builds the rendered prompt (`runs/<slug>/prompt.md`):
+   - Task specification from Central
+   - Role template (`worker.md` or `sub-orchestrator.md`)
+   - Worktree/branch/tmp guardrails (never touch main checkout, never push/PR/merge unless explicitly authorized)
+   - Explicit reporting contract: write final structured findings to `runs/<slug>/report.md`, optional discoveries to `runs/<slug>/learnings.md`, and notify parent via `hc send $HC_TERMINAL_ID "<one-line status + report path>"` when done or blocked.
+4. Launches the interactive agent via `hc run --bg`:
+   - Labels attached: `galaxy=1`, `slug=<slug>`, `repo=<repo>`, `role=<role>`, `runtime=<runtime>`, `account=<acct>`, `worktree=<path>`, `run_dir=<path>`, `branch=orq/<slug>`.
+   - For `claude`: `hc run --bg --name <slug> --cwd <worktree> --label ... claude --model <m> --effort <e> --permission-mode <mode> "<prompt>"`
+   - For `agy`: `hc run --bg --name <slug> --cwd <worktree> --label ... env HOME=<isolated> AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 <preserved-env...> agy -i "<prompt>" --model <m> --effort <e> --mode <mode>`
+5. Prints structured JSON (when piped) or concise status with `hc` address, worktree path, branch, account, and `report.md` path.
+
+### `vesapa-galaxy ls | status | read | send | close`
+- `ls [--all] [--json]`: queries `hc ls --json`, filters `label galaxy=1`, shows slug, runtime, account, role, `hc` status, branch, and whether `report.md` / `learnings.md` exist.
+- `status <slug>`: combines `hc get <slug>` + git diff/commit summary in the worktree + report/learnings presence.
+- `read <slug> [--report | --learnings | --screen]`: reads structured `report.md`, `learnings.md`, or forwards to `hc read <slug>`.
+- `send <slug> <message>`: forwards follow-up to `hc send <slug>`.
+- `close <slug> [--keep-worktree] [--keep-branch] [--force]`:
+  1. Checks for uncommitted changes in the worktree (refuses without `--force`).
+  2. Appends non-empty `runs/<slug>/learnings.md` into `~/.config/vesapa-galaxy/projects/<project>.learnings.md` with date + slug header (for Central triage).
+  3. Prunes heavy files from `runs/<slug>/tmp/` while keeping small text files (`<= 64 KiB`) and anything marked under `tmp/.keep` / `report.md`.
+  4. Stops and removes the `hc` terminal (`hc kill` + `hc rm`).
+  5. Removes the Git worktree (preserving the `orq/<slug>` branch when it has unmerged commits unless `--force` / explicit delete).
+
+### `vesapa-galaxy central`
+- Launches native Claude Code (`claude --model opus --name Central --append-system-prompt-file ...`) inside `herdr-app` (or current terminal with `--here`), pointing Central at `~/.config/vesapa-galaxy/ORCHESTRATOR.md` and the index of `projects/*.md`.
+- Central loads the project `.md` files once (kept warm in Anthropic's 1-hour cache) and orchestrates children using `vesapa-galaxy` + `hc wait --children`.
+
+---
+
+## 6. Interactive Handoff in `herdr-app`
+
+Because every child is a live interactive terminal inside `herdr-core` (`hc`):
+- **Inspect without disrupting:** `herdr-app do terminal.peek '{"terminal":"<slug>"}'`
+- **Take over in a real pane/tab:** `herdr-app do terminal.keep '{"terminal":"<slug>","place":"right"}'` (or `hc attach <slug>` in any terminal)
+- **Send back to background:** `herdr-app do terminal.park '{"terminal":"<slug>"}'`
+
+No headless-to-interactive teardown/resume state machine is needed.
+
+---
+
+## 7. Phased Delivery Plan
+
+- **Phase 0 — Archive v1 & Lock v2 Spec (current)**
+  - Tag current `main` as `v1-daemon-archive`.
+  - Write `docs/architecture-v2.md` and ODD tracking document `odd/tasks/v2-no-daemon-orchestrator.md`.
+  - Strip legacy v1 daemon/SQLite/TUI crates from `main` (keep clean Rust workspace for v2 CLI).
+- **Phase 1 — Multi-Account `agy` Profiles & Live `hc` Verification**
+  - Implement `vesapa-galaxy accounts add | list | usage | remove` with `.gemini/`-only isolation and dev-tool env/symlink preservation.
+  - Smoke-test `agy -i` inside `hc run --bg` end-to-end (verify startup, `git`/`ssh`/`cargo` access, `hc send $HC_TERMINAL_ID` callback, and `herdr-app` `peek`/`keep`).
+- **Phase 2 — Child Lifecycle CLI over `hc`**
+  - Implement `spawn`, `ls`, `status`, `read`, `send`, `close` (worktree lifecycle, `runs/<slug>/tmp/` pruning, `worker` vs `sub-orchestrator` templates, `hc` label registry, safety guards on dirty worktrees).
+- **Phase 3 — Markdown Brain & Central Launcher**
+  - Implement `brain init | status` and `central` launcher (`ORCHESTRATOR.md`, `projects/<repo>.md`, `*.learnings.md`, `*.open.md`, learnings capture on `close`, prompt-cache-friendly Central system instructions).
+- **Phase 4 (Optional) — Thin `herdr-app` Dashboard Mod**
+  - Replace the heavy v1 chat mod with a minimal status panel reading `vesapa-galaxy ls --json` + `vesapa-galaxy accounts usage --json` with one-click `terminal.peek`, `terminal.keep`, and `close`.
