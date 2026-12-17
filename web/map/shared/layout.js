@@ -5,7 +5,7 @@
   const SHOWN = 5; // labels per planet; the rest goes behind one "+N más"
   // Orbit radii do not depend on how many moons there are, so a moon keeps its orbit when another one comes or goes.
   const SIZE = {
-    full: { base: 88, ringed: 124, step: 28, inner: 60, ringedInner: 90, kid: 52, kidStep: 32, probe: 46, pitch: 78, lift: 18, up: 21, host: 30, own: 40 },
+    full: { base: 88, ringed: 116, step: 26, inner: 60, ringedInner: 90, kid: 52, kidStep: 32, probe: 46, pitch: 78, lift: 18, up: 21, host: 30, own: 40 },
     mini: { base: 66, ringed: 78, step: 22, inner: 44, ringedInner: 44, kid: 38, kidStep: 22, probe: 40, pitch: 40, lift: 8, up: 14, host: 24, own: 34 },
   };
   // Labels fill a column from its middle outwards: a new one never moves the others.
@@ -72,7 +72,7 @@
     plain.forEach((w) => {
       const i = memory.orbits.get(w._rawId), r = base + k.step * i, body = bodyReach(w, false), place = rowOf.get(w._rawId);
       moons.set(w._rawId, { r, a: ws.length === 1 ? (dir > 0 ? -24 : 204) : restAt(place, 38) });
-      reachX = Math.max(reachX, r + body + 6); reachY = Math.max(reachY, r * FLAT + body + 1); edge = Math.max(edge, r + 24);
+      reachX = Math.max(reachX, r + body + 6); reachY = Math.max(reachY, r * FLAT + body + 1); edge = Math.max(edge, r + 14);
     });
     const own = (g) => {
       const at = memory[g.key] = seats(ids(g.own), memory[g.key]);

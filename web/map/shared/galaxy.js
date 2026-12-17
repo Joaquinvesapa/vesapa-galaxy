@@ -1205,6 +1205,7 @@
     M.sky = { su: c.su, mini: c.mini, port: back.port, dock: back.dock };
     ships({ ...c, dock: back.dock });
     const hits = rehearse(back.tight);
+    if (!hits.length) back.keep?.();
     chart(rectsOf().text.filter((r) => !r.n.classList.contains("dock-label")));
     (back.bands || []).forEach((points, i) => bandLabel(BANDS[i], points));
     const stars = closedStars(), spots = scatter(c, stars, back.starBox);

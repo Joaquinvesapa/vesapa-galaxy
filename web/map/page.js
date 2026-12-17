@@ -29,8 +29,9 @@
   // What the map remembers between two drawings: the angle of each project in each sky, and the places of its moons.
   const seats = new Map();
   const BELT = Symbol("belt");
-  // With few projects the sky is empty, so the planets that have workers grow to use it: how much to try, largest first.
-  const GROWTH = { 1: [2, 1.8, 1.6, 1.4, 1.2, 1], 2: [1.6, 1.4, 1.2, 1] };
+  // With few projects the sky is empty, so the planets that have workers grow to use it; with
+  // many, their orbits shrink a little before the texts have to. How much to try, largest first.
+  const FIT = [1, 0.9, 0.8], GROWTH = { 1: [2, 1.8, 1.6, 1.4, 1.2, ...FIT], 2: [1.6, 1.4, 1.2, ...FIT] };
   const remembered = (view) => { if (!seats.has(view)) seats.set(view, { angles: new Map(), moons: new Map() }); return seats.get(view); };
 
   // The fleet, seen from above and flying to the right. Each trip takes the next one.
@@ -88,7 +89,7 @@
       const asks = [{ html: centralLabel(c.central, c.workers), cls: "central-label central side-b" }];
       const ask = (html, cls, big, urgent) => asks.push({ html, cls, big, urgent }) - 1;
       const rocks = c.projects.filter((p) => !p.planet && !c.workers.some((w) => w._rawProject === p._rawId));
-      const crowd = new Set(c.workers.map((w) => w._rawProject)).size, growth = (!c.mini && GROWTH[crowd]) || [1];
+      const crowd = new Set(c.workers.map((w) => w._rawProject)).size, growth = c.mini ? [1] : GROWTH[crowd] || FIT;
       const plans = c.projects.filter((p) => !rocks.includes(p)).map((p) => {
         const all = c.workers.filter((w) => w._rawProject === p._rawId), ws = shown(all);
         const texts = (big) => ({
@@ -96,7 +97,7 @@
           more: all.length > ws.length ? ask(moreLabel(all.length - ws.length), "more side-r", big) : -1,
           labels: new Map(ws.map((w) => [w, ask(workerLabel(w), `worker side-r st-${w.state}`, big, Galaxy.attn(w))])),
         });
-        return { p, ws, small: texts(false), big: ws.length && growth.length > 1 ? texts(true) : null };
+        return { p, ws, small: texts(false), big: ws.length && growth[0] >= 1.3 ? texts(true) : null };
       });
       const beltAt = rocks.length ? ask(beltLabel(rocks.length), "planet side-b quiet") : -1;
       const sizes = c.measure(asks), box = (P, x, y, w, h) => ({ x: P.x + x, r: P.x + x + w, y: P.y + y, b: P.y + y + h });
@@ -104,7 +105,7 @@
       const taken = [box(sun, -r * 1.75, -r * 1.75, r * 3.5, r * 3.5), box(sun, -sizes[0].w / 2, top, sizes[0].w, sizes[0].h)];
       if (c.workers.some((w) => w.state === "review")) taken.push(box(dock(), -31 * c.su, -31 * c.su, 62 * c.su + 110, 62 * c.su));
 
-      const memory = remembered(view), busy = new Set(plans.filter((x) => x.ws.length).map((x) => x.p._rawId));
+      const memory = remembered(view + (c.mini ? " mini" : "")), busy = new Set(plans.filter((x) => x.ws.length).map((x) => x.p._rawId));
       [...memory.moons.keys()].forEach((id) => busy.has(id) || memory.moons.delete(id));
       const quietForm = (R, size) => ({ cost: () => 0, boxes: [{ x: -R.x, r: R.x, y: -R.y, b: R.y }, { x: -size.w / 2, r: size.w / 2, y: R.y, b: R.y + 8 + size.h }] });
       const still = plans.filter((x) => !x.ws.length).map(({ p, small }) => {
@@ -132,16 +133,20 @@
       if (plan.trouble) { // no room: the orbits open up, the near one the most
         const open = (i, k) => v.rings[i].map((x, j) => x + (v.rings[i + 1][j] - x) * k);
         rings = [open(0, 0.7), open(1, 0.6), open(2, 0.4), v.rings[3]];
-        const wider = tryOut();
-        if (wider.trouble < plan.trouble) plan = wider; else rings = v.rings;
+        const closed = plan;
+        for (grown of growth.filter((g) => g <= 1)) {
+          plan = tryOut();
+          if (!plan.trouble) break;
+        }
+        if (plan.trouble >= closed.trouble) { plan = closed; rings = v.rings; }
       }
-      Layout.remember(memory.angles, plan);
       plans.forEach(({ p, ws }) => { const s = plan.out.get(p._rawId); cluster(ws.length ? { ...c, u: c.u * grown, big: grown >= 1.3 } : c, p, (d) => on(p.band, s.angle, d), s.form.spec, sun); });
       if (rocks.length) belt(c, on(3, plan.out.get(BELT).angle), rocks.length);
       const svg = rings.map((_, i) => `<ellipse class="orbit ${i ? "far" : ""}" cx="${f(sun.x)}" cy="${f(sun.y)}" rx="${f(rx(i))}" ry="${f(ry(i))}"/>`).join("");
       const port = (P) => { const d = Math.hypot(P.x - sun.x, P.y - sun.y); return { x: sun.x + ((P.x - sun.x) / d) * r * 1.5, y: sun.y + ((P.y - sun.y) / d) * r * 1.5 }; };
       const near = [...Array(120).keys()].map((k) => v.bandAt + (k % 2 ? -1 : 1) * Math.ceil(k / 2) * 3);
-      return { svg, tight: plan.trouble > 0, sun: body, port, dock, bands: rings.map((_, i) => near.map((a) => on(i, a))) };
+      // Only a drawing that is kept is remembered; a failed attempt must not move anybody later.
+      return { svg, keep: () => Layout.remember(memory.angles, plan), tight: plan.trouble > 0, sun: body, port, dock, bands: rings.map((_, i) => near.map((a) => on(i, a))) };
     },
   });
 })();

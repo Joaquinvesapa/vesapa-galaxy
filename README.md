@@ -147,6 +147,10 @@ For local `claude` spawns (without `--on`), `spawn` checks `~/.claude.json` and 
 creating anything if Claude Code does not trust the repository's main checkout yet. Run
 `claude` in that repository once, accept folder trust, exit, and spawn again.
 
+A server left running by another build of `vesapa-galaxy` is stopped and replaced, so an update never shows the old page.
+
+Each project keeps its planet and each worker a moon of that planet until its run is closed. The server remembers them in `~/.local/share/vesapa-galaxy/map-names.json` (mode `0600`); `map --json` shows them but never writes the file. With more than eight projects, the ones without a planet share an asteroid belt.
+
 Override binary paths with `--hc-bin`/`VESAPA_GALAXY_HC_BIN`,
 `--agy-bin`/`VESAPA_GALAXY_AGY_BIN`, and `--claude-bin`/`VESAPA_GALAXY_CLAUDE_BIN`.
 
@@ -187,7 +191,7 @@ All lifecycle commands accept `--hc-bin <bin>` / `VESAPA_GALAXY_HC_BIN` (default
 
 ## Galaxy Map (`vesapa-galaxy map`)
 
-Open a live browser window showing Central, projects, and active/orphan workers as a live list with an **Abrir terminal** button (via `herdr-app do pane.focus`, falling back to `terminal.peek`, plus best-effort `hyprctl` window focus), or print a single JSON snapshot:
+Open a live browser window with the orbital map: Central is the star, projects are planets (nearer when they have workers, then today, this week, further away) and workers are their moons. Only working moons move and leave a trail; ships fly when a worker gets an order or stops; tasks closed today are stars. The `?` button explains every drawing. Positions are computed from the data, and small or very crowded windows show a list instead. Selecting a worker opens its details with an **Abrir terminal** button (via `herdr-app do pane.focus`, falling back to `terminal.peek`, plus best-effort `hyprctl` window focus), or print a single JSON snapshot:
 
 ```sh
 # Start (or reuse) the on-demand localhost server and open/focus the map window
@@ -211,4 +215,8 @@ Override binary paths with `--hc-bin`/`VESAPA_GALAXY_HC_BIN`, `--herdr-app-bin`/
 cargo fmt --check
 cargo clippy --all-targets --no-deps -- -D warnings
 cargo test --no-fail-fast
+node --test web/map/galaxy.test.mjs
+node web/map/check.mjs   # headless chromium: overlaps of the map in about 1100 cases, takes 1 to 2 minutes
 ```
+
+Open `web/map/index.html` from disk to see the map with demo data, or any other case from the address, for example `?proyectos=8&workers=5&lider=1` (see `web/map/shared/data.js`).
