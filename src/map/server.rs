@@ -16,7 +16,7 @@ use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -26,6 +26,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const MAX_CONNECTIONS: usize = 32;
+/// Longer than the 5 s a server may spend finishing its last `hc events` snapshot.
+const STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_SSE_CONNECTIONS: usize = 16;
 const RESPONSE_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const REJECT_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
@@ -52,6 +54,7 @@ mod sys {
             arg5: c_ulong,
         ) -> c_int;
         pub fn getppid() -> i32;
+        pub fn kill(pid: c_int, sig: c_int) -> c_int;
     }
 }
 
@@ -79,6 +82,9 @@ pub struct ServerRecord {
     pub pid: u32,
     pub port: u16,
     pub token: String,
+    /// Executable the server runs (see [`build_id`]); records of older versions do not have it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -215,7 +221,12 @@ fn ensure_server_running(paths: &Paths, args: &MapArgs) -> Result<ServerRecord> 
     let record_path = paths.map_server_file();
     if let Some(existing) = read_server_record(&record_path) {
         if is_server_alive(&existing) {
-            return Ok(existing);
+            let mine = build_id();
+            if mine.is_none() || existing.build == mine {
+                return Ok(existing);
+            }
+            // It serves the page of another version. The token check above proved that it is ours.
+            stop_server(existing.pid)?;
         }
         // Stale runtime file: clean it up so it does not block a fresh start.
         remove_file_if_regular(&record_path);
@@ -390,6 +401,7 @@ pub fn serve_map(paths: &Paths, args: &MapArgs) -> Result<()> {
         pid: my_pid,
         port: actual_port,
         token,
+        build: build_id(),
     };
     if let Err(err) = write_server_record(&record_path, &record) {
         write_startup_error(&err_path, &format!("{err}"));
@@ -1311,6 +1323,55 @@ fn is_pid_alive(pid: u32) -> bool {
         return !matches!(state, Some('Z') | Some('X'));
     }
     true
+}
+
+/// Identifies the running executable, with the page embedded in it: device, inode and modification time.
+/// `/proc/self/exe` still points to the original file after an install has replaced it on disk.
+fn build_id() -> Option<String> {
+    let meta = fs::metadata("/proc/self/exe").ok()?;
+    Some(format!(
+        "{}:{}:{}.{:09}",
+        meta.dev(),
+        meta.ino(),
+        meta.mtime(),
+        meta.mtime_nsec()
+    ))
+}
+
+/// Asks a server of ours to stop (SIGTERM) and waits for it to exit.
+fn stop_server(pid: u32) -> Result<()> {
+    send_sigterm(pid)
+        .with_context(|| format!("failed to stop the map server of another version (pid {pid})"))?;
+    let deadline = Instant::now() + STOP_WAIT_TIMEOUT;
+    while is_pid_alive(pid) {
+        if Instant::now() >= deadline {
+            bail!(
+                "the map server of another version (pid {pid}) did not exit within {}s",
+                STOP_WAIT_TIMEOUT.as_secs()
+            );
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn send_sigterm(pid: u32) -> io::Result<()> {
+    // 0 and negative values would signal whole process groups.
+    let pid = i32::try_from(pid)
+        .ok()
+        .filter(|&p| p > 1)
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+    if unsafe { sys::kill(pid, sys::SIGTERM) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn send_sigterm(_pid: u32) -> io::Result<()> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
 }
 
 /// Verifies that the recorded server PID is alive and that `127.0.0.1:<port>` answers
