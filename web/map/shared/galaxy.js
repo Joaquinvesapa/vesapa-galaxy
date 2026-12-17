@@ -555,7 +555,7 @@
       if (!t) return;
       if ("legend" in t.dataset) { toggleLegend(legend.hidden); return; }
       if ("legendClose" in t.dataset) { toggleLegend(false); return; }
-      if (t.dataset.scenario && !IS_LIVE) { S.scenario = t.dataset.scenario; S.filter = ""; S.liveScene = null; demo = null; close(); sim = 0; placed = false; turnsOf.clear(); drifts.clear(); page.forget?.(); render(); }
+      if (t.dataset.scenario && !IS_LIVE) { S.scenario = t.dataset.scenario; S.filter = ""; S.liveScene = null; demo = null; close(); sim = 0; placed = false; turnsOf.clear(); drifts.clear(); homes.clear(); page.forget?.(); render(); }
       else if (t.dataset.act) { demo = DATA.demo.act(demoState(), t.dataset.act); receive(demo); }
       else if (t.hasAttribute("data-open-terminal")) { openTerminal(); }
       else if ("more" in t.dataset) { S.asList = true; S.filter = t.dataset.more; render(); labels.querySelector("[data-map]")?.focus(); }
@@ -1224,20 +1224,24 @@
     part(`band:${text}`, [p.x, p.y], ([x, y]) => { n.style.transform = `translate(${f(x - p.x)}px,${f(y - p.y)}px) translate(-50%,-50%)`; }, { n });
     occupied.push(rect(n, stage.getBoundingClientRect()));
   };
-  // Closed tasks go to free sky, always in the same spots for the same window.
-  // Oldest first, so a new one takes a new spot and the others stay.
+  // Closed tasks go to free sky. A star stays where it is while that place is free; the rest take the first free spots,
+  // always the same ones for the same window. Oldest first.
+  const homes = new Map(); // id -> place in the last drawing that was kept, as a part of the window
   const closedStars = () => (!live() ? DATA.closedToday.map((t) => ({ id: t.name, ...t })) : scene().closed.filter((t) => isSameLocalDay(t.closedAtMs)).sort((a, b) => a.closedAtMs - b.closedAtMs)
     .map((t) => ({ id: t._rawId, name: t.slug, at: new Date(t.closedAtMs).toTimeString().slice(0, 5) })));
   const scatter = (c, stars, box = { x: 0, y: 0, w: c.W, h: c.H }) => {
     const busy = occupied.map((r) => ({ x: r.x - 26, y: r.y - 22, r: r.r + 26, b: r.b + 22 }));
     const halton = (i, b) => { let v = 0, k = 1; while (i) { k /= b; v += k * (i % b); i = Math.floor(i / b); } return v; };
     const spots = [], min = Math.sqrt((box.w * box.h) / Math.max(9, stars.length)) * 0.55;
-    for (let i = 7; i < 900 && spots.length < stars.length; i++) {
-      const x = box.x + 24 + halton(i, 2) * (box.w - 48), y = box.y + 24 + halton(i, 3) * (box.h - 48);
-      if (busy.some((r) => x > r.x && x < r.r && y > r.y && y < r.b)) continue;
-      if (c.blocked && c.blocked(x, y)) continue;
-      if (spots.some((s) => Math.hypot(s.x - x, s.y - y) < min * (1 - i / 1200))) continue;
-      spots.push({ x, y });
+    const free = (x, y, room) => !busy.some((r) => x > r.x && x < r.r && y > r.y && y < r.b) && !(c.blocked && c.blocked(x, y)) && !spots.some((s) => Math.hypot(s.x - x, s.y - y) < room);
+    const homeless = stars.map((star, i) => ({ star, i })).filter(({ star, i }) => {
+      const at = homes.get(star.id), x = at && at.x * c.W, y = at && at.y * c.H;
+      if (!at || !free(x, y, 30)) return true;
+      spots.push({ star, i, x, y }); return false;
+    });
+    for (let k = 7; k < 900 && homeless.length; k++) {
+      const x = box.x + 24 + halton(k, 2) * (box.w - 48), y = box.y + 24 + halton(k, 3) * (box.h - 48);
+      if (free(x, y, min * (1 - k / 1200))) spots.push({ ...homeless.shift(), x, y });
     }
     return spots;
   };
@@ -1343,9 +1347,10 @@
     const hits = rehearse(back.tight);
     if (!hits.length) back.keep?.();
     (back.bands || []).forEach((points, i) => bandLabel(BANDS[i], points));
-    const stars = closedStars(), spots = scatter(c, stars, back.starBox);
-    svg.insertAdjacentHTML("beforeend", `<g class="closed-sky">${spots.map((s, i) => closedStar(s.x, s.y, 7 + (i % 3), stars[i])).join("")}</g>`);
-    M.stars = [...svg.querySelectorAll(".closed")].map((n, i) => ({ id: stars[i].id, n, o: 1, part: part(`star:${stars[i].id}`, [spots[i].x, spots[i].y], ([x, y]) => n.setAttribute("transform", `translate(${f(x)} ${f(y)})`)) }));
+    const spots = scatter(c, closedStars(), back.starBox);
+    if (!hits.length) { homes.clear(); spots.forEach(({ star, x, y }) => homes.set(star.id, { x: x / W, y: y / H })); }
+    svg.insertAdjacentHTML("beforeend", `<g class="closed-sky">${spots.map(({ star, i, x, y }) => closedStar(x, y, 7 + (i % 3), star)).join("")}</g>`);
+    M.stars = [...svg.querySelectorAll(".closed")].map((n, i) => ({ id: spots[i].star.id, n, o: 1, part: part(`star:${spots[i].star.id}`, [spots[i].x, spots[i].y], ([x, y]) => n.setAttribute("transform", `translate(${f(x)} ${f(y)})`)) }));
     // Labels of the same project travel together, so their boxes are kept relative to it.
     labels.querySelectorAll(".label").forEach((n) => { n.room = roomOf(n); });
     const o = stage.getBoundingClientRect(); M.origin = { x: o.left, y: o.top };
