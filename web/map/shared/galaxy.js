@@ -448,7 +448,7 @@
         ${row(body("working"), "Trabajando.", "Es la única luna que se mueve y deja una estela.")}
         ${row(body("review"), "Terminó.", "Dejó su informe. Lo revisa la Central, vos no tenés que hacer nada.")}
         ${row(body("stopped"), "Frenó sin avisar.", "Se detuvo y no dejó informe. La Central se ocupa.")}
-        ${row(`<g class="ship" transform="scale(1.35)">${ship}</g>`, "Naves.", "Salen cuando la Central da una orden y vuelven cuando un worker termina.")}
+        ${row(`<g class="ship" transform="scale(1.35)">${ship}</g>`, "Naves.", "Llevan las lunas nuevas, traen los informes y retiran a los workers que se cierran.")}
         ${row('<g class="closed"><path d="M0 -12L2 -2L12 0L2 2L0 12L-2 2L-12 0L-2 -2Z"/></g>', "Estrellas.", "Tareas cerradas hoy.")}</ul>`;
   };
 
