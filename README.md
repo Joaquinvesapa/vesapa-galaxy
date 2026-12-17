@@ -151,17 +151,33 @@ launched from an `hc` terminal, `hc send <parent> "<plain text>"`. For `--role s
 only, `spawn` also adds exact anchored rules for safe worker delegation (`vesapa-galaxy spawn` with
 `--task-file`, optional `--reviews`, and worker role, `ls`, `status`, `read`, `send`, `close`, and
 `hc wait --children any|all`) with no shell metacharacters and never `--force`, `--delete-branch`,
-`--mode`, `--on`, or binary/directory override flags. Other commands, including `hc send --force`,
-keep going through the usual approval.
+`--mode`, `--on`, or binary/directory override flags. Paths with spaces or accents go between double
+quotes. Other commands, including `hc send --force`, keep going through the usual approval.
+
+### What a run may touch
+
+Permission rules cannot know who owns a run, so every command checks it. A caller is a run when its
+`HC_TERMINAL_ID` is a terminal labeled `galaxy=1`; Central and your own shells are not, and keep full
+access. If `hc` cannot say who is calling, the command is refused.
+
+| Command | Any caller | When a run calls |
+|---------|------------|------------------|
+| `read`, `status` | only on runs: metadata on disk, or a terminal with that exact name and `galaxy=1` | itself and its descendants |
+| `send`, `close` | same; never an `hc` address or another terminal | its descendants |
+| `spawn` | | only a `sub-orchestrator`, only `worker` children (whatever `config.toml` says), only in its own repository, and `--task-file` must be a regular file inside its own run directory |
+
+This stops a confused or misled agent that uses the tool. It does not stop a hostile process of your
+user, which can call `hc` and `git` directly or change its environment.
 
 For plans of three or more steps, `spawn` tells both roles to report progress via
 `hc label <slug> progress=0/N` and update it after each finished step (counts real steps, not a
 percentage; `N/N` does not mark a run finished).
 
-When `--repo` points inside a linked worktree of a normal repository, `spawn` resolves the main checkout for
-project name, run metadata, Claude trust, and default worktree placement (`<main>/.orq/<slug>`) so child
+When `--repo` points inside a linked worktree, `spawn` resolves the main checkout (for a submodule, the
+submodule's own checkout) for project name, run metadata, Claude trust, and default worktree placement (`<main>/.orq/<slug>`) so child
 worktrees are never nested. Without `--base-ref`, the child starts from the commit checked out in that
-worktree and warns if it has uncommitted changes; bare repositories with worktrees keep their existing
+worktree and warns if it has uncommitted changes, and `--base-ref` is read there too (`HEAD` is that
+worktree's). A slug names one open run at a time: close a run before reusing its name. Bare repositories with worktrees keep their existing
 behavior. Isolated `agy` children also receive `VESAPA_GALAXY_REAL_HOME` so leaders running in an isolated
 account directory still resolve `--account default` and `~/.claude.json` against the user's real home.
 
@@ -207,10 +223,12 @@ vesapa-galaxy send auth-fix "Add a regression test for expired refresh tokens"
 vesapa-galaxy send auth-fix "Wrap up and write report.md" --force
 
 # Safely close a child:
-# - fails closed if `hc` is unreachable, and refuses before mutating if open child runs or nested
-#   git worktrees / non-empty `.orq/` exist (`--force` only discards this run's own changes, never
-#   other runs' work; `--keep-worktree` skips only worktree checks while open child runs still block)
-# - refuses dirty worktrees before mutating anything unless --force or --keep-worktree
+# - fails closed if `hc` is unreachable, and refuses before mutating if there are open descendant
+#   runs, live terminals started by the run, or any other git checkout / non-empty `.orq/` inside its
+#   worktree (`--force` only discards this run's own changes, never other work; `--keep-worktree`
+#   skips only worktree checks while open child runs still block)
+# - also refuses before mutating what git would refuse later: uncommitted changes or submodules
+#   without --force, a locked worktree, an unmerged branch with --delete-branch
 # - captures runs/<slug>/learnings.md into ~/.config/vesapa-galaxy/projects/<repo>.learnings.md
 # - prunes binary or >64 KiB files from runs/<slug>/tmp/ (keeping small text & tmp/.keep)
 # - stops & removes the hc terminal and removes the worktree while preserving branch orq/<slug>
@@ -218,6 +236,14 @@ vesapa-galaxy close auth-fix
 vesapa-galaxy close auth-fix --keep-worktree --json
 vesapa-galaxy close auth-fix --force --delete-branch
 ```
+
+Refusals end with commands you can paste as they are. Children are found by name (`parent_run` in
+`meta.json`). Metadata from older versions only has a terminal address: if that leaves a doubt, `close`
+refuses, and the message says how to settle it (`"parent_run": null`). Each run has a lock in
+`~/.local/share/vesapa-galaxy/locks/`: a `spawn` cannot slip into a leader that is being closed, and a
+second `close` of the same run waits and reports that it is already closed.
+
+`hc ls` and `hc get` must answer within 10 seconds; `send` has no deadline, since it may wait for your draft.
 
 All lifecycle commands accept `--hc-bin <bin>` / `VESAPA_GALAXY_HC_BIN` (default `hc`).
 
