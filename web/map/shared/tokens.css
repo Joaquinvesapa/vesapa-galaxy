@@ -1,0 +1,125 @@
+/* Noir design system (Plex Editorial) - CSS custom properties.
+ * Source of truth: tokens.json in this directory. Edit it first, then mirror here.
+ * Palette: Rose Pine Noir. Fonts: IBM Plex Serif / Sans / Mono, BlexMono Nerd Font in terminals. */
+:root {
+  /* color: layer */
+  --crust: #020106;
+  --base: #07040e;
+  --surface: #0f0a17;
+  --overlay: #1a1523;
+  --border: #25202e;
+  --selection: #382f48;
+  /* color: text */
+  --text: #e0def4;
+  --subtle: #908caa;
+  --muted: #7a7694;
+  /* color: accent */
+  --love: #eb6f92;
+  --gold: #f6c177;
+  --rose: #ea9a97;
+  --pine: #3e8fb0;
+  --foam: #9ccfd8;
+  --iris: #c4a7e7;
+  --green: #8ecfa4;
+  --blue: #8eb1f1;
+  /* color: semantic */
+  --primary: var(--rose);
+  --primary-hover: #f1b2b0;
+  --on-primary: var(--base);
+  --link: var(--iris);
+  --link-hover: var(--text);
+  --focus: var(--iris);
+  --success: var(--green);
+  --on-success: var(--base);
+  --info: var(--blue);
+  --on-info: var(--base);
+  --warning: var(--gold);
+  --on-warning: var(--base);
+  --danger: var(--love);
+  --on-danger: var(--base);
+  /* font families */
+  --font-serif: "IBM Plex Serif", ui-serif, Georgia, serif;
+  --font-sans: "IBM Plex Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, Menlo, Consolas, monospace;
+  --font-nerd-mono: "BlexMono Nerd Font", "IBM Plex Mono", "Symbols Nerd Font", ui-monospace, monospace;
+  /* font weights */
+  --fw-regular: 400;
+  --fw-medium: 500;
+  --fw-semibold: 600;
+  /* type roles: size, line-height, letter-spacing */
+  --fs-caption: 12px;
+  --lh-caption: 18px;
+  --ls-caption: 0.04em;
+  --fs-body-sm: 14px;
+  --lh-body-sm: 22px;
+  --ls-body-sm: 0;
+  --fs-body: 16px;
+  --lh-body: 26px;
+  --ls-body: 0;
+  --fs-h4: 20px;
+  --lh-h4: 28px;
+  --ls-h4: 0;
+  --fs-h3: 24px;
+  --lh-h3: 32px;
+  --ls-h3: 0;
+  --fs-h2: 32px;
+  --lh-h2: 40px;
+  --ls-h2: -0.005em;
+  --fs-h1: 48px;
+  --lh-h1: 54px;
+  --ls-h1: -0.01em;
+  --fs-display: 64px;
+  --lh-display: 68px;
+  --ls-display: -0.015em;
+  --fs-code: 13px;
+  --lh-code: 1.6;
+  --ls-code: 0;
+  /* spacing */
+  --s-1: 4px;
+  --s-2: 8px;
+  --s-3: 16px;
+  --s-4: 24px;
+  --s-5: 32px;
+  --s-6: 48px;
+  --s-7: 64px;
+  --s-8: 96px;
+  /* layout */
+  --gutter: 56px;
+  --section-pad: 96px;
+  --control-height: 40px;
+  --control-padding-x: 20px;
+  /* radius */
+  --r-xs: 2px;
+  --r-sm: 4px;
+  --r-pill: 999px;
+  /* border widths */
+  --bw-hairline: 1px;
+  --bw-focus: 2px;
+  --bw-accent: 3px;
+  /* elevation */
+  --shadow-level-2: 0px 28px 40px -24px rgba(2, 1, 6, 0.9);
+  /* opacity */
+  --opacity-disabled-control: 0.45;
+  --opacity-disabled-input: 0.5;
+}
+
+/* Type role utilities. Serif for headings, sans for UI/body, mono for code. */
+.t-caption { font-family: var(--font-sans); font-size: var(--fs-caption); font-weight: 400; line-height: var(--lh-caption); letter-spacing: var(--ls-caption); }
+.t-body-sm { font-family: var(--font-sans); font-size: var(--fs-body-sm); font-weight: 400; line-height: var(--lh-body-sm); letter-spacing: var(--ls-body-sm); }
+.t-body { font-family: var(--font-sans); font-size: var(--fs-body); font-weight: 400; line-height: var(--lh-body); letter-spacing: var(--ls-body); }
+.t-h4 { font-family: var(--font-serif); font-size: var(--fs-h4); font-weight: 600; line-height: var(--lh-h4); letter-spacing: var(--ls-h4); }
+.t-h3 { font-family: var(--font-serif); font-size: var(--fs-h3); font-weight: 400; line-height: var(--lh-h3); letter-spacing: var(--ls-h3); }
+.t-h2 { font-family: var(--font-serif); font-size: var(--fs-h2); font-weight: 400; line-height: var(--lh-h2); letter-spacing: var(--ls-h2); }
+.t-h1 { font-family: var(--font-serif); font-size: var(--fs-h1); font-weight: 400; line-height: var(--lh-h1); letter-spacing: var(--ls-h1); }
+.t-display { font-family: var(--font-serif); font-size: var(--fs-display); font-weight: 400; line-height: var(--lh-display); letter-spacing: var(--ls-display); }
+.t-code { font-family: var(--font-mono); font-size: var(--fs-code); font-weight: 400; line-height: var(--lh-code); letter-spacing: var(--ls-code); }
+
+/* Focus ring: iris, always visible from the keyboard */
+:focus-visible { outline: var(--bw-focus) solid var(--focus); outline-offset: 2px; }
+.nf { font-family: var(--font-nerd-mono); }
+
+/* ── Proposed token (not in the design system yet) ──────────────────────────
+ * The glow has no color of its own: it is always an existing accent at this
+ * opacity, fading to transparent. Only two things may use it: Central (rose)
+ * and whatever needs the user (gold, love). Everything else stays flat. */
+:root { --glow-alpha: 0.3; }
