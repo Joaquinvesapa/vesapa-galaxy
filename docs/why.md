@@ -136,8 +136,8 @@ work of others.
 
 **Version 1 was a system.** A daemon written in Rust ran Central and the workers as hidden processes. It kept them in a SQLite
 database and spoke a protocol of its own over WebSocket. Two clients connected to it: a terminal interface, and a panel inside
-`herdr-app`. Both had a chat, images, model selectors and a view of each worker. It worked. The code is kept in the Git tag
-`v1-daemon-archive`.
+`herdr-app`. Both had a chat, images, model selectors and a view of each worker. It worked. Its code is
+still in the Git history.
 
 Most of that code was not about directing agents. It was about things that already existed:
 
