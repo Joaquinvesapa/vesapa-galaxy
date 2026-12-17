@@ -1,5 +1,6 @@
 pub mod assets;
 pub mod http;
+pub mod names;
 pub mod open;
 pub mod order;
 pub mod server;
@@ -9,6 +10,7 @@ use crate::paths::{Paths, validate_slug};
 use crate::spawn::{RunMeta, format_unix_secs_rfc3339};
 use anyhow::Result;
 use clap::Args;
+use names::NameBook;
 use order::{CentralOrder, claude_config_dir, read_central_order, truncate_chars};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
@@ -100,6 +102,8 @@ pub struct CentralEntry {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProjectEntry {
     pub id: String,
+    /// Planet that lends its name, once assigned (see [`names`]).
+    pub planet: Option<String>,
     pub last_activity: Option<String>,
 }
 
@@ -116,6 +120,8 @@ pub enum WorkerState {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorkerEntry {
     pub slug: String,
+    /// Moon of the planet of its project, once assigned (see [`names`]).
+    pub alias: Option<String>,
     pub project: Option<String>,
     pub role: Option<String>,
     pub runtime: Option<String>,
@@ -376,6 +382,7 @@ pub fn build_map_state(input: &MapInput) -> MapState {
 
         workers.push(WorkerEntry {
             slug: slug.clone(),
+            alias: None,
             project,
             role,
             runtime,
@@ -419,10 +426,14 @@ pub fn build_map_state(input: &MapInput) -> MapState {
         update_newest_activity(slot, Some(meta.created_at.as_str()));
         update_newest_activity(slot, meta.closed_at.as_deref());
     }
+    for project in workers.iter().filter_map(|w| w.project.as_deref()) {
+        project_activity.entry(project.to_string()).or_insert(None);
+    }
     let projects: Vec<ProjectEntry> = project_activity
         .into_iter()
         .map(|(id, activity)| ProjectEntry {
             id,
+            planet: None,
             last_activity: activity.map(|(_, ts)| ts),
         })
         .collect();
@@ -439,7 +450,9 @@ pub fn build_map_state(input: &MapInput) -> MapState {
 pub fn run_map_command(paths: &Paths, args: &MapArgs) -> Result<MapCommandOutput> {
     if args.json {
         let hc = HcClient::new(args.hc_bin.clone());
-        let state = collect_map_state(paths, &hc)?;
+        let mut state = collect_map_state(paths, &hc)?;
+        // Read only: names are assigned by the server, when there is a map to show them.
+        NameBook::load(paths).fill(&mut state);
         return Ok(MapCommandOutput::Json(state));
     }
     if args.serve {

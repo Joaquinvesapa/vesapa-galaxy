@@ -8,6 +8,7 @@ import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
 const Galaxy = require("./shared/galaxy.js");
+const Layout = require("./shared/layout.js");
 const GALAXY_JS_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), "shared/galaxy.js");
 
 function stripKnownSafeSvg(html) {
@@ -44,6 +45,7 @@ const ALLOWED_ATTRS = new Set([
   "data-ago-ms",
   "data-close",
   "data-open-terminal",
+  "data-legend-close",
   "value",
   "type",
   "disabled",
@@ -110,6 +112,7 @@ test("escapes markup in every single live state field across totals, filters, li
     projects: [
       {
         id: 'proj"><img src=x onerror=alert("p1")>',
+        planet: '<img src=x onerror=alert("planet")>',
         last_activity: "2026-12-17T11:00:00Z",
       },
       {
@@ -139,6 +142,7 @@ test("escapes markup in every single live state field across totals, filters, li
       {
         slug: "parent\"><img src=x onerror=alert(\"parent\")>",
         project: 'proj"><img src=x onerror=alert("p1")>',
+        alias: '<img src=x onerror=alert("alias")>',
         role: "sub-orchestrator",
         runtime: "claude",
         branch: "orq/parent'onload=alert(1)",
@@ -170,6 +174,16 @@ test("escapes markup in every single live state field across totals, filters, li
         state_since: null,
         steps: ["<script>", 4],
       },
+      {
+        slug: "w-now",
+        alias: "Titán",
+        project: 'proj"><img src=x onerror=alert("p1")>',
+        role: "worker",
+        live: true,
+        state: "working",
+        message: 'Running <script>alert("now")</script>',
+        created_at: "2026-12-17T11:00:00Z",
+      },
     ],
     closed: [
       {
@@ -197,6 +211,17 @@ test("escapes markup in every single live state field across totals, filters, li
   assertNoUnescapedMarkup(filterButtonsHtml, "filter buttons");
   assertNoUnescapedMarkup(filterOptionsHtml, "filter options");
   assertNoUnescapedMarkup(listHtml, "list");
+
+  // The map: every text on it comes from one of these.
+  adapted.workers.forEach((w) => assertNoUnescapedMarkup(Galaxy.workerLabel(w), `map label(${w._rawId})`));
+  adapted.projects.forEach((p) => [0, 1, 2].forEach((n) => assertNoUnescapedMarkup(Galaxy.planetLabel(p, n), `planet label(${p._rawId})`)));
+  assertNoUnescapedMarkup(Galaxy.centralLabel(adapted.central, adapted.workers), "central label");
+  [1, 2].forEach((n) => [Galaxy.moreLabel, Galaxy.beltLabel, Galaxy.dockLabel].forEach((label) => assertNoUnescapedMarkup(label(n), "map counts")));
+  assertNoUnescapedMarkup(Galaxy.renderLegendHtml(), "legend");
+  assert.equal(adapted.projects[0].planet, "", "a planet we do not know is not drawn");
+  assert.ok(Galaxy.workerLabel(adapted.workers[1]).includes("&lt;img src=x onerror=alert(&quot;alias&quot;)&gt;"));
+  const nowPanel = Galaxy.renderPanelHtml(adapted.workers.find((w) => w._rawId === "w-now"), adapted, nowMs, { isLive: true });
+  assert.ok(nowPanel.includes("Running &lt;script&gt;alert(&quot;now&quot;)&lt;/script&gt;"));
 
   // Escaped content must actually be rendered (not dropped).
   assert.ok(listHtml.includes("&lt;script&gt;alert(&quot;order&quot;)&lt;/script&gt;"));
@@ -243,7 +268,7 @@ test("state ranking, ask labels, reason filtering, nicknames, central, and local
     nowMs
   );
 
-  // Ranking: needs < error < stopped < review < working
+  // Ranking: needs < error < working < review < stopped
   const order = Galaxy.sorted(state).map((w) => w.state);
   assert.deepEqual(order, [
     "needs",
@@ -252,9 +277,9 @@ test("state ranking, ask labels, reason filtering, nicknames, central, and local
     "needs",
     "needs",
     "error",
-    "stopped",
-    "review",
     "working",
+    "review",
+    "stopped",
   ]);
 
   // Ask mapping
@@ -264,7 +289,7 @@ test("state ranking, ask labels, reason filtering, nicknames, central, and local
   assert.equal(Galaxy.stateText(bySlug["w-auth"]), "necesita que inicies sesión");
   assert.equal(Galaxy.stateText(bySlug["w-other"]), "te necesita");
   assert.equal(Galaxy.stateText(bySlug["w-null"]), "te necesita");
-  assert.equal(Galaxy.stateText(bySlug["w-stop"]), "se detuvo sin informe");
+  assert.equal(Galaxy.stateText(bySlug["w-stop"]), "frenó sin avisar");
 
   // Reason only for needs and error
   assert.equal(bySlug["w-err"].reason, "boom");
@@ -272,6 +297,26 @@ test("state ranking, ask labels, reason filtering, nicknames, central, and local
   assert.equal(bySlug["w-stop"].reason, "");
   assert.equal(bySlug["w-rev"].reason, "");
   assert.equal(bySlug["w-work"].reason, "");
+
+  // A message of someone who is working says what it is doing now, and only the panel shows it.
+  assert.equal(bySlug["w-work"].now, "ignore me");
+  assert.equal(bySlug["w-rev"].now, "");
+  const panelOf = (slug) => Galaxy.renderPanelHtml(bySlug[slug], state, nowMs, { isLive: true });
+  assert.ok(panelOf("w-work").includes("<dt>Ahora</dt>"));
+  assert.equal(panelOf("w-rev").includes("<dt>Ahora</dt>"), false);
+  assert.ok(panelOf("w-rev").includes("La Central lo tiene que revisar"));
+  assert.ok(panelOf("w-stop").includes("se detuvo y no dejó informe"));
+  assert.equal(Galaxy.summary(state.workers), "9 workers: 5 te necesitan, 1 con error, 1 trabajando, 1 terminó, 1 frenó sin avisar");
+  assert.equal(Galaxy.summary([]), "nadie trabajando");
+  const sum = (...states) => Galaxy.summary(states.map((x) => ({ state: x })));
+  assert.equal(sum("working"), "1 worker trabajando");
+  assert.equal(sum("working", "working"), "2 workers trabajando");
+  assert.equal(sum("review", "working"), "2 workers: 1 trabajando, 1 terminó");
+  assert.equal(sum("review"), "nadie trabajando, 1 terminó");
+
+  // Header order: needs, error, working, finished, stopped, closed today.
+  const jumps = [...Galaxy.renderTotalsHtml(state, 1).matchAll(/data-jump="(\w+)"/g)].map((m) => m[1]);
+  assert.deepEqual(jumps, ["needs", "error", "working", "review", "stopped"]);
 
   // Local day closed count
   assert.equal(Galaxy.countClosedToday(state.closed, nowMs), 1);
@@ -393,6 +438,10 @@ test("live page switches document.title on disconnect and restores it on reconne
   const sandbox = {
     document: doc,
     location: { search: "" },
+    innerWidth: 500,
+    innerHeight: 400,
+    screen: { width: 2560, height: 1440 },
+    devicePixelRatio: 1,
     URLSearchParams,
     EventSource: FakeEventSource,
     matchMedia: () => ({ matches: false, addEventListener() {} }),
@@ -492,7 +541,7 @@ test("prototype property names in ask, state, role, or mark never render native 
   }
   const badStateWorker = adapted.workers.find((w) => w._rawId === "w-proto-state");
   assert.equal(badStateWorker.state, "stopped");
-  assert.equal(Galaxy.stateText(badStateWorker), "se detuvo sin informe");
+  assert.equal(Galaxy.stateText(badStateWorker), "frenó sin avisar");
 
   const listHtml = Galaxy.renderListHtml(adapted, nowMs, { isLive: true });
   assert.equal(listHtml.includes("native code"), false);
@@ -510,4 +559,59 @@ test("prototype property names in ask, state, role, or mark never render native 
   // `mark()` itself must not return inherited properties.
   assert.equal(Galaxy.mark("toString").includes("native code"), false);
   assert.equal(Galaxy.mark("constructor").includes("function"), false);
+});
+
+const worker = (id, state = "working", more = {}) => ({ _rawId: id, _rawProject: "p", _rawParent: "", _rawReviews: "", kind: "worker", state, ...more });
+
+test("ships only fly for what happened between two states", () => {
+  const scene = (...workers) => ({ workers });
+  const fly = (a, b) => Galaxy.flightsBetween(scene(...a), scene(...b)).map((x) => x.dir + (x.review ? ":review" : ""));
+  assert.deepEqual(fly([worker("a")], [worker("a")]), []);
+  assert.deepEqual(fly([], [worker("a")]), ["out"], "a new worker got an order");
+  assert.deepEqual(fly([], [worker("a", "review")]), [], "it was already over when it showed up");
+  assert.deepEqual(fly([worker("a", "review")], [worker("a")]), ["out"], "back to work");
+  assert.deepEqual(fly([worker("a")], [worker("a", "review")]), ["back:review"]);
+  assert.deepEqual(fly([worker("a")], [worker("a", "stopped")]), ["back"]);
+  assert.deepEqual(fly([worker("a", "stopped")], [worker("a", "review")]), [], "a late report is not another trip");
+  assert.deepEqual(fly([worker("a")], [worker("a", "needs")]), [], "whoever needs the user waits at its planet");
+  assert.deepEqual(fly([worker("a")], []), []);
+});
+
+test("moons and labels keep their place when others come and go", () => {
+  const memory = {}, sizes = { worker: () => ({ w: 150, h: 46 }), name: { w: 120, h: 50 }, more: null };
+  const plan = (ws) => Layout.system(ws, { planet: "Marte", mini: false, u: 1, side: "r", split: false, sizes, memory });
+  const two = plan([worker("a"), worker("b")]);
+  const three = plan([worker("new"), worker("a"), worker("b")]);
+  const one = plan([worker("new"), worker("b")]);
+  for (const id of ["a", "b"]) {
+    assert.equal(three.moons.get(id).r, two.moons.get(id).r);
+    assert.equal(three.moons.get(id).slot[1], two.moons.get(id).slot[1], "same row");
+  }
+  assert.equal(one.moons.get("b").r, two.moons.get("b").r);
+});
+
+test("a leader has its workers as moons, on the same side; a missing parent or a loop hangs from the planet", () => {
+  const ws = [worker("lead", "working", { kind: "lider" }), worker("k1", "working", { _rawParent: "lead" }), worker("k2", "needs", { _rawParent: "lead" }), worker("x", "working", { _rawParent: "gone" }),
+    worker("l1", "working", { _rawParent: "l2" }), worker("l2", "working", { _rawParent: "l1" })];
+  const { groups, plain } = Layout.family(ws);
+  assert.deepEqual(groups.map((g) => [g.host._rawId, g.own.map((w) => w._rawId)]), [["lead", ["k1", "k2"]]]);
+  assert.deepEqual(plain.map((w) => w._rawId), ["x", "l1", "l2"]);
+  const sizes = { worker: () => ({ w: 150, h: 46 }), name: { w: 120, h: 50 }, more: null };
+  for (const split of [false, true]) {
+    const { moons } = Layout.system(ws.slice(0, 4), { planet: "Saturno", mini: false, u: 1, side: "l", split, sizes, memory: {} });
+    assert.deepEqual(["lead", "k1", "k2"].map((id) => moons.get(id).side), ["l", "l", "l"]);
+    assert.equal(moons.get("x").side, split ? "r" : "l");
+  }
+});
+
+test("projects keep their angle, and the one that grew is the one that moves", () => {
+  const memory = new Map(), on = (band, a, s = 0) => ({ x: 500 + 300 * Math.cos(a * Math.PI / 180) + s, y: 400 + 250 * Math.sin(a * Math.PI / 180) });
+  const item = (id, w) => ({ id, band: 0, weight: w, pad: 2, forms: [{ key: "r", cost: () => 0, boxes: [{ x: -w, r: w, y: -50, b: 50 }] }] });
+  const run = (items) => { const plan = Layout.arrange(items, { W: 1000, H: 800, on, want: [[0, 40, 180]], taken: [], memory }); Layout.remember(memory, plan); return plan; };
+  run([item("a", 60), item("b", 60)]);
+  const before = memory.get("a").angle;
+  assert.equal(run([item("a", 60), item("b", 60), item("c", 60)]).trouble, 0);
+  assert.equal(memory.get("a").angle, before);
+  assert.equal(run([item("a", 60), item("b", 190), item("c", 60)]).trouble, 0);
+  assert.equal(memory.get("a").angle, before);
 });

@@ -87,6 +87,10 @@ impl Paths {
         self.data_dir.join("map-server.json")
     }
 
+    pub fn map_names_file(&self) -> PathBuf {
+        self.data_dir.join("map-names.json")
+    }
+
     pub fn map_server_lock_file(&self) -> PathBuf {
         self.data_dir.join("map-server.lock")
     }

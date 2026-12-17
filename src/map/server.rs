@@ -5,6 +5,7 @@ use crate::map::http::{
     query_token, read_request_with_timeout, validate_host, validate_origin, write_json,
     write_plain_error, write_response, write_sse_headers,
 };
+use crate::map::names::NameBook;
 use crate::map::open::{open_map_window, open_worker_terminal};
 use crate::map::{MapArgs, MapState, collect_map_state_with_timeout};
 use crate::paths::Paths;
@@ -15,7 +16,7 @@ use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -25,6 +26,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const MAX_CONNECTIONS: usize = 32;
+/// Longer than the 5 s a server may spend finishing its last `hc events` snapshot.
+const STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_SSE_CONNECTIONS: usize = 16;
 const RESPONSE_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const REJECT_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
@@ -51,6 +54,7 @@ mod sys {
             arg5: c_ulong,
         ) -> c_int;
         pub fn getppid() -> i32;
+        pub fn kill(pid: c_int, sig: c_int) -> c_int;
     }
 }
 
@@ -78,6 +82,9 @@ pub struct ServerRecord {
     pub pid: u32,
     pub port: u16,
     pub token: String,
+    /// Executable the server runs (see [`build_id`]); records of older versions do not have it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -214,7 +221,12 @@ fn ensure_server_running(paths: &Paths, args: &MapArgs) -> Result<ServerRecord> 
     let record_path = paths.map_server_file();
     if let Some(existing) = read_server_record(&record_path) {
         if is_server_alive(&existing) {
-            return Ok(existing);
+            let mine = build_id();
+            if mine.is_none() || existing.build == mine {
+                return Ok(existing);
+            }
+            // It serves the page of another version. The token check above proved that it is ours.
+            stop_server(existing.pid)?;
         }
         // Stale runtime file: clean it up so it does not block a fresh start.
         remove_file_if_regular(&record_path);
@@ -345,12 +357,16 @@ pub fn serve_map(paths: &Paths, args: &MapArgs) -> Result<()> {
     };
 
     let hc = HcClient::new(args.hc_bin.clone());
+    let mut names = NameBook::load(paths);
     let (initial_state, initial_json, initial_version, initial_available) =
         match collect_map_state_with_timeout(paths, &hc, timings.hc_snapshot_timeout) {
-            Ok(state) => match serde_json::to_string(&state) {
-                Ok(json) => (Some(state), Some(json), 1, true),
-                Err(_) => (None, None, 0, false),
-            },
+            Ok(mut state) => {
+                names.apply(&mut state);
+                match serde_json::to_string(&state) {
+                    Ok(json) => (Some(state), Some(json), 1, true),
+                    Err(_) => (None, None, 0, false),
+                }
+            }
             Err(_) => (None, None, 0, false),
         };
 
@@ -385,6 +401,7 @@ pub fn serve_map(paths: &Paths, args: &MapArgs) -> Result<()> {
         pid: my_pid,
         port: actual_port,
         token,
+        build: build_id(),
     };
     if let Err(err) = write_server_record(&record_path, &record) {
         write_startup_error(&err_path, &format!("{err}"));
@@ -420,19 +437,9 @@ pub fn serve_map(paths: &Paths, args: &MapArgs) -> Result<()> {
     let ref_pair = Arc::clone(&refresh_pair);
     let ref_paths = paths.clone();
     let ref_hc = hc.clone();
-    let ref_debounce = timings.debounce;
-    let ref_poll = timings.poll_interval;
-    let ref_snapshot_timeout = timings.hc_snapshot_timeout;
+    let ref_timings = timings.clone();
     let refresher_handle = thread::spawn(move || {
-        run_state_refresher(
-            ref_ctx,
-            ref_pair,
-            &ref_paths,
-            &ref_hc,
-            ref_debounce,
-            ref_poll,
-            ref_snapshot_timeout,
-        );
+        run_state_refresher(ref_ctx, ref_pair, &ref_paths, &ref_hc, names, &ref_timings);
     });
 
     // Main accept & lifecycle loop.
@@ -692,9 +699,8 @@ fn run_state_refresher(
     refresh_pair: Arc<(Mutex<RefreshSignal>, Condvar)>,
     paths: &Paths,
     hc: &HcClient,
-    debounce: Duration,
-    poll_interval: Duration,
-    snapshot_timeout: Duration,
+    mut names: NameBook,
+    timings: &ServerTimings,
 ) {
     let (ref lock, ref cv) = *refresh_pair;
 
@@ -705,7 +711,7 @@ fn run_state_refresher(
                 break;
             }
             let (mut sig, _) = cv
-                .wait_timeout_while(sig, poll_interval, |s| !s.shutdown && !s.dirty)
+                .wait_timeout_while(sig, timings.poll_interval, |s| !s.shutdown && !s.dirty)
                 .unwrap_or_else(|e| e.into_inner());
             if sig.shutdown {
                 break;
@@ -720,7 +726,7 @@ fn run_state_refresher(
             // Wait ~250ms to coalesce rapid bursts of `hc events` change lines.
             let sig = lock.lock().unwrap_or_else(|e| e.into_inner());
             let (mut sig, _) = cv
-                .wait_timeout_while(sig, debounce, |s| !s.shutdown && !s.immediate)
+                .wait_timeout_while(sig, timings.debounce, |s| !s.shutdown && !s.immediate)
                 .unwrap_or_else(|e| e.into_inner());
             if sig.shutdown {
                 break;
@@ -733,8 +739,9 @@ fn run_state_refresher(
             break;
         }
 
-        match collect_map_state_with_timeout(paths, hc, snapshot_timeout) {
-            Ok(new_state) => {
+        match collect_map_state_with_timeout(paths, hc, timings.hc_snapshot_timeout) {
+            Ok(mut new_state) => {
+                names.apply(&mut new_state);
                 let Ok(new_json) = serde_json::to_string(&new_state) else {
                     continue;
                 };
@@ -1316,6 +1323,55 @@ fn is_pid_alive(pid: u32) -> bool {
         return !matches!(state, Some('Z') | Some('X'));
     }
     true
+}
+
+/// Identifies the running executable, with the page embedded in it: device, inode and modification time.
+/// `/proc/self/exe` still points to the original file after an install has replaced it on disk.
+fn build_id() -> Option<String> {
+    let meta = fs::metadata("/proc/self/exe").ok()?;
+    Some(format!(
+        "{}:{}:{}.{:09}",
+        meta.dev(),
+        meta.ino(),
+        meta.mtime(),
+        meta.mtime_nsec()
+    ))
+}
+
+/// Asks a server of ours to stop (SIGTERM) and waits for it to exit.
+fn stop_server(pid: u32) -> Result<()> {
+    send_sigterm(pid)
+        .with_context(|| format!("failed to stop the map server of another version (pid {pid})"))?;
+    let deadline = Instant::now() + STOP_WAIT_TIMEOUT;
+    while is_pid_alive(pid) {
+        if Instant::now() >= deadline {
+            bail!(
+                "the map server of another version (pid {pid}) did not exit within {}s",
+                STOP_WAIT_TIMEOUT.as_secs()
+            );
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn send_sigterm(pid: u32) -> io::Result<()> {
+    // 0 and negative values would signal whole process groups.
+    let pid = i32::try_from(pid)
+        .ok()
+        .filter(|&p| p > 1)
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+    if unsafe { sys::kill(pid, sys::SIGTERM) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn send_sigterm(_pid: u32) -> io::Result<()> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
 }
 
 /// Verifies that the recorded server PID is alive and that `127.0.0.1:<port>` answers

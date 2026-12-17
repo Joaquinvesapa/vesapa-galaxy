@@ -68,11 +68,11 @@ fed by the real Central, projects and workers, updated live, with a click that t
 - **First useful version.**
 
 ### Phase 3: the real map
-- [ ] Positions computed from data, replacing the hand-placed ones: active projects on the near orbit, moons and labels by count and free side.
-- [ ] Planet and moon names assigned once and remembered, so a project keeps its planet. Beyond eight projects, planets go to the most recent ones and the rest share an asteroid belt with a count.
-- [ ] Changes applied in place: a new worker appears, a closed one leaves as a star, nothing else jumps.
-- [ ] Ships tied to real events: out when a worker receives an order, back when it finishes a turn.
-- [ ] Automated check of overlaps with 0, 1, 3, 8 and 12 projects and 0 to 8 workers, in the real tile sizes from the mockup work.
+- [x] Positions computed from data, replacing the hand-placed ones: active projects on the near orbit, moons and labels by count and free side.
+- [x] Planet and moon names assigned once and remembered, so a project keeps its planet. Beyond eight projects, planets go to the most recent ones and the rest share an asteroid belt with a count.
+- [x] Changes applied in place: a new worker appears, a closed one leaves as a star, nothing else jumps.
+- [x] Ships tied to real events: out when a worker receives an order, back when it finishes a turn.
+- [x] Automated check of overlaps with 0, 1, 3, 8 and 12 projects and 0 to 8 workers, in the real tile sizes from the mockup work.
 - Done when: that check is clean or falls back to the list, and the user approves it with real work running.
 
 ### Phase 4: comfort

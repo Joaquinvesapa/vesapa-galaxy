@@ -7,6 +7,7 @@ const PAGE_JS: &str = include_str!("../../web/map/page.js");
 const TOKENS_CSS: &str = include_str!("../../web/map/shared/tokens.css");
 const PLANETS_CSS: &str = include_str!("../../web/map/shared/planets.css");
 const GALAXY_CSS: &str = include_str!("../../web/map/shared/galaxy.css");
+const LAYOUT_JS: &str = include_str!("../../web/map/shared/layout.js");
 const GALAXY_JS: &str = include_str!("../../web/map/shared/galaxy.js");
 
 pub struct StaticAsset {
@@ -52,6 +53,10 @@ pub fn asset_for_path(path: &str) -> Option<StaticAsset> {
             content_type: "text/css; charset=utf-8",
             body: Cow::Borrowed(GALAXY_CSS),
         }),
+        "/shared/layout.js" => Some(StaticAsset {
+            content_type: "application/javascript; charset=utf-8",
+            body: Cow::Borrowed(LAYOUT_JS),
+        }),
         "/shared/galaxy.js" => Some(StaticAsset {
             content_type: "application/javascript; charset=utf-8",
             body: Cow::Borrowed(GALAXY_JS),
@@ -82,6 +87,7 @@ mod tests {
         }
         assert!(asset_for_path("/shared/data.js").is_none());
         assert!(asset_for_path("/page.js").is_some());
+        assert!(asset_for_path("/shared/layout.js").is_some());
         assert!(asset_for_path("/shared/galaxy.js").is_some());
         assert!(asset_for_path("/shared/tokens.css").is_some());
         assert!(asset_for_path("/shared/planets.css").is_some());

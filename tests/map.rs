@@ -483,6 +483,9 @@ fn test_map_end_to_end_combines_brain_runs_and_hc_snapshot() {
     assert_eq!(projects.len(), 2);
     assert_eq!(projects[0]["id"], "alpha");
     assert_eq!(projects[0]["last_activity"], Value::Null);
+    // `--json` only reads the names: nothing assigned yet, and no file left behind.
+    assert_eq!(projects[0]["planet"], Value::Null);
+    assert!(!tmp.path().join("data/map-names.json").exists());
     assert_eq!(projects[1]["id"], "beta");
     assert_eq!(projects[1]["last_activity"], "2026-12-17T08:00:00Z");
 
@@ -830,6 +833,24 @@ done
     let parsed1: Value = serde_json::from_str(&data1).unwrap();
     assert_eq!(parsed1["workers"][0]["slug"], "worker-a");
     assert_eq!(parsed1["workers"][0]["state"], "working");
+
+    // The server assigns and remembers the names; `--json` then shows them.
+    assert_eq!(parsed1["projects"][0]["id"], "demo");
+    assert_eq!(parsed1["projects"][0]["planet"], "Saturno");
+    assert_eq!(parsed1["workers"][0]["alias"], "Titán");
+    let names_file = tmp.path().join("data/map-names.json");
+    let names = fs::read_to_string(&names_file).unwrap();
+    let json_out = run_map_json(
+        tmp.path(),
+        &write_executable(
+            tmp.path(),
+            "stub-hc-b2-once",
+            &format!("#!/usr/bin/env sh\ncat \"{}\"\n", snap_file.display()),
+        ),
+    );
+    let json_state: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(json_state["workers"][0]["alias"], "Titán");
+    assert_eq!(fs::read_to_string(&names_file).unwrap(), names);
 
     // 2. Trigger a change line WITHOUT changing snapshot -> must NOT push a duplicate `state`.
     fs::write(&change_trigger, "noop-1").unwrap();
@@ -1392,4 +1413,80 @@ fn test_map_concurrent_launches_serialize_and_share_single_server() {
             }
         }
     }
+}
+
+#[test]
+fn test_map_replaces_the_server_of_another_build_and_never_signals_a_stranger() {
+    let tmp = TempDir::new().unwrap();
+    let hc = write_executable(
+        tmp.path(),
+        "stub-hc-build",
+        "#!/usr/bin/env sh\nprintf '%s\\n' '{\"seq\":1,\"terminals\":[]}'\nexec sleep 60\n",
+    );
+    let port = free_port();
+    let start = || {
+        let mut cmd = map_cmd(tmp.path(), &hc);
+        cmd.env("VESAPA_GALAXY_MAP_STARTUP_MS", "30000")
+            .arg("--port")
+            .arg(port.to_string())
+            .arg("--no-open");
+        let out = run_output(cmd);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        read_server_record(tmp.path())
+    };
+    let pid_of = |rec: &Value| rec["pid"].as_u64().unwrap() as u32;
+    let record_path = tmp.path().join("data/map-server.json");
+
+    let first = start();
+    let _g1 = PidCleanupGuard {
+        pid: pid_of(&first),
+    };
+    let build = first["build"].as_str().unwrap().to_string();
+    assert_eq!(pid_of(&start()), pid_of(&first), "same build is reused");
+
+    // Healthy, but from another build: it is stopped and replaced on the same port.
+    let mut other = first.clone();
+    other["build"] = Value::from("1:2:3.0");
+    fs::write(&record_path, other.to_string()).unwrap();
+    let second = start();
+    let _g2 = PidCleanupGuard {
+        pid: pid_of(&second),
+    };
+    assert_ne!(pid_of(&second), pid_of(&first));
+    assert!(!proc_alive(pid_of(&first)), "the old server is gone");
+    assert_eq!(second["build"], build.as_str());
+    assert_eq!(second["port"], port);
+
+    // Records written before this field existed count as another build.
+    let mut old = second.clone();
+    old.as_object_mut().unwrap().remove("build");
+    fs::write(&record_path, old.to_string()).unwrap();
+    let third = start();
+    let _g3 = PidCleanupGuard {
+        pid: pid_of(&third),
+    };
+    assert_ne!(pid_of(&third), pid_of(&second));
+    assert!(!proc_alive(pid_of(&second)));
+
+    // The recorded token does not open the server on that port, so the recorded pid is not proven
+    // to be ours: nobody gets a signal.
+    let mut stranger = Command::new("sleep").arg("30").spawn().unwrap();
+    let mut fake = third.clone();
+    fake["pid"] = Value::from(stranger.id());
+    fake["token"] = Value::from("f".repeat(64));
+    fake["build"] = Value::from("1:2:3.0");
+    fs::write(&record_path, fake.to_string()).unwrap();
+    let mut cmd = map_cmd(tmp.path(), &hc);
+    cmd.arg("--port").arg(port.to_string()).arg("--no-open");
+    let out = run_output(cmd);
+    let untouched = stranger.try_wait().unwrap().is_none();
+    let _ = stranger.kill();
+    let _ = stranger.wait();
+    assert!(untouched, "a process that is not our server was signalled");
+    assert!(!out.status.success(), "the port is still taken");
+    assert!(proc_alive(pid_of(&third)));
 }
