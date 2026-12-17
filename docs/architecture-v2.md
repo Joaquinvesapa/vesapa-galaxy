@@ -209,6 +209,8 @@ The rule that lets an `agy` child run `hc send <parent>` without approval is giv
 - `close` waits without a deadline while a `spawn` under the same run is stuck in `hc run`. It says that it is waiting.
 - A clone made in an ignored folder while `close` is ending the terminal, after the checks, is deleted.
 - A `claude` leader can pass `--mode`, `--on` and `--worktree-dir` to `spawn`. The `agy` rules ask for approval.
+- A bare repository committed to the project, like a test fixture, blocks every `close` there: use `--force` after moving it out, or `--keep-worktree`.
+- Commits left behind on a detached `HEAD` by switching back to a branch are lost without a warning: only the worktree's reflog had them.
 - An `agy` child keeps its `hc send <parent>` rule if the parent's agent exits later and leaves a shell in that terminal.
 
 ### `vesapa-galaxy central`
