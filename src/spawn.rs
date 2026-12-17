@@ -5,6 +5,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, ValueEnum};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Write as _};
@@ -288,6 +289,12 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
 
     // 3. Resolve target git repository
     let repo_ctx = resolve_repo(&args.repo)?;
+
+    // Refuse local `claude` spawns in repositories Claude Code does not trust yet, before
+    // mutating git, run directories, or starting anything via `hc`.
+    if runtime == RuntimeKind::Claude && args.on.is_none() {
+        check_claude_repo_trust(paths, &repo_ctx)?;
+    }
 
     // 4. Reject if a live terminal already exists for <slug> or existing meta.json
     let run_dir = paths.run_dir(&slug)?;
@@ -630,6 +637,63 @@ fn resolve_repo(repo: &Path) -> Result<RepoContext> {
         repo_root,
         git_common_dir,
     })
+}
+
+#[derive(Deserialize)]
+struct ClaudeConfig {
+    projects: Option<HashMap<String, Option<ClaudeProject>>>,
+}
+
+#[derive(Deserialize)]
+struct ClaudeProject {
+    #[serde(default, rename = "hasTrustDialogAccepted")]
+    has_trust_dialog_accepted: Option<bool>,
+}
+
+/// Resolves the main checkout root for `repo_ctx`, even when `--repo` is a linked worktree.
+///
+/// Claude Code keys folder trust in `~/.claude.json` on the main checkout root rather than
+/// individual linked worktrees. When `git_common_dir` is `<main_root>/.git`, its parent is
+/// that root; otherwise (e.g. a worktree of a bare repo) we fall back to `repo_root`.
+fn main_checkout_root(repo_ctx: &RepoContext) -> PathBuf {
+    let common_dir = fs::canonicalize(&repo_ctx.git_common_dir)
+        .unwrap_or_else(|_| repo_ctx.git_common_dir.clone());
+    if common_dir.file_name().is_some_and(|n| n == ".git")
+        && let Some(parent) = common_dir.parent()
+    {
+        return parent.to_path_buf();
+    }
+    repo_ctx.repo_root.clone()
+}
+
+/// Checks whether Claude Code has accepted folder trust for `repo_root` (or an ancestor)
+/// in `<real_home>/.claude.json`.
+///
+/// Returns `None` when the file is missing, unreadable, invalid JSON, or has no `projects`
+/// object, so a format change in Claude Code never disables `spawn`.
+fn claude_repo_trust(real_home: &Path, repo_root: &Path) -> Option<bool> {
+    let raw = fs::read(real_home.join(".claude.json")).ok()?;
+    let cfg: ClaudeConfig = serde_json::from_slice(&raw).ok()?;
+    let projects = cfg.projects?;
+    let trusted = projects.iter().any(|(path, entry)| {
+        entry
+            .as_ref()
+            .is_some_and(|p| p.has_trust_dialog_accepted == Some(true))
+            && Path::new(path).is_absolute()
+            && repo_root.starts_with(Path::new(path))
+    });
+    Some(trusted)
+}
+
+fn check_claude_repo_trust(paths: &Paths, repo_ctx: &RepoContext) -> Result<()> {
+    let main_root = main_checkout_root(repo_ctx);
+    if claude_repo_trust(&paths.real_home, &main_root) == Some(false) {
+        bail!(
+            "Claude Code does not trust {} yet; run `claude` in it once, choose \"Yes, I trust this folder\", exit, and spawn again",
+            main_root.display()
+        );
+    }
+    Ok(())
 }
 
 fn check_no_duplicate_live_terminal(
@@ -1439,5 +1503,72 @@ mod tests {
                 "prompt without parent must never tell children to run `hc send $HC_TERMINAL_ID`:\n{without_parent}"
             );
         }
+    }
+
+    #[test]
+    fn test_claude_repo_trust_matching_and_unknown_cases() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path();
+        let file = home.join(".claude.json");
+        let repo = Path::new("/work/team/demo-repo");
+
+        // Missing file -> unknown
+        assert_eq!(claude_repo_trust(home, repo), None);
+
+        // Unparseable or missing/non-object `projects` -> unknown
+        for raw in [
+            "not json",
+            "[]",
+            "{}",
+            r#"{"projects":null}"#,
+            r#"{"projects":[]}"#,
+        ] {
+            fs::write(&file, raw).unwrap();
+            assert_eq!(claude_repo_trust(home, repo), None, "content: {raw}");
+        }
+
+        // Trusted cases: exact, ancestor, ancestor with trailing slash, root
+        for raw in [
+            r#"{"projects":{"/work/team/demo-repo":{"hasTrustDialogAccepted":true}}}"#,
+            r#"{"projects":{"/work/team":{"hasTrustDialogAccepted":true}}}"#,
+            r#"{"projects":{"/work/team/":{"hasTrustDialogAccepted":true}}}"#,
+            r#"{"projects":{"/":{"hasTrustDialogAccepted":true}}}"#,
+        ] {
+            fs::write(&file, raw).unwrap();
+            assert_eq!(claude_repo_trust(home, repo), Some(true), "content: {raw}");
+        }
+
+        // Untrusted cases: empty projects, false, null, missing flag, sibling prefix, child dir,
+        // empty or relative key
+        for raw in [
+            r#"{"projects":{}}"#,
+            r#"{"projects":{"/work/team/demo-repo":{"hasTrustDialogAccepted":false}}}"#,
+            r#"{"projects":{"/work/team/demo-repo":{"hasTrustDialogAccepted":null}}}"#,
+            r#"{"projects":{"/work/team/demo-repo":{}}}"#,
+            r#"{"projects":{"/work/team/demo":{"hasTrustDialogAccepted":true}}}"#,
+            r#"{"projects":{"/work/team/demo-repo/sub":{"hasTrustDialogAccepted":true}}}"#,
+            r#"{"projects":{"":{"hasTrustDialogAccepted":true}}}"#,
+            r#"{"projects":{"work/team":{"hasTrustDialogAccepted":true}}}"#,
+        ] {
+            fs::write(&file, raw).unwrap();
+            assert_eq!(claude_repo_trust(home, repo), Some(false), "content: {raw}");
+        }
+    }
+
+    #[test]
+    fn test_main_checkout_root_resolves_worktree_and_bare_fallback() {
+        let linked = RepoContext {
+            repo_name: "wt".to_string(),
+            repo_root: PathBuf::from("/tmp/other/wt"),
+            git_common_dir: PathBuf::from("/tmp/main-repo/.git"),
+        };
+        assert_eq!(main_checkout_root(&linked), PathBuf::from("/tmp/main-repo"));
+
+        let bare_wt = RepoContext {
+            repo_name: "wt".to_string(),
+            repo_root: PathBuf::from("/tmp/other/wt"),
+            git_common_dir: PathBuf::from("/tmp/main-repo.git"),
+        };
+        assert_eq!(main_checkout_root(&bare_wt), PathBuf::from("/tmp/other/wt"));
     }
 }
