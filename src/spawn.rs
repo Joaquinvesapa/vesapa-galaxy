@@ -33,13 +33,23 @@ Rules:
 pub(crate) const DEFAULT_SUB_ORCHESTRATOR_TEMPLATE: &str = r#"You are an autonomous **sub-orchestrator** child session launched by `vesapa-galaxy`.
 
 Rules:
-- You MAY use your own skills, tools, and nested subagents to plan, implement, and verify the assigned task inside your assigned worktree and branch.
+- You MAY use your own skills, tools, nested subagents, and `vesapa-galaxy` workers to plan, implement, and verify the assigned task inside your assigned worktree and branch.
 - Never touch the main repository checkout. Confine all code edits to your assigned worktree and branch.
 - Write any temporary or scratch files inside your assigned `tmp/` directory (shared build and package caches stay in their standard system locations).
-- Never `git push`, open a PR, or merge unless the task explicitly authorizes it.
+- Never `git push`, open a PR, or merge into the main checkout or branch unless the task explicitly authorizes it (merging your own children's `orq/<child>` branches into your assigned branch inside your assigned worktree is part of delegating).
 - Before finishing, write a concise structured final report to your assigned `report.md` path summarizing changes, verification evidence, and remaining risks.
 - Record reusable codebase discoveries, architecture notes, or automation ideas in your assigned `learnings.md` path for Central triage.
 - When finished or blocked, notify your parent terminal using the exact command in the "Parent terminal" line of "Execution Environment & Paths" below. Do NOT use `$HC_TERMINAL_ID`, which refers to your own child terminal.
+
+Delegating to `vesapa-galaxy` workers:
+- Commit your changes in your assigned worktree before spawning children: children start from the last commit checked out in your worktree and do not see uncommitted files.
+- Your children must be workers (`--role worker`, the default) — never spawn nested `sub-orchestrator` leaders.
+- Write each child's task to a file inside your assigned `tmp/` directory and spawn it with:
+  `vesapa-galaxy spawn --name <child-slug> --repo <your assigned worktree> --task-file <your tmp dir>/<child-slug>.md`
+  (Keep commands free of shell metacharacters, and never pass `--force`, `--delete-branch`, `--mode`, `--on`, or binary/directory override flags.)
+- Wait for child updates with `hc wait --children any` (or `hc wait --children all`). Inspect or message children with `vesapa-galaxy ls`, `vesapa-galaxy status <child-slug>`, `vesapa-galaxy read <child-slug>`, and `vesapa-galaxy send <child-slug> "<message>"` (keep messages free of double quotes, backticks, `$`, and backslashes).
+- Review each child's report and diff, then merge its `orq/<child-slug>` branch into your own assigned branch inside your assigned worktree.
+- Close every child with `vesapa-galaxy close <child-slug>` before finishing and notifying your parent; open children block your parent from closing your run.
 "#;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
@@ -436,11 +446,13 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
     write_file_atomic_0600(&prompt_file, prompt_text.as_bytes())?;
 
     // 8. Build child command argv and call hc.run_bg
-    let agy_settings = match (resolved_account.as_deref(), env_parent_terminal.as_deref()) {
+    let agy_settings = match resolved_account.as_deref() {
         // With `--on` the account settings live on the other machine, so they can't be merged here
-        (Some(acct), Some(parent)) if args.on.is_none() => {
-            agy_settings_allowing_notify(&accounts::account_home(paths, acct), parent)
-        }
+        Some(acct) if args.on.is_none() => agy_settings_for_child(
+            &accounts::account_home(paths, acct),
+            env_parent_terminal.as_deref(),
+            role,
+        ),
         _ => None,
     };
     let child_argv = build_child_argv(
@@ -1292,19 +1304,52 @@ fn render_prompt(ctx: &PromptContext<'_>) -> String {
     out
 }
 
-/// Session settings for `agy --settings` that let the child notify its parent unattended.
+const LEADER_AGY_PERMISSION_RULES: &[&str] = &[
+    // `vesapa-galaxy spawn` requiring `--task-file`, worker-only role, no shell metacharacters,
+    // and none of `--force`, `--delete-branch`, `--mode`, `--agy-bin`, `--claude-bin`, `--hc-bin`,
+    // `--config-dir`, `--data-dir`, `--on`, `--worktree-dir`, or inline `--task`.
+    r#"command(regex:^vesapa-galaxy spawn( +(--name( +|=)[a-z0-9][a-z0-9_-]{0,31}|--repo( +|=)[A-Za-z0-9._/][A-Za-z0-9._/-]*|--runtime( +|=)(agy|claude)|--role( +|=)worker|--account( +|=)[a-z0-9][a-z0-9_-]{0,31}|--model( +|=)[A-Za-z0-9][A-Za-z0-9._:-]*|--effort( +|=)(low|medium|high|xhigh|max)|--base-ref( +|=)[A-Za-z0-9._/][A-Za-z0-9._/-]*|--no-notify|--no-auto-trust|--json))* +--task-file( +|=)[A-Za-z0-9._/][A-Za-z0-9._/-]*( +(--name( +|=)[a-z0-9][a-z0-9_-]{0,31}|--repo( +|=)[A-Za-z0-9._/][A-Za-z0-9._/-]*|--runtime( +|=)(agy|claude)|--role( +|=)worker|--account( +|=)[a-z0-9][a-z0-9_-]{0,31}|--model( +|=)[A-Za-z0-9][A-Za-z0-9._:-]*|--effort( +|=)(low|medium|high|xhigh|max)|--base-ref( +|=)[A-Za-z0-9._/][A-Za-z0-9._/-]*|--no-notify|--no-auto-trust|--json))*$)"#,
+    r#"command(regex:^vesapa-galaxy ls( +(--all|--json))*$)"#,
+    r#"command(regex:^vesapa-galaxy status( +--json)? +[a-z0-9][a-z0-9_-]{0,31}( +--json)?$)"#,
+    r#"command(regex:^vesapa-galaxy read( +(--report|--learnings|--screen|--lines( +|=)[0-9]+))* +[a-z0-9][a-z0-9_-]{0,31}( +(--report|--learnings|--screen|--lines( +|=)[0-9]+))*$)"#,
+    r#"command(regex:^vesapa-galaxy send +[a-z0-9][a-z0-9_-]{0,31} +"[^"$`\\\r\n]*"$)"#,
+    r#"command(regex:^vesapa-galaxy close( +(--keep-worktree|--json))* +[a-z0-9][a-z0-9_-]{0,31}( +(--keep-worktree|--json))*$)"#,
+    r#"command(regex:^hc wait( +(--json|--timeout( +|=)[0-9]+))* +--children( +|=)(any|all)( +(--json|--timeout( +|=)[0-9]+))*$)"#,
+];
+
+/// Session settings for `agy --settings` that let the child notify its parent unattended and,
+/// for `sub-orchestrator` leaders only, run safe worker-delegation commands without approval prompts.
 ///
-/// The rule is an anchored regex for one quoted message to one terminal. A plain
-/// `command(hc send <parent>)` rule matches by prefix, so it would also allow `--force`, which
-/// types into the parent even while it shows an approval dialog. `--settings` replaces the saved
-/// `permissions` instead of merging them, so the account's own rules are carried over.
+/// Every rule is an anchored regex. `--settings` replaces the saved `permissions` instead of
+/// merging them, so the account's own rules are carried over.
 ///
-/// Returns `None` (the child asks for approval, as without the rule) when that can't be done safely.
-fn agy_settings_allowing_notify(account_home: &Path, parent: &str) -> Option<String> {
-    if !parent
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/' | '.'))
-    {
+/// Returns `None` (the child asks for approval, as without the rules) when there are no rules to
+/// add or when saved settings cannot be read safely.
+fn agy_settings_for_child(
+    account_home: &Path,
+    parent: Option<&str>,
+    role: RoleKind,
+) -> Option<String> {
+    let mut extra_rules: Vec<String> = Vec::new();
+
+    if let Some(parent) = parent {
+        if !parent
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/' | '.'))
+        {
+            return None;
+        }
+        extra_rules.push(format!(
+            r#"command(regex:^hc send {} "[^"$`\\]*"$)"#,
+            parent.replace('.', r"\.")
+        ));
+    }
+
+    if role == RoleKind::SubOrchestrator {
+        extra_rules.extend(LEADER_AGY_PERMISSION_RULES.iter().map(|s| (*s).to_string()));
+    }
+
+    if extra_rules.is_empty() {
         return None;
     }
 
@@ -1314,7 +1359,7 @@ fn agy_settings_allowing_notify(account_home: &Path, parent: &str) -> Option<Str
             Ok(value) => value,
             Err(err) => {
                 eprintln!(
-                    "warning: could not parse {}; the child will ask before notifying its parent: {err}",
+                    "warning: could not parse {}; the child will ask before running unattended commands: {err}",
                     settings_file.display()
                 );
                 return None;
@@ -1323,7 +1368,7 @@ fn agy_settings_allowing_notify(account_home: &Path, parent: &str) -> Option<Str
         Err(err) if err.kind() == io::ErrorKind::NotFound => json!({}),
         Err(err) => {
             eprintln!(
-                "warning: could not read {}; the child will ask before notifying its parent: {err}",
+                "warning: could not read {}; the child will ask before running unattended commands: {err}",
                 settings_file.display()
             );
             return None;
@@ -1341,10 +1386,10 @@ fn agy_settings_allowing_notify(account_home: &Path, parent: &str) -> Option<Str
     if allow.is_null() {
         *allow = json!([]);
     }
-    allow.as_array_mut()?.push(json!(format!(
-        r#"command(regex:^hc send {} "[^"$`\\]*"$)"#,
-        parent.replace('.', r"\.")
-    )));
+    let allow_arr = allow.as_array_mut()?;
+    for rule in extra_rules {
+        allow_arr.push(json!(rule));
+    }
 
     Some(json!({ "permissions": permissions }).to_string())
 }
@@ -1551,7 +1596,7 @@ mod tests {
         let home = tmp.path();
         let rule = r#"command(regex:^hc send t74 "[^"$`\\]*"$)"#;
         let settings = |parent: &str| {
-            agy_settings_allowing_notify(home, parent)
+            agy_settings_for_child(home, Some(parent), RoleKind::Worker)
                 .map(|s| serde_json::from_str::<Value>(&s).unwrap())
         };
 
@@ -1560,6 +1605,7 @@ mod tests {
             settings("t74"),
             Some(json!({"permissions": {"allow": [rule]}}))
         );
+        assert_eq!(agy_settings_for_child(home, None, RoleKind::Worker), None);
 
         // Saved rules are carried over, unrelated settings are not repeated
         let file = accounts::settings_path(home);
@@ -1582,6 +1628,19 @@ mod tests {
         );
         assert_eq!(settings("t7|.*"), None);
 
+        // Sub-orchestrator carries saved rules + leader rules even without a parent terminal
+        let lead_no_parent: Value = serde_json::from_str(
+            &agy_settings_for_child(home, None, RoleKind::SubOrchestrator).unwrap(),
+        )
+        .unwrap();
+        let lead_allow = lead_no_parent["permissions"]["allow"].as_array().unwrap();
+        assert_eq!(lead_allow[0], "command(ls)");
+        assert_eq!(lead_allow.len(), 1 + LEADER_AGY_PERMISSION_RULES.len());
+        assert_eq!(
+            lead_no_parent["permissions"]["deny"],
+            json!(["command(rm)"])
+        );
+
         // Never replace rules that could not be read
         for raw in [
             "not json",
@@ -1590,7 +1649,222 @@ mod tests {
         ] {
             fs::write(&file, raw).unwrap();
             assert_eq!(settings("t74"), None, "content: {raw}");
+            assert_eq!(
+                agy_settings_for_child(home, Some("t74"), RoleKind::SubOrchestrator),
+                None,
+                "leader must also fail safe on unreadable settings: {raw}"
+            );
         }
+    }
+
+    #[test]
+    fn test_leader_agy_permission_patterns_match_safe_and_reject_unsafe_commands() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let raw_settings =
+            agy_settings_for_child(tmp.path(), Some("t74"), RoleKind::SubOrchestrator).unwrap();
+        let parsed: Value = serde_json::from_str(&raw_settings).unwrap();
+        let rules: Vec<String> = parsed["permissions"]["allow"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| {
+                let s = v.as_str().unwrap();
+                let inner = s
+                    .strip_prefix("command(regex:")
+                    .and_then(|rest| rest.strip_suffix(')'))
+                    .unwrap_or_else(|| panic!("expected anchored command(regex:...) rule: {s}"));
+                assert!(
+                    inner.starts_with('^') && inner.ends_with('$'),
+                    "rule must be anchored with ^ and $: {s}"
+                );
+                inner.to_string()
+            })
+            .collect();
+        assert_eq!(rules.len(), 1 + LEADER_AGY_PERMISSION_RULES.len());
+
+        let must_match: &[&str] = &[
+            // Parent notification
+            r#"hc send t74 "Done: report at /tmp/report.md""#,
+            // spawn with --task-file in various orders and safe flags
+            "vesapa-galaxy spawn --name kid-1 --repo /home/user/work/repo/.orq/lead --task-file /home/user/.local/share/vesapa-galaxy/runs/lead/tmp/kid-1.md",
+            "vesapa-galaxy spawn --task-file=./tmp/task.md --name=kid_2 --repo=. --runtime=agy --role=worker --account=auto --model=gemini-2.5-pro --effort=high --base-ref=orq/lead --no-notify --no-auto-trust --json",
+            "vesapa-galaxy spawn --repo /work/repo --name kid3 --runtime claude --role worker --task-file /tmp/t.md --json",
+            // ls
+            "vesapa-galaxy ls",
+            "vesapa-galaxy ls --all",
+            "vesapa-galaxy ls --json",
+            "vesapa-galaxy ls --all --json",
+            "vesapa-galaxy ls --json --all",
+            // status
+            "vesapa-galaxy status kid-1",
+            "vesapa-galaxy status kid-1 --json",
+            "vesapa-galaxy status --json kid_2",
+            // read
+            "vesapa-galaxy read kid-1",
+            "vesapa-galaxy read kid-1 --report",
+            "vesapa-galaxy read kid-1 --learnings",
+            "vesapa-galaxy read kid-1 --screen --lines 200",
+            "vesapa-galaxy read --screen --lines=50 kid-1",
+            // send
+            r#"vesapa-galaxy send kid-1 "Add a regression test for edge case""#,
+            r#"vesapa-galaxy send kid_2 "Don't forget report.md""#,
+            // close
+            "vesapa-galaxy close kid-1",
+            "vesapa-galaxy close kid-1 --json",
+            "vesapa-galaxy close kid-1 --keep-worktree",
+            "vesapa-galaxy close --keep-worktree --json kid-1",
+            // hc wait
+            "hc wait --children any",
+            "hc wait --children all",
+            "hc wait --children=any",
+            "hc wait --children=all --json",
+            "hc wait --children any --timeout 180",
+            "hc wait --timeout=60 --children all --json",
+        ];
+
+        let must_not_match: &[&str] = &[
+            // Forbidden flags on spawn (space and `=`, before/middle/after)
+            "vesapa-galaxy spawn --name kid --repo /work/repo --task-file /tmp/t.md --force",
+            "vesapa-galaxy spawn --name kid --repo /work/repo --task-file /tmp/t.md --delete-branch",
+            "vesapa-galaxy spawn --name kid --repo /work/repo --task-file /tmp/t.md --mode auto",
+            "vesapa-galaxy spawn --name kid --repo /work/repo --task-file /tmp/t.md --mode=auto",
+            "vesapa-galaxy spawn --name kid --repo /work/repo --task-file /tmp/t.md --agy-bin /tmp/evil",
+            "vesapa-galaxy spawn --name kid --repo /work/repo --task-file /tmp/t.md --agy-bin=/tmp/evil",
+            "vesapa-galaxy spawn --name kid --repo /work/repo --task-file /tmp/t.md --claude-bin /tmp/evil",
+            "vesapa-galaxy spawn --name kid --repo /work/repo --task-file /tmp/t.md --hc-bin /tmp/evil",
+            "vesapa-galaxy spawn --name kid --repo /work/repo --task-file /tmp/t.md --config-dir /tmp/cfg",
+            "vesapa-galaxy spawn --name kid --repo /work/repo --task-file /tmp/t.md --data-dir /tmp/data",
+            "vesapa-galaxy spawn --name kid --repo /work/repo --task-file /tmp/t.md --on remote-box",
+            "vesapa-galaxy spawn --name kid --repo /work/repo --task-file /tmp/t.md --on=remote-box",
+            "vesapa-galaxy --config-dir /tmp/cfg spawn --name kid --repo /work/repo --task-file /tmp/t.md",
+            "vesapa-galaxy --data-dir /tmp/data spawn --name kid --repo /work/repo --task-file /tmp/t.md",
+            // Disallowed spawn role, inline --task, missing --task-file, --worktree-dir
+            "vesapa-galaxy spawn --name kid --repo /work/repo --role sub-orchestrator --task-file /tmp/t.md",
+            "vesapa-galaxy spawn --name kid --repo /work/repo --role=sub-orchestrator --task-file /tmp/t.md",
+            r#"vesapa-galaxy spawn --name kid --repo /work/repo --task "inline task""#,
+            r#"vesapa-galaxy spawn --name kid --repo /work/repo --task-file /tmp/t.md --task "extra""#,
+            "vesapa-galaxy spawn --name kid --repo /work/repo",
+            "vesapa-galaxy spawn --name kid --repo /work/repo --task-file /tmp/t.md --worktree-dir /tmp/wt",
+            // Value smuggling starting with '-'
+            "vesapa-galaxy spawn --name -bad --repo /work/repo --task-file /tmp/t.md",
+            "vesapa-galaxy spawn --name kid --repo --mode --task-file /tmp/t.md",
+            "vesapa-galaxy spawn --name kid --repo /work/repo --task-file --force",
+            "vesapa-galaxy spawn --name kid --repo /work/repo --task-file /tmp/t.md --base-ref --force",
+            // Forbidden flags on lifecycle commands
+            "vesapa-galaxy ls --hc-bin /tmp/evil",
+            "vesapa-galaxy --config-dir /tmp/cfg ls",
+            "vesapa-galaxy --data-dir /tmp/data ls",
+            "vesapa-galaxy status kid-1 --hc-bin /tmp/evil",
+            "vesapa-galaxy status kid-1 --data-dir /tmp/data",
+            "vesapa-galaxy read kid-1 --hc-bin /tmp/evil",
+            "vesapa-galaxy read kid-1 --config-dir /tmp/cfg",
+            r#"vesapa-galaxy send kid-1 "hello" --force"#,
+            r#"vesapa-galaxy send --force kid-1 "hello""#,
+            r#"vesapa-galaxy send kid-1 --hc-bin /tmp/evil "hello""#,
+            "vesapa-galaxy close kid-1 --force",
+            "vesapa-galaxy close kid-1 --delete-branch",
+            "vesapa-galaxy close kid-1 --force --delete-branch",
+            "vesapa-galaxy close kid-1 --hc-bin /tmp/evil",
+            "vesapa-galaxy close kid-1 --config-dir /tmp/cfg",
+            "vesapa-galaxy close kid-1 --data-dir /tmp/data",
+            "vesapa-galaxy close -- kid-1",
+            // hc wait restrictions
+            "hc wait --children other",
+            "hc wait --children any t74",
+            "hc wait t74",
+            "hc wait --children any --output secret",
+            // hc send restrictions
+            r#"hc send t74 --force "hi""#,
+            r#"hc send t99 "hi""#,
+            // Other subcommands / binaries
+            "vesapa-galaxy accounts remove acct-1 --force",
+            "vesapa-galaxy brain init --force",
+            "vesapa-galaxy central",
+            "vesapa-galaxy map",
+            "hc kill kid-1",
+            "hc rm kid-1",
+            // Shell metacharacters & command chaining across all commands
+            "vesapa-galaxy ls; id",
+            "vesapa-galaxy ls && id",
+            "vesapa-galaxy ls || id",
+            "vesapa-galaxy ls | cat",
+            "vesapa-galaxy ls > /tmp/out",
+            "vesapa-galaxy ls < /etc/passwd",
+            "vesapa-galaxy ls &",
+            "vesapa-galaxy ls\nid",
+            "id && vesapa-galaxy ls",
+            "vesapa-galaxy spawn --name kid --repo $(pwd) --task-file /tmp/t.md",
+            "vesapa-galaxy spawn --name kid --repo `pwd` --task-file /tmp/t.md",
+            "vesapa-galaxy spawn --name kid --repo $PWD --task-file /tmp/t.md",
+            "vesapa-galaxy spawn --name kid --repo /work/repo --task-file /tmp/t.md; id",
+            "vesapa-galaxy spawn --name kid --repo /work/repo --task-file '/tmp/t.md'",
+            "vesapa-galaxy spawn --name kid --repo /work/repo --task-file /tmp/*.md",
+            "vesapa-galaxy spawn --name kid --repo ~/repo --task-file /tmp/t.md",
+            "vesapa-galaxy spawn --name kid --repo /work/{a,b} --task-file /tmp/t.md",
+            r#"vesapa-galaxy send kid-1 "$(id)""#,
+            "vesapa-galaxy send kid-1 \"`id`\"",
+            "vesapa-galaxy send kid-1 \"hi\\\" && id #\"",
+            "vesapa-galaxy send kid-1 \"hi\\\"",
+            "vesapa-galaxy send kid-1 \"line1\nline2\"",
+            "vesapa-galaxy send kid-1 \"hi\" && id",
+            "vesapa-galaxy close kid-1; rm -rf /",
+            "hc wait --children any; id",
+            "hc wait --children any && id",
+            "hc wait --children any | cat",
+            "hc wait --children any\nid",
+            "vesapa-galaxy status kid-1\tid",
+        ];
+
+        let payload = json!({
+            "rules": rules,
+            "must_match": must_match,
+            "must_not_match": must_not_match,
+        })
+        .to_string();
+
+        // Evaluate the exact generated regexes using Node's RegExp (same ^/$ end-of-string
+        // semantics as Go RE2 without multiline flag).
+        let checker_js = r#"
+const fs = require('fs');
+const data = JSON.parse(fs.readFileSync(0, 'utf8'));
+const regexes = data.rules.map((r) => new RegExp(r));
+const failures = [];
+for (const cmd of data.must_match) {
+  if (!regexes.some((re) => re.test(cmd))) {
+    failures.push('EXPECTED MATCH: ' + JSON.stringify(cmd));
+  }
+}
+for (const cmd of data.must_not_match) {
+  const hit = data.rules.find((r, i) => regexes[i].test(cmd));
+  if (hit !== undefined) {
+    failures.push('UNEXPECTED MATCH: ' + JSON.stringify(cmd) + ' matched ' + hit);
+  }
+}
+if (failures.length > 0) {
+  console.error(failures.join('\n'));
+  process.exit(1);
+}
+"#;
+
+        let mut child = Command::new("node")
+            .args(["-e", checker_js])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("node must be available to validate leader permission regexes");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "leader permission regex validation failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]

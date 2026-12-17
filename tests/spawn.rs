@@ -2214,3 +2214,130 @@ fn test_spawn_isolated_agy_carries_real_home_so_leader_resolves_default_account(
         "nested isolated spawn must preserve true real_home: {other_hc_args:?}"
     );
 }
+
+#[test]
+fn test_spawn_agy_sub_orchestrator_gets_leader_rules_only_for_that_role_and_matches_brain_init_template()
+ {
+    let env = SpawnTestEnv::new();
+    add_account(&env, "acct-lead");
+    write_agy_state(
+        &env.data_dir.join("agy-accounts/acct-lead"),
+        "settings.json",
+        r#"{"permissions":{"allow":["command(git status)"]}}"#,
+    );
+
+    let repo_str = env.repo_dir.to_string_lossy().into_owned();
+    let settings_for = |name: &str, extra: &[&str], envs: &[(&str, &str)]| {
+        let mut args = vec![
+            "spawn",
+            "--name",
+            name,
+            "--repo",
+            &repo_str,
+            "--runtime",
+            "agy",
+            "--account",
+            "acct-lead",
+            "--no-auto-trust",
+            "--task",
+            "Check leader settings",
+            "--json",
+        ];
+        args.extend_from_slice(extra);
+        spawn_json(&env.run_with_env(&args, envs));
+        let hc_args = env.read_hc_run_args();
+        let pos = hc_args.iter().position(|a| a == "--settings")?;
+        Some(serde_json::from_str::<Value>(&hc_args[pos + 1]).unwrap())
+    };
+
+    // 1. Worker role gets ONLY the parent notify rule (no vesapa-galaxy or hc wait rules)
+    let worker_settings = settings_for(
+        "worker-only",
+        &["--role", "worker"],
+        &[("HC_TERMINAL_ID", "t74")],
+    )
+    .unwrap();
+    let worker_allow = worker_settings["permissions"]["allow"].as_array().unwrap();
+    assert_eq!(worker_allow.len(), 2);
+    assert!(
+        !worker_allow
+            .iter()
+            .any(|v| v.as_str().unwrap().contains("vesapa-galaxy")),
+        "worker must NOT receive leader vesapa-galaxy rules: {worker_allow:?}"
+    );
+
+    // 2. Sub-orchestrator gets saved rules + hc send + all 7 anchored leader rules
+    let leader_settings = settings_for(
+        "leader-with-parent",
+        &["--role", "sub-orchestrator"],
+        &[("HC_TERMINAL_ID", "t74")],
+    )
+    .unwrap();
+    let leader_allow: Vec<&str> = leader_settings["permissions"]["allow"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(leader_allow[0], "command(git status)");
+    assert_eq!(
+        leader_allow[1],
+        r#"command(regex:^hc send t74 "[^"$`\\]*"$)"#
+    );
+    assert_eq!(leader_allow.len(), 9);
+    for needle in [
+        "^vesapa-galaxy spawn",
+        "--task-file",
+        "^vesapa-galaxy ls",
+        "^vesapa-galaxy status",
+        "^vesapa-galaxy read",
+        "^vesapa-galaxy send",
+        "^vesapa-galaxy close",
+        "^hc wait",
+    ] {
+        assert!(
+            leader_allow.iter().any(|r| r.contains(needle)),
+            "expected leader allow rule containing `{needle}`: {leader_allow:?}"
+        );
+    }
+
+    // 3. Sub-orchestrator without parent terminal still gets saved rules + 7 leader rules
+    let leader_no_parent =
+        settings_for("leader-no-parent", &["--role", "sub-orchestrator"], &[]).unwrap();
+    let no_parent_allow = leader_no_parent["permissions"]["allow"].as_array().unwrap();
+    assert_eq!(no_parent_allow.len(), 8);
+
+    // 4. Remote `--on` sub-orchestrator does not pass local `--settings`
+    assert_eq!(
+        settings_for(
+            "leader-remote",
+            &["--role", "sub-orchestrator", "--on", "remote-box"],
+            &[("HC_TERMINAL_ID", "t74")],
+        ),
+        None
+    );
+
+    // 5. Compiled sub-orchestrator template agrees with `brain init`
+    let compiled_prompt =
+        fs::read_to_string(env.data_dir.join("runs/leader-with-parent/prompt.md")).unwrap();
+    assert!(env.run(&["brain", "init"]).status.success());
+    let brain_template =
+        fs::read_to_string(env.config_dir.join("templates/sub-orchestrator.md")).unwrap();
+    assert!(
+        compiled_prompt.contains(brain_template.trim_end()),
+        "compiled sub-orchestrator template and `brain init` template must match"
+    );
+    for expected in [
+        "Commit your changes",
+        "--task-file",
+        "hc wait --children any",
+        "merge",
+        "vesapa-galaxy close",
+        "--role worker",
+    ] {
+        assert!(
+            brain_template.contains(expected),
+            "sub-orchestrator template missing `{expected}`:\n{brain_template}"
+        );
+    }
+}
