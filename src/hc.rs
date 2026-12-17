@@ -406,15 +406,23 @@ impl HcClient {
 mod tests {
     use super::*;
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
+    use std::io::Write;
     use tempfile::TempDir;
 
     fn make_stub_hc(dir: &std::path::Path, script: &str) -> HcClient {
         let path = dir.join("stub-hc");
-        fs::write(&path, script).unwrap();
-        let mut perms = fs::metadata(&path).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&path, perms).unwrap();
+        // A child process writes the file: if this one did, another test forking at that moment could
+        // inherit the open descriptor, and running the stub would fail with "text file busy".
+        let mut writer = Command::new("sh")
+            .args(["-c", r#"cat > "$0" && chmod 755 "$0""#])
+            .arg(&path)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = writer.stdin.take().unwrap();
+        stdin.write_all(script.as_bytes()).unwrap();
+        drop(stdin);
+        assert!(writer.wait().unwrap().success());
         HcClient::new(path.to_string_lossy().into_owned())
     }
 
