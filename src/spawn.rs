@@ -450,6 +450,7 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
         // With `--on` the account settings live on the other machine, so they can't be merged here
         Some(acct) if args.on.is_none() => agy_settings_for_child(
             &accounts::account_home(paths, acct),
+            &slug,
             env_parent_terminal.as_deref(),
             role,
         ),
@@ -1287,6 +1288,11 @@ fn render_prompt(ctx: &PromptContext<'_>) -> String {
         "- Optional learnings file: `{}`",
         ctx.learnings_file.display()
     );
+    let _ = writeln!(
+        out,
+        "- Progress: once you have a plan of 3 or more steps, report `0/N` and each finished step with `hc label {} progress=3/7` (counts completed steps, not a percentage; not needed for small tasks)",
+        ctx.slug
+    );
     match ctx.parent_terminal {
         Some(parent) => {
             let _ = writeln!(
@@ -1317,8 +1323,9 @@ const LEADER_AGY_PERMISSION_RULES: &[&str] = &[
     r#"command(regex:^hc wait( +(--json|--timeout( +|=)[0-9]+))* +--children( +|=)(any|all)( +(--json|--timeout( +|=)[0-9]+))*$)"#,
 ];
 
-/// Session settings for `agy --settings` that let the child notify its parent unattended and,
-/// for `sub-orchestrator` leaders only, run safe worker-delegation commands without approval prompts.
+/// Session settings for `agy --settings` that let the child report progress on its own slug,
+/// notify its parent unattended, and, for `sub-orchestrator` leaders only, run safe
+/// worker-delegation commands without approval prompts.
 ///
 /// Every rule is an anchored regex. `--settings` replaces the saved `permissions` instead of
 /// merging them, so the account's own rules are carried over.
@@ -1327,9 +1334,14 @@ const LEADER_AGY_PERMISSION_RULES: &[&str] = &[
 /// add or when saved settings cannot be read safely.
 fn agy_settings_for_child(
     account_home: &Path,
+    slug: &str,
     parent: Option<&str>,
     role: RoleKind,
 ) -> Option<String> {
+    if validate_slug(slug).is_err() {
+        return None;
+    }
+
     let mut extra_rules: Vec<String> = Vec::new();
 
     if let Some(parent) = parent {
@@ -1344,6 +1356,10 @@ fn agy_settings_for_child(
             parent.replace('.', r"\.")
         ));
     }
+
+    extra_rules.push(format!(
+        r#"command(regex:^hc label {slug} progress=[0-9]{{1,2}}/[0-9]{{1,2}}$)"#
+    ));
 
     if role == RoleKind::SubOrchestrator {
         extra_rules.extend(LEADER_AGY_PERMISSION_RULES.iter().map(|s| (*s).to_string()));
@@ -1594,18 +1610,28 @@ mod tests {
     fn test_agy_settings_allowing_notify_keeps_saved_rules() {
         let tmp = tempfile::TempDir::new().unwrap();
         let home = tmp.path();
-        let rule = r#"command(regex:^hc send t74 "[^"$`\\]*"$)"#;
+        let send_rule = r#"command(regex:^hc send t74 "[^"$`\\]*"$)"#;
+        let progress_rule = r#"command(regex:^hc label child-1 progress=[0-9]{1,2}/[0-9]{1,2}$)"#;
         let settings = |parent: &str| {
-            agy_settings_for_child(home, Some(parent), RoleKind::Worker)
+            agy_settings_for_child(home, "child-1", Some(parent), RoleKind::Worker)
                 .map(|s| serde_json::from_str::<Value>(&s).unwrap())
         };
 
         // No saved settings
         assert_eq!(
             settings("t74"),
-            Some(json!({"permissions": {"allow": [rule]}}))
+            Some(json!({"permissions": {"allow": [send_rule, progress_rule]}}))
         );
-        assert_eq!(agy_settings_for_child(home, None, RoleKind::Worker), None);
+        assert_eq!(
+            agy_settings_for_child(home, "child-1", None, RoleKind::Worker)
+                .map(|s| serde_json::from_str::<Value>(&s).unwrap()),
+            Some(json!({"permissions": {"allow": [progress_rule]}}))
+        );
+        // Invalid slug fails safe
+        assert_eq!(
+            agy_settings_for_child(home, "bad|.*", Some("t74"), RoleKind::Worker),
+            None
+        );
 
         // Saved rules are carried over, unrelated settings are not repeated
         let file = accounts::settings_path(home);
@@ -1617,7 +1643,9 @@ mod tests {
         .unwrap();
         assert_eq!(
             settings("t74"),
-            Some(json!({"permissions": {"allow": ["command(ls)", rule], "deny": ["command(rm)"]}}))
+            Some(
+                json!({"permissions": {"allow": ["command(ls)", send_rule, progress_rule], "deny": ["command(rm)"]}})
+            )
         );
 
         // Remote addresses are allowed and escaped; anything else gets no rule
@@ -1626,16 +1654,18 @@ mod tests {
             remote["permissions"]["allow"][1],
             r#"command(regex:^hc send box\.lan/t7 "[^"$`\\]*"$)"#
         );
+        assert_eq!(remote["permissions"]["allow"][2], progress_rule);
         assert_eq!(settings("t7|.*"), None);
 
-        // Sub-orchestrator carries saved rules + leader rules even without a parent terminal
+        // Sub-orchestrator carries saved rules + progress rule + leader rules even without a parent terminal
         let lead_no_parent: Value = serde_json::from_str(
-            &agy_settings_for_child(home, None, RoleKind::SubOrchestrator).unwrap(),
+            &agy_settings_for_child(home, "child-1", None, RoleKind::SubOrchestrator).unwrap(),
         )
         .unwrap();
         let lead_allow = lead_no_parent["permissions"]["allow"].as_array().unwrap();
         assert_eq!(lead_allow[0], "command(ls)");
-        assert_eq!(lead_allow.len(), 1 + LEADER_AGY_PERMISSION_RULES.len());
+        assert_eq!(lead_allow[1], progress_rule);
+        assert_eq!(lead_allow.len(), 2 + LEADER_AGY_PERMISSION_RULES.len());
         assert_eq!(
             lead_no_parent["permissions"]["deny"],
             json!(["command(rm)"])
@@ -1650,7 +1680,7 @@ mod tests {
             fs::write(&file, raw).unwrap();
             assert_eq!(settings("t74"), None, "content: {raw}");
             assert_eq!(
-                agy_settings_for_child(home, Some("t74"), RoleKind::SubOrchestrator),
+                agy_settings_for_child(home, "child-1", Some("t74"), RoleKind::SubOrchestrator),
                 None,
                 "leader must also fail safe on unreadable settings: {raw}"
             );
@@ -1661,7 +1691,8 @@ mod tests {
     fn test_leader_agy_permission_patterns_match_safe_and_reject_unsafe_commands() {
         let tmp = tempfile::TempDir::new().unwrap();
         let raw_settings =
-            agy_settings_for_child(tmp.path(), Some("t74"), RoleKind::SubOrchestrator).unwrap();
+            agy_settings_for_child(tmp.path(), "my-lead", Some("t74"), RoleKind::SubOrchestrator)
+                .unwrap();
         let parsed: Value = serde_json::from_str(&raw_settings).unwrap();
         let rules: Vec<String> = parsed["permissions"]["allow"]
             .as_array()
@@ -1680,11 +1711,16 @@ mod tests {
                 inner.to_string()
             })
             .collect();
-        assert_eq!(rules.len(), 1 + LEADER_AGY_PERMISSION_RULES.len());
+        assert_eq!(rules.len(), 2 + LEADER_AGY_PERMISSION_RULES.len());
 
         let must_match: &[&str] = &[
             // Parent notification
             r#"hc send t74 "Done: report at /tmp/report.md""#,
+            // Own-slug progress reporting
+            "hc label my-lead progress=0/3",
+            "hc label my-lead progress=3/7",
+            "hc label my-lead progress=12/99",
+            "hc label my-lead progress=7/7",
             // spawn with --task-file in various orders and safe flags
             "vesapa-galaxy spawn --name kid-1 --repo /home/user/work/repo/.orq/lead --task-file /home/user/.local/share/vesapa-galaxy/runs/lead/tmp/kid-1.md",
             "vesapa-galaxy spawn --task-file=./tmp/task.md --name=kid_2 --repo=. --runtime=agy --role=worker --account=auto --model=gemini-2.5-pro --effort=high --base-ref=orq/lead --no-notify --no-auto-trust --json",
@@ -1776,6 +1812,24 @@ mod tests {
             // hc send restrictions
             r#"hc send t74 --force "hi""#,
             r#"hc send t99 "hi""#,
+            // hc label restrictions (own slug and progress=DD/DD only)
+            "hc label other-slug progress=3/7",
+            "hc label my-lead2 progress=3/7",
+            "hc label x-my-lead progress=3/7",
+            "hc label my-lead galaxy=0",
+            "hc label my-lead reviews=other",
+            "hc label my-lead progress=3/7 galaxy=0",
+            "hc label my-lead progress=100/100",
+            "hc label my-lead progress=1/100",
+            "hc label my-lead progress=a/b",
+            "hc label my-lead progress=1/2/3",
+            "hc label my-lead progress=3/7 ",
+            "hc label  my-lead progress=3/7",
+            "hc label --force my-lead progress=3/7",
+            "hc label my-lead progress=3/7; id",
+            "hc label my-lead progress=3/7 && id",
+            "hc label my-lead progress=3/7\nid",
+            "hc label my-lead progress=<b>1/2</b>",
             // Other subcommands / binaries
             "vesapa-galaxy accounts remove acct-1 --force",
             "vesapa-galaxy brain init --force",
@@ -1907,6 +1961,14 @@ if (failures.length > 0) {
             assert!(
                 with_parent.contains("hc send t74"),
                 "prompt with parent t74 should include `hc send t74`:\n{with_parent}"
+            );
+            assert!(
+                with_parent.contains("hc label parent-notify progress=3/7"),
+                "prompt should include exact progress command with real slug:\n{with_parent}"
+            );
+            assert!(
+                with_parent.contains("0/N") && with_parent.contains("not a percentage"),
+                "prompt should explain 0/N and that progress is not a percentage:\n{with_parent}"
             );
             assert!(
                 !with_parent.contains("hc send $HC_TERMINAL_ID"),
