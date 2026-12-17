@@ -147,7 +147,7 @@ without pointing to the implementer's report).
 
 Local `agy` children get session-only anchored permission rules (`--settings`), on top of the rules
 saved in the account: `hc label <slug> progress=[0-9]{1,2}/[0-9]{1,2}` (own slug only) and, when
-launched from an `hc` terminal, `hc send <parent> "<plain text>"`. For `--role sub-orchestrator`
+launched from an `hc` terminal where `hc` reports an agent (not a plain shell), `hc send <parent> "<plain text>"`. For `--role sub-orchestrator`
 only, `spawn` also adds exact anchored rules for safe worker delegation (`vesapa-galaxy spawn` with
 `--task-file`, optional `--reviews`, and worker role, `ls`, `status`, `read`, `send`, `close`, and
 `hc wait --children any|all`) with no shell metacharacters and never `--force`, `--delete-branch`,
@@ -228,9 +228,11 @@ vesapa-galaxy send auth-fix "Wrap up and write report.md" --force
 #   worktree (`--force` only discards this run's own changes, never other work; `--keep-worktree`
 #   skips only worktree checks while open child runs still block)
 # - also refuses before mutating what git would refuse later: uncommitted changes or submodules
-#   without --force, a locked worktree, an unmerged branch with --delete-branch
+#   without --force, commits that no branch has (detached HEAD, unfinished rebase), a locked
+#   worktree, folders you cannot delete, an unmerged branch with --delete-branch
 # - captures runs/<slug>/learnings.md into ~/.config/vesapa-galaxy/projects/<repo>.learnings.md
-# - prunes binary or >64 KiB files from runs/<slug>/tmp/ (keeping small text & tmp/.keep)
+# - prunes binary or >64 KiB files from runs/<slug>/tmp/ (keeping small text, tmp/.keep and whole
+#   git repositories)
 # - stops & removes the hc terminal and removes the worktree while preserving branch orq/<slug>
 vesapa-galaxy close auth-fix
 vesapa-galaxy close auth-fix --keep-worktree --json

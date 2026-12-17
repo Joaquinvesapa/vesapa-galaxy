@@ -177,10 +177,10 @@ What `spawn` executes deterministically:
 - `read <slug> [--report | --learnings | --screen]`: reads structured `report.md`, `learnings.md`, or forwards to `hc read <slug>`.
 - `send <slug> <message>`: forwards follow-up to `hc send <slug>`.
 - `close <slug> [--keep-worktree] [--delete-branch] [--force]`:
-  1. Takes the run's lock (a second `close` waits, then reports that the run is already closed). Before any mutation, fails closed if `hc` cannot be reached and refuses if there is open work of others (see "Children and locks") or, unless `--keep-worktree`, any registered Git worktree, any other checkout (a `.git` file or folder, also in ignored folders, without following symlinks, except the worktree's own submodules) or a non-empty `.orq/` directory inside the run's worktree. `--force` only discards this run's own uncommitted changes (and force-deletes its branch with `--delete-branch`) and never overrides open child runs or nested worktrees; `--keep-worktree` skips only the worktree checks while open child runs still block.
-  2. Checks everything git would refuse once the terminal is gone: uncommitted changes and submodules (refused without `--force` or `--keep-worktree`), a locked or unregistered worktree, a broken `.git` file, read-only folders, and with `--delete-branch` a branch that is unmerged or checked out elsewhere. Every refusal gives commands that work as written.
+  1. Takes the run's lock (a second `close` waits, then reports that the run is already closed). Before any mutation, fails closed if `hc` cannot be reached and refuses if there is open work of others (see "Children and locks") or, unless `--keep-worktree`, any registered Git worktree, any other checkout or bare repository (a `.git` file or folder, or `HEAD`, `objects` and `refs` together, also in ignored folders, without following symlinks, except the worktree's own submodules) or a non-empty `.orq/` directory inside the run's worktree. `--force` only discards this run's own uncommitted changes (and force-deletes its branch with `--delete-branch`) and never overrides open child runs or nested worktrees; `--keep-worktree` skips only the worktree checks while open child runs still block.
+  2. Checks everything git would refuse once the terminal is gone: uncommitted changes and submodules (refused without `--force` or `--keep-worktree`), commits that no branch, tag or remote has (a detached `HEAD`, an unfinished rebase, merge, cherry-pick or bisect; the message gives the `git branch` command that saves them, and `--force` loses them), a locked or unregistered worktree, a broken `.git` file, folders this user cannot empty, and with `--delete-branch` a branch that is unmerged or checked out elsewhere. Every refusal gives commands that work as written.
   3. Appends non-empty `runs/<slug>/learnings.md` into `~/.config/vesapa-galaxy/projects/<project>.learnings.md` with date + slug header (for Central triage).
-  4. Prunes heavy files from `runs/<slug>/tmp/` while keeping small text files (`<= 64 KiB`) and anything marked under `tmp/.keep` / `report.md`.
+  4. Prunes heavy files from `runs/<slug>/tmp/` while keeping small text files (`<= 64 KiB`) and anything marked under `tmp/.keep` / `report.md`. Checkouts and bare repositories in `tmp/` are left whole, and the summary names them.
   5. Stops and removes the `hc` terminal (`hc kill` + `hc rm`).
   6. Removes the Git worktree (preserving the `orq/<slug>` branch unless `--delete-branch`). If its folder is already gone, git forgets that worktree only (`git worktree remove`, not `prune`, which would also forget others whose folder is missing for now).
 
@@ -193,12 +193,22 @@ What `spawn` executes deterministically:
 
 **What this is:** a way to stop a confused or misled agent that uses the tool. **What it is not:** a barrier against a hostile process of the same user, which can call `hc` and `git`, edit `meta.json`, unset `HC_TERMINAL_ID`, or act from a terminal it opened without the label.
 
+The rule that lets an `agy` child run `hc send <parent>` without approval is given only if `hc` reports an agent (`claude-code` or `antigravity`) in the parent terminal at spawn time. A shell would run the text as a command, so for anything else the child asks. Messages cannot start with `!` or `/`, nor contain control characters.
+
 #### Children and locks
 
 - Each run stores the slug of the run that spawned it (`parent_run`; `null` when nobody did). `close` walks those names through the whole tree, closed runs included. No addresses, no clocks.
 - Any live terminal whose parent chain in `hc` reaches the run's terminal blocks too, run or not: `hc` would end it together with its parent.
-- Metadata without `parent_run` (older versions) is matched by terminal address. That address may have changed hands, so any doubt blocks, and the message says how to settle it. The same goes for a chain that breaks at unreadable or missing metadata.
+- Metadata without `parent_run` (older versions) is matched by terminal address. That address may have changed hands, so any doubt blocks, and the message says how to settle it. The same goes for a chain that breaks at unreadable or missing metadata. A doubt never blocks a worker, which has no children, nor a run whose repository is known to be another one.
 - `close` holds the run's lock exclusively. `spawn` holds its parent's while it creates the child, and refuses if the parent is closed by then.
+
+#### Known limits
+
+- Plain files that git ignores are deleted with the worktree, without a warning, as `git worktree remove` does.
+- `close` waits without a deadline while a `spawn` under the same run is stuck in `hc run`. It says that it is waiting.
+- A clone made in an ignored folder while `close` is ending the terminal, after the checks, is deleted.
+- A `claude` leader can pass `--mode`, `--on` and `--worktree-dir` to `spawn`. The `agy` rules ask for approval.
+- An `agy` child keeps its `hc send <parent>` rule if the parent's agent exits later and leaves a shell in that terminal.
 
 ### `vesapa-galaxy central`
 - Launches native Claude Code (`claude --model opus --name Central --append-system-prompt-file ...`) inside `herdr-app` (or current terminal with `--here`), pointing Central at `~/.config/vesapa-galaxy/ORCHESTRATOR.md` and the index of `projects/*.md`.
