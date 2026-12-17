@@ -1,8 +1,9 @@
 use serde_json::Value;
 use std::fs;
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use tempfile::TempDir;
 
 struct SpawnTestEnv {
@@ -71,6 +72,7 @@ impl SpawnTestEnv {
             .env("VESAPA_GALAXY_CLAUDE_BIN", &self.fake_claude)
             .env("FAKE_HC_STATE_DIR", &self.hc_state_dir)
             .env("VESAPA_GALAXY_TRUST_WAIT_MS", "1000")
+            .env_remove("VESAPA_GALAXY_REAL_HOME")
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("XDG_DATA_HOME")
             .env_remove("XDG_CACHE_HOME")
@@ -111,10 +113,16 @@ impl SpawnTestEnv {
 }
 
 fn write_executable(path: &Path, content: &str) -> PathBuf {
-    fs::write(path, content).unwrap();
-    let mut perms = fs::metadata(path).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(path, perms).unwrap();
+    let mut writer = Command::new("sh")
+        .args(["-c", r#"cat > "$0" && chmod 755 "$0""#])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("spawn stub writer");
+    let mut stdin = writer.stdin.take().unwrap();
+    stdin.write_all(content.as_bytes()).unwrap();
+    drop(stdin);
+    assert!(writer.wait().unwrap().success());
     path.to_path_buf()
 }
 
@@ -1815,4 +1823,282 @@ fn test_spawn_claude_trust_handles_bare_dotgit_and_submodule_layouts() {
     ]);
     assert_eq!(spawn_json(&out_sub_wt)["slug"], "sub-linked-wt");
     assert_eq!(fs::read(&claude_json).unwrap(), empty_projects.as_bytes());
+}
+
+#[test]
+fn test_spawn_from_linked_worktree_uses_main_checkout_starts_from_worktree_head_and_warns_when_dirty()
+ {
+    let env = SpawnTestEnv::new();
+    let canonical_main = fs::canonicalize(&env.repo_dir).unwrap();
+    let main_head = git_stdout(&env.repo_dir, &env.real_home, &["rev-parse", "HEAD"]);
+
+    // Spawn a leader from the main checkout and make a commit unique to the leader's branch.
+    let leader_out = env.run(&[
+        "spawn",
+        "--name",
+        "lead-one",
+        "--repo",
+        &env.repo_dir.to_string_lossy(),
+        "--runtime",
+        "claude",
+        "--role",
+        "sub-orchestrator",
+        "--task",
+        "Lead work",
+        "--json",
+    ]);
+    let leader_json = spawn_json(&leader_out);
+    let leader_wt = PathBuf::from(leader_json["worktree"].as_str().unwrap());
+    fs::create_dir_all(leader_wt.join("src")).unwrap();
+    fs::write(leader_wt.join("src/leader.txt"), "committed by leader\n").unwrap();
+    git_stdout(&leader_wt, &env.real_home, &["add", "src/leader.txt"]);
+    git_stdout(
+        &leader_wt,
+        &env.real_home,
+        &["commit", "-m", "leader progress"],
+    );
+    let leader_head = git_stdout(&leader_wt, &env.real_home, &["rev-parse", "HEAD"]);
+    assert_ne!(leader_head, main_head);
+
+    // 1. Spawn a child from inside the leader's worktree (subdirectory) WITHOUT `--base-ref`.
+    // Must resolve main checkout for repo_name, repo_root, and worktree location (<main>/.orq/<kid>),
+    // and start from the leader worktree's checked-out commit.
+    let kid_sub_out = env.run(&[
+        "spawn",
+        "--name",
+        "kid-from-lead",
+        "--repo",
+        &leader_wt.join("src").to_string_lossy(),
+        "--runtime",
+        "claude",
+        "--task",
+        "Child from leader subdir",
+        "--json",
+    ]);
+    assert!(
+        kid_sub_out.status.success(),
+        "spawn from leader subdir failed: {}",
+        String::from_utf8_lossy(&kid_sub_out.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&kid_sub_out.stderr).contains("uncommitted"),
+        "clean leader worktree should not warn about uncommitted changes"
+    );
+    let kid_json = spawn_json(&kid_sub_out);
+    assert_eq!(kid_json["repo_name"], "demo-repo");
+    assert_eq!(
+        PathBuf::from(kid_json["repo_root"].as_str().unwrap()),
+        canonical_main
+    );
+    let kid_wt = PathBuf::from(kid_json["worktree"].as_str().unwrap());
+    assert_eq!(
+        kid_wt,
+        canonical_main.join(".orq/kid-from-lead"),
+        "child worktree must live flat under <main>/.orq/<slug>, never nested in leader"
+    );
+    assert!(
+        !leader_wt.join(".orq").exists(),
+        "leader worktree must NOT get a nested .orq/ directory"
+    );
+    assert_eq!(
+        git_stdout(&kid_wt, &env.real_home, &["rev-parse", "HEAD"]),
+        leader_head,
+        "without --base-ref, child must start from the leader worktree's checked-out commit"
+    );
+    assert_eq!(
+        fs::read_to_string(kid_wt.join("src/leader.txt")).unwrap(),
+        "committed by leader\n"
+    );
+
+    // 2. Explicit `--base-ref main` overrides and starts from main's HEAD.
+    let kid_main_out = env.run(&[
+        "spawn",
+        "--name",
+        "kid-explicit-base",
+        "--repo",
+        &leader_wt.to_string_lossy(),
+        "--base-ref",
+        "main",
+        "--runtime",
+        "claude",
+        "--task",
+        "Child from explicit main ref",
+        "--json",
+    ]);
+    let kid_main_json = spawn_json(&kid_main_out);
+    let kid_main_wt = PathBuf::from(kid_main_json["worktree"].as_str().unwrap());
+    assert_eq!(kid_main_wt, canonical_main.join(".orq/kid-explicit-base"));
+    assert_eq!(
+        git_stdout(&kid_main_wt, &env.real_home, &["rev-parse", "HEAD"]),
+        main_head
+    );
+    assert!(!kid_main_wt.join("src/leader.txt").exists());
+
+    // 3. Uncommitted changes in the leader worktree emit a warning that the child will not see them.
+    fs::write(leader_wt.join("uncommitted.txt"), "not committed yet\n").unwrap();
+    let kid_dirty_out = env.run(&[
+        "spawn",
+        "--name",
+        "kid-after-dirty",
+        "--repo",
+        &leader_wt.to_string_lossy(),
+        "--runtime",
+        "claude",
+        "--task",
+        "Child from dirty leader",
+        "--json",
+    ]);
+    assert!(kid_dirty_out.status.success());
+    let dirty_stderr = String::from_utf8_lossy(&kid_dirty_out.stderr);
+    assert!(
+        dirty_stderr.contains("warning:")
+            && dirty_stderr.contains("uncommitted")
+            && dirty_stderr.contains("will not see"),
+        "expected dirty worktree warning on stderr, got: {dirty_stderr}"
+    );
+    let kid_dirty_wt = PathBuf::from(spawn_json(&kid_dirty_out)["worktree"].as_str().unwrap());
+    assert!(!kid_dirty_wt.join("uncommitted.txt").exists());
+
+    // 4. `--worktree-dir` override from a linked worktree keeps custom path while recording main checkout metadata.
+    let custom_wt = env._root.path().join("custom-kid-wt");
+    let custom_out = env.run(&[
+        "spawn",
+        "--name",
+        "kid-custom-dir",
+        "--repo",
+        &leader_wt.to_string_lossy(),
+        "--worktree-dir",
+        &custom_wt.to_string_lossy(),
+        "--runtime",
+        "claude",
+        "--task",
+        "Child with custom worktree dir",
+        "--json",
+    ]);
+    let custom_json = spawn_json(&custom_out);
+    assert_eq!(custom_json["repo_name"], "demo-repo");
+    assert_eq!(
+        PathBuf::from(custom_json["repo_root"].as_str().unwrap()),
+        canonical_main
+    );
+    assert_eq!(
+        PathBuf::from(custom_json["worktree"].as_str().unwrap()),
+        fs::canonicalize(&custom_wt).unwrap()
+    );
+    assert_eq!(
+        git_stdout(&custom_wt, &env.real_home, &["rev-parse", "HEAD"]),
+        leader_head
+    );
+}
+
+#[test]
+fn test_spawn_keeps_working_for_subdirectory_submodule_and_bare_repo_worktree() {
+    let env = SpawnTestEnv::new();
+    let canonical_main = fs::canonicalize(&env.repo_dir).unwrap();
+
+    // 1. Subdirectory of main checkout
+    let sub_in_main = env.repo_dir.join("nested/dir");
+    fs::create_dir_all(&sub_in_main).unwrap();
+    let sub_main_json = spawn_json(&env.run(&[
+        "spawn",
+        "--name",
+        "from-main-sub",
+        "--repo",
+        &sub_in_main.to_string_lossy(),
+        "--runtime",
+        "claude",
+        "--task",
+        "From subdir of main checkout",
+        "--json",
+    ]));
+    assert_eq!(sub_main_json["repo_name"], "demo-repo");
+    assert_eq!(
+        PathBuf::from(sub_main_json["repo_root"].as_str().unwrap()),
+        canonical_main
+    );
+    assert_eq!(
+        PathBuf::from(sub_main_json["worktree"].as_str().unwrap()),
+        canonical_main.join(".orq/from-main-sub")
+    );
+
+    // 2. Direct submodule keeps submodule root as its repo_root
+    let super_repo = env._root.path().join("super-keep");
+    fs::create_dir_all(&super_repo).unwrap();
+    init_git_repo(&super_repo, &env.real_home);
+    git_stdout(
+        &super_repo,
+        &env.real_home,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            &env.repo_dir.to_string_lossy(),
+            "submod",
+        ],
+    );
+    git_stdout(&super_repo, &env.real_home, &["commit", "-m", "add submod"]);
+    let submod_dir = fs::canonicalize(super_repo.join("submod")).unwrap();
+    let submod_json = spawn_json(&env.run(&[
+        "spawn",
+        "--name",
+        "from-submod",
+        "--repo",
+        &submod_dir.to_string_lossy(),
+        "--runtime",
+        "claude",
+        "--task",
+        "From direct submodule",
+        "--json",
+    ]));
+    assert_eq!(submod_json["repo_name"], "submod");
+    assert_eq!(
+        PathBuf::from(submod_json["repo_root"].as_str().unwrap()),
+        submod_dir
+    );
+    assert_eq!(
+        PathBuf::from(submod_json["worktree"].as_str().unwrap()),
+        submod_dir.join(".orq/from-submod")
+    );
+
+    // 3. Bare repository with linked worktree (no main checkout: keep today's behavior)
+    let bare_repo = env._root.path().join("bare-repo.git");
+    git_stdout(
+        env._root.path(),
+        &env.real_home,
+        &[
+            "clone",
+            "--bare",
+            &env.repo_dir.to_string_lossy(),
+            &bare_repo.to_string_lossy(),
+        ],
+    );
+    let bare_wt = env._root.path().join("bare-main-wt");
+    git_stdout(
+        &bare_repo,
+        &env.real_home,
+        &["worktree", "add", &bare_wt.to_string_lossy(), "main"],
+    );
+    let canonical_bare_wt = fs::canonicalize(&bare_wt).unwrap();
+    let bare_json = spawn_json(&env.run(&[
+        "spawn",
+        "--name",
+        "from-bare-wt",
+        "--repo",
+        &canonical_bare_wt.to_string_lossy(),
+        "--runtime",
+        "claude",
+        "--task",
+        "From bare repo worktree",
+        "--json",
+    ]));
+    assert_eq!(bare_json["repo_name"], "bare-main-wt");
+    assert_eq!(
+        PathBuf::from(bare_json["repo_root"].as_str().unwrap()),
+        canonical_bare_wt
+    );
+    assert_eq!(
+        PathBuf::from(bare_json["worktree"].as_str().unwrap()),
+        canonical_bare_wt.join(".orq/from-bare-wt")
+    );
 }

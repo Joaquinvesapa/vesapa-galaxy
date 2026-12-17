@@ -116,9 +116,9 @@ pub struct SpawnArgs {
     #[arg(long)]
     pub mode: Option<String>,
 
-    /// Base Git ref for the new `orq/<slug>` worktree branch
-    #[arg(long, default_value = "HEAD")]
-    pub base_ref: String,
+    /// Base Git ref for the new `orq/<slug>` worktree branch [default: HEAD of the given `--repo` checkout/worktree]
+    #[arg(long)]
+    pub base_ref: Option<String>,
 
     /// Override worktree directory path (default: <repo_root>/.orq/<slug>)
     #[arg(long)]
@@ -197,8 +197,15 @@ pub struct SpawnOutput {
 struct RepoContext {
     repo_name: String,
     repo_root: PathBuf,
+    source_root: PathBuf,
     git_dir: PathBuf,
     git_common_dir: PathBuf,
+}
+
+impl RepoContext {
+    fn is_linked_worktree(&self) -> bool {
+        self.git_dir != self.git_common_dir
+    }
 }
 
 struct RollbackGuard<'a> {
@@ -337,6 +344,31 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
     // Load role template before mutating git so template read errors fail cleanly
     let template_text = load_role_template(paths, role)?;
 
+    // Resolve the base commit/ref before mutating git: without `--base-ref`, spawning from a
+    // linked worktree starts from the commit that worktree has checked out (not main's HEAD).
+    let (effective_base_ref, base_ref_desc) = match args.base_ref.as_deref() {
+        Some(explicit) => (explicit.to_string(), format!("ref '{explicit}'")),
+        None if repo_ctx.source_root != repo_ctx.repo_root => {
+            let commit = resolve_head_commit(&repo_ctx.source_root)?;
+            let short = &commit[..commit.len().min(12)];
+            (commit.clone(), format!("commit {short}"))
+        }
+        None => ("HEAD".to_string(), "HEAD".to_string()),
+    };
+
+    if repo_ctx.is_linked_worktree()
+        && let Ok(dirty_count) = git_dirty_count(&repo_ctx.source_root)
+        && dirty_count > 0
+    {
+        eprintln!(
+            "warning: worktree {} has {} uncommitted change(s); child '{}' starts from {} and will not see uncommitted changes",
+            repo_ctx.source_root.display(),
+            dirty_count,
+            slug,
+            base_ref_desc,
+        );
+    }
+
     // Create worktree (and ensure .orq/ is locally excluded)
     if using_default_orq_dir {
         ensure_orq_dir(&repo_ctx.repo_root)?;
@@ -350,7 +382,12 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
         })?;
     }
 
-    create_git_worktree(&repo_ctx.repo_root, &branch, &worktree_path, &args.base_ref)?;
+    create_git_worktree(
+        &repo_ctx.repo_root,
+        &branch,
+        &worktree_path,
+        &effective_base_ref,
+    )?;
     let canonical_worktree = fs::canonicalize(&worktree_path).unwrap_or(worktree_path);
 
     let mut guard = RollbackGuard {
@@ -589,8 +626,62 @@ fn resolve_repo(repo: &Path) -> Result<RepoContext> {
     let raw_toplevel = String::from_utf8_lossy(&toplevel_out.stdout)
         .trim()
         .to_string();
-    let repo_root =
+    let source_root =
         fs::canonicalize(&raw_toplevel).unwrap_or_else(|_| PathBuf::from(&raw_toplevel));
+
+    let dirs_out = Command::new("git")
+        .arg("-C")
+        .arg(&source_root)
+        .args(["rev-parse", "--git-dir", "--git-common-dir"])
+        .output()
+        .with_context(|| {
+            format!(
+                "failed to resolve git directories for {}",
+                source_root.display()
+            )
+        })?;
+
+    if !dirs_out.status.success() {
+        let stderr = String::from_utf8_lossy(&dirs_out.stderr).trim().to_string();
+        bail!(
+            "failed to resolve git directories for {}: {stderr}",
+            source_root.display()
+        );
+    }
+
+    let dirs_stdout = String::from_utf8_lossy(&dirs_out.stdout);
+    let mut lines = dirs_stdout.lines();
+    let resolve_git_path = |raw: &str| {
+        let path = PathBuf::from(raw.trim());
+        let abs = if path.is_absolute() {
+            path
+        } else {
+            source_root.join(path)
+        };
+        fs::canonicalize(&abs).unwrap_or(abs)
+    };
+    let git_dir = lines
+        .next()
+        .filter(|s| !s.trim().is_empty())
+        .map(resolve_git_path)
+        .with_context(|| format!("failed to resolve git dir for {}", source_root.display()))?;
+    let git_common_dir = lines
+        .next()
+        .filter(|s| !s.trim().is_empty())
+        .map(resolve_git_path)
+        .with_context(|| {
+            format!(
+                "failed to resolve git common dir for {}",
+                source_root.display()
+            )
+        })?;
+
+    // When `--repo` is a linked worktree of a normal repository, resolve the main checkout so
+    // project name, run metadata, and default `.orq/<slug>` placement stay flat under the main
+    // checkout instead of nesting inside the leader's worktree. Bare repos with worktrees (and
+    // linked worktrees of submodules) have no unambiguous main checkout and keep `source_root`.
+    let repo_root = resolve_main_checkout_dir(&source_root, &git_dir, &git_common_dir)
+        .unwrap_or_else(|| source_root.clone());
 
     let repo_name = repo_root
         .file_name()
@@ -604,59 +695,52 @@ fn resolve_repo(repo: &Path) -> Result<RepoContext> {
             )
         })?;
 
-    let dirs_out = Command::new("git")
-        .arg("-C")
-        .arg(&repo_root)
-        .args(["rev-parse", "--git-dir", "--git-common-dir"])
-        .output()
-        .with_context(|| {
-            format!(
-                "failed to resolve git directories for {}",
-                repo_root.display()
-            )
-        })?;
-
-    if !dirs_out.status.success() {
-        let stderr = String::from_utf8_lossy(&dirs_out.stderr).trim().to_string();
-        bail!(
-            "failed to resolve git directories for {}: {stderr}",
-            repo_root.display()
-        );
-    }
-
-    let dirs_stdout = String::from_utf8_lossy(&dirs_out.stdout);
-    let mut lines = dirs_stdout.lines();
-    let resolve_git_path = |raw: &str| {
-        let path = PathBuf::from(raw.trim());
-        let abs = if path.is_absolute() {
-            path
-        } else {
-            repo_root.join(path)
-        };
-        fs::canonicalize(&abs).unwrap_or(abs)
-    };
-    let git_dir = lines
-        .next()
-        .filter(|s| !s.trim().is_empty())
-        .map(resolve_git_path)
-        .with_context(|| format!("failed to resolve git dir for {}", repo_root.display()))?;
-    let git_common_dir = lines
-        .next()
-        .filter(|s| !s.trim().is_empty())
-        .map(resolve_git_path)
-        .with_context(|| {
-            format!(
-                "failed to resolve git common dir for {}",
-                repo_root.display()
-            )
-        })?;
-
     Ok(RepoContext {
         repo_name,
         repo_root,
+        source_root,
         git_dir,
         git_common_dir,
     })
+}
+
+fn resolve_head_commit(worktree: &Path) -> Result<String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(worktree)
+        .args(["rev-parse", "--verify", "HEAD"])
+        .output()
+        .with_context(|| format!("failed to resolve HEAD commit in {}", worktree.display()))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        bail!(
+            "`git -C {} rev-parse --verify HEAD` failed: {stderr}",
+            worktree.display()
+        );
+    }
+    let commit = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if commit.is_empty() {
+        bail!("failed to resolve HEAD commit in {}", worktree.display());
+    }
+    Ok(commit)
+}
+
+fn git_dirty_count(worktree: &Path) -> Result<usize> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(worktree)
+        .args(["status", "--porcelain"])
+        .output()
+        .with_context(|| format!("failed to run `git status` in {}", worktree.display()))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        bail!(
+            "`git -C {} status --porcelain` failed: {stderr}",
+            worktree.display()
+        );
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    Ok(stdout.lines().filter(|l| !l.trim().is_empty()).count())
 }
 
 #[derive(Deserialize)]
@@ -664,28 +748,42 @@ struct ClaudeConfig {
     projects: Option<HashMap<String, Value>>,
 }
 
-/// Resolves the main checkout root for `repo_ctx` when it can be determined with certainty.
+/// Resolves the main checkout root when it can be determined with certainty.
 ///
-/// Claude Code keys folder trust in `~/.claude.json` on the main checkout root rather than
-/// individual linked worktrees. When `git_dir == git_common_dir` (normal checkouts and direct
-/// submodules), `repo_root` is that root. For a linked worktree, `<main_root>/.git` is only a
-/// real main checkout when `git_common_dir` is named `.git` and is not bare; otherwise (bare
-/// repo named `.git` or `*.git`, or a linked worktree of a submodule) we return `None` so trust
-/// is treated as unknown.
-fn main_checkout_root(repo_ctx: &RepoContext) -> Option<PathBuf> {
-    let git_dir = fs::canonicalize(&repo_ctx.git_dir).unwrap_or_else(|_| repo_ctx.git_dir.clone());
-    let common_dir = fs::canonicalize(&repo_ctx.git_common_dir)
-        .unwrap_or_else(|_| repo_ctx.git_common_dir.clone());
+/// When `git_dir == git_common_dir` (normal checkouts and direct submodules), `source_root` is
+/// that root. For a linked worktree, `<main_root>/.git` is only a real main checkout when
+/// `git_common_dir` is named `.git` and is not bare; otherwise (bare repo named `.git` or `*.git`,
+/// or a linked worktree of a submodule) we return `None`.
+fn resolve_main_checkout_dir(
+    source_root: &Path,
+    git_dir: &Path,
+    git_common_dir: &Path,
+) -> Option<PathBuf> {
+    let git_dir = fs::canonicalize(git_dir).unwrap_or_else(|_| git_dir.to_path_buf());
+    let common_dir =
+        fs::canonicalize(git_common_dir).unwrap_or_else(|_| git_common_dir.to_path_buf());
     if git_dir == common_dir {
-        return Some(repo_ctx.repo_root.clone());
+        return Some(source_root.to_path_buf());
     }
     if common_dir.file_name().is_some_and(|n| n == ".git")
         && let Some(parent) = common_dir.parent()
         && is_non_bare_git_dir(&common_dir)
     {
-        return Some(parent.to_path_buf());
+        return Some(fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf()));
     }
     None
+}
+
+/// Resolves the main checkout root for `repo_ctx` when it can be determined with certainty.
+///
+/// Claude Code keys folder trust in `~/.claude.json` on the main checkout root rather than
+/// individual linked worktrees.
+fn main_checkout_root(repo_ctx: &RepoContext) -> Option<PathBuf> {
+    resolve_main_checkout_dir(
+        &repo_ctx.source_root,
+        &repo_ctx.git_dir,
+        &repo_ctx.git_common_dir,
+    )
 }
 
 fn is_non_bare_git_dir(git_dir: &Path) -> bool {
@@ -1644,6 +1742,7 @@ mod tests {
         let normal_ctx = RepoContext {
             repo_name: "normal".to_string(),
             repo_root: normal.clone(),
+            source_root: normal.clone(),
             git_dir: normal.join(".git"),
             git_common_dir: normal.join(".git"),
         };
@@ -1653,6 +1752,7 @@ mod tests {
         let direct_sub = RepoContext {
             repo_name: "sub".to_string(),
             repo_root: root.join("super/sub"),
+            source_root: root.join("super/sub"),
             git_dir: root.join("super/.git/modules/sub"),
             git_common_dir: root.join("super/.git/modules/sub"),
         };
@@ -1663,8 +1763,9 @@ mod tests {
 
         // Linked worktree of normal repo -> Some(main checkout)
         let linked_normal = RepoContext {
-            repo_name: "wt".to_string(),
-            repo_root: root.join("wt"),
+            repo_name: "normal".to_string(),
+            repo_root: normal.clone(),
+            source_root: root.join("wt"),
             git_dir: normal.join(".git/worktrees/wt"),
             git_common_dir: normal.join(".git"),
         };
@@ -1674,6 +1775,7 @@ mod tests {
         let linked_bare_dotgit = RepoContext {
             repo_name: "main-wt".to_string(),
             repo_root: root.join("bare-wrap/main-wt"),
+            source_root: root.join("bare-wrap/main-wt"),
             git_dir: bare_dotgit.join("worktrees/main-wt"),
             git_common_dir: bare_dotgit,
         };
@@ -1683,6 +1785,7 @@ mod tests {
         let linked_bare_named = RepoContext {
             repo_name: "wt".to_string(),
             repo_root: root.join("wt"),
+            source_root: root.join("wt"),
             git_dir: root.join("main-repo.git/worktrees/wt"),
             git_common_dir: root.join("main-repo.git"),
         };
@@ -1692,6 +1795,7 @@ mod tests {
         let linked_sub = RepoContext {
             repo_name: "sub-wt".to_string(),
             repo_root: root.join("sub-wt"),
+            source_root: root.join("sub-wt"),
             git_dir: root.join("super/.git/modules/sub/worktrees/sub-wt"),
             git_common_dir: root.join("super/.git/modules/sub"),
         };
