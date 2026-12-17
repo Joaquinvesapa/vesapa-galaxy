@@ -1081,6 +1081,16 @@ fn build_child_argv(
             }
 
             argv.push(agy_bin.to_string());
+            // `agy` asks for approval on writes outside its workspace, which would block the
+            // child on its own report.md, learnings.md and tmp/.
+            argv.push("--add-dir".to_string());
+            argv.push(
+                paths
+                    .runs_dir()
+                    .join(&args.name)
+                    .to_string_lossy()
+                    .into_owned(),
+            );
             if let Some(model) = args.model.as_deref() {
                 argv.push("--model".to_string());
                 argv.push(model.to_string());
