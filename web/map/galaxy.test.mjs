@@ -9,6 +9,7 @@ import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
 const Galaxy = require("./shared/galaxy.js");
 const Layout = require("./shared/layout.js");
+const Motion = require("./shared/motion.js");
 const GALAXY_JS_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), "shared/galaxy.js");
 
 function stripKnownSafeSvg(html) {
@@ -563,18 +564,135 @@ test("prototype property names in ask, state, role, or mark never render native 
 
 const worker = (id, state = "working", more = {}) => ({ _rawId: id, _rawProject: "p", _rawParent: "", _rawReviews: "", kind: "worker", state, ...more });
 
-test("ships only fly for what happened between two states", () => {
+test("ships only fly for what happened between two states, one errand per project", () => {
   const scene = (...workers) => ({ workers });
-  const fly = (a, b) => Galaxy.flightsBetween(scene(...a), scene(...b)).map((x) => x.dir + (x.review ? ":review" : ""));
-  assert.deepEqual(fly([worker("a")], [worker("a")]), []);
-  assert.deepEqual(fly([], [worker("a")]), ["out"], "a new worker got an order");
-  assert.deepEqual(fly([], [worker("a", "review")]), [], "it was already over when it showed up");
-  assert.deepEqual(fly([worker("a", "review")], [worker("a")]), ["out"], "back to work");
-  assert.deepEqual(fly([worker("a")], [worker("a", "review")]), ["back:review"]);
-  assert.deepEqual(fly([worker("a")], [worker("a", "stopped")]), ["back"]);
-  assert.deepEqual(fly([worker("a", "stopped")], [worker("a", "review")]), [], "a late report is not another trip");
-  assert.deepEqual(fly([worker("a")], [worker("a", "needs")]), [], "whoever needs the user waits at its planet");
-  assert.deepEqual(fly([worker("a")], []), []);
+  const errands = (a, b) => Motion.errandsBetween(scene(...a), scene(...b)).map((e) => ["drop", "pick", "order", "report"].filter((k) => e[k].length).map((k) => `${k} ${e[k].join("+")}`).join(", ") + (e.review ? ", review" : ""));
+  assert.deepEqual(errands([worker("a")], [worker("a")]), []);
+  assert.deepEqual(errands([], [worker("a"), worker("b")]), ["drop a+b"], "one ship takes both");
+  assert.deepEqual(errands([], [worker("a", "review")]), [], "it was already over when it showed up");
+  assert.deepEqual(errands([], [worker("a", "needs")]), [], "whoever needs the user waits for nobody");
+  assert.deepEqual(errands([worker("a", "review")], [worker("a")]), ["order a"], "back to work");
+  assert.deepEqual(errands([worker("a")], [worker("a", "review")]), ["report a, review"]);
+  assert.deepEqual(errands([worker("a")], [worker("a", "stopped")]), ["report a"]);
+  assert.deepEqual(errands([worker("a", "stopped")], [worker("a", "review")]), [], "a late report is not another trip");
+  assert.deepEqual(errands([worker("a")], [worker("a", "needs")]), [], "whoever needs the user waits at its planet");
+  assert.deepEqual(errands([worker("a"), worker("b", "error")], []), ["pick a"]);
+  assert.deepEqual(errands([worker("a")], [worker("b")]), ["drop b, pick a"], "the same ship leaves one and takes the other");
+  assert.deepEqual(errands([worker("a", "working", { _rawProject: "" })], []), []);
+});
+
+// Planets all around the star, near and far, in a large and in a small window.
+const ways = [];
+for (const u of [0.6, 1, 1.2]) for (const deg of [0, 45, 90, 135, 180, 225, 270, 315]) for (const far of [1, 1.6]) for (const [r0, r1] of [[88, 88], [88, 192], [192, 88]]) {
+  const a = (deg * Math.PI) / 180, S = { x: 1000, y: 600 }, P = { x: 1000 + Math.cos(a) * 420 * u * far, y: 600 + Math.sin(a) * 300 * u * far };
+  const texts = [{ x: P.x + 110 * u, r: P.x + 300 * u, y: P.y - 30, b: P.y + 30 }, { x: 900, r: 1100, y: 670, b: 760 }];
+  const base = { S, gate: 44 * u, P, r0: r0 * u, r1: r1 * u, u, texts };
+  ways.push(["full", base], ["five", { ...base, n: 5 }], ["report", { ...base, r0: base.r1, from: a + 1 }], ["to the dock", { ...base, r0: base.r1, from: a + 4, home: { x: 1100, y: 560 } }]);
+}
+
+test("a ship never turns sharply, never jumps, and meets the orbit along its own direction", () => {
+  for (const [kind, o] of ways) {
+    const way = Motion.route(o), name = `${kind} ${JSON.stringify(o)}`, dt = 1 / 30;
+    let turned = 0, jump = 0, speedUp = 0;
+    for (let t = dt; t < way.end; t += dt) {
+      const a = way.at(t - dt), b = way.at(t);
+      turned = Math.max(turned, Math.abs(Motion.near(Math.atan2(b.hy, b.hx) - Math.atan2(a.hy, a.hx))) / dt);
+      jump = Math.max(jump, Math.hypot(b.x - a.x, b.y - a.y)); speedUp = Math.max(speedUp, Math.abs(b.pace - a.pace));
+    }
+    assert.ok(turned < Motion.TURN * 1.35, `turns ${turned.toFixed(2)} rad/s: ${name}`);
+    assert.ok(jump < 40 * o.u, `jumps ${jump.toFixed(1)} px: ${name}`);
+    assert.ok(speedUp < 60 * o.u, `speed changes ${speedUp.toFixed(1)}: ${name}`);
+    assert.ok(way.end < 11, `takes ${way.end.toFixed(1)} s: ${name}`);
+    // Along the orbit, the way the moons turn: towards smaller angles. At the sharp tips of the ellipse the curve is rounded.
+    for (const [t, r] of [...(o.from === undefined ? [[way.enter, o.r0]] : []), [way.leave, o.r1]]) {
+      const c = way.at(t), p = Motion.above(c.x - o.P.x, c.y - o.P.y), along = Math.atan2(-Math.cos(p.a) * Motion.FLAT, Math.sin(p.a));
+      assert.ok(Math.abs(Motion.near(Math.atan2(c.hy, c.hx) - along)) < 0.48, `off the orbit: ${name}`);
+      assert.ok(Math.abs(p.r - r) < 14 * o.u, `${p.r} is not ${r}: ${name}`);
+    }
+    if (o.home) { const c = way.at(way.end); assert.ok(Math.hypot(c.x - o.home.x, c.y - o.home.y) < 1, name); }
+  }
+});
+
+test("every moon meets the ship, one after the other, before five seconds", () => {
+  for (const [, o] of ways.filter(([kind]) => kind === "five")) {
+    const at = [...Motion.meetings(Motion.route(o), [0, 1, 2, 3, 4].map((i) => ({ id: i, a: i * 1.2 }))).values()].sort((a, b) => a - b);
+    assert.equal(at.length, 5);
+    at.forEach((t, i) => { assert.ok(t > 0.9 && t <= Motion.LATEST + 1e-9, String(t)); if (i) assert.ok(t - at[i - 1] > 0.29); });
+  }
+});
+
+const trip = (e) => ({ end: 7, enter: 2, leave: 4.6, drop: new Map(e.drop.map((id, i) => [id, 2.5 + i * 0.3])), pick: new Map(e.pick.map((id, i) => [id, 2.5 + i * 0.3])) });
+// The same steps the page takes with each state.
+const sky = () => {
+  const tr = Motion.traffic(); let prev = [], lit = new Set();
+  const moons = (ws) => new Map(ws.map((w) => [w._rawId, { attn: w.state === "needs" || w.state === "error" }]));
+  return {
+    tr,
+    show(now, ws, closed = []) {
+      const stars = new Set(closed.filter((id) => !lit.has(id)));
+      const until = tr.change(now, { was: moons(prev), is: moons(ws), errands: Motion.errandsBetween({ workers: prev }, { workers: ws }), stars, fly: trip });
+      prev = ws; lit = new Set(closed); return until;
+    },
+  };
+};
+
+test("one ship drops the new moons; whoever needs the user is seen at once; whoever gets no ship does not wait", () => {
+  const { tr, show } = sky(), of = (p, id, state) => worker(id, state, { _rawProject: p });
+  show(0, [of("p", "a"), of("p", "b"), of("p", "c", "needs"), of("q", "d"), of("r", "e"), of("s", "f")]);
+  assert.equal(tr.air.length, 3);
+  assert.equal(tr.come.get("a").trip, tr.come.get("b").trip);
+  assert.equal(tr.come.has("c"), false, "shown at once");
+  assert.deepEqual({ ...tr.come.get("f") }, { at: 0, trip: null }, "fourth project: no ship and no waiting");
+  show(1, [of("p", "a", "error"), of("p", "b"), of("p", "c", "needs"), of("q", "d"), of("r", "e"), of("s", "f")]);
+  assert.equal(tr.come.has("a"), false, "it broke before the ship arrived: shown at once");
+  assert.equal(tr.come.get("b").at, 2.8, "the others still come with the ship");
+});
+
+test("closed moons wait for the ship and become stars; the planets wait too, unless somebody arrives", () => {
+  const { tr, show } = sky();
+  show(0, [worker("a"), worker("b")]); tr.tidy(20);
+  assert.equal(show(20, [worker("b")], ["a"]), 24.6, "planets stay until the ship leaves the orbit");
+  assert.equal(tr.go.get("a").at, 22.5);
+  assert.equal(tr.rise.get("a").at, 27, "the star is lit when the ship is back at Central");
+  assert.equal(show(21, [worker("b"), worker("c", "needs")], ["a"]), 21, "now somebody needs room");
+  assert.equal(tr.go.get("a").at, 22.5, "and the ship still picks up its moon");
+  show(22, [worker("a"), worker("b"), worker("c", "needs")], []);
+  assert.equal(tr.go.has("a"), false, "reopened: it stays"); assert.equal(tr.rise.has("a"), false);
+  show(40, [worker("b"), worker("c")], ["a"]);
+  assert.ok(tr.go.get("a").trip); tr.clear(); assert.equal(tr.busy, false);
+});
+
+test("a moon closed before it was ever seen leaves nothing behind but its star", () => {
+  const { tr, show } = sky();
+  show(0, [worker("a")]); show(1, [], ["a"]);
+  assert.equal(tr.come.size + tr.go.size, 0);
+  assert.deepEqual({ ...tr.rise.get("a") }, { at: 1, trip: null });
+});
+
+test("whatever happens while ships fly, no moon is lost or repeated and the sky ends as the state says", () => {
+  let seed = 7; const rnd = (n) => { seed = (seed * 48271) % 2147483647; return seed % n; };
+  for (let run = 0; run < 60; run++) {
+    const { tr, show } = sky(), born = new Map(); let ws = [], closed = [], now = 0, made = 0;
+    for (let i = 0; i < 25; i++) {
+      now += rnd(40) / 10;
+      for (let k = rnd(3); k >= 0; k--) {
+        const n = rnd(ws.length + 2);
+        if (n >= ws.length) { const id = closed.length && !rnd(4) ? closed.pop() : `w${made++}`; ws = [...ws, worker(id, ["working", "working", "needs", "review"][rnd(4)], { _rawProject: `p${rnd(5)}` })]; }
+        else if (rnd(2)) { closed = [...closed, ws[n]._rawId]; ws = ws.filter((_, j) => j !== n); }
+        else ws = ws.map((w, j) => (j === n ? { ...w, state: ["working", "needs", "error", "review", "stopped"][rnd(5)] } : w));
+      }
+      show(now, ws, closed);
+      const ids = new Set(ws.map((w) => w._rawId));
+      ids.forEach((id) => born.has(id) || born.set(id, now)); born.forEach((_, id) => ids.has(id) || born.delete(id));
+      assert.ok(tr.air.filter((t) => now < t.t + t.end).length <= Motion.IN_AIR);
+      tr.come.forEach((e, id) => { assert.ok(ids.has(id), "only moons of the state arrive"); assert.ok(e.at - born.get(id) <= 5, "nobody waits more than 5 s"); });
+      tr.go.forEach((e, id) => { assert.ok(!ids.has(id), "a moon is never drawn twice"); });
+      tr.rise.forEach((e, id) => assert.ok(closed.includes(id), "a star is for someone closed"));
+      ws.filter((w) => w.state === "needs" || w.state === "error").forEach((w) => assert.equal(tr.come.has(w._rawId), false));
+    }
+    tr.tidy(now + 10);
+    assert.equal(tr.busy, false, "nothing is left half way");
+  }
 });
 
 test("moons and labels keep their place when others come and go", () => {
