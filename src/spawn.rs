@@ -4,6 +4,7 @@ use crate::paths::{Paths, validate_slug};
 use anyhow::{Context, Result, bail};
 use clap::{Args, ValueEnum};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use std::fmt::Write as _;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Write as _};
@@ -40,9 +41,10 @@ Rules:
 - When finished or blocked, notify your parent terminal using the exact command in the "Parent terminal" line of "Execution Environment & Paths" below. Do NOT use `$HC_TERMINAL_ID`, which refers to your own child terminal.
 "#;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum RuntimeKind {
+    #[default]
     #[value(name = "agy")]
     Agy,
     #[value(name = "claude")]
@@ -87,15 +89,17 @@ pub struct SpawnArgs {
     #[arg(long)]
     pub repo: PathBuf,
 
-    /// Agent runtime to launch (`agy` or `claude`)
+    /// Agent runtime to launch (`agy` or `claude`) [default: `[defaults].runtime` in config.toml]
     #[arg(long, value_enum)]
-    pub runtime: RuntimeKind,
+    pub runtime: Option<RuntimeKind>,
 
-    /// Child autonomy profile (`worker` or `sub-orchestrator`)
-    #[arg(long, value_enum, default_value_t = RoleKind::Worker)]
-    pub role: RoleKind,
+    /// Child autonomy profile (`worker` or `sub-orchestrator`) [default: `[defaults].role` in
+    /// config.toml]
+    #[arg(long, value_enum)]
+    pub role: Option<RoleKind>,
 
     /// Antigravity (`agy`) account selector: `default`, `auto`, or isolated profile name
+    /// [default: `[defaults].account` in config.toml]
     #[arg(long)]
     pub account: Option<String>,
 
@@ -271,8 +275,14 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
     // 2. Validate task (--task vs --task-file)
     let task_text = resolve_task_text(args.task.as_deref(), args.task_file.as_deref())?;
 
-    // Validate runtime-specific flags early before mutating any state
-    if args.runtime == RuntimeKind::Claude && args.account.is_some() {
+    // Flags win over `[defaults]` in config.toml, which falls back to built-in defaults
+    let defaults = crate::brain::load_config(paths)?.defaults;
+    let runtime = args.runtime.unwrap_or(defaults.runtime);
+    let role = args.role.unwrap_or(defaults.role);
+
+    // Validate runtime-specific flags early before mutating any state. Only the flag is
+    // rejected: a configured default account is simply irrelevant to `claude`.
+    if runtime == RuntimeKind::Claude && args.account.is_some() {
         bail!("--account is only valid for --runtime agy (not claude)");
     }
 
@@ -286,10 +296,16 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
     // 5. Resolve agy account (if applicable) before creating worktree
     let agy_bin = resolve_bin(&args.agy_bin, "agy");
     let claude_bin = resolve_bin(&args.claude_bin, "claude");
-    let (resolved_account, agy_env_vars) = match args.runtime {
+    let (resolved_account, agy_env_vars) = match runtime {
         RuntimeKind::Agy => {
-            let acct = resolve_agy_account(paths, args.account.as_deref(), agy_bin)?;
+            let requested = args.account.as_deref().unwrap_or(&defaults.account);
+            let acct = resolve_agy_account(paths, requested, agy_bin)?;
             let env_vars = accounts::build_agy_env(paths, &acct)?;
+            if accounts::is_setup_pending(&accounts::account_home(paths, &acct)) {
+                eprintln!(
+                    "warning: agy account '{acct}' has not finished its first-run setup; the child will wait for it. Finish it with `hc attach {slug}`"
+                );
+            }
             (Some(acct), env_vars)
         }
         RuntimeKind::Claude => (None, Vec::new()),
@@ -311,7 +327,7 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
     }
 
     // Load role template before mutating git so template read errors fail cleanly
-    let template_text = load_role_template(paths, args.role)?;
+    let template_text = load_role_template(paths, role)?;
 
     // Create worktree (and ensure .orq/ is locally excluded)
     if using_default_orq_dir {
@@ -363,7 +379,7 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
         repo_root: &repo_ctx.repo_root,
         worktree: &canonical_worktree,
         branch: &branch,
-        role: args.role,
+        role,
         task_text: &task_text,
         template_text: &template_text,
         tmp_dir: &tmp_dir,
@@ -375,9 +391,18 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
     write_file_atomic_0600(&prompt_file, prompt_text.as_bytes())?;
 
     // 8. Build child command argv and call hc.run_bg
+    let agy_settings = match (resolved_account.as_deref(), env_parent_terminal.as_deref()) {
+        // With `--on` the account settings live on the other machine, so they can't be merged here
+        (Some(acct), Some(parent)) if args.on.is_none() => {
+            agy_settings_allowing_notify(&accounts::account_home(paths, acct), parent)
+        }
+        _ => None,
+    };
     let child_argv = build_child_argv(
         paths,
         &args,
+        runtime,
+        agy_settings.as_deref(),
         resolved_account.as_deref(),
         &agy_env_vars,
         agy_bin,
@@ -389,8 +414,8 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
         ("galaxy".to_string(), "1".to_string()),
         ("slug".to_string(), slug.clone()),
         ("repo".to_string(), repo_ctx.repo_name.clone()),
-        ("role".to_string(), args.role.as_str().to_string()),
-        ("runtime".to_string(), args.runtime.as_str().to_string()),
+        ("role".to_string(), role.as_str().to_string()),
+        ("runtime".to_string(), runtime.as_str().to_string()),
         (
             "account".to_string(),
             resolved_account
@@ -426,8 +451,8 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
         repo_root: repo_ctx.repo_root,
         worktree: canonical_worktree,
         branch,
-        runtime: args.runtime,
-        role: args.role,
+        runtime,
+        role,
         account: resolved_account,
         model: args.model,
         effort: args.effort,
@@ -452,7 +477,7 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
     guard.disarm();
 
     // 10. Bounded agy "Trust this folder?" watcher
-    let auto_trusted = if args.runtime == RuntimeKind::Agy && !args.no_auto_trust {
+    let auto_trusted = if runtime == RuntimeKind::Agy && !args.no_auto_trust {
         watch_and_auto_trust(hc, &slug)
     } else {
         false
@@ -680,8 +705,8 @@ fn is_terminal_live(term: &HcTerminalSummary) -> bool {
     term.state.as_deref() != Some("finished")
 }
 
-fn resolve_agy_account(paths: &Paths, requested: Option<&str>, agy_bin: &str) -> Result<String> {
-    match requested.unwrap_or("default") {
+fn resolve_agy_account(paths: &Paths, requested: &str, agy_bin: &str) -> Result<String> {
+    match requested {
         "default" => Ok("default".to_string()),
         "auto" => {
             let reports = accounts::query_usage(paths, None, agy_bin)?;
@@ -1044,7 +1069,7 @@ fn render_prompt(ctx: &PromptContext<'_>) -> String {
         Some(parent) => {
             let _ = writeln!(
                 out,
-                "- Parent terminal: `{parent}` (report completion or blockers via `hc send {parent} \"<status + report path>\"`)"
+                "- Parent terminal: `{parent}` (report completion or blockers via `hc send {parent} \"<status + report path>\"`; run it as its own command and keep the message free of double quotes, backticks, `$` and backslashes, or it will wait for approval)"
             );
         }
         None => {
@@ -1057,16 +1082,76 @@ fn render_prompt(ctx: &PromptContext<'_>) -> String {
     out
 }
 
+/// Session settings for `agy --settings` that let the child notify its parent unattended.
+///
+/// The rule is an anchored regex for one quoted message to one terminal. A plain
+/// `command(hc send <parent>)` rule matches by prefix, so it would also allow `--force`, which
+/// types into the parent even while it shows an approval dialog. `--settings` replaces the saved
+/// `permissions` instead of merging them, so the account's own rules are carried over.
+///
+/// Returns `None` (the child asks for approval, as without the rule) when that can't be done safely.
+fn agy_settings_allowing_notify(account_home: &Path, parent: &str) -> Option<String> {
+    if !parent
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/' | '.'))
+    {
+        return None;
+    }
+
+    let settings_file = accounts::settings_path(account_home);
+    let mut settings: Value = match fs::read(&settings_file) {
+        Ok(raw) => match serde_json::from_slice(&raw) {
+            Ok(value) => value,
+            Err(err) => {
+                eprintln!(
+                    "warning: could not parse {}; the child will ask before notifying its parent: {err}",
+                    settings_file.display()
+                );
+                return None;
+            }
+        },
+        Err(err) if err.kind() == io::ErrorKind::NotFound => json!({}),
+        Err(err) => {
+            eprintln!(
+                "warning: could not read {}; the child will ask before notifying its parent: {err}",
+                settings_file.display()
+            );
+            return None;
+        }
+    };
+
+    let mut permissions = match settings.get_mut("permissions").map(Value::take) {
+        None | Some(Value::Null) => json!({}),
+        Some(value) => value,
+    };
+    let allow = permissions
+        .as_object_mut()?
+        .entry("allow")
+        .or_insert_with(|| json!([]));
+    if allow.is_null() {
+        *allow = json!([]);
+    }
+    allow.as_array_mut()?.push(json!(format!(
+        r#"command(regex:^hc send {} "[^"$`\\]*"$)"#,
+        parent.replace('.', r"\.")
+    )));
+
+    Some(json!({ "permissions": permissions }).to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_child_argv(
     paths: &Paths,
     args: &SpawnArgs,
+    runtime: RuntimeKind,
+    agy_settings: Option<&str>,
     resolved_account: Option<&str>,
     agy_env_vars: &[(String, String)],
     agy_bin: &str,
     claude_bin: &str,
     prompt_text: &str,
 ) -> Vec<String> {
-    match args.runtime {
+    match runtime {
         RuntimeKind::Agy => {
             let mut argv = Vec::new();
             argv.push("env".to_string());
@@ -1091,6 +1176,10 @@ fn build_child_argv(
                     .to_string_lossy()
                     .into_owned(),
             );
+            if let Some(settings) = agy_settings {
+                argv.push("--settings".to_string());
+                argv.push(settings.to_string());
+            }
             if let Some(model) = args.model.as_deref() {
                 argv.push("--model".to_string());
                 argv.push(model.to_string());
@@ -1244,6 +1333,54 @@ mod tests {
             format_unix_secs_rfc3339(1_797_483_600),
             "2026-12-17T05:00:00Z"
         );
+    }
+
+    #[test]
+    fn test_agy_settings_allowing_notify_keeps_saved_rules() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path();
+        let rule = r#"command(regex:^hc send t74 "[^"$`\\]*"$)"#;
+        let settings = |parent: &str| {
+            agy_settings_allowing_notify(home, parent)
+                .map(|s| serde_json::from_str::<Value>(&s).unwrap())
+        };
+
+        // No saved settings
+        assert_eq!(
+            settings("t74"),
+            Some(json!({"permissions": {"allow": [rule]}}))
+        );
+
+        // Saved rules are carried over, unrelated settings are not repeated
+        let file = accounts::settings_path(home);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(
+            &file,
+            r#"{"model":"m","permissions":{"allow":["command(ls)"],"deny":["command(rm)"]}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            settings("t74"),
+            Some(json!({"permissions": {"allow": ["command(ls)", rule], "deny": ["command(rm)"]}}))
+        );
+
+        // Remote addresses are allowed and escaped; anything else gets no rule
+        let remote = settings("box.lan/t7").unwrap();
+        assert_eq!(
+            remote["permissions"]["allow"][1],
+            r#"command(regex:^hc send box\.lan/t7 "[^"$`\\]*"$)"#
+        );
+        assert_eq!(settings("t7|.*"), None);
+
+        // Never replace rules that could not be read
+        for raw in [
+            "not json",
+            r#"{"permissions":[]}"#,
+            r#"{"permissions":{"allow":"x"}}"#,
+        ] {
+            fs::write(&file, raw).unwrap();
+            assert_eq!(settings("t74"), None, "content: {raw}");
+        }
     }
 
     #[test]

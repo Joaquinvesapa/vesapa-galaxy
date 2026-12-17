@@ -952,3 +952,202 @@ fn test_spawn_guards_existing_branch_worktree_dir_and_exclude_idempotency() {
     let hc_args = env.read_hc_run_args();
     assert!(hc_args.contains(&"--no-notify".to_string()));
 }
+
+/// Runs `spawn` with only the required flags plus `extra`, against `config_toml` if given.
+fn spawn_with_config(
+    env: &SpawnTestEnv,
+    name: &str,
+    config_toml: Option<&str>,
+    extra: &[&str],
+) -> Output {
+    if let Some(raw) = config_toml {
+        fs::create_dir_all(&env.config_dir).unwrap();
+        fs::write(env.config_dir.join("config.toml"), raw).unwrap();
+    }
+    let repo_str = env.repo_dir.to_string_lossy().into_owned();
+    let mut args = vec![
+        "spawn",
+        "--name",
+        name,
+        "--repo",
+        &repo_str,
+        "--no-auto-trust",
+        "--task",
+        "Do the thing",
+        "--json",
+    ];
+    args.extend_from_slice(extra);
+    env.run(&args)
+}
+
+fn spawn_json(out: &Output) -> Value {
+    assert!(
+        out.status.success(),
+        "spawn should succeed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).expect("valid JSON output")
+}
+
+fn add_account(env: &SpawnTestEnv, name: &str) {
+    assert!(
+        env.run(&["accounts", "add", name, "--no-login"])
+            .status
+            .success()
+    );
+}
+
+fn write_agy_state(home: &Path, rel: &str, content: &str) {
+    let file = home.join(".gemini/antigravity-cli").join(rel);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(file, content).unwrap();
+}
+
+#[test]
+fn test_spawn_uses_config_defaults_when_flags_omitted() {
+    let env = SpawnTestEnv::new();
+    add_account(&env, "acct-low");
+    let cfg =
+        "[defaults]\nruntime = \"agy\"\nrole = \"sub-orchestrator\"\naccount = \"acct-low\"\n";
+
+    let json = spawn_json(&spawn_with_config(&env, "from-config", Some(cfg), &[]));
+    assert_eq!(json["runtime"], "agy");
+    assert_eq!(json["role"], "sub-orchestrator");
+    assert_eq!(json["account"], "acct-low");
+
+    let hc_args = env.read_hc_run_args();
+    assert!(hc_args.contains(&"role=sub-orchestrator".to_string()));
+    assert!(hc_args.contains(&"account=acct-low".to_string()));
+    let prompt = fs::read_to_string(env.data_dir.join("runs/from-config/prompt.md")).unwrap();
+    assert!(prompt.contains("## Role Rules (sub-orchestrator)"));
+}
+
+#[test]
+fn test_spawn_cli_flags_override_config_defaults() {
+    let env = SpawnTestEnv::new();
+    add_account(&env, "acct-high");
+    let cfg =
+        "[defaults]\nruntime = \"claude\"\nrole = \"sub-orchestrator\"\naccount = \"acct-low\"\n";
+
+    let json = spawn_json(&spawn_with_config(
+        &env,
+        "from-flags",
+        Some(cfg),
+        &[
+            "--runtime",
+            "agy",
+            "--role",
+            "worker",
+            "--account",
+            "acct-high",
+        ],
+    ));
+    assert_eq!(json["runtime"], "agy");
+    assert_eq!(json["role"], "worker");
+    assert_eq!(json["account"], "acct-high");
+}
+
+#[test]
+fn test_spawn_missing_config_uses_builtin_defaults() {
+    let env = SpawnTestEnv::new();
+    add_account(&env, "acct-high");
+
+    let json = spawn_json(&spawn_with_config(&env, "builtin", None, &[]));
+    assert_eq!(json["runtime"], "agy");
+    assert_eq!(json["role"], "worker");
+    assert_eq!(json["account"], "acct-high", "built-in account is `auto`");
+}
+
+#[test]
+fn test_spawn_claude_ignores_config_account_but_rejects_account_flag() {
+    let env = SpawnTestEnv::new();
+    let cfg = "[defaults]\nruntime = \"claude\"\naccount = \"acct-high\"\n";
+
+    for (name, extra) in [
+        ("claude-cfg", &[][..]),
+        ("claude-flag", &["--runtime", "claude"][..]),
+    ] {
+        let json = spawn_json(&spawn_with_config(&env, name, Some(cfg), extra));
+        assert_eq!(json["runtime"], "claude");
+        assert_eq!(json["account"], Value::Null);
+    }
+
+    let out = spawn_with_config(&env, "claude-acct", Some(cfg), &["--account", "acct-high"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--account is only valid"));
+    assert!(!git_branch_exists(&env.repo_dir, "orq/claude-acct"));
+}
+
+#[test]
+fn test_spawn_rejects_invalid_config_defaults_before_mutating() {
+    let env = SpawnTestEnv::new();
+    for cfg in [
+        "[defaults]\nruntime = \"codex\"\n",
+        "[defaults]\nrole = \"boss\"\n",
+    ] {
+        let out = spawn_with_config(&env, "bad-config", Some(cfg), &[]);
+        assert!(!out.status.success(), "should reject: {cfg}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("config.toml"));
+        assert!(!git_branch_exists(&env.repo_dir, "orq/bad-config"));
+        assert!(!env.data_dir.join("runs/bad-config").exists());
+    }
+}
+
+#[test]
+fn test_spawn_auto_skips_pending_setup_and_explicit_account_warns() {
+    let env = SpawnTestEnv::new();
+    add_account(&env, "acct-high");
+    write_agy_state(
+        &env.data_dir.join("agy-accounts/acct-high"),
+        "cache/onboarding.json",
+        r#"{"onboardingComplete": false}"#,
+    );
+
+    let out = spawn_with_config(&env, "skip-pending", None, &["--account", "auto"]);
+    assert_eq!(spawn_json(&out)["account"], "default");
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("first-run setup"));
+
+    let out = spawn_with_config(&env, "use-pending", None, &["--account", "acct-high"]);
+    assert_eq!(spawn_json(&out)["account"], "acct-high");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("hc attach use-pending"));
+}
+
+#[test]
+fn test_spawn_agy_allows_only_the_parent_notification() {
+    let env = SpawnTestEnv::new();
+    add_account(&env, "acct-high");
+    write_agy_state(
+        &env.data_dir.join("agy-accounts/acct-high"),
+        "settings.json",
+        r#"{"permissions":{"allow":["command(ls)"]}}"#,
+    );
+    let repo_str = env.repo_dir.to_string_lossy().into_owned();
+    let settings_for = |name: &str, extra: &[&str], envs: &[(&str, &str)]| {
+        let mut args = vec!["spawn", "--name", name, "--repo", &repo_str];
+        args.extend_from_slice(&["--no-auto-trust", "--task", "Do the thing", "--json"]);
+        args.extend_from_slice(extra);
+        spawn_json(&env.run_with_env(&args, envs));
+        let hc_args = env.read_hc_run_args();
+        let pos = hc_args.iter().position(|a| a == "--settings")?;
+        Some(serde_json::from_str::<Value>(&hc_args[pos + 1]).unwrap())
+    };
+    let parent = [("HC_TERMINAL_ID", "t74")];
+    let agy = ["--runtime", "agy", "--account", "acct-high"];
+
+    assert_eq!(
+        settings_for("notify", &agy, &parent),
+        Some(serde_json::json!({"permissions": {"allow": [
+            "command(ls)",
+            r#"command(regex:^hc send t74 "[^"$`\\]*"$)"#,
+        ]}}))
+    );
+    assert_eq!(settings_for("no-parent", &agy, &[]), None);
+    assert_eq!(
+        settings_for("remote", &[&agy[..], &["--on", "box"]].concat(), &parent),
+        None
+    );
+    assert_eq!(
+        settings_for("claude-child", &["--runtime", "claude"], &parent),
+        None
+    );
+}

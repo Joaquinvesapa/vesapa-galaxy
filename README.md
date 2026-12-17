@@ -67,7 +67,7 @@ vesapa-galaxy central --resume Central --here
 vesapa-galaxy central --dry-run --json
 ```
 
-Defaults are read from `~/.config/vesapa-galaxy/config.toml` (`[central]` and `[defaults]`).
+Defaults are read from `~/.config/vesapa-galaxy/config.toml` (`[central]` here, `[defaults]` for `spawn`).
 Override binary paths with `--claude-bin`/`VESAPA_GALAXY_CLAUDE_BIN` and
 `--herdr-app-bin`/`VESAPA_GALAXY_HERDR_APP_BIN`.
 
@@ -124,6 +124,17 @@ vesapa-galaxy spawn \
   --task-file ./task.md \
   --json
 ```
+
+`--runtime`, `--role` and `--account` are optional: when omitted they come from `[defaults]` in
+`config.toml`, then from the built-in `agy` / `worker` / `auto`. The default account is ignored
+for `claude` children.
+
+`--account auto` skips accounts whose `agy` first-run setup is unfinished (`setup pending` in
+`accounts usage`). To finish it, spawn a child with that account explicitly and `hc attach` to it.
+
+Local `agy` children launched from an `hc` terminal get a session-only permission rule (`--settings`) for
+`hc send <parent> "<plain text>"`, on top of the rules saved in the account. Other commands,
+including `hc send --force`, keep going through the usual approval.
 
 Role templates default to built-in `worker` and `sub-orchestrator` rules and can be
 overridden at `~/.config/vesapa-galaxy/templates/{worker,sub-orchestrator}.md`.

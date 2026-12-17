@@ -1,6 +1,7 @@
 use crate::paths::{Paths, validate_slug};
 use crate::spawn::{
-    DEFAULT_SUB_ORCHESTRATOR_TEMPLATE, DEFAULT_WORKER_TEMPLATE, write_file_atomic_0600,
+    DEFAULT_SUB_ORCHESTRATOR_TEMPLATE, DEFAULT_WORKER_TEMPLATE, RoleKind, RuntimeKind,
+    write_file_atomic_0600,
 };
 use anyhow::{Context, Result, bail};
 use clap::Args;
@@ -147,10 +148,10 @@ impl Default for CentralConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct DefaultsConfig {
-    #[serde(default = "default_runtime")]
-    pub runtime: String,
-    #[serde(default = "default_role")]
-    pub role: String,
+    #[serde(default)]
+    pub runtime: RuntimeKind,
+    #[serde(default)]
+    pub role: RoleKind,
     #[serde(default = "default_account")]
     pub account: String,
 }
@@ -158,8 +159,8 @@ pub struct DefaultsConfig {
 impl Default for DefaultsConfig {
     fn default() -> Self {
         Self {
-            runtime: default_runtime(),
-            role: default_role(),
+            runtime: RuntimeKind::default(),
+            role: RoleKind::default(),
             account: default_account(),
         }
     }
@@ -175,14 +176,6 @@ fn default_central_effort() -> Option<String> {
 
 fn default_central_name() -> String {
     "Central".to_string()
-}
-
-fn default_runtime() -> String {
-    "agy".to_string()
-}
-
-fn default_role() -> String {
-    "worker".to_string()
 }
 
 fn default_account() -> String {
@@ -978,8 +971,8 @@ mod tests {
         assert_eq!(parsed.central.effort.as_deref(), Some("high"));
         assert_eq!(parsed.central.autocompact, None);
         assert_eq!(parsed.central.name, "Central");
-        assert_eq!(parsed.defaults.runtime, "agy");
-        assert_eq!(parsed.defaults.role, "worker");
+        assert_eq!(parsed.defaults.runtime, RuntimeKind::Agy);
+        assert_eq!(parsed.defaults.role, RoleKind::Worker);
         assert_eq!(parsed.defaults.account, "auto");
     }
 
