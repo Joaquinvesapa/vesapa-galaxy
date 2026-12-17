@@ -33,7 +33,7 @@
 
   /* Any other case from the address, so a person can look at it too:
    * ?proyectos=8&workers=5 [&reparto=uno|todos] [&lider=1] [&alerta=1] [&central=0] [&pasos=1]
-   * [&estados=working,review,needs]
+   * [&estados=working,review,needs] [&orden=texto]
    * reparto: every worker on the first project, or dealt among all (default). alerta: some of them need the user. */
   const custom = () => {
     const q = new URLSearchParams(location.search);
@@ -57,7 +57,7 @@
     });
     const busy = new Set(list.map((w) => w.project));
     return {
-      label: "A medida", central: q.get("central") === "0" ? { open: false, state: "no está abierta", order: "" } : { state: n ? "escuchando" : "en reposo", order, ago: "hace 48 min" },
+      label: "A medida", central: q.get("central") === "0" ? { open: false, state: "no está abierta", order: "" } : { state: n ? "escuchando" : "en reposo", order: (q.get("orden") || order).replace(/[<>&"]/g, ""), ago: "hace 48 min" },
       projects: Array.from({ length: count }, (_, i) => { const id = names[i % 12] + (i > 11 ? `-${i}` : ""), [hours, ago] = ages[i % 4]; return { id, planet: planets[i] || "", hours: busy.has(id) ? 0 : hours, ago }; }),
       workers: list,
     };

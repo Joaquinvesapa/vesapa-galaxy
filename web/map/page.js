@@ -65,12 +65,9 @@
     render(c) {
       const view = c.mode === "tall" ? "tall" : c.wideSky ? "landscape" : "square", v = (c.mini ? MINI : VIEW)[view];
       const sun = { x: c.W * v.center[0], y: c.H * v.center[1] };
-      const rx = (i) => (v.rings[i][0] * c.W) / 2, ry = (i) => v.rings[i][1] * (view === "tall" ? c.H : c.H / 2);
+      let rings = v.rings;
+      const rx = (i) => (rings[i][0] * c.W) / 2, ry = (i) => rings[i][1] * (view === "tall" ? c.H : c.H / 2);
       const on = (i, a, s = 0) => { a += (s / rx(i)) * 57.3; return { x: sun.x + rx(i) * Math.cos(rad(a)), y: sun.y + ry(i) * Math.sin(rad(a)) }; };
-      let svg = "";
-      v.rings.forEach((_, i) => {
-        svg += `<ellipse class="orbit ${i ? "far" : ""}" cx="${f(sun.x)}" cy="${f(sun.y)}" rx="${f(rx(i))}" ry="${f(ry(i))}"/>`;
-      });
       const r = 40 * (c.mini ? Math.max(c.u, 0.7) : c.u);
       const lit = c.central.open !== false;
       if (lit) glow(sun.x, sun.y, r * (c.alert ? 4 : 6.5), "rose");
@@ -127,16 +124,24 @@
         return { id, band: p.band, weight: ws.length, pad: 4, drift: Galaxy.DRIFT * u, forms };
       });
       let plan, grown;
+      const tryOut = () => Layout.arrange([...turning(grown), ...still], { W: c.W, H: c.H, on, want: v.want, taken, memory: memory.angles });
       for (grown of growth) {
-        plan = Layout.arrange([...turning(grown), ...still], { W: c.W, H: c.H, on, want: v.want, taken, memory: memory.angles });
+        plan = tryOut();
         if (!plan.trouble) break;
+      }
+      if (plan.trouble) { // no room: the orbits open up, the near one the most
+        const open = (i, k) => v.rings[i].map((x, j) => x + (v.rings[i + 1][j] - x) * k);
+        rings = [open(0, 0.7), open(1, 0.6), open(2, 0.4), v.rings[3]];
+        const wider = tryOut();
+        if (wider.trouble < plan.trouble) plan = wider; else rings = v.rings;
       }
       Layout.remember(memory.angles, plan);
       plans.forEach(({ p, ws }) => { const s = plan.out.get(p._rawId); cluster(ws.length ? { ...c, u: c.u * grown, big: grown >= 1.3 } : c, p, (d) => on(p.band, s.angle, d), s.form.spec, sun); });
       if (rocks.length) belt(c, on(3, plan.out.get(BELT).angle), rocks.length);
+      const svg = rings.map((_, i) => `<ellipse class="orbit ${i ? "far" : ""}" cx="${f(sun.x)}" cy="${f(sun.y)}" rx="${f(rx(i))}" ry="${f(ry(i))}"/>`).join("");
       const port = (P) => { const d = Math.hypot(P.x - sun.x, P.y - sun.y); return { x: sun.x + ((P.x - sun.x) / d) * r * 1.5, y: sun.y + ((P.y - sun.y) / d) * r * 1.5 }; };
       const near = [...Array(120).keys()].map((k) => v.bandAt + (k % 2 ? -1 : 1) * Math.ceil(k / 2) * 3);
-      return { svg, tight: plan.trouble > 0, sun: body, port, dock, bands: v.rings.map((_, i) => near.map((a) => on(i, a))) };
+      return { svg, tight: plan.trouble > 0, sun: body, port, dock, bands: rings.map((_, i) => near.map((a) => on(i, a))) };
     },
   });
 })();

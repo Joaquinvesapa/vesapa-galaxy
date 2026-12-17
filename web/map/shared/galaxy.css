@@ -163,8 +163,8 @@ button.label:hover .slug, .label.selected .slug { text-decoration: underline; te
 
 .label.more .l-name { color: var(--subtle); } .label.more:hover .l-name { color: var(--text); }
 
-/* Central text. A long order is cut: the map needs a known height */
-.central .c-order { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; overflow: hidden; }
+/* Central text */
+.central .c-order { pointer-events: auto; } /* for its tooltip */
 .central { position: absolute; text-align: center; transform: translateX(-50%); }
 .c-name { font: 400 var(--fs-h3)/var(--lh-h3) var(--font-serif); }
 .c-state { color: var(--rose); } .c-state b { color: var(--text); font-weight: 600; }

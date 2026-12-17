@@ -306,8 +306,13 @@ test("state ranking, ask labels, reason filtering, nicknames, central, and local
   assert.equal(panelOf("w-rev").includes("<dt>Ahora</dt>"), false);
   assert.ok(panelOf("w-rev").includes("La Central lo tiene que revisar"));
   assert.ok(panelOf("w-stop").includes("se detuvo y no dejó informe"));
-  assert.equal(Galaxy.summary(state.workers), "5 te necesitan, 1 con error, 1 trabajando, 1 terminó, 1 frenó sin avisar");
+  assert.equal(Galaxy.summary(state.workers), "9 workers: 5 te necesitan, 1 con error, 1 trabajando, 1 terminó, 1 frenó sin avisar");
   assert.equal(Galaxy.summary([]), "nadie trabajando");
+  const sum = (...states) => Galaxy.summary(states.map((x) => ({ state: x })));
+  assert.equal(sum("working"), "1 worker trabajando");
+  assert.equal(sum("working", "working"), "2 workers trabajando");
+  assert.equal(sum("review", "working"), "2 workers: 1 trabajando, 1 terminó");
+  assert.equal(sum("review"), "nadie trabajando, 1 terminó");
 
   // Header order: needs, error, working, finished, stopped, closed today.
   const jumps = [...Galaxy.renderTotalsHtml(state, 1).matchAll(/data-jump="(\w+)"/g)].map((m) => m[1]);

@@ -385,11 +385,15 @@
   /* ── Pure HTML renderers (shared by browser and unit tests) ─────────── */
   const progress = (w) => (w.steps ? `${w.steps[0]}/${w.steps[1]}` : "");
 
-  // One line that sums up everyone, in the order of the header.
+  // One line that sums up the workers, in the order of the header. It names them, so it is not taken for the state of Central.
   const summary = (ws) => {
-    const n = (s) => ws.filter((w) => w.state === s).length, say = (s, one, many) => (n(s) ? [`${n(s)} ${n(s) === 1 ? one : many}`] : []);
-    return [...say("needs", "te necesita", "te necesitan"), ...say("error", "con error", "con error"), ...(n("working") ? say("working", "trabajando", "trabajando") : ["nadie trabajando"]),
-      ...say("review", "terminó", "terminaron"), ...say("stopped", "frenó sin avisar", "frenaron sin avisar")].join(", ");
+    const n = (s) => ws.filter((w) => w.state === s).length;
+    const parts = [["needs", "te necesita", "te necesitan"], ["error", "con error", "con error"], ["working", "trabajando", "trabajando"], ["review", "terminó", "terminaron"], ["stopped", "frenó sin avisar", "frenaron sin avisar"]]
+      .filter(([s]) => n(s)).map(([s, one, many]) => [n(s), n(s) === 1 ? one : many]);
+    const list = parts.map((p) => p.join(" ")).join(", ");
+    if (!ws.some((w) => w.state === "working" || attn(w))) return `nadie trabajando${list ? `, ${list}` : ""}`;
+    const all = `${ws.length} ${ws.length === 1 ? "worker" : "workers"}`;
+    return parts.length === 1 ? `${all} ${parts[0][1]}` : `${all}: ${list}`;
   };
 
   const renderTotalsHtml = (sc, closedCount) => {
@@ -727,9 +731,24 @@
   const beltLabel = (n) => `<span class="p-name">Cinturón de asteroides</span><span class="p-meta"><span>${n} ${n === 1 ? "proyecto" : "proyectos"}</span></span>`;
   const dockLabel = (n) => (n > 1 ? `${n} terminaron` : "terminó");
   const moreLabel = (n) => `<span class="l-name">+${n} más</span>`;
-  const centralLabel = (c, ws) => `<span class="c-name">Central</span><span class="c-state">${c.state}</span><span class="c-sum">${summary(ws)}</span>${c.order ? `<span class="c-order">“${c.order}”</span>${c.ago ? `<span class="c-ago">tu última orden, ${agoSpan(c.orderAtMs, c.ago)}</span>` : ""}` : ""}`;
+  const centralLabel = (c, ws) => `<span class="c-name">Central</span><span class="c-state">${c.state}</span><span class="c-sum">${summary(ws).replace(/(\d) /g, "$1\u00a0")}</span>${c.order ? `<span class="c-order">“${c.order}”</span>${c.ago ? `<span class="c-ago">tu última orden, ${agoSpan(c.orderAtMs, c.ago)}</span>` : ""}` : ""}`;
   // The workers of one planet that get a label and a moon: the ones that matter most, in the order of the list.
   const shown = (ws) => sorted({ workers: ws }).slice(0, LAYOUT.SHOWN);
+
+  // The last order takes two lines at most; the whole text stays in its tooltip.
+  const ORDER_LINES = 2;
+  const cutOrder = (n) => {
+    const q = n.querySelector(".c-order"); if (!q) return;
+    const full = q.textContent.slice(1, -1), limit = ORDER_LINES * parseFloat(getComputedStyle(q).lineHeight) + 2;
+    if (q.offsetHeight <= limit) return;
+    let lo = 0, hi = full.length;
+    while (hi - lo > 1) {
+      const mid = (lo + hi) >> 1; q.textContent = `“${full.slice(0, mid)}…”`;
+      if (q.offsetHeight <= limit) lo = mid; else hi = mid;
+    }
+    q.textContent = `“${full.slice(0, lo).replace(/\s+\S*$/, "").replace(/[\s.,;:…]+$/, "")}…”`;
+    q.title = full;
+  };
 
   /* side: l, r = beside the point, growing down; b = centered below. Positions are relative to `into`. */
   const place = (html, x, y, gap, side, o = {}) => {
@@ -747,6 +766,7 @@
     if (side === "b") { st.left = px(x); st.transform = "translateX(-50%)"; }
     st.top = px(side === "b" ? y + gap : y - 24);
     (o.into || labels).append(n);
+    cutOrder(n);
     return n;
   };
   const group = (parent, cls) => { const n = document.createElement("div"); n.className = cls; parent.append(n); return n; };
@@ -1172,7 +1192,7 @@
     c.su = Math.max(c.u, 0.72); // ships keep a size that can be told apart
     c.measure = (texts) => {
       const bigOnes = group(labels, "lg big");
-      const ns = texts.map(({ html, cls, big, urgent }) => { const n = document.createElement("div"); n.className = `label ${cls}`; n.innerHTML = html; if (urgent) n.dataset.attn = ""; (big ? bigOnes : labels).append(n); return n; });
+      const ns = texts.map(({ html, cls, big, urgent }) => { const n = document.createElement("div"); n.className = `label ${cls}`; n.innerHTML = html; if (urgent) n.dataset.attn = ""; (big ? bigOnes : labels).append(n); cutOrder(n); return n; });
       // Clocks and progress change in place: a little spare room keeps them inside.
       const out = ns.map(roomOf);
       ns.forEach((n) => n.remove()); bigOnes.remove();
@@ -1238,7 +1258,7 @@
       sc.workers.map((w) => [w._rawId, w._rawProject, w._rawParent, w._rawReviews, w.kind, w.state, w.alias]), IS_LIVE ? closedStars().map((t) => t.id) : 0]);
   };
   const setText = (n, html) => {
-    if (n.html !== html) { n.html = html; n.innerHTML = html; }
+    if (n.html !== html) { n.html = html; n.innerHTML = html; cutOrder(n); }
     return n.offsetWidth <= n.room.w && n.offsetHeight <= n.room.h;
   };
   // New texts in their places. False when one of them outgrew its room, and the map has to be drawn again.
