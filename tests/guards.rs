@@ -60,13 +60,15 @@ if (sub === 'run') {
   const t = { address: `t${n}`, name: option('--name'), cwd: option('--cwd'), state: 'live',
     parent: process.env.HC_TERMINAL_ID || null, labels: labels(own), turn: 0 };
   save(t);
+  if (has('block-meta')) fs.mkdirSync(text('block-meta'));
   console.log(JSON.stringify(t));
 } else if (sub === 'ls') {
   const want = Object.entries(labels(args));
   const terminals = all()
     .filter((t) => args.includes('--all') || t.state === 'live')
     .filter((t) => want.every(([k, v]) => (t.labels || {})[k] === v))
-    .map(({ labels, ...t }) => t);
+    .map(({ labels, name, status, ...t }) => ({
+      ...t, ...(name && { name }), ...(status && { status: status.state }) }));
   console.log(JSON.stringify({ hidden_finished: 0, machines: [], terminals }));
 } else if (sub === 'get') {
   console.log(JSON.stringify(find(args.filter((a) => a !== '--json')[0])));
@@ -374,8 +376,9 @@ fn advice(message: &str, part: &str) -> String {
         .to_string()
 }
 
+/// Like the real `hc`, where a terminal nobody named has a null name.
 fn shell_terminal(address: &str) -> Value {
-    json!({"address": address, "name": "", "state": "live", "parent": null, "labels": {}})
+    json!({"address": address, "name": null, "state": "live", "parent": null, "labels": {}})
 }
 
 // The harness itself ----------------------------------------------------------------------------
@@ -1092,6 +1095,465 @@ fn test_m5_what_git_would_refuse_is_refused_before_the_kill() {
     env.git(&env.repo, &["merge", "-q", "orq/kid"]);
     env.ok(&["close", "kid", "--delete-branch"]);
     assert!(!run.worktree.exists());
+}
+
+// Second attack: N1 to N9, and the checks no test covered -------------------------------------------
+
+#[test]
+fn test_n1_a_leader_cannot_spawn_its_own_name() {
+    let env = Env::new();
+    let lead = env.lead("lead");
+    let out = env.spawn_as(Some(&lead.address), "lead", &env.repo, &[]);
+    let err = refused(out, "own name");
+    assert!(err.contains("this run's own name"), "{err}");
+    env.ok(&["close", "lead"]);
+}
+
+#[test]
+fn test_n1_two_spawns_of_a_slug_have_one_winner_and_one_refusal() {
+    let env = Env::new();
+    env.behave("delay-run", "400");
+    let repo = env.repo.to_str().unwrap();
+    let args = [
+        "spawn",
+        "--name",
+        "kid",
+        "--repo",
+        repo,
+        "--runtime",
+        "claude",
+        "--task",
+        "x",
+    ];
+    let both = [env.start(None, &args), env.start(None, &args)].map(finish);
+    let losers: Vec<_> = both.iter().filter(|o| !o.status.success()).collect();
+    assert_eq!(losers.len(), 1, "{both:?}");
+    let err = String::from_utf8_lossy(&losers[0].stderr);
+    assert!(
+        err.contains("another command is spawning or closing 'kid'"),
+        "{err}"
+    );
+    assert_eq!(env.calls("run"), 1);
+    assert!(env.repo.join(".orq/kid").is_dir());
+    env.ok(&["close", "kid"]);
+}
+
+impl Env {
+    fn commit(&self, dir: &Path, file: &str) -> String {
+        fs::write(dir.join(file), file).unwrap();
+        self.git(dir, &["add", "."]);
+        self.git(dir, &["commit", "-qm", file]);
+        self.git(dir, &["rev-parse", "HEAD"]).trim().to_string()
+    }
+
+    fn branches_with(&self, commit: &str) -> String {
+        self.git(&self.repo, &["for-each-ref", "--contains", commit])
+    }
+}
+
+#[test]
+fn test_n2_commits_on_a_detached_head_are_saved_before_closing() {
+    let env = Env::new();
+    for delete_branch in [false, true] {
+        let name = if delete_branch { "two" } else { "one" };
+        let run = env.spawn(None, name, &[]);
+        env.git(&run.worktree, &["checkout", "-q", "--detach"]);
+        let commit = env.commit(&run.worktree, name);
+        // The name it would use first is taken
+        env.git(&env.repo, &["branch", &format!("orq/{name}-saved"), "main"]);
+        let args = ["close", name, "--delete-branch"];
+        let args = &args[..if delete_branch { 3 } else { 2 }];
+        let err = env.refused(args);
+        assert!(env.is_live(&run.address), "{err}");
+        env.shell(&advice(&err, "branch"));
+        env.ok(args);
+        assert!(
+            env.branches_with(&commit)
+                .contains(&format!("{name}-saved-2"))
+        );
+    }
+
+    // The run's own branch is no safe place if it goes away too: here it is merged only into the
+    // detached HEAD of the main checkout
+    let run = env.spawn(None, "three", &[]);
+    let commit = env.commit(&run.worktree, "merged");
+    env.git(&env.repo, &["checkout", "-q", "--detach", "orq/three"]);
+    let err = env.refused(&["close", "three", "--delete-branch"]);
+    env.shell(&advice(&err, "branch"));
+    env.ok(&["close", "three", "--delete-branch"]);
+    assert!(env.branches_with(&commit).contains("orq/three-saved"));
+
+    // --force loses them, as its help says
+    let run = env.spawn(None, "four", &[]);
+    env.git(&run.worktree, &["checkout", "-q", "--detach"]);
+    env.commit(&run.worktree, "lost");
+    env.ok(&["close", "four", "--force"]);
+}
+
+#[test]
+fn test_n2_commits_of_unfinished_operations_are_saved() {
+    let env = Env::new();
+
+    // A rebase stopped at an edit, with a new commit
+    let run = env.spawn(None, "rebasing", &[]);
+    env.commit(&run.worktree, "a");
+    env.commit(&run.worktree, "b");
+    let mut cmd = env.command("git", None);
+    cmd.arg("-C").arg(&run.worktree).args([
+        "-c",
+        "sequence.editor=sed -i 1s/pick/edit/",
+        "rebase",
+        "-q",
+        "-i",
+        "main",
+    ]);
+    success(finish(Running::start(cmd)), "rebase");
+    let commit = env.commit(&run.worktree, "during");
+    let err = env.refused(&["close", "rebasing"]);
+    env.shell(&advice(&err, "branch"));
+    env.ok(&["close", "rebasing"]);
+    assert!(env.branches_with(&commit).contains("orq/rebasing-saved"));
+
+    // A bisect that has left a commit behind, with HEAD back in a branch's history
+    let run = env.spawn(None, "bisecting", &[]);
+    env.git(&run.worktree, &["checkout", "-q", "--detach"]);
+    let commit = env.commit(&run.worktree, "bad");
+    env.git(&run.worktree, &["bisect", "start"]);
+    env.git(&run.worktree, &["bisect", "bad"]);
+    env.git(&run.worktree, &["checkout", "-q", "--detach", "main"]);
+    let err = env.refused(&["close", "bisecting"]);
+    env.shell(&advice(&err, "branch"));
+    env.ok(&["close", "bisecting"]);
+    assert!(env.branches_with(&commit).contains("orq/bisecting-saved"));
+
+    // Nothing to lose: an unfinished bisect alone does not block
+    let run = env.spawn(None, "clean", &[]);
+    env.git(&run.worktree, &["bisect", "start"]);
+    env.git(&run.worktree, &["bisect", "bad"]);
+    env.ok(&["close", "clean"]);
+}
+
+#[test]
+fn test_n2_advice_for_nested_detached_worktrees_keeps_their_commits() {
+    let env = Env::new();
+    let lead = env.lead("lead");
+    let mut commits = Vec::new();
+    for name in ["clean", "dirty", "gone"] {
+        let nested = lead.worktree.join(name);
+        env.git(
+            &env.repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                nested.to_str().unwrap(),
+            ],
+        );
+        if name != "dirty" {
+            commits.push(env.commit(&nested, name));
+        }
+    }
+    let dirty = lead.worktree.join("dirty");
+    fs::write(dirty.join("wip"), "wip").unwrap();
+    fs::remove_dir_all(lead.worktree.join("gone")).unwrap();
+
+    let err = env.refused(&["close", "lead"]);
+    // As the message asks: commit first, then run its command
+    commits.push(env.commit(&dirty, "wip"));
+    for name in ["clean", "dirty", "gone"] {
+        env.shell(&advice(
+            &err,
+            &format!("remove {}/{name}", lead.worktree.display()),
+        ));
+    }
+    env.ok(&["close", "lead"]);
+    for commit in commits {
+        assert!(
+            env.branches_with(&commit).contains("orq/lead-saved"),
+            "{commit}"
+        );
+    }
+}
+
+#[test]
+fn test_n3_folders_this_user_cannot_empty_are_refused_before_the_kill() {
+    let env = Env::new();
+    let run = env.spawn(None, "kid", &[]);
+    for mode in [0o555, 0o600, 0o000] {
+        let dir = run.worktree.join("ignored/it's here");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("f"), "x").unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+        let err = env.refused(&["close", "kid", "--force"]);
+        assert!(err.contains("cannot empty"), "{mode:o}: {err}");
+        assert!(env.is_live(&run.address) && run.worktree.is_dir());
+        env.shell(&advice(&err, "chmod"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // Owned by somebody else, as a container leaves it. Needs user namespaces: without them there
+    // is no way to make such a folder here
+    let dir = run.worktree.join("ignored/dist");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("f"), "x").unwrap();
+    let as_root = |args: &[&str]| {
+        let mut cmd = env.command("unshare", None);
+        cmd.args(["--map-auto", "--map-root-user"])
+            .args(args)
+            .arg(&dir);
+        cmd.output().is_ok_and(|o| o.status.success())
+    };
+    if as_root(&["chown", "-R", "1000:1000"]) {
+        let err = env.refused(&["close", "kid"]);
+        assert!(env.is_live(&run.address), "{err}");
+        assert!(err.contains("`sudo chown -R "), "{err}");
+        assert!(as_root(&["rm", "-rf"]));
+    } else {
+        eprintln!("skipped: cannot create a folder of another user");
+    }
+    env.ok(&["close", "kid"]);
+}
+
+#[test]
+fn test_n4_bare_repositories_inside_survive() {
+    let env = Env::new();
+    let run = env.spawn(None, "kid", &[]);
+    let bare = run.worktree.join("ignored/x.git");
+    env.git(&env.repo, &["init", "-q", "--bare", bare.to_str().unwrap()]);
+    for extra in [&[][..], &["--force"][..]] {
+        let err = env.refused(&[&["close", "kid"], extra].concat());
+        assert!(err.contains("x.git"), "{err}");
+    }
+    let err = env.refused(&["close", "kid"]);
+    env.shell(&advice(&err, "mv "));
+    env.ok(&["close", "kid"]);
+    assert!(env.repo.join(".orq/kid-x.git/HEAD").is_file());
+}
+
+#[test]
+fn test_n5_repositories_in_tmp_are_left_whole() {
+    let env = Env::new();
+    env.spawn(None, "kid", &[]);
+    let tmp = env.path("data/runs/kid/tmp");
+    let binary = [0u8, 1, 2];
+    let (clone, worktree, bare) = (tmp.join("a/clone"), tmp.join("wt"), tmp.join("b.git"));
+    fs::create_dir(tmp.join("a")).unwrap();
+    env.git(&env.repo, &["clone", "-q", ".", clone.to_str().unwrap()]);
+    env.git(
+        &env.repo,
+        &["clone", "-q", "--bare", ".", bare.to_str().unwrap()],
+    );
+    env.git(
+        &env.repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "side",
+            worktree.to_str().unwrap(),
+        ],
+    );
+    let commit = env.commit(&clone, "unpushed");
+    fs::write(worktree.join("pic.bin"), binary).unwrap();
+    fs::write(tmp.join("a/loose.bin"), binary).unwrap();
+
+    let out = env.ok(&["close", "kid"]);
+    for repository in [&clone, &worktree, &bare] {
+        assert!(out.contains(repository.to_str().unwrap()), "{out}");
+        env.git(repository, &["log", "-1"]);
+    }
+    assert!(env.git(&clone, &["log", "--format=%H"]).contains(&commit));
+    assert!(worktree.join("pic.bin").exists());
+    assert!(
+        !tmp.join("a/loose.bin").exists(),
+        "the rest is still pruned"
+    );
+}
+
+#[test]
+fn test_n6_the_send_rule_needs_an_agent_in_the_parent_terminal() {
+    let env = Env::new();
+    // Like Central in the real `hc`: an agent started from fish, which is still the foreground
+    let central = json!({
+        "address": "t5", "name": null, "state": "live", "labels": {}, "foreground": {"name": "fish"},
+        "status": {"app": "claude-code", "msg": "Thinking", "state": "working"}
+    });
+    let mut left = central.clone();
+    left["address"] = json!("t6");
+    left["status"] = Value::Null;
+    let mut other = central.clone();
+    other["address"] = json!("t7");
+    other["status"]["app"] = json!("fish");
+    for terminal in [central, left, other] {
+        env.add_terminal(terminal);
+    }
+    for (parent, allowed) in [("t5", true), ("t6", false), ("t7", false)] {
+        let name = format!("kid-{parent}");
+        let repo = env.repo.to_str().unwrap();
+        let args = ["spawn", "--name", &name, "--repo", repo, "--task", "x"];
+        let agy = ["--runtime", "agy", "--account", "default"];
+        success(env.run_as(Some(parent), &[&args[..], &agy].concat()), &name);
+        let log = fs::read_to_string(env.stub.join("log")).unwrap();
+        let run = log.lines().rfind(|l| l.starts_with("[\"run\"")).unwrap();
+        assert!(run.contains("hc label"), "{run}");
+        assert_eq!(
+            run.contains(&format!("^hc send {parent} ")),
+            allowed,
+            "{run}"
+        );
+    }
+}
+
+#[test]
+fn test_n7_doubts_block_only_when_they_are_possible() {
+    let env = Env::new();
+    let other_repo = env.init_repo("other");
+    env.spawn(None, "worker", &[]);
+    let lead = env.lead("lead");
+    let far = success(env.spawn_as(None, "far", &other_repo, &[]), "far");
+    env.edit_meta("far", |m| {
+        m.insert("parent_run".into(), json!("vanished"));
+    });
+    env.drop_terminal(&Run::parse(&far).address);
+    // Another repository: known and different
+    env.ok(&["close", "lead"]);
+
+    // Who knows whose: blocks a leader, never a worker
+    let lead2 = env.lead("lead2");
+    fs::create_dir_all(env.path("data/runs/old")).unwrap();
+    fs::write(env.meta_path("old"), "").unwrap();
+    let err = env.refused(&["close", "lead2"]);
+    assert!(err.contains("run 'old' with unreadable metadata"), "{err}");
+    env.ok(&["close", "worker"]);
+
+    // A live terminal in its chain still blocks a worker
+    let worker = env.spawn(None, "worker2", &[]);
+    env.add_terminal(json!({
+        "address": "t80", "name": "helper", "state": "live", "parent": worker.address,
+        "labels": {"galaxy": "1"}
+    }));
+    let err = env.refused(&["close", "worker2"]);
+    assert!(err.contains("'helper'"), "{err}");
+    assert!(!lead.worktree.exists() && lead2.worktree.is_dir());
+}
+
+#[test]
+fn test_n9_first_closes_race_to_create_the_locks_folder() {
+    let env = Env::new();
+    for round in 0..8 {
+        let names = ["a", "b", "c", "d"].map(|n| format!("{n}{round}"));
+        for name in &names {
+            env.spawn(None, name, &[]);
+        }
+        fs::remove_dir_all(env.path("data/locks")).unwrap();
+        let closing = names.each_ref().map(|n| env.start(None, &["close", n]));
+        for child in closing {
+            success(finish(child), &format!("close, round {round}"));
+        }
+    }
+}
+
+#[test]
+fn test_spawn_checks_that_the_parent_is_open_and_live() {
+    let env = Env::new();
+    let lead = env.lead("lead");
+    let spawn = || env.spawn_as(Some(&lead.address), "kid", &env.repo, &[]);
+    // Closed in its metadata, with the terminal still live
+    env.edit_meta("lead", |m| {
+        m.insert("closed_at".into(), json!("2026-01-01T00:00:00Z"));
+    });
+    assert!(refused(spawn(), "closed parent").contains("'lead' is closed"));
+    // Open in its metadata, with the terminal finished
+    env.edit_meta("lead", |m| {
+        m.insert("closed_at".into(), Value::Null);
+    });
+    let file = env.stub.join(format!("terms/{}.json", lead.address));
+    let mut terminal: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    terminal["state"] = json!("finished");
+    env.add_terminal(terminal.clone());
+    assert!(refused(spawn(), "finished parent").contains("'lead' is closed"));
+    terminal["state"] = json!("live");
+    env.add_terminal(terminal);
+    success(spawn(), "open and live parent");
+}
+
+#[test]
+fn test_the_name_of_an_open_run_is_not_reused() {
+    let env = Env::new();
+    let run = env.spawn(None, "kid", &[]);
+    env.drop_terminal(&run.address);
+    let err = refused(env.spawn_as(None, "kid", &env.repo, &[]), "open name");
+    assert!(err.contains("already an open run 'kid'"), "{err}");
+}
+
+#[test]
+fn test_a_run_is_not_reached_by_its_address_or_by_another_name() {
+    let env = Env::new();
+    let run = env.spawn(None, "kid", &[]);
+    // `hc get` finds it, but the name is not the one asked for
+    for args in [
+        vec!["send", &run.address, "hi"],
+        vec!["read", &run.address, "--screen"],
+        vec!["status", &run.address],
+        vec!["close", &run.address],
+    ] {
+        assert!(env.refused(&args).contains("not found"), "{args:?}");
+    }
+    assert_eq!(env.calls("send") + env.calls("read") + env.calls("kill"), 0);
+}
+
+#[test]
+fn test_symlinked_lock_file_is_refused() {
+    let env = Env::new();
+    env.spawn(None, "kid", &[]);
+    let lock = env.path("data/locks/kid.lock");
+    fs::remove_file(&lock).unwrap();
+    symlink(env.path("elsewhere"), &lock).unwrap();
+    let err = env.refused(&["close", "kid"]);
+    assert!(err.contains("symlinked lock file"), "{err}");
+    assert!(!env.path("elsewhere").exists());
+}
+
+#[test]
+fn test_close_removes_only_the_registered_worktree_of_a_run() {
+    let env = Env::new();
+    let run = env.spawn(None, "kid", &[]);
+    let set = |dir: &Path| {
+        env.edit_meta("kid", |m| {
+            m.insert("worktree".into(), json!(dir));
+        });
+    };
+    let loose = env.path("loose");
+    fs::create_dir(&loose).unwrap();
+    for (dir, reason) in [
+        (&loose, "is not a registered worktree"),
+        (&env.repo, "is the main checkout"),
+    ] {
+        set(dir);
+        let err = env.refused(&["close", "kid", "--force"]);
+        assert!(err.contains(reason), "{err}");
+        assert!(env.is_live(&run.address) && dir.is_dir());
+    }
+    set(&run.worktree);
+    env.ok(&["close", "kid"]);
+}
+
+#[test]
+fn test_rollback_ends_the_terminal_it_started() {
+    let env = Env::new();
+    // The run directory cannot take `meta.json`, which is written after the launch
+    let dir = env.path("data/runs/kid/meta.json");
+    env.behave("block-meta", dir.to_str().unwrap());
+    let err = refused(env.spawn_as(None, "kid", &env.repo, &[]), "no metadata");
+    assert!(err.contains("meta.json"), "{err}");
+    assert_eq!(
+        (env.calls("run"), env.calls("kill"), env.calls("rm")),
+        (1, 1, 1)
+    );
+    assert_eq!(fs::read_dir(env.stub.join("terms")).unwrap().count(), 0);
+    assert!(!env.repo.join(".orq/kid").exists());
 }
 
 // M1, M8, L3: answers of hc ---------------------------------------------------------------------------
