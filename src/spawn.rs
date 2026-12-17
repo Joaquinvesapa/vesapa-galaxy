@@ -197,6 +197,7 @@ pub struct SpawnOutput {
 struct RepoContext {
     repo_name: String,
     repo_root: PathBuf,
+    git_dir: PathBuf,
     git_common_dir: PathBuf,
 }
 
@@ -603,11 +604,46 @@ fn resolve_repo(repo: &Path) -> Result<RepoContext> {
             )
         })?;
 
-    let common_out = Command::new("git")
+    let dirs_out = Command::new("git")
         .arg("-C")
         .arg(&repo_root)
-        .args(["rev-parse", "--git-common-dir"])
+        .args(["rev-parse", "--git-dir", "--git-common-dir"])
         .output()
+        .with_context(|| {
+            format!(
+                "failed to resolve git directories for {}",
+                repo_root.display()
+            )
+        })?;
+
+    if !dirs_out.status.success() {
+        let stderr = String::from_utf8_lossy(&dirs_out.stderr).trim().to_string();
+        bail!(
+            "failed to resolve git directories for {}: {stderr}",
+            repo_root.display()
+        );
+    }
+
+    let dirs_stdout = String::from_utf8_lossy(&dirs_out.stdout);
+    let mut lines = dirs_stdout.lines();
+    let resolve_git_path = |raw: &str| {
+        let path = PathBuf::from(raw.trim());
+        let abs = if path.is_absolute() {
+            path
+        } else {
+            repo_root.join(path)
+        };
+        fs::canonicalize(&abs).unwrap_or(abs)
+    };
+    let git_dir = lines
+        .next()
+        .filter(|s| !s.trim().is_empty())
+        .map(resolve_git_path)
+        .with_context(|| format!("failed to resolve git dir for {}", repo_root.display()))?;
+    let git_common_dir = lines
+        .next()
+        .filter(|s| !s.trim().is_empty())
+        .map(resolve_git_path)
         .with_context(|| {
             format!(
                 "failed to resolve git common dir for {}",
@@ -615,78 +651,90 @@ fn resolve_repo(repo: &Path) -> Result<RepoContext> {
             )
         })?;
 
-    if !common_out.status.success() {
-        let stderr = String::from_utf8_lossy(&common_out.stderr)
-            .trim()
-            .to_string();
-        bail!(
-            "failed to resolve git common dir for {}: {stderr}",
-            repo_root.display()
-        );
-    }
-
-    let common_raw = PathBuf::from(String::from_utf8_lossy(&common_out.stdout).trim());
-    let git_common_dir = if common_raw.is_absolute() {
-        common_raw
-    } else {
-        repo_root.join(common_raw)
-    };
-
     Ok(RepoContext {
         repo_name,
         repo_root,
+        git_dir,
         git_common_dir,
     })
 }
 
 #[derive(Deserialize)]
 struct ClaudeConfig {
-    projects: Option<HashMap<String, Option<ClaudeProject>>>,
+    projects: Option<HashMap<String, Value>>,
 }
 
-#[derive(Deserialize)]
-struct ClaudeProject {
-    #[serde(default, rename = "hasTrustDialogAccepted")]
-    has_trust_dialog_accepted: Option<bool>,
-}
-
-/// Resolves the main checkout root for `repo_ctx`, even when `--repo` is a linked worktree.
+/// Resolves the main checkout root for `repo_ctx` when it can be determined with certainty.
 ///
 /// Claude Code keys folder trust in `~/.claude.json` on the main checkout root rather than
-/// individual linked worktrees. When `git_common_dir` is `<main_root>/.git`, its parent is
-/// that root; otherwise (e.g. a worktree of a bare repo) we fall back to `repo_root`.
-fn main_checkout_root(repo_ctx: &RepoContext) -> PathBuf {
+/// individual linked worktrees. When `git_dir == git_common_dir` (normal checkouts and direct
+/// submodules), `repo_root` is that root. For a linked worktree, `<main_root>/.git` is only a
+/// real main checkout when `git_common_dir` is named `.git` and is not bare; otherwise (bare
+/// repo named `.git` or `*.git`, or a linked worktree of a submodule) we return `None` so trust
+/// is treated as unknown.
+fn main_checkout_root(repo_ctx: &RepoContext) -> Option<PathBuf> {
+    let git_dir = fs::canonicalize(&repo_ctx.git_dir).unwrap_or_else(|_| repo_ctx.git_dir.clone());
     let common_dir = fs::canonicalize(&repo_ctx.git_common_dir)
         .unwrap_or_else(|_| repo_ctx.git_common_dir.clone());
+    if git_dir == common_dir {
+        return Some(repo_ctx.repo_root.clone());
+    }
     if common_dir.file_name().is_some_and(|n| n == ".git")
         && let Some(parent) = common_dir.parent()
+        && is_non_bare_git_dir(&common_dir)
     {
-        return parent.to_path_buf();
+        return Some(parent.to_path_buf());
     }
-    repo_ctx.repo_root.clone()
+    None
+}
+
+fn is_non_bare_git_dir(git_dir: &Path) -> bool {
+    Command::new("git")
+        .env_remove("GIT_WORK_TREE")
+        .arg("--git-dir")
+        .arg(git_dir)
+        .args(["rev-parse", "--is-bare-repository"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .is_some_and(|out| String::from_utf8_lossy(&out.stdout).trim() == "false")
 }
 
 /// Checks whether Claude Code has accepted folder trust for `repo_root` itself
 /// in `<real_home>/.claude.json`.
 ///
 /// Claude Code keys trust on the git repository root and does not inherit trust from parent
-/// folders. Returns `None` when the file is missing, unreadable, invalid JSON, or has no
-/// `projects` object, so a format change in Claude Code never disables `spawn`.
+/// folders. Unrelated entries in `projects` may have any JSON shape; returns `None` when the
+/// file is missing, unreadable, invalid JSON, lacks a `projects` object, or this repository's
+/// entry has an unexpected type.
 fn claude_repo_trust(real_home: &Path, repo_root: &Path) -> Option<bool> {
     let raw = fs::read(real_home.join(".claude.json")).ok()?;
     let cfg: ClaudeConfig = serde_json::from_slice(&raw).ok()?;
     let projects = cfg.projects?;
-    let trusted = projects.iter().any(|(path, entry)| {
-        entry
-            .as_ref()
-            .is_some_and(|p| p.has_trust_dialog_accepted == Some(true))
-            && Path::new(path) == repo_root
-    });
-    Some(trusted)
+    let entry = repo_root
+        .to_str()
+        .and_then(|key| projects.get(key))
+        .or_else(|| {
+            projects
+                .iter()
+                .find(|(path, _)| Path::new(path) == repo_root)
+                .map(|(_, value)| value)
+        });
+    match entry {
+        None | Some(Value::Null) => Some(false),
+        Some(Value::Object(obj)) => match obj.get("hasTrustDialogAccepted") {
+            Some(Value::Bool(trusted)) => Some(*trusted),
+            None | Some(Value::Null) => Some(false),
+            Some(_) => None,
+        },
+        Some(_) => None,
+    }
 }
 
 fn check_claude_repo_trust(paths: &Paths, repo_ctx: &RepoContext) -> Result<()> {
-    let main_root = main_checkout_root(repo_ctx);
+    let Some(main_root) = main_checkout_root(repo_ctx) else {
+        return Ok(());
+    };
     if claude_repo_trust(&paths.real_home, &main_root) == Some(false) {
         bail!(
             "Claude Code does not trust {} yet; run `claude` in it once, choose \"Yes, I trust this folder\", exit, and spawn again",
@@ -1515,34 +1563,41 @@ mod tests {
         // Missing file -> unknown
         assert_eq!(claude_repo_trust(home, repo), None);
 
-        // Unparseable or missing/non-object `projects` -> unknown
+        // Unparseable, missing/non-object `projects`, or unexpected target entry types -> unknown
         for raw in [
             "not json",
             "[]",
             "{}",
             r#"{"projects":null}"#,
             r#"{"projects":[]}"#,
+            r#"{"projects":{"/work/team/demo-repo":{"hasTrustDialogAccepted":"yes"}}}"#,
+            r#"{"projects":{"/work/team/demo-repo":123}}"#,
         ] {
             fs::write(&file, raw).unwrap();
             assert_eq!(claude_repo_trust(home, repo), None, "content: {raw}");
         }
 
-        // Trusted cases: exact match, with or without a trailing slash
+        // Trusted cases: exact match, with or without a trailing slash, even beside odd entries
         for raw in [
             r#"{"projects":{"/work/team/demo-repo":{"hasTrustDialogAccepted":true}}}"#,
             r#"{"projects":{"/work/team/demo-repo/":{"hasTrustDialogAccepted":true}}}"#,
+            r#"{"projects":{"/other":123,"/another":{"hasTrustDialogAccepted":"yes"},"/work/team/demo-repo":{"hasTrustDialogAccepted":true}}}"#,
         ] {
             fs::write(&file, raw).unwrap();
             assert_eq!(claude_repo_trust(home, repo), Some(true), "content: {raw}");
         }
 
-        // Untrusted cases: empty projects, false, null, missing flag, parent/root directories,
-        // sibling prefix, child dir, empty or relative key
+        // Untrusted cases: empty projects, false, null entry/flag, missing flag, odd unrelated
+        // entries beside explicit false, parent/root directories, sibling prefix, child dir,
+        // empty or relative key
         for raw in [
             r#"{"projects":{}}"#,
+            r#"{"projects":{"/work/team/demo-repo":null}}"#,
             r#"{"projects":{"/work/team/demo-repo":{"hasTrustDialogAccepted":false}}}"#,
             r#"{"projects":{"/work/team/demo-repo":{"hasTrustDialogAccepted":null}}}"#,
             r#"{"projects":{"/work/team/demo-repo":{}}}"#,
+            r#"{"projects":{"/other":123,"/work/team/demo-repo":{"hasTrustDialogAccepted":false}}}"#,
+            r#"{"projects":{"/other":{"hasTrustDialogAccepted":"yes"},"/work/team/demo-repo":{"hasTrustDialogAccepted":false}}}"#,
             r#"{"projects":{"/work/team":{"hasTrustDialogAccepted":true}}}"#,
             r#"{"projects":{"/work/team/":{"hasTrustDialogAccepted":true}}}"#,
             r#"{"projects":{"/":{"hasTrustDialogAccepted":true}}}"#,
@@ -1557,19 +1612,89 @@ mod tests {
     }
 
     #[test]
-    fn test_main_checkout_root_resolves_worktree_and_bare_fallback() {
-        let linked = RepoContext {
-            repo_name: "wt".to_string(),
-            repo_root: PathBuf::from("/tmp/other/wt"),
-            git_common_dir: PathBuf::from("/tmp/main-repo/.git"),
-        };
-        assert_eq!(main_checkout_root(&linked), PathBuf::from("/tmp/main-repo"));
+    fn test_main_checkout_root_resolves_certain_layouts_and_returns_none_when_uncertain() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
 
-        let bare_wt = RepoContext {
-            repo_name: "wt".to_string(),
-            repo_root: PathBuf::from("/tmp/other/wt"),
-            git_common_dir: PathBuf::from("/tmp/main-repo.git"),
+        let normal = root.join("normal");
+        fs::create_dir_all(&normal).unwrap();
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(&normal)
+                .args(["init", "-q"])
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let bare_dotgit = root.join("bare-wrap/.git");
+        fs::create_dir_all(&bare_dotgit).unwrap();
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(&bare_dotgit)
+                .args(["init", "--bare", "-q"])
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        // Normal checkout (`git_dir == git_common_dir`) -> Some(repo_root)
+        let normal_ctx = RepoContext {
+            repo_name: "normal".to_string(),
+            repo_root: normal.clone(),
+            git_dir: normal.join(".git"),
+            git_common_dir: normal.join(".git"),
         };
-        assert_eq!(main_checkout_root(&bare_wt), PathBuf::from("/tmp/other/wt"));
+        assert_eq!(main_checkout_root(&normal_ctx), Some(normal.clone()));
+
+        // Direct submodule (`git_dir == git_common_dir`, not named `.git`) -> Some(repo_root)
+        let direct_sub = RepoContext {
+            repo_name: "sub".to_string(),
+            repo_root: root.join("super/sub"),
+            git_dir: root.join("super/.git/modules/sub"),
+            git_common_dir: root.join("super/.git/modules/sub"),
+        };
+        assert_eq!(
+            main_checkout_root(&direct_sub),
+            Some(root.join("super/sub"))
+        );
+
+        // Linked worktree of normal repo -> Some(main checkout)
+        let linked_normal = RepoContext {
+            repo_name: "wt".to_string(),
+            repo_root: root.join("wt"),
+            git_dir: normal.join(".git/worktrees/wt"),
+            git_common_dir: normal.join(".git"),
+        };
+        assert_eq!(main_checkout_root(&linked_normal), Some(normal));
+
+        // Linked worktree of bare repo stored in `.git` -> None
+        let linked_bare_dotgit = RepoContext {
+            repo_name: "main-wt".to_string(),
+            repo_root: root.join("bare-wrap/main-wt"),
+            git_dir: bare_dotgit.join("worktrees/main-wt"),
+            git_common_dir: bare_dotgit,
+        };
+        assert_eq!(main_checkout_root(&linked_bare_dotgit), None);
+
+        // Linked worktree of bare repo named `*.git` -> None
+        let linked_bare_named = RepoContext {
+            repo_name: "wt".to_string(),
+            repo_root: root.join("wt"),
+            git_dir: root.join("main-repo.git/worktrees/wt"),
+            git_common_dir: root.join("main-repo.git"),
+        };
+        assert_eq!(main_checkout_root(&linked_bare_named), None);
+
+        // Linked worktree of a submodule -> None
+        let linked_sub = RepoContext {
+            repo_name: "sub-wt".to_string(),
+            repo_root: root.join("sub-wt"),
+            git_dir: root.join("super/.git/modules/sub/worktrees/sub-wt"),
+            git_common_dir: root.join("super/.git/modules/sub"),
+        };
+        assert_eq!(main_checkout_root(&linked_sub), None);
     }
 }

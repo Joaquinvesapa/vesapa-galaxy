@@ -1581,3 +1581,238 @@ fn test_spawn_claude_trust_check_skips_agy_and_remote_on() {
         ".claude.json must be unchanged byte for byte"
     );
 }
+
+#[test]
+fn test_spawn_claude_ignores_odd_unrelated_entries_and_handles_odd_target_types() {
+    let env = SpawnTestEnv::new();
+    let repo_str = env.repo_dir.to_string_lossy().into_owned();
+    let canonical_repo = fs::canonicalize(&env.repo_dir).unwrap();
+    let claude_json = env.real_home.join(".claude.json");
+
+    // 1. Odd unrelated entries must not disable refusal when this repo is explicitly false
+    let raw_odd_unrelated = serde_json::json!({
+        "projects": {
+            "/other": 123,
+            "/another": {"hasTrustDialogAccepted": "yes"},
+            canonical_repo.to_string_lossy(): {"hasTrustDialogAccepted": false}
+        }
+    })
+    .to_string();
+    fs::write(&claude_json, &raw_odd_unrelated).unwrap();
+    let before = fs::read(&claude_json).unwrap();
+
+    let out_refused = env.run(&[
+        "spawn",
+        "--name",
+        "odd-unrelated",
+        "--repo",
+        &repo_str,
+        "--runtime",
+        "claude",
+        "--task",
+        "Must still refuse despite odd unrelated entries",
+    ]);
+    assert!(
+        !out_refused.status.success(),
+        "explicit false must still be refused when unrelated entries have odd types"
+    );
+    assert!(!env.repo_dir.join(".orq/odd-unrelated").exists());
+    assert!(!git_branch_exists(&env.repo_dir, "orq/odd-unrelated"));
+    assert!(!env.data_dir.join("runs/odd-unrelated").exists());
+    assert!(!env.hc_state_dir.join("run-args").exists());
+    assert_eq!(fs::read(&claude_json).unwrap(), before);
+
+    // 2. Null target entry is treated as untrusted
+    let raw_null_entry = serde_json::json!({
+        "projects": {
+            canonical_repo.to_string_lossy(): null
+        }
+    })
+    .to_string();
+    fs::write(&claude_json, &raw_null_entry).unwrap();
+    let out_null = env.run(&[
+        "spawn",
+        "--name",
+        "null-entry",
+        "--repo",
+        &repo_str,
+        "--runtime",
+        "claude",
+        "--task",
+        "Null target entry must be refused",
+    ]);
+    assert!(
+        !out_null.status.success(),
+        "null target entry must be rejected"
+    );
+    assert!(!git_branch_exists(&env.repo_dir, "orq/null-entry"));
+
+    // 3. Non-boolean flag or non-object/non-null target entry is unknown and continues
+    for (slug, target_val) in [
+        (
+            "odd-flag",
+            serde_json::json!({"hasTrustDialogAccepted": "yes"}),
+        ),
+        ("odd-entry", serde_json::json!(123)),
+    ] {
+        let raw_odd_target = serde_json::json!({
+            "projects": {
+                canonical_repo.to_string_lossy(): target_val
+            }
+        })
+        .to_string();
+        fs::write(&claude_json, &raw_odd_target).unwrap();
+        let before_target = fs::read(&claude_json).unwrap();
+
+        let out_cont = env.run(&[
+            "spawn",
+            "--name",
+            slug,
+            "--repo",
+            &repo_str,
+            "--runtime",
+            "claude",
+            "--task",
+            "Unknown target type should continue",
+            "--json",
+        ]);
+        assert_eq!(spawn_json(&out_cont)["slug"], slug);
+        assert_eq!(fs::read(&claude_json).unwrap(), before_target);
+    }
+}
+
+#[test]
+fn test_spawn_claude_trust_handles_bare_dotgit_and_submodule_layouts() {
+    let env = SpawnTestEnv::new();
+    let claude_json = env.real_home.join(".claude.json");
+    let empty_projects = r#"{"projects":{}}"#;
+    fs::write(&claude_json, empty_projects).unwrap();
+
+    // 1. Bare repository stored in a directory named `.git` with a linked worktree beside it:
+    //    no main checkout exists, so trust is unknown and spawn continues.
+    let bare_wrap = env._root.path().join("bare-wrap");
+    let bare_dotgit = bare_wrap.join(".git");
+    fs::create_dir_all(&bare_dotgit).unwrap();
+    git_stdout(
+        &bare_dotgit,
+        &env.real_home,
+        &["init", "--bare", "-b", "main"],
+    );
+    git_stdout(
+        &env.repo_dir,
+        &env.real_home,
+        &["push", &bare_dotgit.to_string_lossy(), "main:main"],
+    );
+    let bare_wt = bare_wrap.join("main-wt");
+    let bare_wt_str = bare_wt.to_string_lossy().into_owned();
+    git_stdout(
+        &bare_dotgit,
+        &env.real_home,
+        &["worktree", "add", &bare_wt_str, "main"],
+    );
+
+    let out_bare = env.run(&[
+        "spawn",
+        "--name",
+        "bare-dotgit-wt",
+        "--repo",
+        &bare_wt_str,
+        "--runtime",
+        "claude",
+        "--task",
+        "Bare .git layout should treat trust as unknown",
+        "--json",
+    ]);
+    assert_eq!(spawn_json(&out_bare)["slug"], "bare-dotgit-wt");
+    assert_eq!(fs::read(&claude_json).unwrap(), empty_projects.as_bytes());
+
+    // 2. Direct submodule: main checkout IS the submodule checkout, so the trust check stays active.
+    let super_repo = env._root.path().join("super-repo");
+    fs::create_dir_all(&super_repo).unwrap();
+    init_git_repo(&super_repo, &env.real_home);
+    git_stdout(
+        &super_repo,
+        &env.real_home,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            &env.repo_dir.to_string_lossy(),
+            "sub",
+        ],
+    );
+    git_stdout(&super_repo, &env.real_home, &["commit", "-m", "add sub"]);
+
+    let sub_dir = super_repo.join("sub");
+    let sub_dir_str = sub_dir.to_string_lossy().into_owned();
+    let canonical_sub = fs::canonicalize(&sub_dir).unwrap();
+
+    let out_sub_refused = env.run(&[
+        "spawn",
+        "--name",
+        "direct-sub-no",
+        "--repo",
+        &sub_dir_str,
+        "--runtime",
+        "claude",
+        "--task",
+        "Untrusted direct submodule must be refused",
+    ]);
+    assert!(
+        !out_sub_refused.status.success(),
+        "untrusted direct submodule must still be rejected"
+    );
+    assert!(
+        String::from_utf8_lossy(&out_sub_refused.stderr)
+            .contains(&canonical_sub.to_string_lossy().into_owned())
+    );
+    assert!(!git_branch_exists(&sub_dir, "orq/direct-sub-no"));
+
+    let raw_sub_trusted = serde_json::json!({
+        "projects": {
+            canonical_sub.to_string_lossy(): {"hasTrustDialogAccepted": true}
+        }
+    })
+    .to_string();
+    fs::write(&claude_json, &raw_sub_trusted).unwrap();
+    let out_sub_ok = env.run(&[
+        "spawn",
+        "--name",
+        "direct-sub-ok",
+        "--repo",
+        &sub_dir_str,
+        "--runtime",
+        "claude",
+        "--task",
+        "Trusted direct submodule should succeed",
+        "--json",
+    ]);
+    assert_eq!(spawn_json(&out_sub_ok)["slug"], "direct-sub-ok");
+
+    // 3. Linked worktree created from a submodule: main checkout cannot be determined with
+    //    certainty, so trust is unknown and spawn continues even with empty `projects`.
+    let sub_wt = env._root.path().join("sub-linked-wt");
+    let sub_wt_str = sub_wt.to_string_lossy().into_owned();
+    git_stdout(
+        &sub_dir,
+        &env.real_home,
+        &["worktree", "add", "-b", "sub-wt-base", &sub_wt_str, "HEAD"],
+    );
+    fs::write(&claude_json, empty_projects).unwrap();
+
+    let out_sub_wt = env.run(&[
+        "spawn",
+        "--name",
+        "sub-linked-wt",
+        "--repo",
+        &sub_wt_str,
+        "--runtime",
+        "claude",
+        "--task",
+        "Linked worktree of submodule should treat trust as unknown",
+        "--json",
+    ]);
+    assert_eq!(spawn_json(&out_sub_wt)["slug"], "sub-linked-wt");
+    assert_eq!(fs::read(&claude_json).unwrap(), empty_projects.as_bytes());
+}
