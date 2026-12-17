@@ -130,6 +130,10 @@ pub struct SpawnArgs {
     #[arg(long)]
     pub base_ref: Option<String>,
 
+    /// Existing run slug in the same repository that this worker will verify
+    #[arg(long)]
+    pub reviews: Option<String>,
+
     /// Override worktree directory path (default: <repo_root>/.orq/<slug>)
     #[arg(long)]
     pub worktree_dir: Option<PathBuf>,
@@ -191,6 +195,8 @@ pub struct RunMeta {
     pub created_at: String,
     #[serde(default)]
     pub closed_at: Option<String>,
+    #[serde(default)]
+    pub reviews: Option<String>,
     pub prompt_file: PathBuf,
     pub report_file: PathBuf,
     pub learnings_file: PathBuf,
@@ -304,9 +310,18 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
     if runtime == RuntimeKind::Claude && args.account.is_some() {
         bail!("--account is only valid for --runtime agy (not claude)");
     }
+    if role == RoleKind::SubOrchestrator && args.reviews.is_some() {
+        bail!("--reviews is only valid for --role worker (not sub-orchestrator)");
+    }
 
     // 3. Resolve target git repository
     let repo_ctx = resolve_repo(&args.repo)?;
+
+    // Validate `--reviews` target early (before mutating git, run dirs, or launching `hc`).
+    let reviewed_run = match args.reviews.as_deref() {
+        Some(target_slug) => Some(resolve_reviewed_run(paths, &repo_ctx, &slug, target_slug)?),
+        None => None,
+    };
 
     // Refuse local `claude` spawns in repositories Claude Code does not trust yet, before
     // mutating git, run directories, or starting anything via `hc`.
@@ -354,10 +369,26 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
     // Load role template before mutating git so template read errors fail cleanly
     let template_text = load_role_template(paths, role)?;
 
-    // Resolve the base commit/ref before mutating git: without `--base-ref`, spawning from a
-    // linked worktree starts from the commit that worktree has checked out (not main's HEAD).
+    // Resolve the base commit/ref before mutating git: without `--base-ref`, a verifier starts
+    // from the reviewed run's branch, and spawning from a linked worktree starts from the commit
+    // that worktree has checked out (not main's HEAD).
     let (effective_base_ref, base_ref_desc) = match args.base_ref.as_deref() {
         Some(explicit) => (explicit.to_string(), format!("ref '{explicit}'")),
+        None if reviewed_run.is_some() => {
+            let target = reviewed_run.as_ref().expect("checked is_some");
+            if !git_branch_exists(&repo_ctx.repo_root, &target.branch)? {
+                bail!(
+                    "reviewed run '{}' branch '{}' does not exist in {}; pass --base-ref to verify another ref",
+                    target.slug,
+                    target.branch,
+                    repo_ctx.repo_root.display()
+                );
+            }
+            (
+                target.branch.clone(),
+                format!("reviewed branch '{}'", target.branch),
+            )
+        }
         None if repo_ctx.source_root != repo_ctx.repo_root => {
             let commit = resolve_head_commit(&repo_ctx.source_root)?;
             let short = &commit[..commit.len().min(12)];
@@ -365,6 +396,10 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
         }
         None => ("HEAD".to_string(), "HEAD".to_string()),
     };
+
+    let review_commit_range = reviewed_run
+        .as_ref()
+        .map(|_| resolve_review_commit_range(&repo_ctx, &effective_base_ref));
 
     if repo_ctx.is_linked_worktree()
         && let Ok(dirty_count) = git_dirty_count(&repo_ctx.source_root)
@@ -428,6 +463,14 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
+    let review_ctx = reviewed_run.as_ref().map(|target| ReviewContext {
+        slug: &target.slug,
+        branch: &target.branch,
+        commit_range: review_commit_range
+            .as_deref()
+            .unwrap_or(&effective_base_ref),
+    });
+
     let prompt_text = render_prompt(&PromptContext {
         slug: &slug,
         repo_name: &repo_ctx.repo_name,
@@ -441,6 +484,7 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
         report_file: &report_file,
         learnings_file: &learnings_file,
         parent_terminal: env_parent_terminal.as_deref(),
+        review: review_ctx,
     });
 
     write_file_atomic_0600(&prompt_file, prompt_text.as_bytes())?;
@@ -468,7 +512,7 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
         &prompt_text,
     );
 
-    let labels = vec![
+    let mut labels = vec![
         ("galaxy".to_string(), "1".to_string()),
         ("slug".to_string(), slug.clone()),
         ("repo".to_string(), repo_ctx.repo_name.clone()),
@@ -482,6 +526,9 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
         ),
         ("branch".to_string(), branch.clone()),
     ];
+    if let Some(target) = reviewed_run.as_ref() {
+        labels.push(("reviews".to_string(), target.slug.clone()));
+    }
 
     let hc_result = hc
         .run_bg(&HcRunSpec {
@@ -521,6 +568,7 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
         parent_terminal,
         created_at: utc_now_rfc3339(),
         closed_at: None,
+        reviews: reviewed_run.map(|r| r.slug),
         prompt_file,
         report_file,
         learnings_file,
@@ -561,6 +609,9 @@ pub fn format_spawn_summary(output: &SpawnOutput) -> String {
     }
     if let Some(machine) = m.machine.as_deref() {
         let _ = writeln!(out, "  machine:   {machine}");
+    }
+    if let Some(reviews) = m.reviews.as_deref() {
+        let _ = writeln!(out, "  reviews:   {reviews}");
     }
     let _ = writeln!(
         out,
@@ -736,6 +787,184 @@ fn resolve_head_commit(worktree: &Path) -> Result<String> {
         bail!("failed to resolve HEAD commit in {}", worktree.display());
     }
     Ok(commit)
+}
+
+fn resolve_reviewed_run(
+    paths: &Paths,
+    repo_ctx: &RepoContext,
+    own_slug: &str,
+    target_slug: &str,
+) -> Result<RunMeta> {
+    validate_slug(target_slug)
+        .with_context(|| format!("invalid --reviews slug '{target_slug}'"))?;
+    if target_slug == own_slug {
+        bail!("--reviews cannot refer to this run's own slug '{own_slug}'");
+    }
+
+    let runs_dir = paths.runs_dir();
+    if let Ok(meta) = fs::symlink_metadata(&runs_dir) {
+        if meta.file_type().is_symlink() {
+            bail!(
+                "refusing to use symlinked runs directory: {}",
+                runs_dir.display()
+            );
+        }
+        if !meta.is_dir() {
+            bail!(
+                "runs path exists and is not a directory: {}",
+                runs_dir.display()
+            );
+        }
+    }
+
+    let target_dir = paths.run_dir(target_slug)?;
+    let dir_meta = match fs::symlink_metadata(&target_dir) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            bail!(
+                "reviewed run '{target_slug}' not found (missing {})",
+                target_dir.display()
+            );
+        }
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!(
+                    "failed to inspect reviewed run directory {}",
+                    target_dir.display()
+                )
+            });
+        }
+    };
+    if dir_meta.file_type().is_symlink() {
+        bail!(
+            "refusing to read symlinked run directory: {}",
+            target_dir.display()
+        );
+    }
+    if !dir_meta.is_dir() {
+        bail!(
+            "reviewed run path is not a directory: {}",
+            target_dir.display()
+        );
+    }
+
+    let meta_file = target_dir.join("meta.json");
+    let file_meta = match fs::symlink_metadata(&meta_file) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            bail!(
+                "reviewed run '{target_slug}' not found (missing {})",
+                meta_file.display()
+            );
+        }
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!("failed to inspect metadata file {}", meta_file.display())
+            });
+        }
+    };
+    if file_meta.file_type().is_symlink() {
+        bail!(
+            "refusing to read symlinked metadata file: {}",
+            meta_file.display()
+        );
+    }
+    if !file_meta.is_file() {
+        bail!(
+            "reviewed run metadata path is not a regular file: {}",
+            meta_file.display()
+        );
+    }
+
+    let raw = fs::read_to_string(&meta_file)
+        .with_context(|| format!("failed to read metadata file {}", meta_file.display()))?;
+    let reviewed: RunMeta = serde_json::from_str(&raw)
+        .with_context(|| format!("failed to parse metadata file {}", meta_file.display()))?;
+
+    let reviewed_root =
+        fs::canonicalize(&reviewed.repo_root).unwrap_or_else(|_| reviewed.repo_root.clone());
+    let same_repo = reviewed_root == repo_ctx.repo_root
+        || git_common_dir_of(&reviewed_root)
+            .is_some_and(|common| common == repo_ctx.git_common_dir);
+    if !same_repo {
+        bail!(
+            "reviewed run '{target_slug}' belongs to repository '{}' ({}), not '{}' ({})",
+            reviewed.repo_name,
+            reviewed.repo_root.display(),
+            repo_ctx.repo_name,
+            repo_ctx.repo_root.display()
+        );
+    }
+
+    Ok(reviewed)
+}
+
+fn git_common_dir_of(repo_dir: &Path) -> Option<PathBuf> {
+    if !repo_dir.is_dir() {
+        return None;
+    }
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo_dir)
+        .args(["rev-parse", "--git-common-dir"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if raw.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(&raw);
+    let abs = if path.is_absolute() {
+        path
+    } else {
+        repo_dir.join(path)
+    };
+    Some(fs::canonicalize(&abs).unwrap_or(abs))
+}
+
+fn resolve_review_commit_range(repo_ctx: &RepoContext, target_ref: &str) -> String {
+    let tip = Command::new("git")
+        .arg("-C")
+        .arg(&repo_ctx.repo_root)
+        .args(["rev-parse", "--verify", &format!("{target_ref}^{{commit}}")])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let Some(tip) = tip else {
+        return target_ref.to_string();
+    };
+
+    let mut base_head = resolve_head_commit(&repo_ctx.source_root).ok();
+    if base_head.as_deref() == Some(tip.as_str()) && repo_ctx.source_root != repo_ctx.repo_root {
+        base_head = resolve_head_commit(&repo_ctx.repo_root).ok();
+    }
+
+    let merge_base = base_head.and_then(|head| {
+        Command::new("git")
+            .arg("-C")
+            .arg(&repo_ctx.repo_root)
+            .args(["merge-base", &head, &tip])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+    });
+
+    let tip_short = &tip[..tip.len().min(12)];
+    match merge_base {
+        Some(base) => {
+            let base_short = &base[..base.len().min(12)];
+            format!("{base_short}..{tip_short}")
+        }
+        None => tip_short.to_string(),
+    }
 }
 
 fn git_dirty_count(worktree: &Path) -> Result<usize> {
@@ -1241,6 +1470,12 @@ fn load_role_template(paths: &Paths, role: RoleKind) -> Result<String> {
     }
 }
 
+struct ReviewContext<'a> {
+    slug: &'a str,
+    branch: &'a str,
+    commit_range: &'a str,
+}
+
 struct PromptContext<'a> {
     slug: &'a str,
     repo_name: &'a str,
@@ -1254,6 +1489,7 @@ struct PromptContext<'a> {
     report_file: &'a Path,
     learnings_file: &'a Path,
     parent_terminal: Option<&'a str>,
+    review: Option<ReviewContext<'a>>,
 }
 
 fn render_prompt(ctx: &PromptContext<'_>) -> String {
@@ -1261,6 +1497,24 @@ fn render_prompt(ctx: &PromptContext<'_>) -> String {
     let _ = writeln!(out, "# Task: {}", ctx.slug);
     let _ = writeln!(out);
     let _ = writeln!(out, "{}", ctx.task_text.trim_end());
+    if let Some(review) = &ctx.review {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "## Verification Scope");
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "- Reviewing run `{}` on branch `{}` (commit range `{}`).",
+            review.slug, review.branch, review.commit_range
+        );
+        let _ = writeln!(
+            out,
+            "- Do not fix issues or edit tracked files; inspect, run checks, and write only your report (and scratch files in your assigned `tmp/`)."
+        );
+        let _ = writeln!(
+            out,
+            "- Start your final report with a clear verdict (`PASS` or `FAIL`) followed by concrete evidence."
+        );
+    }
     let _ = writeln!(out);
     let _ = writeln!(out, "## Role Rules ({})", ctx.role.as_str());
     let _ = writeln!(out);
@@ -1314,7 +1568,7 @@ const LEADER_AGY_PERMISSION_RULES: &[&str] = &[
     // `vesapa-galaxy spawn` requiring `--task-file`, worker-only role, no shell metacharacters,
     // and none of `--force`, `--delete-branch`, `--mode`, `--agy-bin`, `--claude-bin`, `--hc-bin`,
     // `--config-dir`, `--data-dir`, `--on`, `--worktree-dir`, or inline `--task`.
-    r#"command(regex:^vesapa-galaxy spawn( +(--name( +|=)[a-z0-9][a-z0-9_-]{0,31}|--repo( +|=)[A-Za-z0-9._/][A-Za-z0-9._/-]*|--runtime( +|=)(agy|claude)|--role( +|=)worker|--account( +|=)[a-z0-9][a-z0-9_-]{0,31}|--model( +|=)[A-Za-z0-9][A-Za-z0-9._:-]*|--effort( +|=)(low|medium|high|xhigh|max)|--base-ref( +|=)[A-Za-z0-9._/][A-Za-z0-9._/-]*|--no-notify|--no-auto-trust|--json))* +--task-file( +|=)[A-Za-z0-9._/][A-Za-z0-9._/-]*( +(--name( +|=)[a-z0-9][a-z0-9_-]{0,31}|--repo( +|=)[A-Za-z0-9._/][A-Za-z0-9._/-]*|--runtime( +|=)(agy|claude)|--role( +|=)worker|--account( +|=)[a-z0-9][a-z0-9_-]{0,31}|--model( +|=)[A-Za-z0-9][A-Za-z0-9._:-]*|--effort( +|=)(low|medium|high|xhigh|max)|--base-ref( +|=)[A-Za-z0-9._/][A-Za-z0-9._/-]*|--no-notify|--no-auto-trust|--json))*$)"#,
+    r#"command(regex:^vesapa-galaxy spawn( +(--name( +|=)[a-z0-9][a-z0-9_-]{0,31}|--repo( +|=)[A-Za-z0-9._/][A-Za-z0-9._/-]*|--runtime( +|=)(agy|claude)|--role( +|=)worker|--account( +|=)[a-z0-9][a-z0-9_-]{0,31}|--model( +|=)[A-Za-z0-9][A-Za-z0-9._:-]*|--effort( +|=)(low|medium|high|xhigh|max)|--base-ref( +|=)[A-Za-z0-9._/][A-Za-z0-9._/-]*|--reviews( +|=)[a-z0-9][a-z0-9_-]{0,31}|--no-notify|--no-auto-trust|--json))* +--task-file( +|=)[A-Za-z0-9._/][A-Za-z0-9._/-]*( +(--name( +|=)[a-z0-9][a-z0-9_-]{0,31}|--repo( +|=)[A-Za-z0-9._/][A-Za-z0-9._/-]*|--runtime( +|=)(agy|claude)|--role( +|=)worker|--account( +|=)[a-z0-9][a-z0-9_-]{0,31}|--model( +|=)[A-Za-z0-9][A-Za-z0-9._:-]*|--effort( +|=)(low|medium|high|xhigh|max)|--base-ref( +|=)[A-Za-z0-9._/][A-Za-z0-9._/-]*|--reviews( +|=)[a-z0-9][a-z0-9_-]{0,31}|--no-notify|--no-auto-trust|--json))*$)"#,
     r#"command(regex:^vesapa-galaxy ls( +(--all|--json))*$)"#,
     r#"command(regex:^vesapa-galaxy status( +--json)? +[a-z0-9][a-z0-9_-]{0,31}( +--json)?$)"#,
     r#"command(regex:^vesapa-galaxy read( +(--report|--learnings|--screen|--lines( +|=)[0-9]+))* +[a-z0-9][a-z0-9_-]{0,31}( +(--report|--learnings|--screen|--lines( +|=)[0-9]+))*$)"#,
@@ -1725,6 +1979,8 @@ mod tests {
             "vesapa-galaxy spawn --name kid-1 --repo /home/user/work/repo/.orq/lead --task-file /home/user/.local/share/vesapa-galaxy/runs/lead/tmp/kid-1.md",
             "vesapa-galaxy spawn --task-file=./tmp/task.md --name=kid_2 --repo=. --runtime=agy --role=worker --account=auto --model=gemini-2.5-pro --effort=high --base-ref=orq/lead --no-notify --no-auto-trust --json",
             "vesapa-galaxy spawn --repo /work/repo --name kid3 --runtime claude --role worker --task-file /tmp/t.md --json",
+            "vesapa-galaxy spawn --name verify-kid --repo /work/repo/.orq/lead --reviews kid-1 --task-file /tmp/verify.md",
+            "vesapa-galaxy spawn --task-file=/tmp/verify.md --name=verify_2 --repo=. --reviews=kid_2 --json",
             // ls
             "vesapa-galaxy ls",
             "vesapa-galaxy ls --all",
@@ -1786,6 +2042,16 @@ mod tests {
             "vesapa-galaxy spawn --name kid --repo --mode --task-file /tmp/t.md",
             "vesapa-galaxy spawn --name kid --repo /work/repo --task-file --force",
             "vesapa-galaxy spawn --name kid --repo /work/repo --task-file /tmp/t.md --base-ref --force",
+            // Invalid --reviews smuggling / metacharacters / role combinations
+            "vesapa-galaxy spawn --name ver --repo /work/repo --reviews -bad --task-file /tmp/t.md",
+            "vesapa-galaxy spawn --name ver --repo /work/repo --reviews --force --task-file /tmp/t.md",
+            "vesapa-galaxy spawn --name ver --repo /work/repo --reviews ../escape --task-file /tmp/t.md",
+            "vesapa-galaxy spawn --name ver --repo /work/repo --reviews Upper --task-file /tmp/t.md",
+            "vesapa-galaxy spawn --name ver --repo /work/repo --reviews kid-1 --role sub-orchestrator --task-file /tmp/t.md",
+            "vesapa-galaxy spawn --name ver --repo /work/repo --reviews kid-1",
+            "vesapa-galaxy spawn --name ver --repo /work/repo --reviews kid;id --task-file /tmp/t.md",
+            "vesapa-galaxy spawn --name ver --repo /work/repo --reviews $(id) --task-file /tmp/t.md",
+            "vesapa-galaxy spawn --name ver --repo /work/repo --reviews aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --task-file /tmp/t.md",
             // Forbidden flags on lifecycle commands
             "vesapa-galaxy ls --hc-bin /tmp/evil",
             "vesapa-galaxy --config-dir /tmp/cfg ls",
@@ -1951,6 +2217,7 @@ if (failures.length > 0) {
             report_file: Path::new("/tmp/runs/parent-notify/report.md"),
             learnings_file: Path::new("/tmp/runs/parent-notify/learnings.md"),
             parent_terminal,
+            review: None,
         };
 
         for (role, template) in [

@@ -2356,3 +2356,254 @@ fn test_spawn_agy_sub_orchestrator_gets_leader_rules_only_for_that_role_and_matc
         );
     }
 }
+
+#[test]
+fn test_spawn_reviews_starts_from_target_branch_labels_meta_and_renders_verifier_prompt() {
+    let env = SpawnTestEnv::new();
+    let repo_str = env.repo_dir.to_string_lossy().into_owned();
+    let main_head = git_stdout(&env.repo_dir, &env.real_home, &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+
+    // 1. Spawn the implementer run and add a commit on its branch
+    let impl_out = env.run(&[
+        "spawn",
+        "--name",
+        "feat-impl",
+        "--repo",
+        &repo_str,
+        "--runtime",
+        "agy",
+        "--account",
+        "default",
+        "--no-auto-trust",
+        "--task",
+        "Implement feature X",
+        "--json",
+    ]);
+    let impl_meta = spawn_json(&impl_out);
+    let impl_wt = PathBuf::from(impl_meta["worktree"].as_str().unwrap());
+    let impl_report = impl_meta["report_file"].as_str().unwrap().to_string();
+    fs::write(impl_wt.join("feature.txt"), "feature x\n").unwrap();
+    let _ = git_stdout(&impl_wt, &env.real_home, &["add", "feature.txt"]);
+    let _ = git_stdout(
+        &impl_wt,
+        &env.real_home,
+        &["commit", "-m", "feat: add feature x"],
+    );
+    let impl_head = git_stdout(&impl_wt, &env.real_home, &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+    assert_ne!(impl_head, main_head);
+
+    // 2. Spawn verifier with --reviews feat-impl (no --base-ref -> starts from orq/feat-impl)
+    let ver_out = env.run(&[
+        "spawn",
+        "--name",
+        "verify-feat",
+        "--repo",
+        &repo_str,
+        "--runtime",
+        "agy",
+        "--account",
+        "default",
+        "--reviews",
+        "feat-impl",
+        "--no-auto-trust",
+        "--task",
+        "Verify feature X",
+        "--json",
+    ]);
+    let ver_meta = spawn_json(&ver_out);
+    assert_eq!(ver_meta["reviews"], "feat-impl");
+    assert_eq!(ver_meta["role"], "worker");
+
+    let ver_wt = PathBuf::from(ver_meta["worktree"].as_str().unwrap());
+    let ver_head = git_stdout(&ver_wt, &env.real_home, &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+    assert_eq!(
+        ver_head, impl_head,
+        "verifier without --base-ref must start from the reviewed run's branch"
+    );
+    assert!(ver_wt.join("feature.txt").is_file());
+
+    // `reviews` persisted in meta.json
+    let saved_meta: Value = serde_json::from_str(
+        &fs::read_to_string(env.data_dir.join("runs/verify-feat/meta.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(saved_meta["reviews"], "feat-impl");
+
+    // `reviews=feat-impl` passed as an hc label
+    let hc_args = env.read_hc_run_args();
+    assert!(
+        hc_args
+            .windows(2)
+            .any(|w| w[0] == "--label" && w[1] == "reviews=feat-impl"),
+        "expected `--label reviews=feat-impl` in hc args: {hc_args:?}"
+    );
+
+    // Prompt has verifier scope with run, branch, commit range, read-only rule, PASS/FAIL + evidence,
+    // and MUST NOT point to the implementer's report
+    let prompt = fs::read_to_string(env.data_dir.join("runs/verify-feat/prompt.md")).unwrap();
+    let expected_range = format!("{}..{}", &main_head[..12], &impl_head[..12]);
+    assert!(prompt.contains("## Verification Scope"), "{prompt}");
+    assert!(prompt.contains("feat-impl"), "{prompt}");
+    assert!(prompt.contains("orq/feat-impl"), "{prompt}");
+    assert!(
+        prompt.contains(&expected_range),
+        "expected commit range {expected_range} in prompt:\n{prompt}"
+    );
+    assert!(prompt.contains("Do not fix"), "{prompt}");
+    assert!(prompt.contains("PASS") && prompt.contains("FAIL"), "{prompt}");
+    assert!(prompt.contains("evidence"), "{prompt}");
+    assert!(
+        !prompt.contains(&impl_report),
+        "verifier prompt must not point to implementer report path {impl_report}:\n{prompt}"
+    );
+    assert!(
+        !prompt.contains("runs/feat-impl"),
+        "verifier prompt must not reference implementer run dir:\n{prompt}"
+    );
+
+    // 3. Explicit --base-ref overrides the reviewed run's branch
+    let ver_explicit_out = env.run(&[
+        "spawn",
+        "--name",
+        "verify-base",
+        "--repo",
+        &repo_str,
+        "--runtime",
+        "agy",
+        "--account",
+        "default",
+        "--reviews",
+        "feat-impl",
+        "--base-ref",
+        &main_head,
+        "--no-auto-trust",
+        "--task",
+        "Verify from explicit base",
+        "--json",
+    ]);
+    let ver_explicit = spawn_json(&ver_explicit_out);
+    let ver_explicit_wt = PathBuf::from(ver_explicit["worktree"].as_str().unwrap());
+    let ver_explicit_head = git_stdout(&ver_explicit_wt, &env.real_home, &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+    assert_eq!(ver_explicit_head, main_head);
+    assert_eq!(ver_explicit["reviews"], "feat-impl");
+}
+
+#[test]
+fn test_spawn_reviews_rejects_unknown_foreign_self_and_sub_orchestrator_before_mutating() {
+    let env = SpawnTestEnv::new();
+    let repo_str = env.repo_dir.to_string_lossy().into_owned();
+
+    // Create a second repo with the EXACT SAME directory basename in another parent folder
+    let other_parent = env._root.path().join("other-parent");
+    let foreign_repo = other_parent.join("demo-repo");
+    fs::create_dir_all(&foreign_repo).unwrap();
+    init_git_repo(&foreign_repo, &env.real_home);
+    let foreign_repo_str = foreign_repo.to_string_lossy().into_owned();
+
+    // Spawn one run in main repo and one in foreign repo
+    spawn_json(&env.run(&[
+        "spawn",
+        "--name",
+        "local-run",
+        "--repo",
+        &repo_str,
+        "--runtime",
+        "agy",
+        "--account",
+        "default",
+        "--no-auto-trust",
+        "--task",
+        "Local task",
+        "--json",
+    ]));
+    spawn_json(&env.run(&[
+        "spawn",
+        "--name",
+        "foreign-run",
+        "--repo",
+        &foreign_repo_str,
+        "--runtime",
+        "agy",
+        "--account",
+        "default",
+        "--no-auto-trust",
+        "--task",
+        "Foreign task",
+        "--json",
+    ]));
+
+    let assert_rejected_cleanly = |slug: &str, extra_args: &[&str], expected_err: &str| {
+        let mut args = vec![
+            "spawn",
+            "--name",
+            slug,
+            "--repo",
+            &repo_str,
+            "--runtime",
+            "agy",
+            "--account",
+            "default",
+            "--no-auto-trust",
+            "--task",
+            "Should fail",
+        ];
+        args.extend_from_slice(extra_args);
+        let out = env.run(&args);
+        assert!(
+            !out.status.success(),
+            "expected failure for {slug} ({extra_args:?})"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(expected_err),
+            "expected stderr containing {expected_err:?} for {slug}, got:\n{stderr}"
+        );
+        assert!(!git_branch_exists(&env.repo_dir, &format!("orq/{slug}")));
+        assert!(!env.repo_dir.join(".orq").join(slug).exists());
+        assert!(!env.data_dir.join("runs").join(slug).exists());
+    };
+
+    // 1. Unknown run
+    assert_rejected_cleanly("bad-unknown", &["--reviews", "no-such-run"], "not found");
+
+    // 2. Foreign run (same repo basename, different repo_root)
+    assert_rejected_cleanly(
+        "bad-foreign",
+        &["--reviews", "foreign-run"],
+        "belongs to repository",
+    );
+
+    // 3. Self-review
+    assert_rejected_cleanly("bad-self", &["--reviews", "bad-self"], "own slug");
+
+    // 4. Invalid slug
+    assert_rejected_cleanly("bad-slug", &["--reviews", "../escape"], "invalid --reviews");
+
+    // 5. Explicit --role sub-orchestrator
+    assert_rejected_cleanly(
+        "bad-role",
+        &["--role", "sub-orchestrator", "--reviews", "local-run"],
+        "--reviews is only valid for --role worker",
+    );
+
+    // 6. Configured default role = sub-orchestrator
+    fs::create_dir_all(&env.config_dir).unwrap();
+    fs::write(
+        env.config_dir.join("config.toml"),
+        "[defaults]\nrole = \"sub-orchestrator\"\n",
+    )
+    .unwrap();
+    assert_rejected_cleanly(
+        "bad-cfg-role",
+        &["--reviews", "local-run"],
+        "--reviews is only valid for --role worker",
+    );
+}
