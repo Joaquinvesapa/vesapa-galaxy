@@ -74,6 +74,14 @@ impl RunLock {
         Ok((open_lock_file(&path)?, path))
     }
 
+    /// Held while this tool reads or changes the worktrees of any repository, and never while
+    /// waiting for another lock: git fails if a worktree disappears while it looks at them all.
+    pub(crate) fn worktrees(paths: &Paths) -> Result<Self> {
+        ensure_private_dir(&paths.locks_dir())?;
+        // No slug starts with a dot
+        lock_file(&paths.locks_dir().join(".worktrees.lock")).map(|file| Self { _file: file })
+    }
+
     /// `None` when somebody else is spawning or closing this run.
     pub(crate) fn try_exclusive(paths: &Paths, slug: &str) -> Result<Option<Self>> {
         let (file, path) = Self::open(paths, slug)?;

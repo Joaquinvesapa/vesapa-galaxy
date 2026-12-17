@@ -29,10 +29,13 @@ if (has(`delay-${sub}`)) sleep(Number(text(`delay-${sub}`)));
 if (has(`out-${sub}`)) { process.stdout.write(text(`out-${sub}`)); process.exit(0); }
 if (has(`err-${sub}`)) { process.stderr.write(text(`err-${sub}`)); process.exit(1); }
 const file = (a) => at(`terms/${a}.json`);
-const all = () => fs.readdirSync(at('terms')).map((f) => JSON.parse(text(`terms/${f}`)));
+// Another command may remove a terminal between the list and the read
+const load = (f) => { try { return [JSON.parse(text(f))]; } catch (err) {
+  if (err.code !== 'ENOENT') throw err; return []; } };
+const all = () => fs.readdirSync(at('terms')).flatMap((f) => load(`terms/${f}`));
 const save = (t) => {
-  fs.writeFileSync(file(t.address) + '.tmp' + process.pid, JSON.stringify(t));
-  fs.renameSync(file(t.address) + '.tmp' + process.pid, file(t.address));
+  fs.writeFileSync(at(`tmp-${process.pid}`), JSON.stringify(t));
+  fs.renameSync(at(`tmp-${process.pid}`), file(t.address));
 };
 const find = (target) => {
   const found = all().filter((t) => t.address === target || t.name === target);
@@ -1554,6 +1557,39 @@ fn test_rollback_ends_the_terminal_it_started() {
     );
     assert_eq!(fs::read_dir(env.stub.join("terms")).unwrap().count(), 0);
     assert!(!env.repo.join(".orq/kid").exists());
+}
+
+/// Git fails if a worktree disappears while it looks at them all, so this tool takes turns.
+#[test]
+fn test_closes_take_turns_to_look_at_worktrees_and_to_remove_them() {
+    let env = Env::new();
+    let run = env.spawn(None, "kid", &[]);
+    let lock = fs::File::create(env.path("data/locks/.worktrees.lock")).unwrap();
+    let wait_for = |what: &str, done: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + LIMIT;
+        while !done() {
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let pause = || std::thread::sleep(Duration::from_millis(400));
+
+    lock.lock().unwrap();
+    env.behave("delay-kill", "600");
+    let closing = env.start(None, &["close", "kid"]);
+    wait_for("close never asked hc", &|| env.calls("get") > 0);
+    pause();
+    assert_eq!(env.calls("kill"), 0, "it must wait before looking");
+    lock.unlock().unwrap();
+
+    wait_for("close never got to the kill", &|| env.calls("kill") > 0);
+    lock.lock().unwrap();
+    wait_for("the terminal is still there", &|| env.calls("rm") > 0);
+    pause();
+    assert!(run.worktree.is_dir(), "it must wait before removing");
+    lock.unlock().unwrap();
+    success(finish(closing), "close");
+    assert!(!run.worktree.exists());
 }
 
 // M1, M8, L3: answers of hc ---------------------------------------------------------------------------

@@ -482,7 +482,9 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
         })?;
     }
 
+    let worktrees_lock = RunLock::worktrees(paths)?;
     create_git_worktree(&repo_ctx.repo_root, &branch, &worktree_path, &base_commit)?;
+    drop(worktrees_lock);
     let canonical_worktree = fs::canonicalize(&worktree_path).unwrap_or(worktree_path);
 
     let mut rollback = RollbackGuard {

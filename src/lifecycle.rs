@@ -804,6 +804,7 @@ pub fn close_run(paths: &Paths, hc: &HcClient, args: &CloseArgs) -> Result<Close
         .map(|m| m.tmp_dir.clone())
         .unwrap_or_else(|| run_dir.join("tmp"));
 
+    let worktrees_lock = RunLock::worktrees(paths)?;
     let git = GitState::load(worktree.as_deref(), repo_root.as_deref());
 
     // Nothing left to do: somebody (maybe the command we waited for) already closed it
@@ -886,6 +887,7 @@ pub fn close_run(paths: &Paths, hc: &HcClient, args: &CloseArgs) -> Result<Close
     if let Some(git) = git.as_ref() {
         check_worktree_removable(args, git, &branch)?;
     }
+    drop(worktrees_lock);
 
     // 3. Capture learnings (idempotent-safe)
     let learnings_target = capture_learnings(
@@ -905,6 +907,7 @@ pub fn close_run(paths: &Paths, hc: &HcClient, args: &CloseArgs) -> Result<Close
     let (hc_killed, hc_removed) = stop_and_remove_hc(hc, hc_detail.as_ref())?;
 
     // 6. Remove Git worktree (unless --keep-worktree) and optionally delete branch
+    let worktrees_lock = RunLock::worktrees(paths)?;
     let mut worktree_removed = false;
     if let Some(GitState::Worktree {
         path,
@@ -927,6 +930,7 @@ pub fn close_run(paths: &Paths, hc: &HcClient, args: &CloseArgs) -> Result<Close
         delete_git_branch(rr, &branch, args.force)?;
         branch_deleted = true;
     }
+    drop(worktrees_lock);
 
     // 7. Record closed_at in meta.json
     let closed_at = utc_now_rfc3339();

@@ -200,6 +200,7 @@ The rule that lets an `agy` child run `hc send <parent>` without approval is giv
 - Each run stores the slug of the run that spawned it (`parent_run`; `null` when nobody did). `close` walks those names through the whole tree, closed runs included. No addresses, no clocks.
 - Any live terminal whose parent chain in `hc` reaches the run's terminal blocks too, run or not: `hc` would end it together with its parent.
 - Metadata without `parent_run` (older versions) is matched by terminal address. That address may have changed hands, so any doubt blocks, and the message says how to settle it. The same goes for a chain that breaks at unreadable or missing metadata. A doubt never blocks a worker, which has no children, nor a run whose repository is known to be another one.
+- A lock shared by all runs (`locks/.worktrees.lock`) makes `spawn` and `close` take turns to look at and change git worktrees, since git fails if one disappears meanwhile. It is not held while the terminal is being ended.
 - `close` holds the run's lock exclusively. `spawn` holds its parent's while it creates the child, and refuses if the parent is closed by then.
 
 #### Known limits
