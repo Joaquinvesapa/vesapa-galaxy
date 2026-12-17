@@ -4,9 +4,9 @@
 
 `vesapa-galaxy` v2 is a no-daemon CLI orchestrator of orchestrators built over `herdr-core` (`hc`),
 native Claude Code (Central Opus 5.5), and native Antigravity (`agy -i` with isolated `.gemini/`
-account profiles). See `docs/architecture-v2.md`.
+account profiles). See `docs/architecture.md`.
 
-The legacy v1 daemon/SQLite/TUI codebase is archived at Git tag `v1-daemon-archive`.
+The legacy v1 daemon/SQLite/TUI codebase is only in the Git history.
 
 ## Stack
 
