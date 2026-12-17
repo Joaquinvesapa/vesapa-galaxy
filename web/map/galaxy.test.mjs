@@ -393,6 +393,10 @@ test("live page switches document.title on disconnect and restores it on reconne
   const sandbox = {
     document: doc,
     location: { search: "" },
+    innerWidth: 500,
+    innerHeight: 400,
+    screen: { width: 2560, height: 1440 },
+    devicePixelRatio: 1,
     URLSearchParams,
     EventSource: FakeEventSource,
     matchMedia: () => ({ matches: false, addEventListener() {} }),

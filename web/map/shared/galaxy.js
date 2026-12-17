@@ -4,6 +4,7 @@
   const HAS_DOM = typeof document !== "undefined" && typeof window !== "undefined";
   const IS_LIVE = HAS_DOM && document.documentElement && document.documentElement.dataset.live === "1";
   const DATA = HAS_DOM ? window.GALAXY_DATA : null;
+  const LAYOUT = HAS_DOM ? window.GalaxyLayout : null;
   const params = HAS_DOM ? new URLSearchParams(location.search) : new URLSearchParams();
 
   const hasOwn = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
@@ -134,6 +135,7 @@
         _rawId: rawSlug,
         _rawProject: rawProject,
         _rawParent: rawParent,
+        _rawReviews: rawReviews,
         id: escapeHtml(rawSlug),
         alias: "",
         project: rawProject ? escapeHtml(rawProject) : "",
@@ -214,6 +216,7 @@
   const S = {
     scenario: defaultScenario,
     filter: "",
+    asList: false, // the user asked for the list of one project from its "+N más"
     selected: null,
     liveScene: null,
     sourceUnavailable: false,
@@ -235,6 +238,11 @@
   const band = (p) => (p.hours === 0 ? 0 : p.hours < 24 ? 1 : p.hours < 168 ? 2 : 3);
   const sorted = (sc = scene()) => [...sc.workers].sort((a, b) => STATE[a.state].rank - STATE[b.state].rank);
   const bornAt = Date.now();
+  // The demo data is trusted and has no raw ids nor timestamps: give it the ones live data has, so the map reads only one shape.
+  if (DATA) Object.values(DATA.scenarios).forEach((sc) => {
+    sc.projects.forEach((p) => { p._rawId = p.id; });
+    sc.workers.forEach((w) => Object.assign(w, { _rawId: w.id, _rawProject: w.project, _rawParent: w.parent || "", _rawReviews: w.reviews || "", createdAtMs: bornAt - w.minutes * 60000 }));
+  });
   const clock = (min) => {
     const m = Math.floor(min + (Date.now() - bornAt) / 60000);
     return m < 60 ? `${m} min` : `${Math.floor(m / 60)} h ${String(m % 60).padStart(2, "0")}`;
@@ -304,7 +312,8 @@
 
   // Planets recall the real one. Their palettes (--p1 light, --p2 body, --p3 dark) live in planets.css.
   const PLANETS = ["Mercurio", "Venus", "Tierra", "Marte", "Júpiter", "Saturno", "Urano", "Neptuno"];
-  const palette = (planet) => `pl-${planet.normalize("NFD").replace(/[^\x00-\x7f]/g, "").toLowerCase()}`;
+  const ROCK = "asteroide"; // palette of a project without a planet
+  const palette = (planet) => `pl-${(planet || ROCK).normalize("NFD").replace(/[^\x00-\x7f]/g, "").toLowerCase()}`;
   let clipId = 0;
   const planetShape = (planet, r, sunAngle, opt = {}) => {
     const id = `pc${clipId++}`, pal = palette(planet);
@@ -335,6 +344,12 @@
       skin = spot(-0.3, -0.3, 0.34, 0.26, "t4") + spot(-0.1, 0.35, 0.2, 0.34, "t4") + spot(0.55, 0.05, 0.22, 0.36, "t4") + belt(-0.05, 0.07, "t1") + spot(0, -0.95, 0.4, 0.14, "t1");
     }
     const turn = `transform="rotate(${f(sunAngle)})"`;
+    if (!planet) { // an asteroid: a lumpy rock with a few craters
+      const lumps = [1, 0.86, 0.97, 0.8, 0.95, 1, 0.84, 0.98, 0.88], at = lumps.map((k, i) => [k * r * Math.cos(rad(i * 40)), k * r * 0.86 * Math.sin(rad(i * 40))]);
+      const d = at.map(([x, y], i) => { const n = at[(i + 1) % at.length]; return `${i ? "Q" : `M${f((at[8][0] + x) / 2)} ${f((at[8][1] + y) / 2)}Q`}${f(x)} ${f(y)} ${f((x + n[0]) / 2)} ${f((y + n[1]) / 2)}`; }).join("") + "Z";
+      const craters = [[-0.35, -0.2, 0.17], [0.25, 0.25, 0.2], [0.35, -0.35, 0.11], [-0.2, 0.4, 0.1]].map(([x, y, k]) => spot(x, y, k, k * 0.8, "t3")).join("");
+      return `<g class="${pal}"><clipPath id="${id}"><path d="${d}"/></clipPath><g clip-path="url(#${id})"><g ${turn}><circle r="${r}" fill="url(#${pal}-ball)"/></g>${craters}<g ${turn}><circle r="${r}" fill="url(#terminator)"/></g></g><path class="edge" d="${d}"/></g>`;
+    }
     const ball = opt.hatch
       ? `<circle class="paper" r="${r}"/><g clip-path="url(#${id})"><circle class="wash" r="${r}" cx="${f(r * 0.07)}" cy="${f(r * 0.06)}"/>${skin}<g ${turn}><path class="hatch" d="M0 ${-r}A${r} ${r} 0 0 1 0 ${r}A${f(r * 0.45)} ${r} 0 0 0 0 ${-r}Z"/></g></g>`
       : `<g clip-path="url(#${id})"><g ${turn}><circle r="${r}" fill="url(#${pal}-ball)"/></g>${skin}<g ${turn}><circle r="${r}" fill="url(#terminator)"/></g></g>`;
@@ -350,7 +365,7 @@
     n.className = `glow glow-${c}`; n.style.cssText = `left:${f(x - r)}px;top:${f(y - r)}px;width:${f(2 * r)}px;height:${f(2 * r)}px`;
     halos.append(n);
   };
-  const SHARED_DEFS = PLANETS.map((p) => `<radialGradient id="${palette(p)}-ball" class="${palette(p)}" cx=".25" cy=".5" r=".85"><stop offset="0" stop-color="var(--p1)"/><stop offset=".45" stop-color="var(--p2)"/><stop offset="1" stop-color="var(--p3)"/></radialGradient>`).join("") +
+  const SHARED_DEFS = [...PLANETS, ROCK].map((p) => `<radialGradient id="${palette(p)}-ball" class="${palette(p)}" cx=".25" cy=".5" r=".85"><stop offset="0" stop-color="var(--p1)"/><stop offset=".45" stop-color="var(--p2)"/><stop offset="1" stop-color="var(--p3)"/></radialGradient>`).join("") +
     `<linearGradient id="terminator"><stop offset=".42" stop-color="var(--base)" stop-opacity="0"/><stop offset="1" stop-color="var(--base)" stop-opacity=".82"/></linearGradient>
     <radialGradient id="sun-ball"><stop offset="0" class="sun-a"/><stop offset=".62" class="sun-b"/><stop offset="1" class="sun-c"/></radialGradient>
     <pattern id="hatch" width="4" height="4" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><path d="M0 0V4" stroke="var(--subtle)" stroke-width="1"/></pattern>`;
@@ -456,12 +471,13 @@
       return `<li data-project="${p.id}"><span class="slug">${p.id}</span>${p.planet ? ` <i class="alias">${p.planet}</i>` : ""}${agoHtml}</li>`;
     }).join("");
 
+    const back = opts.back ? '<button class="back" type="button" data-map>Volver al mapa</button>' : "";
     const centralOpen = !liveMode || sc.central.open;
     const centralBody = centralOpen
       ? `<p class="c-state"><b>Central</b> ${sc.central.state}</p>${sc.central.order ? `<p class="c-order">“${sc.central.order}”${liveMode && sc.central.orderAtMs != null ? `<span class="c-ago" data-ago-ms="${sc.central.orderAtMs}">${formatAgo(sc.central.orderAtMs, nowMs)}</span>` : ""}</p>` : ""}`
       : `<p class="c-state c-off"><b>Central</b> no está abierta</p>`;
 
-    return `<div class="list">
+    return `<div class="list">${back}
       <section class="l-central"><svg width="28" height="28" viewBox="-14 -14 28 28" aria-hidden="true"><circle r="9" class="sun"/><circle r="13" class="corona"/></svg>
         <div>${centralBody}</div></section>
       ${rows ? `<section class="rows" aria-label="Workers">${rows}</section>` : '<p class="calm">Nadie trabajando. Todo en calma.</p>'}
@@ -471,6 +487,7 @@
   /* ── Page skeleton ──────────────────────────────────────────────────── */
   let page, root, notice, stage, svg, halos, world, labels, panel, lastFocus = null;
   // What moves: projects drift, moons turn, ships travel, the star spins.
+  let sim = 0; // simulated seconds; a new drawing goes on from the same moment
   let M = { projects: [], moons: [], ships: [], spins: [], glows: [] };
 
   const findRowById = (id) => [...labels.querySelectorAll("[data-open]")].find((n) => n.dataset.open === id) || null;
@@ -520,10 +537,12 @@
     labels = root.querySelector(".labels"); world = root.querySelector(".world"); panel = root.querySelector(".panel");
 
     root.addEventListener("click", (e) => {
-      const t = e.target.closest("[data-scenario],[data-open],[data-filter],[data-jump],[data-close],[data-open-terminal]");
+      const t = e.target.closest("[data-scenario],[data-open],[data-filter],[data-jump],[data-close],[data-open-terminal],[data-more],[data-map]");
       if (!t) return;
-      if (t.dataset.scenario && !IS_LIVE) { S.scenario = t.dataset.scenario; S.filter = ""; close(); render(); }
+      if (t.dataset.scenario && !IS_LIVE) { S.scenario = t.dataset.scenario; S.filter = ""; close(); sim = 0; turnsOf.clear(); page.forget?.(); render(); }
       else if (t.hasAttribute("data-open-terminal")) { openTerminal(); }
+      else if (t.dataset.more) { S.asList = true; S.filter = t.dataset.more; render(); labels.querySelector("[data-map]")?.focus(); }
+      else if ("map" in t.dataset) { const id = S.filter; S.asList = false; S.filter = ""; render(); [...labels.querySelectorAll("[data-more]")].find((n) => n.dataset.more === id)?.focus(); }
       else if (t.dataset.open) open(t.dataset.open);
       else if (t.dataset.jump) {
         const list = scene().workers.filter((w) => w.state === t.dataset.jump);
@@ -534,7 +553,7 @@
     // Pointing at a label or at its moon lights up both and the line between them.
     const pair = (e) => {
       const n = e.type === "pointerout" ? null : e.target.closest?.("[data-open]"), id = n && n.dataset.open;
-      M.moons.forEach((m) => [m.el, m.tie, m.label].forEach((x) => x.classList.toggle("paired", m.w.id === id)));
+      M.moons.forEach((m) => [m.el, m.tie, m.label].forEach((x) => x.classList.toggle("paired", m.w._rawId === id)));
     };
     ["pointerover", "pointerout", "focusin"].forEach((k) => stage.addEventListener(k, pair));
     root.querySelector("select").addEventListener("change", (e) => { S.filter = e.target.value; applyFilter(); });
@@ -653,18 +672,25 @@
     n.classList.toggle("selected", !!S.selected && (n.dataset.open || n.dataset.body) === S.selected));
 
   /* ── Map labels ─────────────────────────────────────────────────────── */
-  const workerLabel = (w, extra = "") => `
-    <span class="l-name">${extra}<span class="slug">${w.id}</span>${w.alias ? ` <i class="alias">${w.alias}</i>` : ""}</span>
-    <span class="l-state">${mark(w.state)}<span>${stateText(w)}</span>${w.steps && w.state !== "review" ? `<span class="num">${progress(w)}</span>` : ""}${time(w.minutes)}</span>
-    ${attn(w) ? `<span class="l-reason">${w.reason}</span>` : ""}`;
+  const workerLabel = (w) => `
+    <span class="l-name"><span class="slug">${w.id}</span>${w.alias ? ` <i class="alias">${w.alias}</i>` : ""}</span>
+    <span class="l-state">${mark(w.state)}<span>${stateText(w)}</span>${w.steps && w.state !== "review" ? `<span class="num">${progress(w)}</span>` : ""}${timeSince(w.createdAtMs)}</span>
+    ${attn(w) && w.reason ? `<span class="l-reason">${w.reason}</span>` : ""}`;
+  const planetLabel = (p, n) =>
+    `<span class="p-name">${p.id}</span><span class="p-meta">${p.planet ? `<i class="alias">${p.planet}</i>` : ""}<span>${n ? `${n} ${n === 1 ? "worker" : "workers"}` : p.ago}</span></span>`;
+  const moreLabel = (n) => `<span class="l-name">+${n} más</span>`;
+  const centralLabel = (c) => `<span class="c-name">Central</span><span class="c-state">${c.state}</span>${c.order ? `<span class="c-order">“${c.order}”</span>${c.ago ? `<span class="c-ago">tu última orden, ${c.ago}</span>` : ""}` : ""}`;
+  // The workers of one planet that get a label and a moon: the ones that matter most, in the order of the list.
+  const shown = (ws) => sorted({ workers: ws }).slice(0, LAYOUT.SHOWN);
 
   /* side: l, r = beside the point, growing down; b = centered below. Positions are relative to `into`. */
   const place = (html, x, y, gap, side, o = {}) => {
-    const n = document.createElement(o.open || o.jump ? "button" : "div");
+    const n = document.createElement(o.open || o.jump || o.more ? "button" : "div");
     n.className = `label ${o.cls || ""} side-${side}`;
     n.innerHTML = html;
     if (o.open) n.dataset.open = o.open;
     if (o.jump) n.dataset.jump = o.jump;
+    if (o.more) n.dataset.more = o.more;
     if (o.project) n.dataset.project = o.project;
     if (o.attn) n.dataset.attn = "";
     const px = (v) => `${Math.round(v)}px`, st = n.style;
@@ -684,70 +710,79 @@
   };
 
   /* ── Projects ───────────────────────────────────────────────────────── */
-  const FLAT = 0.6; // moon orbits are seen at an angle, so a moon passes in front of its planet and then behind
+  const FLAT = LAYOUT ? LAYOUT.FLAT : 0.6;
   const TURN = { lider: 260, worker: 200, child: 130, verificador: 100 }; // seconds for a full turn
 
   /* Draws a project. Its moons turn around it; their labels do not: each one keeps a fixed place beside the
      planet, tied to its moon by a hairline. That is what keeps every label readable and apart at any moment.
      at(s) = point of the project when it drifted s pixels along its orbit.
-     spec.moons[id] = { r: orbit radius, a: resting angle, slot: [x, y], side } in units of c.u, or
-     { at: [x, y] } for a moon that rests outside the sweep of the others. */
+     spec comes from GalaxyLayout.system: spec.order = workers to draw, hosts first; spec.moons.get(id) =
+     { r: orbit radius, a: resting angle, host, slot: [x, y], side } in units of c.u, or { at: [x, y] } instead of
+     r and a for a moon that rests outside the sweep of the others. */
   const cluster = (c, p, at, spec, sun) => {
-    const ws = c.workers.filter((w) => w.project === p.id), u = c.u, P = at(0);
-    const R = f(u * (ws.length ? 24 + 5.5 * Math.min(ws.length, 5) : 15));
-    const hot = ws.some(attn);
+    const id = p._rawId, ws = spec.order, u = c.u, P = at(0), n = c.workers.filter((w) => w._rawProject === id).length;
+    const R = f(u * LAYOUT.planetRadius(ws.length));
+    const hot = ws.some(attn), led = ws.some((w) => w.kind === "lider");
     const ang = (Math.atan2(sun.y - P.y, sun.x - P.x) * 180) / Math.PI + 180;
-    const sweep = ws.some((w) => w.parent) ? 100 * u : 20 * u; // how far the moons reach beyond the orbit
     const el = group(world, "cl"), lg = group(labels, "lg");
-    const project = { id: p.id, sweep, at, P, R, el, lg, hot, active: ws.length > 0, amp: ws.length && !hot ? 13 * u : 0, phase: M.projects.length * 2.1 };
+    const project = { id, planet: p.planet, sweep: 0, at, P, R, el, lg, hot, active: ws.length > 0, amp: ws.length && !hot ? 13 * u : 0, phase: M.projects.length * 2.1 };
     M.projects.push(project);
-    if (ws.length === 1) project.side = Math.sign(spec.moons[ws[0].id].slot[0]);
-    const data = (w) => ({ project: p.id, ...(w ? { body: w.id, open: w.id } : {}), ...(w ? attn(w) : hot) ? { attn: "" } : {} });
-    const models = Object.create(null);
+    const data = (w) => ({ project: id, ...(w ? { body: w._rawId, open: w._rawId } : {}), ...(w ? attn(w) : hot) ? { attn: "" } : {} });
+    const models = new Map();
     let orbits = "", reachX = 0;
     ws.forEach((w) => {
-      const m = spec.moons[w.id]; if (!m) return;
-      const host = models[w.parent || w.reviews];
-      const r = f(u * (w.kind === "verificador" ? 14 : w.parent ? 13 : w.kind === "lider" ? 22 : 18));
-      const rest = w.state !== "working" || ws.some((k) => k.parent === w.id && attn(k)); // a leader waits with its blocked worker
-      const rx = (m.r || 0) * u, kind = w.parent ? "child" : w.kind;
-      const a = rad(m.a || 0);
-      const mo = { w, host, project, u, r, rx, ry: rx * FLAT, a, speed: rest ? 0 : (2 * Math.PI) / TURN[kind], fixed: m.at && { x: m.at[0] * u, y: m.at[1] * u } };
+      const m = spec.moons.get(w._rawId), host = models.get(m.host), probe = w.kind === "verificador";
+      const r = f(u * LAYOUT.bodyRadius(w, !!host));
+      const rest = w.state !== "working" || ws.some((k) => spec.moons.get(k._rawId).host === w._rawId && attn(k)); // a leader waits with its blocked worker
+      const rx = (m.r || 0) * u;
+      // Moons around the same planet share one pace, so they keep their distance.
+      const kind = host ? (probe ? "verificador" : "child") : led ? "lider" : "worker";
+      const speed = rest ? 0 : (2 * Math.PI) / TURN[kind];
+      const a = turnOf(w._rawId, rad(m.a || 0), speed);
+      const mo = { w, host, project, u, r, rx, ry: rx * FLAT, a, speed, fixed: m.at && { x: m.at[0] * u, y: m.at[1] * u } };
       if (attn(w)) { // it stays where its glow is
-        const h = host ? { x: Math.cos(host.a) * host.rx, y: Math.sin(host.a) * host.ry } : { x: 0, y: 0 };
-        glow(P.x + h.x + Math.cos(a) * mo.rx, P.y + h.y + Math.sin(a) * mo.ry, r * 5.5, w.state === "error" ? "love" : "gold");
+        const h = !host ? { x: 0, y: 0 } : host.fixed || { x: Math.cos(host.a) * host.rx, y: Math.sin(host.a) * host.ry }, own = mo.fixed || { x: Math.cos(a) * mo.rx, y: Math.sin(a) * mo.ry };
+        glow(P.x + h.x + own.x, P.y + h.y + own.y, r * 5.5, w.state === "error" ? "love" : "gold");
       }
       if (!host && rx) orbits += `<ellipse class="orbit local" rx="${f(rx)}" ry="${f(rx * FLAT)}"/>`;
       if (!host && rx) reachX = Math.max(reachX, rx);
       if (mo.fixed) { // only the stretch of its wide orbit where it rests
-        const ox = Math.hypot(mo.fixed.x, mo.fixed.y / FLAT), up = mo.fixed.y < 0 ? 0 : 1, at0 = (d) => `${f(ox * Math.cos(rad(d)))} ${f(ox * FLAT * Math.sin(rad(d)))}`;
-        const fade = `fade${clipId++}`, from = ox * Math.cos(rad(98));
+        const left = mo.fixed.x < 0 ? -1 : 1, ox = Math.hypot(mo.fixed.x, mo.fixed.y / FLAT), at0 = (d) => `${f(left * ox * Math.cos(rad(d)))} ${f(ox * FLAT * Math.sin(rad(d)))}`;
+        const fade = `fade${clipId++}`, from = left * ox * Math.cos(rad(98));
         orbits += `<linearGradient id="${fade}" gradientUnits="userSpaceOnUse" x1="${f(from)}" y1="0" x2="${f(mo.fixed.x)}" y2="0"><stop offset="0" stop-color="var(--muted)" stop-opacity="0"/><stop offset="1" stop-color="var(--muted)"/></linearGradient>` +
-          `<path class="orbit local" style="stroke:url(#${fade})" d="M${at0(up ? 98 : -98)}A${f(ox)} ${f(ox * FLAT)} 0 0 ${1 - up} ${at0(up ? 60 : -60)}"/>`;
+          `<path class="orbit local" style="stroke:url(#${fade})" d="M${at0(-98)}A${f(ox)} ${f(ox * FLAT)} 0 0 ${left > 0 ? 1 : 0} ${at0(-60)}"/>`;
       }
       if (host) { host.el.insertAdjacentHTML("afterbegin", `<ellipse class="orbit local" rx="${f(rx)}" ry="${f(rx * FLAT)}"/>`); }
-      const k = Math.ceil(reach(w, w.kind === "verificador" ? r * 1.5 : r) + 4);
+      const k = Math.ceil(reach(w, probe ? r * 1.5 : r) + 4);
       mo.el = sprite(el, shapeOf(w, r, page), k, `body moon st-${w.state}`, data(w));
       const side = m.side, sx = m.slot[0] * u, sy = m.slot[1] * u;
-      mo.label = place(workerLabel(w, page.prefix ? page.prefix(w, c) : ""), sx, sy, 8, side, { open: w.id, project: p.id, attn: attn(w), cls: `worker st-${w.state}`, into: lg });
-      mo.tie = group(el, `tie st-${w.state}`); mo.tie.dataset.project = p.id; if (attn(w)) mo.tie.dataset.attn = "";
-      mo.slot = { x: sx, y: sy - 12 }; mo.edge = reach(w, w.kind === "verificador" ? r * 1.2 : r) + 2;
-      models[w.id] = mo; M.moons.push(mo);
+      mo.label = place(workerLabel(w), sx, sy, 8, side, { open: w._rawId, project: id, attn: attn(w), cls: `worker st-${w.state}`, into: lg });
+      mo.tie = group(el, `tie st-${w.state}`); mo.tie.dataset.project = id; if (attn(w)) mo.tie.dataset.attn = "";
+      mo.slot = { x: sx, y: sy - 12 }; mo.edge = reach(w, probe ? r * 1.2 : r) + 2;
+      if (ws.length === 1) project.side = Math.sign(sx);
+      models.set(w._rawId, mo); M.moons.push(mo);
     });
-    if (orbits) { const k = Math.ceil(reachX + 2); const n = sprite(el, orbits, k, "orbits", { project: p.id }); if (hot) n.dataset.attn = ""; }
+    project.sweep = Math.max(0, spec.sweep * u - reachX); // how far the moons reach beyond the orbit
+    if (orbits) { const k = Math.ceil(reachX + 2); const o = sprite(el, orbits, k, "orbits", { project: id }); if (hot) o.dataset.attn = ""; }
     sprite(el, planetShape(p.planet, R, ang, page), Math.ceil(R * 1.1 + 2), `body planet ${ws.length ? "" : "quiet"}`, data());
-    const meta = ws.length ? `${ws.length} ${ws.length === 1 ? "worker" : "workers"}` : p.ago;
-    place(`<span class="p-name">${p.id}</span><span class="p-meta">${p.planet ? `<i class="alias">${p.planet}</i>` : ""}<span>${meta}</span></span>`,
-      0, ws.length ? spec.name * u : R * (p.planet === "Urano" ? 1.6 : 1.15), 8, "b", { project: p.id, attn: hot, cls: `planet ${ws.length ? "" : "quiet"}`, into: lg });
+    if (spec.more) place(moreLabel(n - ws.length), spec.more.slot[0] * u, spec.more.slot[1] * u, 8, spec.more.side, { more: id, project: id, cls: "more", into: lg });
+    place(planetLabel(p, n), 0, spec.name * u, 8, "b", { project: id, attn: hot, cls: `planet ${ws.length ? "" : "quiet"}`, into: lg });
+  };
+  // Angle of a moon at second 0. When its pace changes it goes on from where it is, so it never jumps.
+  const turnsOf = new Map();
+  const turnOf = (id, rest, speed) => {
+    const was = turnsOf.get(id), a = was ? was.a + (speed - was.speed) * sim : rest + speed * sim;
+    turnsOf.set(id, { a, speed });
+    return a;
   };
 
   /* ── Ships ──────────────────────────────────────────────────────────── */
   // One per active project, and only one in the air at a time. Out is an order, back is a report.
   const LEG = 9, REST = 6, SLOT = 2 * LEG + REST + 8;
   const ships = (c, port, dock) => {
-    const flyers = M.projects.filter((p) => p.active && !p.hot && !c.workers.some((w) => w.project === p.id && w.state === "review"));
+    const flyers = M.projects.filter((p) => p.active && !p.hot && !c.workers.some((w) => w._rawProject === p.id && w.state === "review"));
     M.projects.filter((p) => p.active).forEach((p) => {
-      const review = c.workers.find((w) => w.project === p.id && w.state === "review");
+      const review = c.workers.find((w) => w._rawProject === p.id && w.state === "review");
       const job = p.hot ? "held" : review ? "docked" : "flying";
       const k = Math.ceil(64 * c.su);
       const el = sprite(world, `<g transform="scale(${f(1.35 * c.su)})"></g>`, k, `ship ${job}`, { project: p.id });
@@ -770,7 +805,7 @@
   // Both ends of a trip: the port at the star (or the dock) and the parking spot at the planet.
   const ends = (s) => {
     const P = s.p.now, A = s.port(P), len = Math.hypot(P.x - A.x, P.y - A.y) || 1;
-    const stop = s.p.R * (s.p.id === "vesapa-galaxy" ? 1.2 : 1) + (s.job === "held" ? 26 : 28) * s.u;
+    const stop = s.p.R * (s.p.planet === "Saturno" ? 1.2 : 1) + (s.job === "held" ? 26 : 28) * s.u;
     const B = { x: P.x + ((A.x - P.x) / len) * stop, y: P.y + ((A.y - P.y) / len) * stop };
     if (s.job === "held") { // parked under its planet, or across from its stopped moon when the name is right below
       if (s.mini && s.p.side) { B.x = P.x - s.p.side * stop; B.y = P.y; } else { B.x = P.x; B.y = P.y + stop; }
@@ -895,11 +930,14 @@
     occupied.push(rect(n, stage.getBoundingClientRect()));
   };
   // Closed tasks go to free sky, always in the same spots for the same window.
-  const scatter = (c, box = { x: 0, y: 0, w: c.W, h: c.H }) => {
+  // Oldest first, so a new one takes a new spot and the others stay.
+  const closedStars = () => (!IS_LIVE ? DATA.closedToday : scene().closed.filter((t) => isSameLocalDay(t.closedAtMs)).sort((a, b) => a.closedAtMs - b.closedAtMs)
+    .map((t) => ({ name: t.slug, at: new Date(t.closedAtMs).toTimeString().slice(0, 5) })));
+  const scatter = (c, stars, box = { x: 0, y: 0, w: c.W, h: c.H }) => {
     const busy = occupied.map((r) => ({ x: r.x - 26, y: r.y - 22, r: r.r + 26, b: r.b + 22 }));
     const halton = (i, b) => { let v = 0, k = 1; while (i) { k /= b; v += k * (i % b); i = Math.floor(i / b); } return v; };
-    const spots = [], min = Math.sqrt((box.w * box.h) / 9) * 0.55;
-    for (let i = 7; i < 900 && spots.length < DATA.closedToday.length; i++) {
+    const spots = [], min = Math.sqrt((box.w * box.h) / Math.max(9, stars.length)) * 0.55;
+    for (let i = 7; i < 900 && spots.length < stars.length; i++) {
       const x = box.x + 24 + halton(i, 2) * (box.w - 48), y = box.y + 24 + halton(i, 3) * (box.h - 48);
       if (busy.some((r) => x > r.x && x < r.r && y > r.y && y < r.b)) continue;
       if (c.blocked && c.blocked(x, y)) continue;
@@ -911,7 +949,7 @@
 
   /* ── Compact list ───────────────────────────────────────────────────── */
   const list = () => {
-    labels.innerHTML = renderListHtml(scene(), Date.now(), { isLive: IS_LIVE, page });
+    labels.innerHTML = renderListHtml(scene(), Date.now(), { isLive: IS_LIVE, page, back: S.asList });
   };
 
   /* ── Focus & scroll preservation across live updates ────────────────── */
@@ -953,8 +991,8 @@
   // A half of the horizontal monitor (1280x1400) and a half of the vertical one (1440x1280) are both almost
   // square, so the window alone cannot tell them apart. In that range the monitor's own orientation decides.
   const pickMode = () => {
-    if (IS_LIVE) return "small";
     const forced = params.get("vista"); if (forced) return forced;
+    if (S.asList) return "small";
     const w = innerWidth, h = innerHeight, a = w / h;
     if (w < 640 || h < 460 || w * h < 480000) return "small";
     if (a > 1.3) return "wide";
@@ -982,6 +1020,13 @@
       workers: scene().workers, projects: scene().projects.map((p) => ({ ...p, band: band(p) })), central: scene().central, alert: scene().workers.some(attn),
     };
     c.su = Math.max(c.u, 0.72); // ships keep a size that can be told apart
+    c.measure = (texts) => {
+      const ns = texts.map(({ html, cls }) => { const n = document.createElement("div"); n.className = `label ${cls}`; n.innerHTML = html; labels.append(n); return n; });
+      // Clocks and progress change in place: a little spare room keeps them inside.
+      const out = ns.map((n) => ({ w: Math.ceil((n.offsetWidth + 6) / 16) * 16, h: n.offsetHeight }));
+      ns.forEach((n) => n.remove());
+      return out;
+    };
     const back = page.render(c);
     svg.innerHTML = `<defs>${back.defs || ""}</defs>${back.svg}`;
     if (back.under) halos.insertAdjacentHTML("afterbegin", back.under);
@@ -990,43 +1035,18 @@
     const hits = rehearse();
     chart(rectsOf().text.filter((r) => !r.n.classList.contains("dock-label")));
     (back.bands || []).forEach((points, i) => bandLabel(BANDS[i], points));
-    const spots = scatter(c, back.starBox);
-    svg.insertAdjacentHTML("beforeend", `<g class="closed-sky">${spots.map((s, i) => closedStar(s.x, s.y, 7 + (i % 3), DATA.closedToday[i])).join("")}</g>`);
+    const stars = closedStars(), spots = scatter(c, stars, back.starBox);
+    svg.insertAdjacentHTML("beforeend", `<g class="closed-sky">${spots.map((s, i) => closedStar(s.x, s.y, 7 + (i % 3), stars[i])).join("")}</g>`);
     M.glows = [...halos.querySelectorAll(".glow, .breath")];
     // Labels of the same project travel together, so their boxes are kept relative to it.
     M.boxes = M.projects.flatMap((p) => [...p.lg.children].map((n) => { const b = rect(n, stage.getBoundingClientRect()); return { p, x: b.x - p.now.x, y: b.y - p.now.y, r: b.r - p.now.x, b: b.b - p.now.y }; }));
     return hits;
   };
 
-  const renderLive = () => {
-    const prevList = labels.querySelector(".list");
-    const listScroll = prevList ? prevList.scrollTop : 0;
-    const panelScroll = panel ? panel.scrollTop : 0;
-    const focused = captureFocus();
-
-    updateNotice();
-    chrome();
-    draw("small", 0);
-
-    if (S.selected) {
-      if (byId(S.selected)) {
-        renderSelectedPanel();
-        panel.scrollTop = panelScroll;
-      } else {
-        close();
-      }
-    }
-
-    applyFilter();
-    markSelected();
-
-    const nextList = labels.querySelector(".list");
-    if (nextList) nextList.scrollTop = listScroll;
-    restoreFocus(focused);
-  };
-
   const render = () => {
-    if (IS_LIVE) { renderLive(); return; }
+    const prevList = labels.querySelector(".list"), listScroll = prevList ? prevList.scrollTop : 0, panelScroll = panel.scrollTop;
+    const focused = captureFocus();
+    updateNotice();
     chrome();
     const mode = pickMode();
     let hits = draw(mode, 0);
@@ -1036,8 +1056,15 @@
     if (hits.length && page.mini) hits = draw(mode, 2);
     if (hits.length) draw("small", 0);
     root.dataset.hits = hits.join(" | ");
-    sim = 0;
-    applyFilter(); markSelected(); if (!panel.hidden) dock(); motion();
+    if (S.selected) {
+      if (byId(S.selected)) { renderSelectedPanel(); panel.scrollTop = panelScroll; dock(); } else close();
+    }
+    applyFilter(); markSelected();
+    const nextList = labels.querySelector(".list");
+    if (nextList) nextList.scrollTop = listScroll;
+    restoreFocus(focused);
+    if (root.dataset.mode !== "small") seek(sim);
+    motion();
   };
 
   /* ── Live SSE connection ────────────────────────────────────────────── */
@@ -1046,7 +1073,7 @@
     es.addEventListener("open", () => {
       if (S.disconnected) {
         S.disconnected = false;
-        renderLive();
+        render();
       }
     });
     es.addEventListener("state", (ev) => {
@@ -1054,7 +1081,9 @@
       try { raw = JSON.parse(ev.data); } catch (_) { return; }
       S.disconnected = false;
       S.liveScene = adaptLiveState(raw, Date.now());
-      renderLive();
+      // Provisional until the server sends the names.
+      [...S.liveScene.projects].sort((a, b) => b.active - a.active).forEach((p, i) => { p.planet = ["Saturno", "Júpiter", "Neptuno", "Urano", "Marte", "Tierra", "Venus", "Mercurio"][i] || ""; });
+      render();
     });
     es.addEventListener("source", (ev) => {
       let info;
@@ -1068,14 +1097,14 @@
     es.addEventListener("error", () => {
       if (!S.disconnected) {
         S.disconnected = true;
-        renderLive();
+        render();
       }
     });
   };
 
   /* ── Motion: one loop, 30 fps at most, off when hidden or when reduced motion is on ── */
   const calm = HAS_DOM && typeof matchMedia === "function" ? matchMedia("(prefers-reduced-motion: reduce)") : { matches: false, addEventListener() {} };
-  let raf = 0, last = 0, sim = 0, pace = 1, pointer = null;
+  let raf = 0, last = 0, pace = 1, pointer = null;
   // The sky holds still while the user is about to pick something.
   const holding = () => {
     if (!panel.hidden) return true;
@@ -1125,12 +1154,6 @@
     page = p; build();
     root.addEventListener("pointermove", (e) => { pointer = { x: e.clientX, y: e.clientY }; });
     document.documentElement.addEventListener("pointerleave", () => { pointer = null; });
-    if (IS_LIVE) {
-      renderLive();
-      connectEvents();
-      setInterval(tickClocks, 15000);
-      return;
-    }
     let size = "", wait = 0;
     const onSize = () => {
       const now = `${innerWidth}x${innerHeight}x${screen.width}x${screen.height}x${devicePixelRatio}`;
@@ -1139,14 +1162,15 @@
     addEventListener("resize", onSize);
     size = `${innerWidth}x${innerHeight}x${screen.width}x${screen.height}x${devicePixelRatio}`;
     render();
-    document.fonts.ready.then(render);
+    if (IS_LIVE) connectEvents();
+    document.fonts?.ready.then(render);
     document.addEventListener("visibilitychange", motion);
     calm.addEventListener("change", motion);
     setInterval(tickClocks, 15000);
   };
 
   const api = {
-    mount, cluster, place, glow, mark, stateText, sorted, attn, f, rad, shapeOf, planetShape, PLANETS, SHARED_DEFS,
+    mount, cluster, shown, workerLabel, planetLabel, moreLabel, centralLabel, place, glow, mark, stateText, sorted, attn, f, rad, shapeOf, planetShape, PLANETS, SHARED_DEFS,
     escapeHtml, adaptLiveState, formatDuration, formatAgo, isSameLocalDay, countClosedToday, liveTitle,
     renderTotalsHtml, renderFilterButtonsHtml, renderFilterOptionsHtml, renderListHtml, renderPanelHtml,
     STATE,

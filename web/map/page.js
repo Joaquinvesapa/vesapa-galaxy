@@ -1,42 +1,23 @@
 (() => {
-  const { cluster, place, glow, f, rad } = Galaxy;
+  const { cluster, place, glow, f, rad, shown, workerLabel, planetLabel, moreLabel, centralLabel } = Galaxy;
+  const Layout = GalaxyLayout;
 
-  // Saturn's system, in units of c.u: orbit radius, resting angle, and the fixed place of each label.
-  const SATURN = {
-    "cierre-lideres": { r: 190, a: 180, slot: [-292, 0], side: "l" },
-    "cierre-anidado": { r: 52, a: 225, slot: [-292, -78], side: "l" },
-    "repro-worktree": { r: 84, a: 140, slot: [-292, 78], side: "l" },
-    "aviso-al-padre": { at: [206, -226], slot: [282, -256], side: "r" },
-    "verifica-aviso": { r: 46, a: 30, slot: [282, -186], side: "r" },
-  };
-  const single = (id, side) => ({ [id]: { r: 88, a: side === "r" ? -24 : 204, slot: [side === "r" ? 112 : -112, -18], side } });
-
-  // The same system for small windows: shorter orbits, and labels of a single line.
-  const SATURN_MINI = {
-    "cierre-lideres": { r: 120, a: 180, slot: [-206, 0], side: "l" },
-    "cierre-anidado": { r: 38, a: 225, slot: [-206, -58], side: "l" },
-    "repro-worktree": { r: 60, a: 140, slot: [-206, 58], side: "l" },
-    "aviso-al-padre": { at: [136, -152], slot: [206, -176], side: "r" },
-    "verifica-aviso": { r: 40, a: 30, slot: [206, -118], side: "r" },
-  };
-  const singleMini = (id, side) => ({ [id]: { r: 66, a: side === "r" ? -24 : 204, slot: [side === "r" ? 98 : -98, -8], side } });
-
-  // Angle of every project on its orbit. It only drifts a little around it; the distance is what changes, with time.
+  // Where each sky has its star and its orbits, and the angles we like for each orbit, in order. The first projects
+  // take those angles; the rest look for free room near the next ones. On its orbit a project only drifts a little
+  // around its angle; the distance is what changes, with time.
+  const turns = (start) => Array.from({ length: 8 }, (_, i) => start + i * 137.5);
   const VIEW = {
     landscape: {
       center: [0.53, 0.5], rings: [[0.56, 0.52], [0.72, 0.69], [0.84, 0.81], [0.94, 0.9]],
-      at: { "vesapa-galaxy": 180, "vesapa-dots": -40, "agos-25": 38, "revista-bio-online": -104, "vesapa-pi": 100, "arca-judith": -146 },
-      dots: "r", agos: "r", bandAt: -72,
+      want: [[180, -40, 38, -96, 96, 0, -145, 145], turns(-104), turns(100), turns(-146)], bandAt: -72,
     },
     square: {
       center: [0.5, 0.5], rings: [[0.8, 0.55], [0.84, 0.7], [0.87, 0.82], [0.94, 0.91]],
-      at: { "vesapa-galaxy": -90, "vesapa-dots": 152, "agos-25": 28, "revista-bio-online": 102, "vesapa-pi": 48, "arca-judith": 130 },
-      dots: "r", agos: "l", bandAt: -34,
+      want: [[-90, 152, 28, 90, -20, 200, 60, 120], turns(102), turns(48), turns(130)], bandAt: -34,
     },
     tall: {
       center: [0.5, 0.13], rings: [[0.72, 0.46], [0.8, 0.68], [0.88, 0.75], [0.96, 0.8]],
-      at: { "vesapa-galaxy": 90, "vesapa-dots": 160, "agos-25": 20, "revista-bio-online": 112, "vesapa-pi": 60, "arca-judith": 96 },
-      dots: "r", agos: "l", bandAt: 76,
+      want: [[90, 160, 20, 55, 125, 0, 180], [112, 60, 85, 140, 35], [60, 112, 85, 140, 35], [96, 60, 120, 40, 145]], bandAt: 76,
     },
   };
 
@@ -45,6 +26,9 @@
     square: { ...VIEW.square, center: [0.5, 0.5] },
     tall: VIEW.tall,
   };
+  // What the map remembers between two drawings: the angle of each project in each sky, and the places of its moons.
+  const seats = new Map();
+  const remembered = (view) => { if (!seats.has(view)) seats.set(view, { angles: new Map(), moons: new Map() }); return seats.get(view); };
 
   // The fleet, seen from above and flying to the right. Each trip takes the next one.
   const both = (d) => `<g>${d}</g><g transform="scale(1 -1)">${d}</g>`;
@@ -74,6 +58,7 @@
     id: "01",
     mini: true,
     ships: SHIPS,
+    forget: () => seats.clear(),
     render(c) {
       const view = c.mode === "tall" ? "tall" : c.wideSky ? "landscape" : "square", v = (c.mini ? MINI : VIEW)[view];
       const sun = { x: c.W * v.center[0], y: c.H * v.center[1] };
@@ -95,13 +80,44 @@
       const layer = (html, spin, cls) => ({ html, spin, cls, k: Math.ceil(r * 1.8), x: sun.x, y: sun.y });
       const body = [layer(`<path class="flame" d="${flames(34, r * 1.02, r * 1.5, 1.7)}"/>`, 0.9), layer(`<path class="flame" d="${flames(23, r * 1.02, r * 1.7, 2.9)}"/>`, -0.6),
         layer(`<circle r="${f(r)}" fill="url(#sun-ball)"/>${grains}`, 1.6)];
-      place(`<span class="c-name">Central</span><span class="c-state">${c.central.state}</span><span class="c-order">“${c.central.order}”</span><span class="c-ago">tu última orden, ${c.central.ago}</span>`,
-        sun.x, sun.y, r * 1.5 + 10, "b", { cls: "central-label central" });
-      const one = c.mini ? singleMini : single, name = c.mini ? 62 : 72;
-      const specs = { "vesapa-galaxy": c.mini ? { moons: SATURN_MINI, name: 126 } : { moons: SATURN, name: 180 }, "vesapa-dots": { moons: one("tema-ghostty", v.dots), name }, "agos-25": { moons: one("importar-fotos", v.agos), name } };
-      c.projects.forEach((p) => cluster(c, p, (s) => on(p.band, v.at[p.id], s), specs[p.id] || { moons: {}, name: 20 }, sun));
-      const port = (P) => { const d = Math.hypot(P.x - sun.x, P.y - sun.y); return { x: sun.x + ((P.x - sun.x) / d) * r * 1.5, y: sun.y + ((P.y - sun.y) / d) * r * 1.5 }; };
+      const top = r * 1.5 + 10;
+      place(centralLabel(c.central), sun.x, sun.y, top, "b", { cls: "central-label central" });
+
+      // Every text is measured before anything is placed, so the layout knows how much room each one takes.
+      const asks = [{ html: centralLabel(c.central), cls: "central-label central side-b" }];
+      const ask = (html, cls) => asks.push({ html, cls }) - 1;
+      const plans = c.projects.map((p) => {
+        const all = c.workers.filter((w) => w._rawProject === p._rawId), ws = shown(all);
+        return {
+          p, ws, name: ask(planetLabel(p, all.length), `planet side-b ${all.length ? "" : "quiet"}`),
+          more: all.length > ws.length ? ask(moreLabel(all.length - ws.length), "more side-r") : -1,
+          labels: new Map(ws.map((w) => [w, ask(workerLabel(w), `worker side-r st-${w.state}`)])),
+        };
+      });
+      const sizes = c.measure(asks), box = (P, x, y, w, h) => ({ x: P.x + x, r: P.x + x + w, y: P.y + y, b: P.y + y + h });
       const dock = () => ({ x: sun.x + r * 2.5, y: sun.y - r * 0.9, side: "r" });
+      const taken = [box(sun, -r * 1.75, -r * 1.75, r * 3.5, r * 3.5), box(sun, -sizes[0].w / 2, top, sizes[0].w, sizes[0].h)];
+      if (c.workers.some((w) => w.state === "review")) taken.push(box(dock(), -31 * c.su, -31 * c.su, 62 * c.su + 110, 62 * c.su));
+
+      const memory = remembered(view), bands = new Map(plans.map(({ p }) => [p._rawId, p.band]));
+      const items = plans.map(({ p, ws, name, more, labels }) => {
+        if (!memory.moons.has(p._rawId)) memory.moons.set(p._rawId, {});
+        const outer = (P) => (P.x >= sun.x ? "r" : "l"), id = p._rawId;
+        if (!ws.length) {
+          const R = Layout.planetRadius(0) * c.u, gap = p.planet === "Urano" ? 1.6 : 1.15, s = sizes[name];
+          const form = { key: "quiet", spec: { order: [], moons: new Map(), name: (R * gap) / c.u, sweep: 0 }, cost: () => 0, boxes: [{ x: -R * gap, r: R * gap, y: -R * gap, b: R * gap }, { x: -s.w / 2, r: s.w / 2, y: R * gap, b: R * gap + 8 + s.h }] };
+          return { id, band: p.band, weight: 0, pad: 4, forms: [form] };
+        }
+        const forms = ["r", "l"].flatMap((side) => (ws.length > 1 ? [false, true] : [false]).map((split) => {
+          const spec = Layout.system(ws, { planet: p.planet, mini: c.mini, u: c.u, side, split, memory: memory.moons.get(id), sizes: { worker: (w) => sizes[labels.get(w)], name: sizes[name], more: more < 0 ? null : sizes[more] } });
+          return { key: side + (split ? "2" : ""), spec, boxes: spec.boxes, cost: (P) => (outer(P) === side ? 0 : 4) + (split ? 3 : 0) };
+        }));
+        return { id, band: p.band, weight: ws.length, pad: 4 + (ws.some(Galaxy.attn) ? 0 : 7 * c.u), forms };
+      });
+      const { out } = Layout.arrange(items, { W: c.W, H: c.H, on, want: v.want, taken, memory: memory.angles });
+      [...memory.moons.keys()].forEach((id) => bands.has(id) || memory.moons.delete(id));
+      plans.forEach(({ p }) => { const s = out.get(p._rawId); cluster(c, p, (d) => on(p.band, s.angle, d), s.form.spec, sun); });
+      const port = (P) => { const d = Math.hypot(P.x - sun.x, P.y - sun.y); return { x: sun.x + ((P.x - sun.x) / d) * r * 1.5, y: sun.y + ((P.y - sun.y) / d) * r * 1.5 }; };
       const near = [...Array(120).keys()].map((k) => v.bandAt + (k % 2 ? -1 : 1) * Math.ceil(k / 2) * 3);
       return { svg, sun: body, port, dock, bands: v.rings.map((_, i) => near.map((a) => on(i, a))) };
     },

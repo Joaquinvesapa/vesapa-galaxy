@@ -8,3 +8,4 @@
 .pl-venus { --p1: color-mix(in oklab, var(--gold) 30%, color-mix(in oklab, var(--text) 50%, var(--subtle))); --p2: color-mix(in oklab, var(--gold) 28%, var(--subtle)); --p3: color-mix(in oklab, var(--gold) 20%, var(--selection)); }
 .pl-mercurio { --p1: color-mix(in oklab, var(--text) 40%, var(--subtle)); --p2: var(--muted); --p3: var(--selection); }
 .pl-tierra { --p1: color-mix(in oklab, var(--foam) 45%, var(--subtle)); --p2: color-mix(in oklab, var(--pine) 62%, var(--muted)); --p3: color-mix(in oklab, var(--pine) 34%, var(--selection)); --p4: color-mix(in oklab, var(--green) 45%, var(--muted)); }
+.pl-asteroide { --p1: color-mix(in oklab, var(--text) 24%, var(--subtle)); --p2: color-mix(in oklab, var(--subtle) 45%, var(--muted)); --p3: var(--selection); }
