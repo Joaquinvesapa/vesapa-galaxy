@@ -83,7 +83,8 @@ fed by the real Central, projects and workers, updated live, with a click that t
 ### Phase 5: leaders
 - [x] `[nested-close]`: `close` refuses when there are live children or nested worktrees with changes.
 - [x] `[nested-spawn]`: resolve the main checkout when `--repo` is a worktree.
-- [ ] Live test with a `claude` leader and an `agy` leader.
+- [x] Live test with a `claude` leader (2026-12-17): two workers, a `--reviews` verifier, six refusals, and `close` refused while children were open.
+- [ ] Live test with an `agy` leader.
 
 ## How the work is split
 
