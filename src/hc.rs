@@ -1,14 +1,35 @@
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const DEFAULT_EVENTS_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Deadline for the `hc` questions that answer at once (`ls`, `get`). `send` has none: it may wait
+/// for the user to finish a draft.
+const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// `hc` answered that the terminal does not exist (`{"error":{"kind":"not_found",...}}`).
+/// Any other failure says nothing about the terminal.
+#[derive(Debug)]
+pub struct HcNotFound(String);
+
+impl std::fmt::Display for HcNotFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for HcNotFound {}
+
+pub fn is_not_found(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<HcNotFound>().is_some()
+}
 
 /// Thin, testable wrapper around the `herdr-core` (`hc`) CLI.
 #[derive(Debug, Clone)]
@@ -49,8 +70,8 @@ pub struct HcTerminalSummary {
     pub agent: Option<String>,
     #[serde(default)]
     pub cwd: Option<String>,
-    /// Empty when the terminal is unnamed (`hc` omits the field).
-    #[serde(default)]
+    /// Empty when the terminal is unnamed (`hc ls` omits the field, `hc get` says `null`).
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub name: String,
     #[serde(default)]
     pub parent: Option<String>,
@@ -58,6 +79,8 @@ pub struct HcTerminalSummary {
     pub state: Option<String>,
     #[serde(default)]
     pub status: Option<String>,
+    #[serde(default)]
+    pub created_ms: Option<i64>,
     #[serde(default)]
     pub turn: Option<u64>,
 }
@@ -79,8 +102,8 @@ pub struct HcTerminalDetail {
     pub agent: Option<String>,
     #[serde(default)]
     pub cwd: Option<String>,
-    /// Empty when the terminal is unnamed (`hc` omits the field).
-    #[serde(default)]
+    /// Empty when the terminal is unnamed (`hc ls` omits the field, `hc get` says `null`).
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub name: String,
     #[serde(default)]
     pub parent: Option<String>,
@@ -89,16 +112,17 @@ pub struct HcTerminalDetail {
     #[serde(default)]
     pub status: Option<HcTerminalStatus>,
     #[serde(default)]
+    pub created_ms: Option<i64>,
+    #[serde(default)]
     pub turn: Option<u64>,
     #[serde(default)]
     pub exit_code: Option<i32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_labels")]
     pub labels: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct HcLsResponse {
-    #[serde(default)]
     terminals: Vec<HcTerminalSummary>,
 }
 
@@ -221,7 +245,7 @@ impl HcClient {
         }
         cmd.arg("--json");
 
-        let output = self.exec(cmd, "ls")?;
+        let output = self.query(cmd, "ls", QUERY_TIMEOUT)?;
         let parsed: HcLsResponse = serde_json::from_slice(&output.stdout)
             .with_context(|| format!("failed to parse `{} ls --json` output", self.bin))?;
         Ok(parsed.terminals)
@@ -231,7 +255,7 @@ impl HcClient {
         let mut cmd = Command::new(&self.bin);
         cmd.args(["get", "--json", target]);
 
-        let output = self.exec(cmd, "get")?;
+        let output = self.query(cmd, "get", QUERY_TIMEOUT)?;
         serde_json::from_slice(&output.stdout)
             .with_context(|| format!("failed to parse `{} get {target}` JSON output", self.bin))
     }
@@ -382,6 +406,24 @@ impl HcClient {
         let output = cmd
             .output()
             .with_context(|| format!("failed to execute `{} {subcmd}`", self.bin))?;
+        self.check_status(output, subcmd)
+    }
+
+    /// Like `exec`, but gives up (and kills the process) after `timeout`.
+    fn query(&self, cmd: Command, subcmd: &str, timeout: Duration) -> Result<Output> {
+        let output = output_with_deadline(cmd, timeout)
+            .with_context(|| format!("failed to execute `{} {subcmd}`", self.bin))?
+            .with_context(|| {
+                format!(
+                    "`{} {subcmd}` did not answer within {} ms",
+                    self.bin,
+                    timeout.as_millis()
+                )
+            })?;
+        self.check_status(output, subcmd)
+    }
+
+    fn check_status(&self, output: Output, subcmd: &str) -> Result<Output> {
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
             let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -392,14 +434,79 @@ impl HcClient {
             } else {
                 format!("exit status {}", output.status)
             };
-            bail!(
+            let message = format!(
                 "`{} {subcmd}` failed ({}): {detail}",
-                self.bin,
-                output.status
+                self.bin, output.status
             );
+            if [&output.stderr, &output.stdout]
+                .iter()
+                .any(|raw| is_not_found_answer(raw))
+            {
+                return Err(HcNotFound(message).into());
+            }
+            bail!(message);
         }
         Ok(output)
     }
+}
+
+fn is_not_found_answer(raw: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(raw)
+        .is_ok_and(|answer| answer["error"]["kind"] == "not_found")
+}
+
+/// Runs `cmd` to its end, or returns `None` after killing it at the deadline. The reader threads
+/// are not joined: something started by `cmd` may keep the pipes open.
+fn output_with_deadline(mut cmd: Command, timeout: Duration) -> io::Result<Option<Output>> {
+    let deadline = Instant::now() + timeout;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout = read_in_background(child.stdout.take());
+    let stderr = read_in_background(child.stderr.take());
+
+    let mut finish = || -> io::Result<Option<Output>> {
+        let left = || deadline.saturating_duration_since(Instant::now());
+        let Ok(stdout) = stdout.recv_timeout(left()) else {
+            return Ok(None);
+        };
+        let Ok(stderr) = stderr.recv_timeout(left()) else {
+            return Ok(None);
+        };
+        loop {
+            if let Some(status) = child.try_wait()? {
+                return Ok(Some(Output {
+                    status,
+                    stdout: stdout?,
+                    stderr: stderr?,
+                }));
+            }
+            if left().is_zero() {
+                return Ok(None);
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+    };
+    let result = finish();
+    if !matches!(result, Ok(Some(_))) {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result
+}
+
+fn read_in_background(
+    pipe: Option<impl Read + Send + 'static>,
+) -> mpsc::Receiver<io::Result<Vec<u8>>> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        let result = pipe.map_or(Ok(0), |mut pipe| pipe.read_to_end(&mut buf));
+        let _ = tx.send(result.map(|_| buf));
+    });
+    rx
 }
 
 #[cfg(test)]
@@ -506,6 +613,63 @@ esac
         assert!(calls.contains("read --lines 50 demo"));
         assert!(calls.contains("kill demo"));
         assert!(calls.contains("rm demo"));
+    }
+
+    #[test]
+    fn test_hc_ls_without_terminals_is_an_error() {
+        let tmp = TempDir::new().unwrap();
+        for answer in ["{}", r#"{"terminals":null}"#, r#"{"error":"later"}"#, ""] {
+            let hc = make_stub_hc(
+                tmp.path(),
+                &format!("#!/usr/bin/env sh\nprintf '%s' '{answer}'\n"),
+            );
+            let err = hc.ls(false, &[]).unwrap_err().to_string();
+            assert!(err.contains("failed to parse"), "answer {answer:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn test_hc_not_found_is_only_the_structured_answer() {
+        let tmp = TempDir::new().unwrap();
+        let get_error = |line: &str| {
+            let script = format!("#!/usr/bin/env sh\necho '{line}' >&2\nexit 3\n");
+            make_stub_hc(tmp.path(), &script).get("demo").unwrap_err()
+        };
+        assert!(is_not_found(&get_error(
+            r#"{"error":{"hint":"see `hc ls --all`","kind":"not_found","message":"no terminal \"demo\""}}"#
+        )));
+        for other in [
+            "connect: unix socket not found",
+            "no such file or directory",
+            r#"{"error":{"kind":"unavailable","message":"core not found"}}"#,
+        ] {
+            assert!(!is_not_found(&get_error(other)), "{other}");
+        }
+        let missing_bin = HcClient::new(tmp.path().join("nope").to_string_lossy().into_owned());
+        assert!(!is_not_found(&missing_bin.get("demo").unwrap_err()));
+    }
+
+    #[test]
+    fn test_hc_query_gives_up_at_the_deadline_even_if_a_grandchild_keeps_the_pipe() {
+        let tmp = TempDir::new().unwrap();
+        let pid_file = tmp.path().join("sleep.pid");
+        let script = format!(
+            "#!/usr/bin/env sh\nsleep 5 &\necho $! > '{}'\nwait\n",
+            pid_file.display()
+        );
+        let hc = make_stub_hc(tmp.path(), &script);
+        let start = Instant::now();
+        let err = hc
+            .query(Command::new(hc.bin()), "ls", Duration::from_millis(500))
+            .unwrap_err()
+            .to_string();
+        let elapsed = start.elapsed();
+        let _ = Command::new("sh")
+            .args(["-c", r#"kill "$(cat "$0")""#])
+            .arg(&pid_file)
+            .status();
+        assert!(err.contains("did not answer within 500 ms"), "{err}");
+        assert!(elapsed < Duration::from_secs(3));
     }
 
     #[test]

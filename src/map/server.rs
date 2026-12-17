@@ -216,7 +216,7 @@ pub fn launch_or_reuse_map(paths: &Paths, args: &MapArgs) -> Result<String> {
 
 fn ensure_server_running(paths: &Paths, args: &MapArgs) -> Result<ServerRecord> {
     ensure_private_dir(&paths.data_dir)?;
-    let _startup_lock = acquire_startup_lock(&paths.map_server_lock_file())?;
+    let _startup_lock = crate::guard::lock_file(&paths.map_server_lock_file())?;
 
     let record_path = paths.map_server_file();
     if let Some(existing) = read_server_record(&record_path) {
@@ -1156,37 +1156,6 @@ fn generate_random_token() -> Result<String> {
         let _ = write!(hex, "{b:02x}");
     }
     Ok(hex)
-}
-
-/// Acquires an exclusive advisory lock (`flock`) on `<data_dir>/map-server.lock` (mode `0600`).
-/// Rust opens `std::fs::File` with `O_CLOEXEC` on Unix, so child processes never inherit this fd,
-/// and the OS releases the lock automatically when the holding process exits or dies.
-fn acquire_startup_lock(path: &Path) -> Result<File> {
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            bail!("refusing to use symlinked lock file: {}", path.display());
-        }
-        if !meta.file_type().is_file() {
-            bail!(
-                "lock file path exists and is not a regular file: {}",
-                path.display()
-            );
-        }
-    }
-
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(path)
-        .with_context(|| format!("failed to open lock file {}", path.display()))?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("failed to set 0600 permissions on {}", path.display()))?;
-    file.lock()
-        .with_context(|| format!("failed to lock {}", path.display()))?;
-    Ok(file)
 }
 
 fn ensure_private_dir(dir: &Path) -> Result<()> {

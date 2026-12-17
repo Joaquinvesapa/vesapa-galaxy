@@ -12,6 +12,13 @@ for (const p of [1, 3, 8, 12]) for (let w = 0; w <= 8; w++) for (const deal of p
   CASES.push(`proyectos=${p}&workers=${w}&reparto=${deal}${lead}`);
   if (w === 3 || w === 6) CASES.push(`proyectos=${p}&workers=${w}&reparto=${deal}${lead}&alerta=1`);
 }
+for (const q of [
+  "proyectos=1&workers=1&verificador=1&pasos=1",
+  "proyectos=1&workers=2&reparto=uno&verificador=1&pasos=1",
+  "proyectos=3&workers=5&reparto=uno&lider=1&verificador=1&pasos=1",
+  "proyectos=3&workers=6&reparto=todos&verificador=1&pasos=1",
+  "proyectos=8&workers=4&reparto=todos&verificador=1&pasos=1&alerta=1",
+]) CASES.push(q);
 
 const prof = fs.mkdtempSync(path.join(os.tmpdir(), "galaxy-check-"));
 const ch = spawn("chromium", ["--headless", "--remote-debugging-port=0", `--user-data-dir=${prof}`, "--no-first-run", "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });

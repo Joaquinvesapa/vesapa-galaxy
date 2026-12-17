@@ -1,14 +1,19 @@
-use crate::hc::{HcClient, HcTerminalDetail, HcTerminalStatus};
+use crate::guard::{
+    self, Access, RunLock, RunTree, Tie, check_access, get_terminal, load_run_meta, run_terminal,
+    set_aside_command,
+};
+use crate::hc::{HcClient, HcTerminalDetail, HcTerminalStatus, is_not_found};
 use crate::paths::{Paths, validate_slug};
-use crate::spawn::{RunMeta, utc_now_rfc3339, write_file_atomic_0600};
+use crate::spawn::{RoleKind, RunMeta, create_dir, utc_now_rfc3339, write_file_atomic_0600};
+use crate::worktree::{self, WorktreeEntry, quote};
 use anyhow::{Context, Result, bail};
 use clap::Args;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
-use std::fs::{self, DirBuilder, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -94,7 +99,7 @@ pub struct CloseArgs {
     /// Child task slug
     pub slug: String,
 
-    /// Keep the Git worktree on disk (skips dirty-worktree removal)
+    /// Keep the Git worktree on disk (skips worktree removal, dirty check, and nested worktree/.orq/ checks; open child runs still block)
     #[arg(long, conflicts_with = "delete_branch")]
     pub keep_worktree: bool,
 
@@ -102,7 +107,7 @@ pub struct CloseArgs {
     #[arg(long)]
     pub delete_branch: bool,
 
-    /// Force removal even if the worktree has uncommitted changes (and force-delete branch with `--delete-branch`)
+    /// Discard this run's own uncommitted changes and commits that no branch has (and force-delete branch with `--delete-branch`); never overrides open child runs or nested worktrees
     #[arg(long)]
     pub force: bool,
 
@@ -176,10 +181,14 @@ pub struct RunStatus {
 pub struct CloseResult {
     pub slug: String,
     pub closed_at: String,
+    /// The run was closed before and there was nothing left to do.
+    pub already_closed: bool,
     pub learnings_captured: bool,
     pub learnings_target: Option<PathBuf>,
     pub pruned_files: usize,
     pub kept_files: usize,
+    /// Checkouts and bare repositories in `tmp/`, left whole.
+    pub kept_repositories: Vec<PathBuf>,
     pub hc_killed: bool,
     pub hc_removed: bool,
     pub worktree_removed: bool,
@@ -205,12 +214,12 @@ pub fn list_runs(paths: &Paths, hc: &HcClient, all: bool) -> Result<Vec<RunListE
             .and_then(|()| paths.run_dir(&slug).ok());
 
         let meta = match valid_run_dir.as_deref() {
-            Some(dir) => load_run_meta_optional(paths, dir).ok().flatten(),
+            Some(dir) => load_run_meta(paths, dir).ok().flatten(),
             None => None,
         };
 
         let detail = if meta.is_none() {
-            get_hc_optional(hc, &term.address).ok().flatten()
+            get_terminal(hc, &term.address).ok().flatten()
         } else {
             None
         };
@@ -350,7 +359,7 @@ fn append_disk_runs(paths: &Paths, by_slug: &mut BTreeMap<String, RunListEntry>)
         if by_slug.contains_key(&dir_slug) {
             continue;
         }
-        let Some(run_meta) = load_run_meta_optional(paths, &path).ok().flatten() else {
+        let Some(run_meta) = load_run_meta(paths, &path).ok().flatten() else {
             continue;
         };
 
@@ -474,19 +483,10 @@ pub fn format_runs_table(entries: &[RunListEntry]) -> String {
 /// Inspects status of a child run combining `meta.json`, live `hc get`, Git worktree state,
 /// and report/learnings artifact metadata.
 pub fn status_run(paths: &Paths, hc: &HcClient, slug: &str) -> Result<RunStatus> {
-    validate_slug(slug)?;
+    check_access(paths, hc, slug, "inspect", Access::Look)?;
     let run_dir = paths.run_dir(slug)?;
-    let meta_file = run_dir.join("meta.json");
-
-    let meta = load_run_meta_optional(paths, &run_dir)?;
-    let hc_detail = get_hc_optional(hc, slug)?;
-
-    if meta.is_none() && hc_detail.is_none() {
-        bail!(
-            "run '{slug}' not found: neither {} nor an hc terminal named '{slug}' exists",
-            meta_file.display()
-        );
-    }
+    let meta = load_run_meta(paths, &run_dir)?;
+    let hc_detail = run_terminal(hc, slug)?;
 
     let worktree = meta
         .as_ref()
@@ -648,8 +648,8 @@ pub fn read_run(paths: &Paths, hc: &HcClient, args: &ReadArgs) -> Result<String>
         bail!("--lines must be at least 1");
     }
 
+    check_access(paths, hc, &args.slug, "read", Access::Look)?;
     let run_dir = paths.run_dir(&args.slug)?;
-    ensure_runs_path_not_symlink(paths, &run_dir)?;
 
     let report_path = run_dir.join("report.md");
     let learnings_path = run_dir.join("learnings.md");
@@ -661,7 +661,7 @@ pub fn read_run(paths: &Paths, hc: &HcClient, args: &ReadArgs) -> Result<String>
         return read_regular_file(&learnings_path, "learnings");
     }
     if args.screen {
-        return hc.read(&args.slug, args.lines);
+        return hc.read(&terminal_address(hc, &args.slug)?, args.lines);
     }
 
     // Default: print report.md if present and non-empty; otherwise fall back to hc read
@@ -675,42 +675,62 @@ pub fn read_run(paths: &Paths, hc: &HcClient, args: &ReadArgs) -> Result<String>
         }
     }
 
-    hc.read(&args.slug, args.lines)
+    hc.read(&terminal_address(hc, &args.slug)?, args.lines)
+}
+
+fn terminal_address(hc: &HcClient, slug: &str) -> Result<String> {
+    run_terminal(hc, slug)?
+        .map(|t| t.address)
+        .with_context(|| format!("run '{slug}' has no terminal in hc anymore"))
 }
 
 /// Sends a follow-up message to a child terminal via `hc send`.
-pub fn send_message(hc: &HcClient, args: &SendArgs) -> Result<()> {
+pub fn send_message(paths: &Paths, hc: &HcClient, args: &SendArgs) -> Result<()> {
     validate_slug(&args.slug)?;
     if args.message.trim().is_empty() {
         bail!("message cannot be empty");
     }
-    hc.send(&args.slug, &args.message, args.force)
+    check_access(paths, hc, &args.slug, "send to", Access::Act)?;
+    hc.send(
+        &terminal_address(hc, &args.slug)?,
+        &args.message,
+        args.force,
+    )
 }
 
 /// Safety-critical child lifecycle cleanup:
-/// 1. Validate & load metadata (meta.json / hc get).
-/// 2. Dirty-worktree guard BEFORE any mutation.
-/// 3. Capture learnings.md -> <config_dir>/projects/<repo>.learnings.md (idempotent).
-/// 4. Prune heavy/binary files from runs/<slug>/tmp/ without following symlinks, preserving tmp/.keep.
-/// 5. Stop & remove hc terminal (`hc kill` + retry `hc rm`).
-/// 6. Remove Git worktree (unless `--keep-worktree`) and preserve branch unless `--delete-branch`.
-/// 7. Record `closed_at` in `meta.json`.
+/// 1. Check the caller, take the run's lock (no child can be spawned meanwhile) and load metadata.
+/// 2. Open-child & nested-checkout guards BEFORE any mutation (`--force` never skips these;
+///    `--keep-worktree` skips only the worktree checks).
+/// 3. Everything git would refuse later (uncommitted changes, lock, submodules, unmerged branch),
+///    also BEFORE any mutation.
+/// 4. Capture learnings.md -> <config_dir>/projects/<repo>.learnings.md (idempotent).
+/// 5. Prune heavy/binary files from runs/<slug>/tmp/ without following symlinks, preserving tmp/.keep.
+/// 6. Stop & remove hc terminal (`hc kill` + retry `hc rm`).
+/// 7. Remove Git worktree (unless `--keep-worktree`) and preserve branch unless `--delete-branch`.
+/// 8. Record `closed_at` in `meta.json`.
 pub fn close_run(paths: &Paths, hc: &HcClient, args: &CloseArgs) -> Result<CloseResult> {
-    // 1. Validate slug and resolve metadata
-    validate_slug(&args.slug)?;
+    // 1. Check the caller, lock the run and resolve metadata
+    check_access(paths, hc, &args.slug, "close", Access::Act)?;
+    let _lock = RunLock::wait_exclusive(paths, &args.slug)?;
     let run_dir = paths.run_dir(&args.slug)?;
     let meta_file = run_dir.join("meta.json");
-
-    let mut meta = load_run_meta_optional(paths, &run_dir)?;
-    let hc_detail = get_hc_optional(hc, &args.slug)?;
-
-    if meta.is_none() && hc_detail.is_none() {
-        bail!(
-            "run '{}' not found: neither {} nor an hc terminal named '{}' exists",
+    let mut meta = load_run_meta(paths, &run_dir).with_context(|| {
+        format!(
+            "cannot close '{}' with unreadable metadata; repair it, or set it aside with `{}` to close its terminal only by what hc knows",
             args.slug,
-            meta_file.display(),
-            args.slug
-        );
+            set_aside_command(paths, &args.slug)
+        )
+    })?;
+    let hc_detail = run_terminal(hc, &args.slug).with_context(|| {
+        format!(
+            "refusing to close '{}': cannot reach `{}` to check terminal and open child runs",
+            args.slug,
+            hc.bin()
+        )
+    })?;
+    if meta.is_none() && hc_detail.is_none() {
+        bail!("run '{}' is gone: another command closed it", args.slug);
     }
 
     let worktree = meta
@@ -784,28 +804,90 @@ pub fn close_run(paths: &Paths, hc: &HcClient, args: &CloseArgs) -> Result<Close
         .map(|m| m.tmp_dir.clone())
         .unwrap_or_else(|| run_dir.join("tmp"));
 
-    // 2. Dirty-worktree guard BEFORE any mutation
-    if !args.keep_worktree
-        && !args.force
-        && let Some(wt) = worktree.as_deref()
-        && wt.is_dir()
+    let worktrees_lock = RunLock::worktrees(paths)?;
+    let git = GitState::load(worktree.as_deref(), repo_root.as_deref());
+
+    // Nothing left to do: somebody (maybe the command we waited for) already closed it
+    if let Some(closed_at) = meta.as_ref().and_then(|m| m.closed_at.clone())
+        && hc_detail.is_none()
+        && !file_is_non_empty(&learnings_file)
+        && (args.keep_worktree || git.as_ref().is_ok_and(|g| g.worktree_is_gone()))
+        && !(args.delete_branch
+            && repo_root
+                .as_deref()
+                .is_some_and(|rr| git_branch_exists(rr, &branch).unwrap_or(true)))
     {
-        let dirty_count = check_worktree_dirty_count(wt).with_context(|| {
+        return Ok(CloseResult {
+            slug: args.slug.clone(),
+            closed_at,
+            already_closed: true,
+            learnings_captured: false,
+            learnings_target: None,
+            pruned_files: 0,
+            kept_files: 0,
+            kept_repositories: Vec::new(),
+            hc_killed: false,
+            hc_removed: false,
+            worktree_removed: false,
+            worktree_kept: args.keep_worktree,
+            branch,
+            branch_deleted: false,
+        });
+    }
+
+    // 2. Open-child & nested-checkout guards BEFORE any mutation (`--force` never skips these)
+    let tree = RunTree::load(paths, hc).with_context(|| {
+        format!(
+            "refusing to close '{}': cannot reach `{}` to verify there are no open child runs",
+            args.slug,
+            hc.bin()
+        )
+    })?;
+    for (slug, reason) in &tree.broken {
+        eprintln!("warning: cannot read the metadata of run '{slug}': {reason}");
+    }
+    let mut blockers = open_child_blockers(
+        paths,
+        &tree,
+        &args.slug,
+        meta.as_ref(),
+        hc_detail.as_ref(),
+        |run| {
+            // A worker has no children, and nobody has them in another repository
+            role_str != RoleKind::Worker.as_str()
+                && !repo_root
+                    .as_deref()
+                    .zip(tree.repo_of(run))
+                    .is_some_and(|(own, other)| worktree::are_different_repositories(own, other))
+        },
+    );
+    let git = if args.keep_worktree {
+        None
+    } else {
+        Some(git.with_context(|| {
             format!(
-                "failed to check git status for worktree {} before closing '{}'",
-                wt.display(),
+                "refusing to close '{}': cannot check its worktree (pass --keep-worktree to close it without touching the worktree)",
+                args.slug
+            )
+        })?)
+    };
+    if let Some(git) = git.as_ref() {
+        nested_checkout_blockers(&tree, &args.slug, git, &mut blockers).with_context(|| {
+            format!(
+                "refusing to close '{}': failed to inspect its worktree (pass --keep-worktree to close it without touching the worktree)",
                 args.slug
             )
         })?;
-        if dirty_count > 0 {
-            bail!(
-                "refusing to close '{}': worktree {} has {} uncommitted file(s); commit or stash changes first, or pass --force (or --keep-worktree)",
-                args.slug,
-                wt.display(),
-                dirty_count
-            );
-        }
     }
+    if !blockers.is_empty() {
+        bail!(refusal(&args.slug, &blockers));
+    }
+
+    // 3. Everything git would refuse after the terminal is gone, checked BEFORE any mutation
+    if let Some(git) = git.as_ref() {
+        check_worktree_removable(args, git, &branch)?;
+    }
+    drop(worktrees_lock);
 
     // 3. Capture learnings (idempotent-safe)
     let learnings_target = capture_learnings(
@@ -819,27 +901,24 @@ pub fn close_run(paths: &Paths, hc: &HcClient, args: &CloseArgs) -> Result<Close
     let learnings_captured = learnings_target.is_some();
 
     // 4. Prune heavy/binary files from runs/<slug>/tmp/
-    let (pruned_files, kept_files) = prune_tmp_dir(&tmp_dir)?;
+    let pruned = prune_tmp_dir(&tmp_dir)?;
 
     // 5. Stop and remove hc terminal
-    let (hc_killed, hc_removed) = stop_and_remove_hc(hc, &args.slug, hc_detail.as_ref())?;
+    let (hc_killed, hc_removed) = stop_and_remove_hc(hc, hc_detail.as_ref())?;
 
     // 6. Remove Git worktree (unless --keep-worktree) and optionally delete branch
+    let worktrees_lock = RunLock::worktrees(paths)?;
     let mut worktree_removed = false;
-    if !args.keep_worktree
-        && let (Some(wt), Some(rr)) = (worktree.as_deref(), repo_root.as_deref())
-        && rr.is_dir()
+    if let Some(GitState::Worktree {
+        path,
+        repo,
+        entry: Some(_),
+        ..
+    }) = git.as_ref()
     {
-        if wt.exists() {
-            remove_git_worktree(rr, wt, args.force)?;
-            worktree_removed = true;
-        } else if args.delete_branch {
-            let _ = Command::new("git")
-                .arg("-C")
-                .arg(rr)
-                .args(["worktree", "prune"])
-                .output();
-        }
+        worktree_removed = path.exists();
+        // Our own checks already required --force where git would
+        worktree::remove(repo, path, args.force)?;
     }
 
     let mut branch_deleted = false;
@@ -851,6 +930,7 @@ pub fn close_run(paths: &Paths, hc: &HcClient, args: &CloseArgs) -> Result<Close
         delete_git_branch(rr, &branch, args.force)?;
         branch_deleted = true;
     }
+    drop(worktrees_lock);
 
     // 7. Record closed_at in meta.json
     let closed_at = utc_now_rfc3339();
@@ -864,10 +944,12 @@ pub fn close_run(paths: &Paths, hc: &HcClient, args: &CloseArgs) -> Result<Close
     Ok(CloseResult {
         slug: args.slug.clone(),
         closed_at,
+        already_closed: false,
         learnings_captured,
         learnings_target,
-        pruned_files,
-        kept_files,
+        pruned_files: pruned.pruned,
+        kept_files: pruned.kept,
+        kept_repositories: pruned.repositories,
         hc_killed,
         hc_removed,
         worktree_removed,
@@ -879,6 +961,14 @@ pub fn close_run(paths: &Paths, hc: &HcClient, args: &CloseArgs) -> Result<Close
 
 pub fn format_close_summary(res: &CloseResult) -> String {
     let mut out = String::new();
+    if res.already_closed {
+        let _ = writeln!(
+            out,
+            "'{}' is already closed (at {}); nothing left to do",
+            res.slug, res.closed_at
+        );
+        return out;
+    }
     let _ = writeln!(out, "Closed '{}' at {}", res.slug, res.closed_at);
     if let Some(target) = res.learnings_target.as_deref() {
         let _ = writeln!(out, "  learnings: captured -> {}", target.display());
@@ -890,6 +980,13 @@ pub fn format_close_summary(res: &CloseResult) -> String {
         "  tmp:       pruned {} file(s), kept {} file(s)",
         res.pruned_files, res.kept_files
     );
+    for repository in &res.kept_repositories {
+        let _ = writeln!(
+            out,
+            "             left whole, it is a git repository: {}",
+            repository.display()
+        );
+    }
     let _ = writeln!(
         out,
         "  hc:        killed={}, removed={}",
@@ -914,69 +1011,6 @@ pub fn format_close_summary(res: &CloseResult) -> String {
         }
     );
     out
-}
-
-fn ensure_runs_path_not_symlink(paths: &Paths, run_dir: &Path) -> Result<()> {
-    let runs_dir = paths.runs_dir();
-    if let Ok(meta) = fs::symlink_metadata(&runs_dir) {
-        if meta.file_type().is_symlink() {
-            bail!(
-                "refusing to use symlinked runs directory: {}",
-                runs_dir.display()
-            );
-        }
-        if !meta.is_dir() {
-            bail!(
-                "runs path exists and is not a directory: {}",
-                runs_dir.display()
-            );
-        }
-    }
-    if let Ok(meta) = fs::symlink_metadata(run_dir) {
-        if meta.file_type().is_symlink() {
-            bail!(
-                "refusing to use symlinked run directory: {}",
-                run_dir.display()
-            );
-        }
-        if !meta.is_dir() {
-            bail!(
-                "run path exists and is not a directory: {}",
-                run_dir.display()
-            );
-        }
-    }
-    Ok(())
-}
-
-fn load_run_meta_optional(paths: &Paths, run_dir: &Path) -> Result<Option<RunMeta>> {
-    ensure_runs_path_not_symlink(paths, run_dir)?;
-    let meta_file = run_dir.join("meta.json");
-    match fs::symlink_metadata(&meta_file) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                bail!(
-                    "refusing to read symlinked metadata file: {}",
-                    meta_file.display()
-                );
-            }
-            if !meta.is_file() {
-                bail!(
-                    "metadata path exists and is not a regular file: {}",
-                    meta_file.display()
-                );
-            }
-            let raw = fs::read_to_string(&meta_file)
-                .with_context(|| format!("failed to read metadata file {}", meta_file.display()))?;
-            let parsed: RunMeta = serde_json::from_str(&raw).with_context(|| {
-                format!("failed to parse metadata file {}", meta_file.display())
-            })?;
-            Ok(Some(parsed))
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(err)
-            .with_context(|| format!("failed to inspect metadata file {}", meta_file.display())),
-    }
 }
 
 fn read_regular_file(path: &Path, label: &str) -> Result<String> {
@@ -1006,26 +1040,6 @@ fn read_regular_file(path: &Path, label: &str) -> Result<String> {
     }
 }
 
-fn get_hc_optional(hc: &HcClient, target: &str) -> Result<Option<HcTerminalDetail>> {
-    match hc.get(target) {
-        Ok(detail) => Ok(Some(detail)),
-        Err(err) if is_hc_not_found_error(&err) => Ok(None),
-        Err(err) => Err(err),
-    }
-}
-
-fn is_hc_not_found_error(err: &anyhow::Error) -> bool {
-    let msg = err.to_string().to_ascii_lowercase();
-    if msg.contains("failed to execute ") || msg.contains("failed to parse ") {
-        return false;
-    }
-    msg.contains("not found")
-        || msg.contains("no such")
-        || msg.contains("does not exist")
-        || msg.contains("unknown terminal")
-        || msg.contains("no terminal")
-}
-
 fn worktree_from_hc(detail: Option<&HcTerminalDetail>) -> Option<PathBuf> {
     detail.and_then(|d| {
         d.labels
@@ -1035,31 +1049,12 @@ fn worktree_from_hc(detail: Option<&HcTerminalDetail>) -> Option<PathBuf> {
     })
 }
 
-fn derive_repo_root_from_worktree(worktree: &Path) -> Option<PathBuf> {
-    if !worktree.is_dir() {
-        return None;
-    }
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(worktree)
-        .args(["rev-parse", "--git-common-dir"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let raw = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
-    let common_dir = if raw.is_absolute() {
-        raw
-    } else {
-        worktree.join(raw)
-    };
-    let canonical = fs::canonicalize(&common_dir).unwrap_or(common_dir);
-    if canonical.file_name().and_then(|n| n.to_str()) == Some(".git") {
-        canonical.parent().map(Path::to_path_buf)
-    } else {
-        None
-    }
+/// Where to run git for a run without metadata: the main checkout, or the git directory itself when
+/// there is none (bare repositories).
+fn derive_repo_root_from_worktree(wt: &Path) -> Option<PathBuf> {
+    let git_dir = worktree::rev_parse_path(wt, "--git-dir").ok()?;
+    let common = worktree::rev_parse_path(wt, "--git-common-dir").ok()?;
+    Some(worktree::main_checkout(wt, &git_dir, &common).unwrap_or(common))
 }
 
 fn file_is_non_empty(path: &Path) -> bool {
@@ -1090,26 +1085,570 @@ fn inspect_artifact(path: &Path) -> ArtifactStatus {
     }
 }
 
-fn check_worktree_dirty_count(worktree: &Path) -> Result<usize> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(worktree)
-        .args(["status", "--porcelain"])
-        .output()
-        .with_context(|| format!("failed to run `git status` in {}", worktree.display()))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+struct CloseBlocker {
+    detail: String,
+    action: String,
+}
+
+fn refusal(slug: &str, blockers: &[CloseBlocker]) -> String {
+    let mut msg = format!(
+        "refusing to close '{slug}': {} blocking item(s) belong to other work:\n",
+        blockers.len()
+    );
+    for b in blockers {
+        let _ = writeln!(msg, "  - {}: {}", b.detail, b.action);
+    }
+    let _ = write!(
+        msg,
+        "Note: `--force` only discards '{slug}'s own uncommitted changes, not the work of children or nested worktrees."
+    );
+    msg
+}
+
+/// Open runs and live terminals that hang from `slug` (never skipped by `--force` or
+/// `--keep-worktree`). Runs are matched by name; only metadata older than `parent_run` falls back
+/// to terminal addresses, and then any doubt blocks if `may_be_child` says it is possible at all.
+fn open_child_blockers(
+    paths: &Paths,
+    tree: &RunTree,
+    slug: &str,
+    meta: Option<&RunMeta>,
+    hc_detail: Option<&HcTerminalDetail>,
+    may_be_child: impl Fn(&str) -> bool,
+) -> Vec<CloseBlocker> {
+    let mut blockers = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    let live_address = hc_detail.map(|d| d.address.as_str());
+    let addresses: Vec<&str> = live_address
+        .into_iter()
+        .chain(meta.map(|m| m.hc_address.as_str()))
+        .filter(|a| !a.is_empty())
+        .collect();
+    let meta_path = |run: &str| paths.runs_dir().join(run).join("meta.json");
+
+    for term in tree.terminals.iter().filter(|t| guard::is_live(t)) {
+        if Some(term.address.as_str()) == live_address {
+            continue;
+        }
+        let is_run = tree.is_galaxy(term);
+        let tie = if live_address.is_some_and(|a| tree.chain_reaches(term, a)) {
+            Tie::Descendant
+        } else if is_run && term.name != slug {
+            tree.tie_of_terminal(term, slug, &addresses)
+        } else {
+            Tie::Unrelated
+        };
+        let why = match &tie {
+            Tie::Unrelated => continue,
+            Tie::Descendant => String::new(),
+            Tie::Maybe(_) if !may_be_child(&term.name) => continue,
+            Tie::Maybe(why) => format!("; it may belong to '{slug}': {why}"),
+        };
+        if is_run && !term.name.is_empty() {
+            seen.insert(&term.name);
+            let aside = if tree.broken.contains_key(&term.name) {
+                format!(
+                    "repair its metadata or set it aside with `{}`, then ",
+                    set_aside_command(paths, &term.name)
+                )
+            } else {
+                String::new()
+            };
+            blockers.push(CloseBlocker {
+                detail: format!(
+                    "open child run '{}' (live hc terminal {}{why})",
+                    term.name, term.address
+                ),
+                action: format!(
+                    "{aside}review/merge its work and run `vesapa-galaxy close {}` first{}",
+                    term.name,
+                    not_a_child_hint(tree, &tie, &term.name, slug, &meta_path(&term.name))
+                ),
+            });
+        } else {
+            blockers.push(CloseBlocker {
+                detail: format!(
+                    "live terminal {}{} started under this run{why}",
+                    term.address,
+                    if term.name.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ('{}')", term.name)
+                    }
+                ),
+                action: format!(
+                    "it would end too; check it and run `hc kill {0} && hc rm {0}` first",
+                    term.address
+                ),
+            });
+        }
+    }
+
+    for child in tree.open_runs() {
+        if child == slug || seen.contains(child) {
+            continue;
+        }
+        let tie = tree.tie_of_run(child, slug, &addresses);
+        let why = match &tie {
+            Tie::Unrelated => continue,
+            Tie::Descendant => String::new(),
+            Tie::Maybe(_) if !may_be_child(child) => continue,
+            Tie::Maybe(why) => format!("; it may belong to '{slug}': {why}"),
+        };
+        let path = meta_path(child);
+        blockers.push(match tree.broken.get(child) {
+            Some(reason) => CloseBlocker {
+                detail: format!(
+                    "run '{child}' with unreadable metadata {} ({reason}{why})",
+                    path.display()
+                ),
+                action: format!(
+                    "repair that file, or, once its work is safe, set it aside with `{}`",
+                    set_aside_command(paths, child)
+                ),
+            },
+            None => CloseBlocker {
+                detail: format!(
+                    "open child run '{child}' (not closed in {}{why})",
+                    path.display()
+                ),
+                action: format!(
+                    "review/merge its work and run `vesapa-galaxy close {child}` first{}",
+                    not_a_child_hint(tree, &tie, child, slug, &path)
+                ),
+            },
+        });
+    }
+    blockers
+}
+
+/// The way out when a run blocks only because of a doubt: say in its metadata that it has no parent.
+fn not_a_child_hint(tree: &RunTree, tie: &Tie, run: &str, slug: &str, path: &Path) -> String {
+    if matches!(tie, Tie::Maybe(_)) && tree.metas.contains_key(run) {
+        format!(
+            "; if it does not belong to '{slug}', set `\"parent_run\": null` in {}",
+            path.display()
+        )
+    } else {
+        String::new()
+    }
+}
+
+/// What git says about the run's worktree.
+enum GitState {
+    /// No worktree is recorded, or neither it nor its repository exists.
+    Nothing,
+    Worktree {
+        path: PathBuf,
+        /// Where to run git commands about it.
+        repo: PathBuf,
+        /// Its registration, if git still has one, and its position (0 is the main checkout).
+        entry: Option<(usize, WorktreeEntry)>,
+        all: Vec<WorktreeEntry>,
+    },
+}
+
+impl GitState {
+    fn load(path: Option<&Path>, repo_root: Option<&Path>) -> Result<Self> {
+        let Some(path) = path else {
+            return Ok(Self::Nothing);
+        };
+        let exists = fs::symlink_metadata(path).is_ok();
+        let repo = match repo_root.filter(|rr| rr.is_dir()) {
+            Some(rr) => rr.to_path_buf(),
+            None if exists => worktree::rev_parse_path(path, "--git-common-dir")?,
+            None => return Ok(Self::Nothing),
+        };
+        let all = worktree::list_worktrees(&repo)?;
+        let own = worktree::canonical(path);
+        let entry = all
+            .iter()
+            .enumerate()
+            .find(|(_, e)| worktree::canonical(&e.path) == own)
+            .map(|(i, e)| (i, e.clone()));
+        Ok(Self::Worktree {
+            path: path.to_path_buf(),
+            repo,
+            entry,
+            all,
+        })
+    }
+
+    fn worktree_is_gone(&self) -> bool {
+        match self {
+            Self::Nothing => true,
+            Self::Worktree { path, entry, .. } => {
+                entry.is_none() && fs::symlink_metadata(path).is_err()
+            }
+        }
+    }
+}
+
+/// Refuses what git would refuse later, while nothing has been touched yet. The messages end with
+/// commands that work as written.
+fn check_worktree_removable(args: &CloseArgs, git: &GitState, branch: &str) -> Result<()> {
+    let GitState::Worktree {
+        path,
+        repo,
+        entry,
+        all,
+    } = git
+    else {
+        return Ok(());
+    };
+    let slug = &args.slug;
+    let exists = fs::symlink_metadata(path).is_ok();
+    match entry {
+        None if exists => bail!(
+            "refusing to close '{slug}': {} is not a registered worktree of {}; pass --keep-worktree to close the run and leave that folder alone",
+            path.display(),
+            repo.display()
+        ),
+        Some((0, _)) => bail!(
+            "refusing to close '{slug}': {} is the main checkout of its repository; pass --keep-worktree to close the run and leave it alone",
+            path.display()
+        ),
+        Some((_, entry)) if entry.locked => bail!(
+            "refusing to close '{slug}': its worktree {} is locked; check why, then run `git -C {} worktree unlock {}` and close again (or pass --keep-worktree)",
+            path.display(),
+            quote(repo),
+            quote(path)
+        ),
+        _ => {}
+    }
+
+    if exists && !worktree::has_own_git_dir(path) {
         bail!(
-            "`git -C {} status --porcelain` failed: {stderr}",
-            worktree.display()
+            "refusing to close '{slug}': the .git file of {} is missing or broken; run `git -C {} worktree repair` and close again (or pass --keep-worktree)",
+            path.display(),
+            quote(repo)
         );
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    Ok(stdout.lines().filter(|l| !l.trim().is_empty()).count())
+
+    if args.delete_branch && git_branch_exists(repo, branch)? {
+        let own = entry.as_ref().map(|(i, _)| *i);
+        if let Some((_, other)) = all
+            .iter()
+            .enumerate()
+            .find(|(i, e)| Some(*i) != own && e.branch.as_deref() == Some(branch))
+        {
+            bail!(
+                "refusing to close '{slug}': branch '{branch}' is checked out in {}; switch it with `git -C {} switch --detach`, or close without --delete-branch",
+                other.path.display(),
+                quote(&other.path)
+            );
+        }
+        if !args.force {
+            // The same question `git branch -d` asks: is it in its upstream, or else in HEAD?
+            let full = format!("refs/heads/{branch}");
+            let target = worktree::resolve_commit(repo, &format!("{full}@{{upstream}}"))
+                .or_else(|_| worktree::resolve_commit(repo, "HEAD"))?;
+            if worktree::git_stdout(repo, &["merge-base", "--is-ancestor", &full, &target]).is_err()
+            {
+                bail!(
+                    "refusing to close '{slug}': branch '{branch}' is not fully merged; merge it first, close without --delete-branch, or pass --force to delete it anyway"
+                );
+            }
+        }
+    }
+
+    // Before the checks below, whose advice may be --force
+    if let Some((_, entry)) = entry.as_ref().filter(|_| !args.force) {
+        let dying = args.delete_branch.then_some(branch);
+        let unsaved = worktree::unsaved_commits(repo, entry, dying)?;
+        if !unsaved.is_empty() {
+            bail!(
+                "refusing to close '{slug}': {} commit(s) of its worktree {} are in no branch, tag or remote{}; run `{}` to save them and close again (or pass --keep-worktree, or --force to lose them)",
+                unsaved.len(),
+                path.display(),
+                if args.delete_branch {
+                    " that would be left"
+                } else {
+                    ""
+                },
+                save_command(repo, entry, &unsaved, slug, &mut HashSet::new())?
+            );
+        }
+    }
+
+    if exists && !args.force {
+        let dirty = worktree::dirty_count(path).with_context(|| {
+            format!(
+                "failed to check git status for worktree {} before closing '{slug}'",
+                path.display()
+            )
+        })?;
+        if dirty > 0 {
+            bail!(
+                "refusing to close '{slug}': worktree {} has {dirty} uncommitted file(s); commit or stash changes first, or pass --force to discard this run's own changes (or --keep-worktree)",
+                path.display()
+            );
+        }
+        if worktree::has_submodules(path)? {
+            bail!(
+                "refusing to close '{slug}': worktree {} has submodules, and git only removes it with --force; push any commit made inside them, then run `vesapa-galaxy close {slug} --force` (or pass --keep-worktree)",
+                path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Gives each of `commits` a branch with a free name.
+fn save_command(
+    repo: &Path,
+    entry: &WorktreeEntry,
+    commits: &[String],
+    slug: &str,
+    taken: &mut HashSet<String>,
+) -> Result<String> {
+    let mut commands = Vec::new();
+    for commit in commits {
+        let mut name = format!("orq/{slug}-saved");
+        let mut n = 2;
+        while git_branch_exists(repo, &name)? || !taken.insert(name.clone()) {
+            name = format!("orq/{slug}-saved-{n}");
+            n += 1;
+        }
+        // `HEAD` and not its id: the user may have to commit first
+        let (dir, commit) = if entry.head.as_ref() == Some(commit) && entry.path.is_dir() {
+            (entry.path.as_path(), "HEAD")
+        } else {
+            (repo, commit.as_str())
+        };
+        commands.push(format!("git -C {} branch {name} {commit}", quote(dir)));
+    }
+    Ok(commands.join(" && "))
+}
+
+/// A free path beside the worktree, for work that must leave it.
+fn refuge(worktree: &Path, slug: &str, name: &Path, taken: &mut HashSet<PathBuf>) -> PathBuf {
+    let parent = worktree.parent().unwrap_or(worktree);
+    let name = name.file_name().unwrap_or_default().to_string_lossy();
+    (1..)
+        .map(|n| match n {
+            1 => parent.join(format!("{slug}-{name}")),
+            n => parent.join(format!("{slug}-{name}-{n}")),
+        })
+        .find(|p| fs::symlink_metadata(p).is_err() && taken.insert(p.clone()))
+        .expect("there is always a free name")
+}
+
+/// Other checkouts and child work inside the run's worktree, which removing it would delete
+/// (skipped only by `--keep-worktree`, never by `--force`).
+fn nested_checkout_blockers(
+    tree: &RunTree,
+    slug: &str,
+    git: &GitState,
+    blockers: &mut Vec<CloseBlocker>,
+) -> Result<()> {
+    let GitState::Worktree {
+        path,
+        repo,
+        all,
+        entry,
+    } = git
+    else {
+        return Ok(());
+    };
+    // Not a worktree of its own: `check_worktree_removable` refuses, and says why
+    let exists = fs::symlink_metadata(path).is_ok();
+    if matches!(entry, Some((0, _))) || (entry.is_none() && exists) {
+        return Ok(());
+    }
+    let own = worktree::canonical(path);
+    let keep = format!("(or pass `--keep-worktree` to keep '{slug}'s worktree)");
+    let mut taken = HashSet::new();
+
+    let mut nested: Vec<(PathBuf, &WorktreeEntry)> = all
+        .iter()
+        .map(|e| (worktree::canonical(&e.path), e))
+        .filter(|(p, _)| *p != own && p.starts_with(&own))
+        .collect();
+    // Deepest first: removing an outer worktree would take the inner ones with it
+    nested.sort_by_key(|(p, _)| std::cmp::Reverse(p.components().count()));
+    let mut taken_branches = HashSet::new();
+    for (canonical, entry) in &nested {
+        let mut unsaved = worktree::unsaved_commits(repo, entry, None)?;
+        let dirty = if worktree::has_own_git_dir(canonical) {
+            worktree::dirty_count(canonical)?
+        } else {
+            0
+        };
+        // What is committed on a detached HEAD, following the advice, needs a branch too
+        if let Some(head) = entry.head.as_ref()
+            && dirty > 0
+            && entry.branch.is_none()
+            && !unsaved.contains(head)
+        {
+            unsaved.insert(0, head.clone());
+        }
+        let save = save_command(repo, entry, &unsaved, slug, &mut taken_branches)?;
+        blockers.push(registered_worktree_blocker(
+            tree, repo, canonical, entry, dirty, &save, &keep,
+        ));
+    }
+
+    if !worktree::has_own_git_dir(path) {
+        return Ok(());
+    }
+    let scan = worktree::scan(&own)?;
+    for checkout in &scan.repositories {
+        if nested.iter().any(|(p, _)| p == checkout) {
+            continue;
+        }
+        let dest = refuge(path, slug, checkout, &mut taken);
+        let repair = if worktree::is_linked_worktree(checkout) {
+            format!(" && git -C {} worktree repair", quote(&dest))
+        } else {
+            String::new()
+        };
+        blockers.push(CloseBlocker {
+            detail: format!("another git checkout or repository at {}", quote(checkout)),
+            action: format!(
+                "move it out with `mv {} {}{repair}`, or delete it if you do not need it {keep}",
+                quote(checkout),
+                quote(&dest)
+            ),
+        });
+    }
+
+    let orq_dir = path.join(".orq");
+    match fs::symlink_metadata(&orq_dir) {
+        Ok(meta) if meta.file_type().is_symlink() => blockers.push(CloseBlocker {
+            detail: format!("symlinked .orq path inside worktree at {}", quote(&orq_dir)),
+            action: format!("inspect it and run `rm {}` first {keep}", quote(&orq_dir)),
+        }),
+        Ok(meta) if meta.is_dir() => {
+            let mut names = fs::read_dir(&orq_dir)
+                .and_then(|entries| {
+                    entries
+                        .map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
+                        .collect::<io::Result<Vec<_>>>()
+                })
+                .with_context(|| format!("failed to read {}", orq_dir.display()))?;
+            names.sort();
+            let has_checkouts = nested
+                .iter()
+                .map(|(p, _)| p)
+                .chain(&scan.repositories)
+                .any(|p| p.starts_with(own.join(".orq")));
+            if !names.is_empty() {
+                blockers.push(CloseBlocker {
+                    detail: format!(
+                        "non-empty .orq/ directory at {} (entries: {})",
+                        quote(&orq_dir),
+                        names.join(", ")
+                    ),
+                    action: if has_checkouts {
+                        format!("deal with the checkouts inside it first, then look at what is left {keep}")
+                    } else {
+                        format!(
+                            "move what is left there out with `mv {} {}`, or delete it if you do not need it {keep}",
+                            quote(&orq_dir),
+                            quote(&refuge(path, slug, Path::new("orq"), &mut taken))
+                        )
+                    },
+                });
+            }
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err).with_context(|| format!("failed to inspect {}", orq_dir.display()));
+        }
+    }
+
+    // That folder is not this run's: say what is wrong, but never advise to change it
+    if let (Some(why), Some(parent)) = (worktree::pinned_by_parent(&own), own.parent()) {
+        blockers.push(CloseBlocker {
+            detail: format!("the worktree cannot be removed from {}", quote(parent)),
+            action: format!(
+                "{why}; run `vesapa-galaxy close {slug} --keep-worktree` to close the run and leave the worktree there"
+            ),
+        });
+    }
+    if let Some(first) = scan.stuck.first() {
+        let uid = worktree::current_uid();
+        let is_foreign = |p: &PathBuf| fs::symlink_metadata(p).is_ok_and(|m| m.uid() != uid);
+        let chown = if scan.stuck.iter().any(is_foreign) {
+            format!("sudo chown -R {uid} {} && ", quote(&own))
+        } else {
+            String::new()
+        };
+        blockers.push(CloseBlocker {
+            detail: format!(
+                "{} folder(s) this user cannot empty, like {}",
+                scan.stuck.len(),
+                quote(first)
+            ),
+            action: format!("run `{chown}chmod -R u+rwX {}` first {keep}", quote(&own)),
+        });
+    }
+    Ok(())
+}
+
+fn registered_worktree_blocker(
+    tree: &RunTree,
+    repo: &Path,
+    canonical: &Path,
+    entry: &WorktreeEntry,
+    dirty: usize,
+    save: &str,
+    keep: &str,
+) -> CloseBlocker {
+    let exists = canonical.is_dir();
+    let run = tree
+        .metas
+        .iter()
+        .find(|(_, m)| worktree::canonical(&m.worktree) == canonical)
+        .map(|(run, _)| run);
+    let (repo, path) = (quote(repo), quote(&entry.path));
+    let (force, push) = if exists && worktree::has_submodules(canonical).unwrap_or(false) {
+        (
+            " --force",
+            "push any commit made inside its submodules, then ",
+        )
+    } else {
+        ("", "")
+    };
+    let mut command = String::new();
+    if !save.is_empty() {
+        let _ = write!(command, "{save} && ");
+    }
+    if entry.locked {
+        let _ = write!(command, "git -C {repo} worktree unlock {path} && ");
+    }
+    match run {
+        Some(run) => {
+            let _ = write!(command, "vesapa-galaxy close {run}{force}");
+        }
+        None => {
+            let _ = write!(command, "git -C {repo} worktree remove{force} {path}");
+        }
+    }
+    let first = if dirty > 0 {
+        format!("commit its {dirty} uncommitted file(s) or move them away, then {push}")
+    } else {
+        push.to_string()
+    };
+    let branch = match entry.branch.as_deref() {
+        Some(branch) => format!("branch {branch}"),
+        None => "detached HEAD".to_string(),
+    };
+    CloseBlocker {
+        detail: format!(
+            "nested git worktree at {path} ({}{branch}{}{})",
+            run.map(|r| format!("run '{r}', ")).unwrap_or_default(),
+            if entry.locked { ", locked" } else { "" },
+            if exists { "" } else { ", folder already gone" }
+        ),
+        action: format!("{first}run `{command}` first {keep}"),
+    }
 }
 
 fn inspect_git_worktree(worktree: &Path) -> Option<GitWorktreeStatus> {
-    let changed_files = check_worktree_dirty_count(worktree).ok()?;
+    let changed_files = worktree::dirty_count(worktree).ok()?;
     let dirty = changed_files > 0;
 
     let branch = git_stdout_opt(worktree, &["rev-parse", "--abbrev-ref", "HEAD"])?;
@@ -1365,15 +1904,13 @@ fn ensure_config_projects_dir(paths: &Paths) -> Result<()> {
             Ok(())
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            DirBuilder::new()
-                .mode(0o700)
-                .create(&projects_dir)
-                .with_context(|| {
-                    format!(
-                        "failed to create projects directory {}",
-                        projects_dir.display()
-                    )
-                })?;
+            // Another run may be closing at the same time
+            create_dir(&projects_dir, 0o700).with_context(|| {
+                format!(
+                    "failed to create projects directory {}",
+                    projects_dir.display()
+                )
+            })?;
             fs::set_permissions(&projects_dir, fs::Permissions::from_mode(0o700)).with_context(
                 || {
                     format!(
@@ -1393,7 +1930,14 @@ fn ensure_config_projects_dir(paths: &Paths) -> Result<()> {
     }
 }
 
-fn prune_tmp_dir(tmp_dir: &Path) -> Result<(usize, usize)> {
+#[derive(Debug, Default)]
+struct Pruned {
+    pruned: usize,
+    kept: usize,
+    repositories: Vec<PathBuf>,
+}
+
+fn prune_tmp_dir(tmp_dir: &Path) -> Result<Pruned> {
     match fs::symlink_metadata(tmp_dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -1409,25 +1953,25 @@ fn prune_tmp_dir(tmp_dir: &Path) -> Result<(usize, usize)> {
                 );
             }
         }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok((0, 0)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Pruned::default()),
         Err(err) => {
             return Err(err)
                 .with_context(|| format!("failed to inspect tmp directory {}", tmp_dir.display()));
         }
     }
 
-    let mut pruned = 0usize;
-    let mut kept = 0usize;
-    prune_dir_recursive(tmp_dir, true, &mut pruned, &mut kept)?;
-    Ok((pruned, kept))
+    let mut report = Pruned::default();
+    prune_dir_recursive(tmp_dir, true, &mut report)?;
+    report.repositories.sort();
+    Ok(report)
 }
 
-fn prune_dir_recursive(
-    dir: &Path,
-    is_tmp_root: bool,
-    pruned: &mut usize,
-    kept: &mut usize,
-) -> Result<()> {
+fn prune_dir_recursive(dir: &Path, is_tmp_root: bool, report: &mut Pruned) -> Result<()> {
+    // Deleting the binary files of a repository would break it
+    if worktree::is_repository(dir) {
+        report.repositories.push(dir.to_path_buf());
+        return Ok(());
+    }
     let entries =
         fs::read_dir(dir).with_context(|| format!("failed to read directory {}", dir.display()))?;
 
@@ -1445,9 +1989,9 @@ fn prune_dir_recursive(
         // Keep tmp/.keep (file or directory) completely untouched
         if is_tmp_root && entry.file_name() == ".keep" {
             if meta.file_type().is_file() {
-                *kept += 1;
+                report.kept += 1;
             } else if meta.file_type().is_dir() {
-                *kept += count_regular_files_no_follow(&path)?;
+                report.kept += count_regular_files_no_follow(&path)?;
             }
             continue;
         }
@@ -1456,12 +2000,12 @@ fn prune_dir_recursive(
             // Unlink symlink directly without ever following or touching its target
             fs::remove_file(&path)
                 .with_context(|| format!("failed to unlink symlink {}", path.display()))?;
-            *pruned += 1;
+            report.pruned += 1;
             continue;
         }
 
         if meta.file_type().is_dir() {
-            prune_dir_recursive(&path, false, pruned, kept)?;
+            prune_dir_recursive(&path, false, report)?;
             let is_empty = fs::read_dir(&path)
                 .with_context(|| format!("failed to re-read directory {}", path.display()))?
                 .next()
@@ -1477,9 +2021,9 @@ fn prune_dir_recursive(
             if should_prune_file(&path, meta.len())? {
                 fs::remove_file(&path)
                     .with_context(|| format!("failed to delete {}", path.display()))?;
-                *pruned += 1;
+                report.pruned += 1;
             } else {
-                *kept += 1;
+                report.kept += 1;
             }
             continue;
         }
@@ -1487,7 +2031,7 @@ fn prune_dir_recursive(
         // Remove non-regular entries (FIFOs, sockets) without opening them
         fs::remove_file(&path)
             .with_context(|| format!("failed to remove special file {}", path.display()))?;
-        *pruned += 1;
+        report.pruned += 1;
     }
 
     Ok(())
@@ -1531,33 +2075,29 @@ fn should_prune_file(path: &Path, len: u64) -> Result<bool> {
     Ok(std::str::from_utf8(&bytes).is_err())
 }
 
-fn stop_and_remove_hc(
-    hc: &HcClient,
-    slug: &str,
-    hc_detail: Option<&HcTerminalDetail>,
-) -> Result<(bool, bool)> {
-    let Some(detail) = hc_detail else {
+fn stop_and_remove_hc(hc: &HcClient, terminal: Option<&HcTerminalDetail>) -> Result<(bool, bool)> {
+    let Some(terminal) = terminal else {
         return Ok((false, false));
     };
-
-    let is_finished = detail.state.as_deref() == Some("finished");
-    let killed = if is_finished {
+    let killed = if terminal.state.as_deref() == Some("finished") {
         false
     } else {
-        hc.kill(slug)?;
-        true
+        match hc.kill(&terminal.address) {
+            Ok(()) => true,
+            Err(err) if is_not_found(&err) => return Ok((false, false)),
+            Err(err) => return Err(err),
+        }
     };
-
-    let removed = rm_hc_with_retry(hc, slug)?;
+    let removed = rm_hc_with_retry(hc, &terminal.address)?;
     Ok((killed, removed))
 }
 
-fn rm_hc_with_retry(hc: &HcClient, slug: &str) -> Result<bool> {
+fn rm_hc_with_retry(hc: &HcClient, address: &str) -> Result<bool> {
     let mut last_err = None;
     for attempt in 0..HC_RM_MAX_ATTEMPTS {
-        match hc.rm(slug) {
+        match hc.rm(address) {
             Ok(()) => return Ok(true),
-            Err(err) if is_hc_not_found_error(&err) => return Ok(false),
+            Err(err) if is_not_found(&err) => return Ok(false),
             Err(err) => {
                 last_err = Some(err);
                 if attempt + 1 < HC_RM_MAX_ATTEMPTS {
@@ -1567,33 +2107,7 @@ fn rm_hc_with_retry(hc: &HcClient, slug: &str) -> Result<bool> {
             }
         }
     }
-    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("`{} rm {slug}` failed", hc.bin())))
-}
-
-fn remove_git_worktree(repo_root: &Path, worktree: &Path, force: bool) -> Result<()> {
-    let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(repo_root).args(["worktree", "remove"]);
-    if force {
-        cmd.arg("--force");
-    }
-    cmd.arg(worktree);
-
-    let output = cmd.output().with_context(|| {
-        format!(
-            "failed to run `git worktree remove` for {} in {}",
-            worktree.display(),
-            repo_root.display()
-        )
-    })?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        bail!(
-            "`git -C {} worktree remove {}` failed: {stderr}",
-            repo_root.display(),
-            worktree.display()
-        );
-    }
-    Ok(())
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("`{} rm {address}` failed", hc.bin())))
 }
 
 fn git_branch_exists(repo_root: &Path, branch: &str) -> Result<bool> {
@@ -1675,25 +2189,6 @@ mod tests {
     }
 
     #[test]
-    fn test_is_hc_not_found_error_distinguishes_missing_terminal_from_exec_errors() {
-        assert!(is_hc_not_found_error(&anyhow::anyhow!(
-            "`hc get` failed (exit status: 1): terminal 'foo' not found"
-        )));
-        assert!(is_hc_not_found_error(&anyhow::anyhow!(
-            "`hc get` failed (exit status: 1): no such terminal"
-        )));
-        assert!(!is_hc_not_found_error(&anyhow::anyhow!(
-            "failed to execute `hc get`: No such file or directory"
-        )));
-        assert!(!is_hc_not_found_error(&anyhow::anyhow!(
-            "failed to parse `hc get foo` JSON output"
-        )));
-        assert!(!is_hc_not_found_error(&anyhow::anyhow!(
-            "`hc get` failed (exit status: 1): connection refused"
-        )));
-    }
-
-    #[test]
     fn test_format_learnings_entry_matches_expected_markdown() {
         let formatted = format_learnings_entry(
             "2026-12-17",
@@ -1718,9 +2213,9 @@ mod tests {
         let nul_file = tmp.path().join("bin.dat");
         fs::write(&nul_file, b"abc\x00def").unwrap();
 
-        let (pruned, kept) = prune_tmp_dir(tmp.path()).unwrap();
-        assert_eq!(pruned, 1);
-        assert_eq!(kept, 2);
+        let report = prune_tmp_dir(tmp.path()).unwrap();
+        assert_eq!(report.pruned, 1);
+        assert_eq!(report.kept, 2);
         assert!(dot_keep_file.exists());
         assert!(small_text.exists());
         assert!(!nul_file.exists());

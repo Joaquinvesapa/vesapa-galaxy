@@ -615,3 +615,110 @@ test("projects keep their angle, and the one that grew is the one that moves", (
   assert.equal(run([item("a", 60), item("b", 190), item("c", 60)]).trouble, 0);
   assert.equal(memory.get("a").angle, before);
 });
+
+test("verifiers render as probes around the reviewed moon (or planet when gone) and both panels link each other with escaping", () => {
+  const nowMs = Date.parse("2026-12-17T12:00:00Z");
+  const raw = {
+    generated_at: "2026-12-17T12:00:00Z",
+    centrals: [],
+    projects: [{ id: "vesapa-galaxy", planet: "Saturno", last_activity: "2026-12-17T11:55:00Z" }],
+    workers: [
+      {
+        slug: "feat-impl",
+        alias: "Titán",
+        project: "vesapa-galaxy",
+        role: "worker",
+        live: true,
+        state: "working",
+        steps: [7, 7],
+        created_at: "2026-12-17T11:00:00Z",
+      },
+      {
+        slug: 'ver"><img src=x onerror=alert("v")>',
+        alias: "Cassini",
+        project: "vesapa-galaxy",
+        role: "worker",
+        reviews: "feat-impl",
+        live: true,
+        state: "working",
+        steps: [5, 12],
+        created_at: "2026-12-17T11:20:00Z",
+      },
+      {
+        slug: "ver-orphan",
+        alias: "Huygens",
+        project: "vesapa-galaxy",
+        role: "worker",
+        reviews: 'gone"><script>alert("r")</script>',
+        live: true,
+        state: "working",
+        steps: [7, 3],
+        created_at: "2026-12-17T11:30:00Z",
+      },
+    ],
+    closed: [],
+  };
+
+  const adapted = Galaxy.adaptLiveState(raw, nowMs);
+  const bySlug = Object.fromEntries(adapted.workers.map((w) => [w._rawId, w]));
+
+  // 7/7 stays working (does not mean finished); invalid [7, 3] becomes null.
+  assert.equal(bySlug["feat-impl"].state, "working");
+  assert.deepEqual(bySlug["feat-impl"].steps, [7, 7]);
+  assert.equal(bySlug["feat-impl"].kind, "worker");
+  assert.ok(Galaxy.workerLabel(bySlug["feat-impl"]).includes("7/7"));
+
+  // A worker with `reviews` becomes kind "verificador" even when `role` is "worker".
+  const ver = bySlug['ver"><img src=x onerror=alert("v")>'];
+  const orphan = bySlug["ver-orphan"];
+  assert.equal(ver.kind, "verificador");
+  assert.equal(orphan.kind, "verificador");
+  assert.equal(orphan.steps, null);
+
+  // Probe SVG renders solar cells (capped at 6 cells even for 5/12) and moon phase renders full disc for 7/7.
+  const probeSvg = Galaxy.shapeOf(ver, 14);
+  assert.ok(probeSvg.includes("bus"), "verifier must render as a probe");
+  assert.equal((probeSvg.match(/class="cell/g) || []).length, 6);
+  assert.ok(Galaxy.shapeOf(bySlug["feat-impl"], 18).includes("<path class=\"lit\""));
+
+  // Layout puts `ver` around `feat-impl` and hangs `ver-orphan` directly from the planet.
+  const { groups, plain } = Layout.family(adapted.workers);
+  assert.deepEqual(
+    groups.map((g) => [g.host._rawId, g.own.map((w) => w._rawId)]),
+    [["feat-impl", [ver._rawId]]]
+  );
+  assert.deepEqual(plain.map((w) => w._rawId), ["ver-orphan"]);
+
+  // Panel of each says who reviews whom, with full HTML escaping.
+  const targetPanel = Galaxy.renderPanelHtml(bySlug["feat-impl"], adapted, nowMs, { isLive: true });
+  const verPanel = Galaxy.renderPanelHtml(ver, adapted, nowMs, { isLive: true });
+  const orphanPanel = Galaxy.renderPanelHtml(orphan, adapted, nowMs, { isLive: true });
+  assertNoUnescapedMarkup(targetPanel, "reviewed panel");
+  assertNoUnescapedMarkup(verPanel, "verifier panel");
+  assertNoUnescapedMarkup(orphanPanel, "orphan verifier panel");
+
+  assert.ok(targetPanel.includes("<dt>Revisado por</dt>"));
+  assert.ok(targetPanel.includes("&lt;img src=x onerror=alert(&quot;v&quot;)&gt;"));
+  assert.ok(verPanel.includes("<dt>Revisa a</dt>"));
+  assert.ok(verPanel.includes("feat-impl"));
+  assert.ok(orphanPanel.includes("<dt>Revisa a</dt>"));
+  assert.ok(orphanPanel.includes("&lt;script&gt;alert(&quot;r&quot;)&lt;/script&gt;"));
+
+  // List also escapes `reviews`
+  const listHtml = Galaxy.renderListHtml(adapted, nowMs, { isLive: true });
+  assertNoUnescapedMarkup(listHtml, "list with verifiers");
+  assert.ok(listHtml.includes("revisa feat-impl"));
+  assert.ok(listHtml.includes("revisa gone&quot;&gt;&lt;script&gt;alert(&quot;r&quot;)&lt;/script&gt;"));
+
+  // Invalid steps shapes all normalize to null.
+  for (const bad of [[7, 3], [1, 0], [0, 0], [100, 100], [1, 100], [-1, 5], [1.5, 5], ["3", "7"], [1, 2, 3]]) {
+    const s = Galaxy.adaptLiveState({
+      generated_at: "2026-12-17T12:00:00Z",
+      centrals: [],
+      projects: [],
+      workers: [{ slug: "w", state: "working", steps: bad }],
+      closed: [],
+    }, nowMs);
+    assert.equal(s.workers[0].steps, null, `expected null for steps=${JSON.stringify(bad)}`);
+  }
+});

@@ -63,6 +63,7 @@ fn map_cmd(tmp: &Path, hc_bin: &Path) -> Command {
         .env_remove("VESAPA_GALAXY_XDG_OPEN_BIN")
         .env_remove("VESAPA_GALAXY_CONFIG_DIR")
         .env_remove("VESAPA_GALAXY_DATA_DIR")
+        .env_remove("VESAPA_GALAXY_REAL_HOME")
         .env_remove("VESAPA_GALAXY_MAP_IDLE_MS")
         .env_remove("VESAPA_GALAXY_MAP_STARTUP_MS")
         .env_remove("VESAPA_GALAXY_MAP_DEBOUNCE_MS")
@@ -1489,4 +1490,210 @@ fn test_map_replaces_the_server_of_another_build_and_never_signals_a_stranger() 
     assert!(untouched, "a process that is not our server was signalled");
     assert!(!out.status.success(), "the port is still taken");
     assert!(proc_alive(pid_of(&third)));
+}
+
+#[test]
+fn test_map_sse_pushes_progress_label_updates() {
+    let tmp = TempDir::new().unwrap();
+    let snap_file = tmp.path().join("snapshot.json");
+    let trigger_file = tmp.path().join("trigger.txt");
+
+    let make_snap = |seq: u64, progress: Option<&str>| {
+        let mut labels = serde_json::json!({
+            "galaxy": "1",
+            "repo": "demo",
+            "role": "worker",
+            "runtime": "agy"
+        });
+        if let Some(p) = progress {
+            labels["progress"] = Value::from(p);
+        }
+        serde_json::json!({
+            "seq": seq,
+            "terminals": [{
+                "address": "t1",
+                "name": "worker-steps",
+                "labels": labels,
+                "state": "live",
+                "status": {"app": "antigravity", "state": "working"},
+                "turn": 2
+            }]
+        })
+    };
+
+    fs::write(&snap_file, format!("{}\n", make_snap(1, None))).unwrap();
+
+    let hc_script = format!(
+        r#"#!/usr/bin/env sh
+set -eu
+cat "{snap}"
+last=""
+while true; do
+  if [ -f "{trig}" ]; then
+    cur=$(cat "{trig}")
+    if [ "$cur" != "$last" ]; then
+      last="$cur"
+      printf '{{"seq":2,"event":"labels","terminal":"t1"}}\n'
+    fi
+  fi
+  sleep 0.05
+done
+"#,
+        snap = snap_file.display(),
+        trig = trigger_file.display(),
+    );
+    let hc = write_executable(tmp.path(), "stub-hc-progress", &hc_script);
+
+    let port = free_port();
+    let mut cmd = map_cmd(tmp.path(), &hc);
+    cmd.env("VESAPA_GALAXY_MAP_DEBOUNCE_MS", "60")
+        .env("VESAPA_GALAXY_MAP_POLL_MS", "60000")
+        .env("VESAPA_GALAXY_MAP_IDLE_MS", "400")
+        .arg("--port")
+        .arg(port.to_string())
+        .arg("--no-open");
+    assert!(run_output(cmd).status.success());
+
+    let rec = read_server_record(tmp.path());
+    let _guard = PidCleanupGuard {
+        pid: rec["pid"].as_u64().unwrap() as u32,
+    };
+    let (_resp, cookie) = exchange_token_for_cookie(port, rec["token"].as_str().unwrap());
+    let mut sse = connect_sse(port, &cookie);
+
+    let (ev, data) = read_sse_frame(&mut sse, Duration::from_secs(3)).expect("initial state");
+    assert_eq!(ev, "state");
+    let v1: Value = serde_json::from_str(&data).unwrap();
+    assert_eq!(v1["workers"][0]["steps"], Value::Null);
+    assert_eq!(v1["workers"][0]["state"], "working");
+
+    // Helper to wait for the next `state` SSE event (skipping heartbeat comments).
+    let next_state = |reader: &mut BufReader<TcpStream>| -> Value {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if let Some((e, d)) = read_sse_frame(reader, Duration::from_secs(1))
+                && e == "state"
+            {
+                return serde_json::from_str(&d).unwrap();
+            }
+        }
+        panic!("timed out waiting for SSE state event");
+    };
+
+    // Label changes to progress=3/7 -> pushed to open page
+    fs::write(&snap_file, format!("{}\n", make_snap(2, Some("3/7")))).unwrap();
+    fs::write(&trigger_file, "step-3").unwrap();
+    let v2 = next_state(&mut sse);
+    assert_eq!(v2["workers"][0]["steps"], serde_json::json!([3, 7]));
+    assert_eq!(v2["workers"][0]["state"], "working");
+
+    // Label changes to progress=7/7 -> still working, not review
+    fs::write(&snap_file, format!("{}\n", make_snap(3, Some("7/7")))).unwrap();
+    fs::write(&trigger_file, "step-7").unwrap();
+    let v3 = next_state(&mut sse);
+    assert_eq!(v3["workers"][0]["steps"], serde_json::json!([7, 7]));
+    assert_eq!(v3["workers"][0]["state"], "working");
+}
+
+#[test]
+fn test_map_verifiers_expose_reviews_and_receive_probe_aliases() {
+    let tmp = TempDir::new().unwrap();
+    let snap = serde_json::json!({
+        "seq": 1,
+        "terminals": [
+            {
+                "address": "t1",
+                "name": "feat-impl",
+                "labels": {
+                    "galaxy": "1",
+                    "repo": "vesapa-galaxy",
+                    "role": "worker",
+                    "runtime": "agy",
+                    "progress": "3/7"
+                },
+                "state": "live",
+                "status": {"app": "antigravity", "state": "working"},
+                "turn": 2
+            },
+            {
+                "address": "t2",
+                "name": "verify-feat",
+                "labels": {
+                    "galaxy": "1",
+                    "repo": "vesapa-galaxy",
+                    "role": "worker",
+                    "runtime": "agy",
+                    "reviews": "feat-impl",
+                    "progress": "2/4"
+                },
+                "state": "live",
+                "status": {"app": "antigravity", "state": "working"},
+                "turn": 1
+            }
+        ]
+    });
+    let snap_file = tmp.path().join("snapshot.json");
+    fs::write(&snap_file, format!("{snap}\n")).unwrap();
+    let hc = write_executable(
+        tmp.path(),
+        "stub-hc-verifiers",
+        &format!(
+            "#!/usr/bin/env sh\ncat \"{}\"\nexec sleep 60\n",
+            snap_file.display()
+        ),
+    );
+
+    let port = free_port();
+    let mut cmd = map_cmd(tmp.path(), &hc);
+    cmd.env("VESAPA_GALAXY_MAP_IDLE_MS", "400")
+        .arg("--port")
+        .arg(port.to_string())
+        .arg("--no-open");
+    assert!(run_output(cmd).status.success());
+
+    let rec = read_server_record(tmp.path());
+    let _guard = PidCleanupGuard {
+        pid: rec["pid"].as_u64().unwrap() as u32,
+    };
+    let (_resp, cookie) = exchange_token_for_cookie(port, rec["token"].as_str().unwrap());
+    let mut sse = connect_sse(port, &cookie);
+    let (ev, data) = read_sse_frame(&mut sse, Duration::from_secs(3)).expect("initial state");
+    assert_eq!(ev, "state");
+    let state: Value = serde_json::from_str(&data).unwrap();
+    let by_slug: std::collections::HashMap<&str, &Value> = state["workers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| (w["slug"].as_str().unwrap(), w))
+        .collect();
+
+    assert_eq!(state["projects"][0]["planet"], "Saturno");
+    assert_eq!(by_slug["feat-impl"]["alias"], "Titán");
+    assert_eq!(by_slug["feat-impl"]["steps"], serde_json::json!([3, 7]));
+    assert_eq!(by_slug["feat-impl"]["reviews"], Value::Null);
+    assert_eq!(by_slug["verify-feat"]["alias"], "Cassini");
+    assert_eq!(by_slug["verify-feat"]["reviews"], "feat-impl");
+    assert_eq!(by_slug["verify-feat"]["steps"], serde_json::json!([2, 4]));
+
+    // `map --json` also exposes `reviews`, `steps`, and the saved probe alias
+    let once_hc = write_executable(
+        tmp.path(),
+        "stub-hc-verifiers-once",
+        &format!("#!/usr/bin/env sh\ncat \"{}\"\n", snap_file.display()),
+    );
+    let out = run_map_json(tmp.path(), &once_hc);
+    assert!(out.status.success());
+    let json_state: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let json_by_slug: std::collections::HashMap<&str, &Value> = json_state["workers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| (w["slug"].as_str().unwrap(), w))
+        .collect();
+    assert_eq!(json_by_slug["verify-feat"]["reviews"], "feat-impl");
+    assert_eq!(json_by_slug["verify-feat"]["alias"], "Cassini");
+    assert_eq!(
+        json_by_slug["verify-feat"]["steps"],
+        serde_json::json!([2, 4])
+    );
 }

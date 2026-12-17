@@ -109,10 +109,10 @@
 
   const sanitizeSteps = (rawSteps) => {
     if (!Array.isArray(rawSteps) || rawSteps.length !== 2) return null;
-    const done = Number(rawSteps[0]);
-    const total = Number(rawSteps[1]);
-    if (!Number.isFinite(done) || !Number.isFinite(total) || total <= 0) return null;
-    return [Math.max(0, Math.floor(done)), Math.floor(total)];
+    const [done, total] = rawSteps;
+    if (!Number.isInteger(done) || !Number.isInteger(total)) return null;
+    if (total < 1 || total > 99 || done < 0 || done > total) return null;
+    return [done, total];
   };
 
   // Every string from live state is escaped here once before it reaches any HTML template.
@@ -128,7 +128,7 @@
       const rawParent = rw && rw.parent != null ? String(rw.parent) : "";
       const rawReviews = rw && rw.reviews != null ? String(rw.reviews) : "";
       const state = rw && hasOwn(STATE, rw.state) ? rw.state : "stopped";
-      const kind = mapRoleToKind(rw && rw.role);
+      const kind = rawReviews ? "verificador" : mapRoleToKind(rw && rw.role);
       const rawAsk = rw && rw.ask;
       const ask = state === "needs" ? (hasOwn(ASK_LABEL, rawAsk) ? ASK_LABEL[rawAsk] : STATE.needs.label) : "";
       const now = state === "working" && rw && rw.message ? escapeHtml(rw.message) : "";
@@ -304,7 +304,11 @@
 
   // Verifier: a probe. Its solar cells light up one by one, so it never borrows the moon's phase.
   const probeShape = (w, r) => {
-    const on = w.state === "working", [done, total] = (on && w.steps) || [on ? 6 : 0, 6];
+    const on = w.state === "working", [rawDone, rawTotal] = (on && w.steps) || [on ? 6 : 0, 6];
+    const total = rawTotal > 6 ? 6 : rawTotal;
+    const done = rawTotal > 6
+      ? (rawDone >= rawTotal ? total : rawDone <= 0 ? 0 : Math.max(1, Math.min(total - 1, Math.round((rawDone / rawTotal) * total))))
+      : rawDone;
     const half = Math.ceil(total / 2), cw = f(r * 0.5), ch = f(r * 0.95), bw = f(r * 0.42);
     let cells = "";
     for (let i = 0; i < total; i++) {
@@ -423,6 +427,7 @@
     const liveMode = Boolean(opts.isLive);
     const p = sc.projects.find((x) => (liveMode ? x._rawId === w._rawProject : x.id === w.project));
     const kids = sc.workers.filter((x) => (liveMode ? x._rawParent === w._rawId : x.parent === w.id));
+    const reviewers = sc.workers.filter((x) => (liveMode ? x._rawReviews === w._rawId : x.reviews === w.id));
     const row = (k, v, cls = "") => (v ? `<div><dt>${k}</dt><dd class="${cls}">${v}</dd></div>` : "");
     const projectVal = w.project ? (p && p.planet ? `${w.project} <i>${p.planet}</i>` : w.project) : "";
     const runningVal = liveMode ? timeSince(w.createdAtMs, nowMs) : time(w.minutes);
@@ -461,6 +466,7 @@
         ${row("Te espera", waitingVal)}
         ${row("Depende de", w.parent, "mono")}
         ${row("Revisa a", w.reviews, "mono")}
+        ${row("Revisado por", reviewers.map((x) => x.id).join(", "), "mono")}
         ${row("Dirige a", kids.map((x) => x.id).join(", "), "mono")}
         ${row("Rama", w.branch, "mono")}
       </dl>

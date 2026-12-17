@@ -51,6 +51,7 @@ impl BrainCentralTestEnv {
             .env("VESAPA_GALAXY_CLAUDE_BIN", &self.fake_claude)
             .env("VESAPA_GALAXY_HERDR_APP_BIN", &self.fake_herdr_app)
             .env("FAKE_CAPTURE_DIR", &self.capture_dir)
+            .env_remove("VESAPA_GALAXY_REAL_HOME")
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("XDG_DATA_HOME")
             .arg("--config-dir")

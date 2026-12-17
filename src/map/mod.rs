@@ -129,6 +129,7 @@ pub struct WorkerEntry {
     pub terminal: Option<String>,
     pub live: bool,
     pub parent: Option<String>,
+    pub reviews: Option<String>,
     pub central: Option<String>,
     pub state: WorkerState,
     pub ask: Option<String>,
@@ -358,6 +359,11 @@ pub fn build_map_state(input: &MapInput) -> MapState {
             .and_then(|addr| worker_slug_by_addr.get(addr).copied())
             .filter(|&p_slug| p_slug != slug.as_str())
             .map(str::to_string);
+        let reviews = meta
+            .and_then(|m| non_empty(m.reviews.as_deref()))
+            .or_else(|| term.and_then(|t| non_empty(t.labels.get("reviews").map(String::as_str))))
+            .filter(|&r_slug| r_slug != slug.as_str())
+            .map(str::to_string);
         let central = resolve_central(
             term.map(|t| t.address.as_str()),
             parent_addr,
@@ -379,6 +385,9 @@ pub fn build_map_state(input: &MapInput) -> MapState {
             .map(str::to_string)
             .or_else(|| term.and_then(|t| format_unix_ms_rfc3339(t.created_ms)));
         let state_since = term.and_then(|t| format_unix_ms_rfc3339(t.status_ms));
+        let steps = term
+            .and_then(|t| t.labels.get("progress").map(String::as_str))
+            .and_then(parse_progress);
 
         workers.push(WorkerEntry {
             slug: slug.clone(),
@@ -390,13 +399,14 @@ pub fn build_map_state(input: &MapInput) -> MapState {
             terminal,
             live,
             parent,
+            reviews,
             central,
             state,
             ask,
             message,
             created_at,
             state_since,
-            steps: None,
+            steps,
         });
     }
     workers.sort_by(|a, b| a.slug.cmp(&b.slug));
@@ -577,6 +587,23 @@ fn sanitize_kind(raw: &str) -> Option<String> {
 
 fn non_empty(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn parse_progress(raw: &str) -> Option<[u32; 2]> {
+    let (done_str, total_str) = raw.split_once('/')?;
+    if done_str.is_empty()
+        || total_str.is_empty()
+        || !done_str.bytes().all(|b| b.is_ascii_digit())
+        || !total_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let done: u32 = done_str.parse().ok()?;
+    let total: u32 = total_str.parse().ok()?;
+    if !(1..=99).contains(&total) || done > total {
+        return None;
+    }
+    Some([done, total])
 }
 
 fn format_unix_ms_rfc3339(ms: Option<i64>) -> Option<String> {
@@ -833,8 +860,10 @@ mod tests {
             hc_name: slug.to_string(),
             machine: None,
             parent_terminal: None,
+            parent_run: Some(None),
             created_at: created_at.to_string(),
             closed_at: closed_at.map(str::to_string),
+            reviews: None,
             prompt_file: PathBuf::from(format!("/runs/{slug}/prompt.md")),
             report_file: PathBuf::from(format!("/runs/{slug}/report.md")),
             learnings_file: PathBuf::from(format!("/runs/{slug}/learnings.md")),
@@ -1343,5 +1372,137 @@ mod tests {
         );
         assert_eq!(parse_rfc3339_unix_secs("2025-02-29T00:00:00Z"), None);
         assert_eq!(parse_rfc3339_unix_secs("not-a-timestamp"), None);
+    }
+
+    #[test]
+    fn test_progress_label_parsing_and_seven_of_seven_stays_working() {
+        for (raw, expected) in [
+            ("0/1", Some([0, 1])),
+            ("0/7", Some([0, 7])),
+            ("3/7", Some([3, 7])),
+            ("7/7", Some([7, 7])),
+            ("12/34", Some([12, 34])),
+            ("99/99", Some([99, 99])),
+        ] {
+            assert_eq!(parse_progress(raw), expected, "valid progress: {raw:?}");
+        }
+
+        for bad in [
+            "7/3",
+            "a/b",
+            "1/0",
+            "0/0",
+            "100/100",
+            "1/100",
+            "1/2/3",
+            " 1/2",
+            "1/2 ",
+            "1 / 2",
+            "1/ 2",
+            " 3/7 ",
+            "<b>3/7</b>",
+            "<script>1/2</script>",
+            "-1/5",
+            "+1/5",
+            "1/",
+            "/5",
+            "",
+            "3",
+            "1.5/3",
+        ] {
+            assert_eq!(
+                parse_progress(bad),
+                None,
+                "bad progress must be None: {bad:?}"
+            );
+        }
+
+        let mut working_full = make_galaxy_terminal(
+            "t1",
+            Some("w-full"),
+            Some("live"),
+            status("working", None, None),
+            Some(3),
+        );
+        working_full
+            .labels
+            .insert("progress".to_string(), "7/7".to_string());
+
+        let mut bad_label = make_galaxy_terminal(
+            "t2",
+            Some("w-bad"),
+            Some("live"),
+            status("working", None, None),
+            Some(2),
+        );
+        bad_label
+            .labels
+            .insert("progress".to_string(), "7/3".to_string());
+
+        let map = build_map_state(&MapInput {
+            now_unix_secs: NOW_SECS,
+            brain_dir: PathBuf::from("/brain"),
+            brain_projects: vec![],
+            terminals: vec![working_full, bad_label],
+            disk_runs: vec![],
+            central_orders: BTreeMap::new(),
+        });
+
+        let by_slug: HashMap<&str, &WorkerEntry> =
+            map.workers.iter().map(|w| (w.slug.as_str(), w)).collect();
+        assert_eq!(by_slug["w-full"].steps, Some([7, 7]));
+        assert_eq!(
+            by_slug["w-full"].state,
+            WorkerState::Working,
+            "7/7 does not mean finished"
+        );
+        assert_eq!(by_slug["w-bad"].steps, None);
+    }
+
+    #[test]
+    fn test_reviews_field_from_meta_or_label_and_ignores_self() {
+        let mut from_label = make_galaxy_terminal(
+            "t1",
+            Some("ver-label"),
+            Some("live"),
+            status("working", None, None),
+            Some(1),
+        );
+        from_label
+            .labels
+            .insert("reviews".to_string(), "target-a".to_string());
+
+        let mut self_rev = make_galaxy_terminal(
+            "t2",
+            Some("ver-self"),
+            Some("live"),
+            status("working", None, None),
+            Some(1),
+        );
+        self_rev
+            .labels
+            .insert("reviews".to_string(), "ver-self".to_string());
+
+        let mut meta_ver = make_meta("ver-meta", "vesapa-galaxy", "2026-12-17T11:00:00Z", None);
+        meta_ver.reviews = Some("gone-run".to_string());
+
+        let map = build_map_state(&MapInput {
+            now_unix_secs: NOW_SECS,
+            brain_dir: PathBuf::from("/brain"),
+            brain_projects: vec![],
+            terminals: vec![from_label, self_rev],
+            disk_runs: vec![DiskRun {
+                slug: "ver-meta".to_string(),
+                meta: Some(meta_ver),
+                has_report: false,
+            }],
+            central_orders: BTreeMap::new(),
+        });
+
+        let by_slug: HashMap<&str, &WorkerEntry> =
+            map.workers.iter().map(|w| (w.slug.as_str(), w)).collect();
+        assert_eq!(by_slug["ver-label"].reviews.as_deref(), Some("target-a"));
+        assert_eq!(by_slug["ver-self"].reviews, None);
+        assert_eq!(by_slug["ver-meta"].reviews.as_deref(), Some("gone-run"));
     }
 }

@@ -44,8 +44,8 @@ fed by the real Central, projects and workers, updated live, with a click that t
 | To review | not working, `report.md` has content, no `closed_at` | yes |
 | Stopped without a report | not working, no report, no `closed_at` | yes, new state for the page |
 | Closed today, project age | `closed_at` | yes |
-| Steps `3/7` | nobody publishes it | phase 4 |
-| Verifier and what it reviews | no role or link today | phase 4 |
+| Steps `3/7` | `progress` label (`hc label <slug> progress=3/7`) | yes |
+| Verifier and what it reviews | `spawn --reviews <slug>` (`reviews` label and `meta.json`) | yes |
 | Leader with its own workers | `parent` works, but closing a leader can lose work | phase 5 |
 
 ## Phases
@@ -76,13 +76,13 @@ fed by the real Central, projects and workers, updated live, with a click that t
 - Done when: that check is clean or falls back to the list, and the user approves it with real work running.
 
 ### Phase 4: comfort
-- [ ] Button in `herdr-app` to open the map.
-- [ ] Steps: workers report with `hc label <slug> progress=3/7`; template text plus an exact permission rule for `agy`.
-- [ ] Verifiers: `spawn --reviews <slug>`, stored as a label and in `meta.json`.
+- [x] Button in `herdr-app` to open the map.
+- [x] Steps: workers report with `hc label <slug> progress=3/7`; template text plus an exact permission rule for `agy`.
+- [x] Verifiers: `spawn --reviews <slug>`, stored as a label and in `meta.json`.
 
 ### Phase 5: leaders
-- [ ] `[nested-close]`: `close` refuses when there are live children or nested worktrees with changes.
-- [ ] `[nested-spawn]`: resolve the main checkout when `--repo` is a worktree.
+- [x] `[nested-close]`: `close` refuses when there are live children or nested worktrees with changes.
+- [x] `[nested-spawn]`: resolve the main checkout when `--repo` is a worktree.
 - [ ] Live test with a `claude` leader and an `agy` leader.
 
 ## How the work is split

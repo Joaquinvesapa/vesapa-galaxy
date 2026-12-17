@@ -1,5 +1,10 @@
 use anyhow::{Context, Result, bail};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+
+/// Environment variable carrying the user's real `$HOME` into isolated `agy` child sessions
+/// where `HOME` points to an account profile directory.
+pub const REAL_HOME_ENV: &str = "VESAPA_GALAXY_REAL_HOME";
 
 /// Resolved filesystem locations for `vesapa-galaxy` v2.
 ///
@@ -23,10 +28,7 @@ impl Paths {
     ) -> Result<Self> {
         let real_home = match home_override {
             Some(path) => path,
-            None => std::env::var_os("HOME")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-                .context("HOME environment variable is not set")?,
+            None => resolve_real_home_with(|key| std::env::var_os(key))?,
         };
 
         let config_dir = match config_override {
@@ -83,6 +85,11 @@ impl Paths {
         Ok(self.runs_dir().join(slug))
     }
 
+    /// Lock files live outside `runs/<slug>/` so that they outlast the run they protect.
+    pub fn locks_dir(&self) -> PathBuf {
+        self.data_dir.join("locks")
+    }
+
     pub fn map_server_file(&self) -> PathBuf {
         self.data_dir.join("map-server.json")
     }
@@ -94,6 +101,24 @@ impl Paths {
     pub fn map_server_lock_file(&self) -> PathBuf {
         self.data_dir.join("map-server.lock")
     }
+}
+
+fn resolve_real_home_with<F>(mut get_env: F) -> Result<PathBuf>
+where
+    F: FnMut(&str) -> Option<OsString>,
+{
+    if let Some(candidate) = get_env(REAL_HOME_ENV)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute() && p.is_dir())
+    {
+        return Ok(candidate);
+    }
+
+    get_env("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .context("HOME environment variable is not set")
 }
 
 fn default_xdg_dir(env_key: &str, fallback: &Path) -> PathBuf {
@@ -179,5 +204,38 @@ mod tests {
                 "expected '{bad}' to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn test_resolve_real_home_uses_env_only_when_absolute_existing_dir() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let real_dir = tmp.path().join("real-home");
+        let isolated_dir = tmp.path().join("acct-1");
+        let regular_file = tmp.path().join("not-a-dir");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        std::fs::create_dir_all(&isolated_dir).unwrap();
+        std::fs::write(&regular_file, "x").unwrap();
+
+        let resolve = |real_env: Option<&str>| {
+            resolve_real_home_with(|key| match key {
+                REAL_HOME_ENV => real_env.map(OsString::from),
+                "HOME" => Some(isolated_dir.as_os_str().to_os_string()),
+                _ => None,
+            })
+            .unwrap()
+        };
+
+        // Valid absolute existing directory wins over isolated HOME
+        assert_eq!(resolve(Some(real_dir.to_str().unwrap())), real_dir);
+
+        // Unset, empty, relative, nonexistent, or file all fall back to HOME
+        assert_eq!(resolve(None), isolated_dir);
+        assert_eq!(resolve(Some("")), isolated_dir);
+        assert_eq!(resolve(Some("relative/path")), isolated_dir);
+        assert_eq!(
+            resolve(Some(tmp.path().join("does-not-exist").to_str().unwrap())),
+            isolated_dir
+        );
+        assert_eq!(resolve(Some(regular_file.to_str().unwrap())), isolated_dir);
     }
 }
