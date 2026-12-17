@@ -50,21 +50,37 @@
     const k = mini ? SIZE.mini : SIZE.full, dir = side === "r" ? 1 : -1, ringed = planet === "Saturno";
     const { groups, plain } = family(ws), [main, second] = groups;
     const base = ringed ? k.ringed : k.base;
-    const moons = new Map(), boxes = [];
-    let reachX = planetRadius(ws.length) * (ringed ? 1.9 : 1.1), reachY = planetRadius(ws.length) * 1.1, edge = 0;
+    const moons = new Map(), boxes = [], ids = (list) => list.map((w) => w._rawId);
 
-    memory.orbits = seats(plain.map((w) => w._rawId), memory.orbits);
+    // Which label goes on which row. Two columns keep a family together on one side and the rest on the other.
+    const kin = main ? [main.host, ...main.own] : [];
+    const columns = !split ? [[...kin, ...plain]] : main ? [kin, plain] : [0, 1].map((c) => {
+      memory.halves = seats(ids(plain), memory.halves);
+      return plain.filter((w) => memory.halves.get(w._rawId) % 2 === c);
+    });
+    const rowOf = new Map();
+    const cols = columns.map((list, c) => {
+      const key = `rows${split ? c : ""}`, at = memory[key] = seats(ids(list), memory[key]);
+      list.forEach((w) => rowOf.set(w._rawId, { row: ROWS[at.get(w._rawId)] ?? at.get(w._rawId), at: c ? -dir : dir }));
+      return { dir: c ? -dir : dir, at };
+    });
+    // A moon rests at the height of its label, so the hairlines start out without crossing.
+    const restAt = ({ row, at }, step) => (at > 0 ? row * step : 180 - row * step);
+
+    let reachX = planetRadius(ws.length) * (ringed ? 1.9 : 1.1), reachY = planetRadius(ws.length) * 1.1, edge = 0;
+    memory.orbits = seats(ids(plain), memory.orbits);
     plain.forEach((w) => {
-      const i = memory.orbits.get(w._rawId), r = base + k.step * i, body = bodyReach(w, false);
-      moons.set(w._rawId, { r, a: (dir > 0 ? -24 : 204) + i * 137.5 });
+      const i = memory.orbits.get(w._rawId), r = base + k.step * i, body = bodyReach(w, false), place = rowOf.get(w._rawId);
+      moons.set(w._rawId, { r, a: ws.length === 1 ? (dir > 0 ? -24 : 204) : restAt(place, 38) });
       reachX = Math.max(reachX, r + body + 6); reachY = Math.max(reachY, r * FLAT + body + 1); edge = Math.max(edge, r + 24);
     });
     const own = (g) => {
-      g.seats = memory[g.key] = seats(g.own.map((w) => w._rawId), memory[g.key]);
+      const at = memory[g.key] = seats(ids(g.own), memory[g.key]);
       let wide = 0, high = 0;
       g.own.forEach((w) => {
-        const i = g.seats.get(w._rawId), r = w.kind === "verificador" && !i ? k.probe : k.kid + k.kidStep * i, body = bodyReach(w, true);
-        moons.set(w._rawId, { r, a: w.kind === "verificador" ? 30 + 60 * i : [225, 140, 20, 290, 80][i % 5], host: g.host._rawId });
+        const i = at.get(w._rawId), r = w.kind === "verificador" && !i ? k.probe : k.kid + k.kidStep * i, body = bodyReach(w, true);
+        const place = rowOf.get(w._rawId), host = rowOf.get(g.host._rawId);
+        moons.set(w._rawId, { r, a: place ? restAt({ at: place.at, row: Math.max(-3, Math.min(3, place.row - host.row)) }, 42) : 30 + i * 137.5, host: g.host._rawId });
         wide = Math.max(wide, r + body + 3); high = Math.max(high, r * FLAT + body);
       });
       return { wide, high };
@@ -72,36 +88,32 @@
     if (main) {
       main.key = "main";
       const { wide, high } = own(main), r = (edge || (ringed ? k.ringedInner : k.inner)) + wide;
-      moons.set(main.host._rawId, { r, a: dir > 0 ? 0 : 180 });
+      moons.set(main.host._rawId, { r, a: restAt(rowOf.get(main.host._rawId), 20) });
       reachX = Math.max(reachX, r + wide); reachY = Math.max(reachY, r * FLAT + Math.max(high, bodyReach(main.host, false)));
     }
 
     const size = (w) => { const s = sizes.worker(w); return { w: s.w / u, h: s.h / u }; };
-    const label = (id, x, y, at, s) => {
-      moons.get(id) ? Object.assign(moons.get(id), { slot: [x, y], side: at > 0 ? "r" : "l" }) : null;
-      boxes.push(at > 0 ? { x, r: x + 8 / u + s.w, y: y - 24 / u, b: y - 24 / u + s.h } : { x: x - 8 / u - s.w, r: x, y: y - 24 / u, b: y - 24 / u + s.h });
-    };
-    // Labels of everyone but the second family, in one column or in two.
-    const shown = [...(main ? [main.host, ...main.own] : []), ...plain];
-    memory.rows = seats(shown.map((w) => w._rawId), memory.rows);
-    const items = shown.map((w) => ({ id: w._rawId, seat: memory.rows.get(w._rawId), s: size(w) }));
+    const box = (x, y, at, s) => boxes.push({ x: at > 0 ? x : x - 8 / u - s.w, r: at > 0 ? x + 8 / u + s.w : x, y: y - 24 / u, b: y - 24 / u + s.h });
+    const slot = (w, x, y, at, s) => { Object.assign(moons.get(w._rawId), { slot: [x, y], side: at > 0 ? "r" : "l" }); box(x, y, at, s); };
+
+    const slotX = reachX + 2, gap = 10 / u;
     let more = null;
-    if (sizes.more) items.push({ more: true, seat: Math.max(-1, ...items.map((i) => i.seat)) + 1, s: { w: sizes.more.w / u, h: sizes.more.h / u } });
-    const slotX = reachX + 2, bottoms = [];
-    (split ? [0, 1] : [0]).forEach((col) => {
-      const at = col ? -dir : dir, rows = new Map();
-      items.filter((i) => !split || i.seat % 2 === col).forEach((i) => rows.set(ROWS[split ? i.seat >> 1 : i.seat] ?? i.seat, i));
-      const gap = 10 / u, put = (i, y) => {
-        if (i.more) more = { slot: [at * slotX, y], side: at > 0 ? "r" : "l" };
-        label(i.id, at * slotX, y, at, i.s);
+    cols.forEach((col, c) => {
+      const rows = new Map(columns[c].map((w) => [rowOf.get(w._rawId).row, { w, s: size(w) }]));
+      if (sizes.more && c === cols.length - 1) {
+        const i = Math.max(-1, ...col.at.values()) + 1;
+        rows.set(ROWS[i] ?? i, { s: { w: sizes.more.w / u, h: sizes.more.h / u } });
+      }
+      const put = (i, y) => {
+        if (i.w) slot(i.w, col.dir * slotX, y, col.dir, i.s);
+        else { more = { slot: [col.dir * slotX, y], side: col.dir > 0 ? "r" : "l" }; box(col.dir * slotX, y, col.dir, i.s); }
       };
-      const first = rows.get(0), y0 = first && rows.size === 1 ? -k.lift : 0;
+      const first = rows.get(0), y0 = main && !c ? 0 : -k.lift, tall = (i) => (i ? i.s.h : 0) + gap;
       if (first) put(first, y0);
-      const tall = (i) => (i ? i.s.h : 0) + gap;
       for (let n = 1, y = y0 + Math.max(k.pitch, tall(first)); n <= 7; n++) { const i = rows.get(n); if (i) put(i, y); y += Math.max(k.pitch, tall(i)); }
       for (let n = -1, y = y0; n >= -7; n--) { const i = rows.get(n); y -= Math.max(k.pitch, tall(i)); if (i) put(i, y); }
-      bottoms.push(...boxes.map((b) => b.b));
     });
+    const bottoms = boxes.map((b) => b.b);
     // The name goes under the orbits, and under the labels too when it is too long to fit between them.
     const nw = sizes.name.w / u / 2, nh = sizes.name.h / u;
     const name = nw > slotX - 4 ? Math.max(reachY, ...bottoms) : reachY;
@@ -115,7 +127,7 @@
       boxes.push({ x: x - wide, r: x + wide, y: y - high - 6, b: y + high + 6 });
       const lx = x - dir * (wide + 6);
       let ly = y - k.host;
-      [second.host, ...second.own].forEach((w) => { const s = size(w); label(w._rawId, lx, ly, -dir, s); ly += Math.max(k.host + k.own, s.h + 10 / u); });
+      [second.host, ...second.own].forEach((w) => { const s = size(w); slot(w, lx, ly, -dir, s); ly += Math.max(k.host + k.own, s.h + gap); });
     }
     return {
       order: [...groups.flatMap((g) => [g.host, ...g.own]), ...plain], moons, name, more, sweep: reachX,
@@ -123,6 +135,7 @@
     };
   };
 
+  const area = (boxes) => boxes.reduce((n, b) => n + (b.r - b.x) * (b.b - b.y), 0);
   const cross = (a, b) => Math.max(0, Math.min(a.r, b.r) - Math.max(a.x, b.x)) * Math.max(0, Math.min(a.b, b.b) - Math.max(a.y, b.y));
   const apart = (a, b) => Math.abs((((a - b) % 360) + 540) % 360 - 180);
 
@@ -131,42 +144,52 @@
    * memory: Map id -> { band, angle, key }. Who already has a place keeps it while nothing is in the way. */
   const arrange = (items, { W, H, on, want, taken, memory }) => {
     const solve = (list, keep) => {
-      const placed = [], seatsTaken = [], out = new Map();
-      let trouble = 0;
-      const hit = (it, form, angle) => {
-        const P = on(it.band, angle);
-        let sum = 0;
-        for (const b of form.boxes) {
-          const m = { x: P.x + b.x - it.pad, r: P.x + b.r + it.pad, y: P.y + b.y - it.pad, b: P.y + b.b + it.pad }, all = (m.r - m.x) * (m.b - m.y);
-          sum += all - cross(m, { x: 6, y: 4, r: W - 6, b: H - 4 });
-          for (const o of placed) sum += cross(m, o);
-        }
-        return sum;
+      const out = new Map(), others = (it) => [...out].filter(([id]) => id !== it.id).map(([, s]) => s);
+      // Where a box can be: at its place, or swaying along the orbit.
+      const reachOf = (it, form, angle) => {
+        const P = on(it.band, angle), A = on(it.band, angle, it.drift || 0), dx = Math.abs(A.x - P.x) + it.pad, dy = Math.abs(A.y - P.y) + it.pad;
+        return form.boxes.map((b) => ({ x: P.x + b.x - dx, r: P.x + b.r + dx, y: P.y + b.y - dy, b: P.y + b.b + dy }));
       };
-      placed.push(...taken);
-      const settle = (it, form, angle) => {
-        const P = on(it.band, angle);
-        form.boxes.forEach((b) => placed.push({ x: P.x + b.x - it.pad, r: P.x + b.r + it.pad, y: P.y + b.y - it.pad, b: P.y + b.b + it.pad }));
-        seatsTaken.push({ band: it.band, angle }); out.set(it.id, { band: it.band, angle, key: form.key, form });
-      };
-      const old = keep ? list.filter((it) => memory.get(it.id)?.band === it.band) : [];
-      old.forEach((it) => {
-        const m = memory.get(it.id), form = it.forms.find((x) => x.key === m.key) || it.forms[0];
-        const first = [form, ...it.forms.filter((x) => x !== form)].find((x) => !hit(it, x, m.angle));
-        if (first) settle(it, first, m.angle);
-      });
-      list.filter((it) => !out.has(it.id)).forEach((it) => {
-        const target = want[it.band].find((a) => !seatsTaken.some((s) => s.band === it.band && apart(s.angle, a) < 24)) ?? want[it.band][0];
+      const hit = (boxes, busy) => boxes.reduce((sum, m) => {
+        const all = (m.r - m.x) * (m.b - m.y);
+        return busy.reduce((n, o) => n + cross(m, o), sum + all - cross(m, { x: 2, y: 2, r: W - 2, b: H - 2 }));
+      }, 0);
+      const busyFor = (it) => [...taken, ...others(it).flatMap((s) => s.boxes)];
+      const settle = (it, form, angle, over) => out.set(it.id, { band: it.band, angle, key: form.key, form, boxes: reachOf(it, form, angle), over });
+      const search = (it) => {
+        const busy = busyFor(it), near = others(it), likes = it.want || want[it.band];
+        const target = likes.find((a) => !near.some((s) => s.band === it.band && apart(s.angle, a) < 24)) ?? likes[0];
         let best = null;
         for (let d = 0; d < 360; d += 4) {
           const angle = target + (d % 8 ? -1 : 1) * Math.ceil(d / 8) * 4;
           for (const form of it.forms) {
-            const over = hit(it, form, angle), cost = (over ? 1e5 + over : 0) + apart(angle, target) / 10 + form.cost(on(it.band, angle));
+            const over = hit(reachOf(it, form, angle), busy), cost = (over ? 1e5 + over : 0) + apart(angle, target) / 10 + form.cost(on(it.band, angle));
             if (!best || cost < best.cost) best = { cost, form, angle, over };
           }
         }
-        trouble += best.over; settle(it, best.form, best.angle);
-      });
+        settle(it, best.form, best.angle, best.over);
+      };
+      if (keep) {
+        // Whoever changed the least goes first: if someone has to move, it is the one that grew.
+        const formOf = (it) => it.forms.find((x) => x.key === memory.get(it.id).key) || it.forms[0];
+        const change = new Map(list.filter((it) => memory.get(it.id)?.band === it.band).map((it) => [it, Math.abs(area(formOf(it).boxes) / memory.get(it.id).area - 1)]));
+        [...change.keys()].sort((a, b) => change.get(a) - change.get(b)).forEach((it) => {
+          const m = memory.get(it.id), form = formOf(it), busy = busyFor(it);
+          const first = [form, ...it.forms.filter((x) => x !== form)].find((x) => !hit(reachOf(it, x, m.angle), busy));
+          if (first) settle(it, first, m.angle, 0);
+        });
+      }
+      list.filter((it) => !out.has(it.id)).forEach(search);
+      // Someone is still on top of someone: everybody involved looks again, now that the rest is in place.
+      const touching = (it) => hit(out.get(it.id).boxes, busyFor(it));
+      const total = () => list.reduce((n, it) => n + touching(it), 0);
+      let trouble = total();
+      for (let pass = 0; trouble && pass < 5; pass++) {
+        list.forEach((it) => { if (touching(it)) search(it); });
+        const now = total();
+        if (now >= trouble) break;
+        trouble = now;
+      }
       return { out, trouble };
     };
     const big = [...items].sort((a, b) => b.weight - a.weight);
@@ -177,13 +200,11 @@
       const next = solve(list, false);
       if (next.trouble < best.trouble) best = next;
     }
-    best.out.forEach((s, id) => memory.set(id, { band: s.band, angle: s.angle, key: s.key }));
-    const alive = new Set(items.map((i) => i.id));
-    [...memory.keys()].forEach((id) => alive.has(id) || memory.delete(id));
     return best;
   };
+  const remember = (memory, { out }) => { memory.clear(); out.forEach((s, id) => memory.set(id, { band: s.band, angle: s.angle, key: s.key, area: area(s.form.boxes) })); };
 
-  const api = { FLAT, SHOWN, bodyRadius, planetRadius, seats, family, system, arrange };
+  const api = { FLAT, SHOWN, bodyRadius, planetRadius, seats, family, system, arrange, remember };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else global.GalaxyLayout = api;
 })(typeof window !== "undefined" ? window : globalThis);

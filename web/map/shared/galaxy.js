@@ -137,7 +137,7 @@
         _rawParent: rawParent,
         _rawReviews: rawReviews,
         id: escapeHtml(rawSlug),
-        alias: "",
+        alias: rw && rw.alias ? escapeHtml(rw.alias) : "",
         project: rawProject ? escapeHtml(rawProject) : "",
         kind,
         state,
@@ -163,7 +163,7 @@
       projectMap.set(rawId, {
         _rawId: rawId,
         id: escapeHtml(rawId),
-        planet: "",
+        planet: PLANETS.includes(rp.planet) ? rp.planet : "",
         active,
         lastActivityMs,
         hours: active ? 0 : (lastActivityMs != null ? Math.max(0.01, (nowMs - lastActivityMs) / 3600000) : 9999),
@@ -202,6 +202,7 @@
     }
 
     const closed = rawClosed.map((rc) => ({
+      _rawId: rc && rc.slug != null ? String(rc.slug) : "",
       slug: rc && rc.slug != null ? escapeHtml(rc.slug) : "",
       project: rc && rc.project != null ? escapeHtml(rc.project) : "",
       closedAtMs: parseTs(rc && rc.closed_at),
@@ -212,7 +213,7 @@
 
   /* ── App state ──────────────────────────────────────────────────────── */
   const scenarioParam = params.get("escenario");
-  const defaultScenario = DATA && DATA.scenarios && hasOwn(DATA.scenarios, scenarioParam) ? scenarioParam : "trabajando";
+  const defaultScenario = DATA && DATA.scenarios && hasOwn(DATA.scenarios, scenarioParam) ? scenarioParam : DATA && DATA.custom ? "medida" : "trabajando";
   const S = {
     scenario: defaultScenario,
     filter: "",
@@ -235,7 +236,10 @@
   const rawIdOf = (w) => (IS_LIVE ? w._rawId : w.id);
   const byId = (id, sc = scene()) => sc.workers.find((w) => (IS_LIVE ? w._rawId === id : w.id === id));
   const stateText = (w) => (w.state === "needs" && w.ask) || STATE[w.state].label;
-  const band = (p) => (p.hours === 0 ? 0 : p.hours < 24 ? 1 : p.hours < 168 ? 2 : 3);
+  const band = (p) => {
+    const hours = p.hours === 0 || p.lastActivityMs == null ? p.hours : (Date.now() - p.lastActivityMs) / 3600000;
+    return p.hours === 0 ? 0 : hours < 24 ? 1 : hours < 168 ? 2 : 3;
+  };
   const sorted = (sc = scene()) => [...sc.workers].sort((a, b) => STATE[a.state].rank - STATE[b.state].rank);
   const bornAt = Date.now();
   // The demo data is trusted and has no raw ids nor timestamps: give it the ones live data has, so the map reads only one shape.
@@ -539,9 +543,9 @@
     root.addEventListener("click", (e) => {
       const t = e.target.closest("[data-scenario],[data-open],[data-filter],[data-jump],[data-close],[data-open-terminal],[data-more],[data-map]");
       if (!t) return;
-      if (t.dataset.scenario && !IS_LIVE) { S.scenario = t.dataset.scenario; S.filter = ""; close(); sim = 0; turnsOf.clear(); page.forget?.(); render(); }
+      if (t.dataset.scenario && !IS_LIVE) { S.scenario = t.dataset.scenario; S.filter = ""; close(); sim = 0; known = null; turnsOf.clear(); drifts.clear(); page.forget?.(); render(); }
       else if (t.hasAttribute("data-open-terminal")) { openTerminal(); }
-      else if (t.dataset.more) { S.asList = true; S.filter = t.dataset.more; render(); labels.querySelector("[data-map]")?.focus(); }
+      else if ("more" in t.dataset) { S.asList = true; S.filter = t.dataset.more; render(); labels.querySelector("[data-map]")?.focus(); }
       else if ("map" in t.dataset) { const id = S.filter; S.asList = false; S.filter = ""; render(); [...labels.querySelectorAll("[data-more]")].find((n) => n.dataset.more === id)?.focus(); }
       else if (t.dataset.open) open(t.dataset.open);
       else if (t.dataset.jump) {
@@ -570,8 +574,8 @@
     root.querySelector("select").innerHTML = renderFilterOptionsHtml(ps);
     if (!IS_LIVE) {
       root.querySelectorAll("[data-scenario]").forEach((b) => b.setAttribute("aria-pressed", b.dataset.scenario === S.scenario));
-      const q = `?escenario=${S.scenario}`;
-      try { history.replaceState(null, "", q + (params.get("vista") ? `&vista=${params.get("vista")}` : "")); } catch (_) { /* file:// may refuse it */ }
+      const q = new URLSearchParams(params); q.set("escenario", S.scenario);
+      try { history.replaceState(null, "", `?${q}`); } catch (_) { /* file:// may refuse it */ }
     }
   };
 
@@ -676,21 +680,24 @@
     <span class="l-name"><span class="slug">${w.id}</span>${w.alias ? ` <i class="alias">${w.alias}</i>` : ""}</span>
     <span class="l-state">${mark(w.state)}<span>${stateText(w)}</span>${w.steps && w.state !== "review" ? `<span class="num">${progress(w)}</span>` : ""}${timeSince(w.createdAtMs)}</span>
     ${attn(w) && w.reason ? `<span class="l-reason">${w.reason}</span>` : ""}`;
+  const agoSpan = (ms, text) => (ms != null ? `<span data-ago-ms="${ms}">${formatAgo(ms)}</span>` : `<span>${text}</span>`);
   const planetLabel = (p, n) =>
-    `<span class="p-name">${p.id}</span><span class="p-meta">${p.planet ? `<i class="alias">${p.planet}</i>` : ""}<span>${n ? `${n} ${n === 1 ? "worker" : "workers"}` : p.ago}</span></span>`;
+    `<span class="p-name">${p.id}</span><span class="p-meta">${p.planet ? `<i class="alias">${p.planet}</i>` : ""}${n ? `<span>${n} ${n === 1 ? "worker" : "workers"}</span>` : agoSpan(p.lastActivityMs, p.ago)}</span>`;
+  const beltLabel = (n) => `<span class="p-name">Cinturón de asteroides</span><span class="p-meta"><span>${n} ${n === 1 ? "proyecto" : "proyectos"}</span></span>`;
+  const dockLabel = (n) => (n > 1 ? `<span><b class="num">${n}</b> para revisar</span>` : "para revisar");
   const moreLabel = (n) => `<span class="l-name">+${n} más</span>`;
-  const centralLabel = (c) => `<span class="c-name">Central</span><span class="c-state">${c.state}</span>${c.order ? `<span class="c-order">“${c.order}”</span>${c.ago ? `<span class="c-ago">tu última orden, ${c.ago}</span>` : ""}` : ""}`;
+  const centralLabel = (c) => `<span class="c-name">Central</span><span class="c-state">${c.state}</span>${c.order ? `<span class="c-order">“${c.order}”</span>${c.ago ? `<span class="c-ago">tu última orden, ${agoSpan(c.orderAtMs, c.ago)}</span>` : ""}` : ""}`;
   // The workers of one planet that get a label and a moon: the ones that matter most, in the order of the list.
   const shown = (ws) => sorted({ workers: ws }).slice(0, LAYOUT.SHOWN);
 
   /* side: l, r = beside the point, growing down; b = centered below. Positions are relative to `into`. */
   const place = (html, x, y, gap, side, o = {}) => {
-    const n = document.createElement(o.open || o.jump || o.more ? "button" : "div");
+    const n = document.createElement(o.open || o.jump || "more" in o ? "button" : "div");
     n.className = `label ${o.cls || ""} side-${side}`;
     n.innerHTML = html;
     if (o.open) n.dataset.open = o.open;
     if (o.jump) n.dataset.jump = o.jump;
-    if (o.more) n.dataset.more = o.more;
+    if ("more" in o) n.dataset.more = o.more;
     if (o.project) n.dataset.project = o.project;
     if (o.attn) n.dataset.attn = "";
     const px = (v) => `${Math.round(v)}px`, st = n.style;
@@ -720,12 +727,13 @@
      { r: orbit radius, a: resting angle, host, slot: [x, y], side } in units of c.u, or { at: [x, y] } instead of
      r and a for a moon that rests outside the sweep of the others. */
   const cluster = (c, p, at, spec, sun) => {
-    const id = p._rawId, ws = spec.order, u = c.u, P = at(0), n = c.workers.filter((w) => w._rawProject === id).length;
-    const R = f(u * LAYOUT.planetRadius(ws.length));
+    const id = p._rawId, ws = spec.order, u = c.u, n = c.workers.filter((w) => w._rawProject === id).length;
+    const R = f(u * LAYOUT.planetRadius(ws.length)), amp = ws.length ? DRIFT * u : 0;
     const hot = ws.some(attn), led = ws.some((w) => w.kind === "lider");
+    const drift = driftOf(id, hot), P = at(hot ? amp * drift.held : 0);
     const ang = (Math.atan2(sun.y - P.y, sun.x - P.x) * 180) / Math.PI + 180;
-    const el = group(world, "cl"), lg = group(labels, "lg");
-    const project = { id, planet: p.planet, sweep: 0, at, P, R, el, lg, hot, active: ws.length > 0, amp: ws.length && !hot ? 13 * u : 0, phase: M.projects.length * 2.1 };
+    const el = group(world, "cl"), lg = group(labels, `lg${c.big ? " big" : ""}`);
+    const project = { id, planet: p.planet, sweep: 0, at, P, R, el, lg, hot, active: ws.length > 0, amp: hot ? 0 : amp, phase: drift.phase };
     M.projects.push(project);
     const data = (w) => ({ project: id, ...(w ? { body: w._rawId, open: w._rawId } : {}), ...(w ? attn(w) : hot) ? { attn: "" } : {} });
     const models = new Map();
@@ -754,11 +762,12 @@
       }
       if (host) { host.el.insertAdjacentHTML("afterbegin", `<ellipse class="orbit local" rx="${f(rx)}" ry="${f(rx * FLAT)}"/>`); }
       const k = Math.ceil(reach(w, probe ? r * 1.5 : r) + 4);
-      mo.el = sprite(el, shapeOf(w, r, page), k, `body moon st-${w.state}`, data(w));
+      mo.el = sprite(el, `<g class="shape">${shapeOf(w, r, page)}</g>`, k, `body moon st-${w.state}`, data(w));
       const side = m.side, sx = m.slot[0] * u, sy = m.slot[1] * u;
       mo.label = place(workerLabel(w), sx, sy, 8, side, { open: w._rawId, project: id, attn: attn(w), cls: `worker st-${w.state}`, into: lg });
       mo.tie = group(el, `tie st-${w.state}`); mo.tie.dataset.project = id; if (attn(w)) mo.tie.dataset.attn = "";
       mo.slot = { x: sx, y: sy - 12 }; mo.edge = reach(w, probe ? r * 1.2 : r) + 2;
+      if (c.fresh(w._rawId)) [mo.el, mo.label, mo.tie].forEach((x) => x.classList.add("arrive"));
       if (ws.length === 1) project.side = Math.sign(sx);
       models.set(w._rawId, mo); M.moons.push(mo);
     });
@@ -766,7 +775,26 @@
     if (orbits) { const k = Math.ceil(reachX + 2); const o = sprite(el, orbits, k, "orbits", { project: id }); if (hot) o.dataset.attn = ""; }
     sprite(el, planetShape(p.planet, R, ang, page), Math.ceil(R * 1.1 + 2), `body planet ${ws.length ? "" : "quiet"}`, data());
     if (spec.more) place(moreLabel(n - ws.length), spec.more.slot[0] * u, spec.more.slot[1] * u, 8, spec.more.side, { more: id, project: id, cls: "more", into: lg });
-    place(planetLabel(p, n), 0, spec.name * u, 8, "b", { project: id, attn: hot, cls: `planet ${ws.length ? "" : "quiet"}`, into: lg });
+    project.name = place(planetLabel(p, n), 0, spec.name * u, 8, "b", { project: id, attn: hot, cls: `planet ${ws.length ? "" : "quiet"}`, into: lg });
+  };
+  // Quiet projects without a planet, all together: a few small rocks and how many projects they stand for.
+  const belt = (c, P, n) => {
+    const el = group(world, "cl"), lg = group(labels, "lg"), u = c.u;
+    [el, lg].forEach((x) => { x.style.transform = `translate(${f(P.x)}px,${f(P.y)}px)`; });
+    [[14, -6, 7], [-12, 5, 6], [-36, -8, 8], [40, 8, 6], [-60, 7, 5], [64, -3, 5], [0, -14, 4]].slice(0, Math.max(3, n)).forEach(([x, y, r], i) => {
+      const rock = sprite(el, `<g transform="rotate(${i * 50})">${planetShape("", f(r * u), 0, page)}</g>`, Math.ceil(r * u + 2), "body planet quiet");
+      rock.style.transform = `translate(${f(x * u)}px,${f(y * u)}px)`;
+    });
+    place(beltLabel(n), 0, 18 * u, 8, "b", { more: "", cls: "planet quiet", into: lg });
+  };
+  // Projects sway a little along their orbit. Whoever needs the user stays where it was, and goes on from there later.
+  const DRIFT = 13, SWAY = (2 * Math.PI) / 170, drifts = new Map();
+  const driftOf = (id, hot) => {
+    const d = drifts.get(id) || { phase: drifts.size * 2.1, held: null };
+    if (hot && d.held === null) d.held = Math.sin(sim * SWAY + d.phase);
+    if (!hot && d.held !== null) { d.phase = Math.asin(d.held) - sim * SWAY; d.held = null; }
+    drifts.set(id, d);
+    return d;
   };
   // Angle of a moon at second 0. When its pace changes it goes on from where it is, so it never jumps.
   const turnsOf = new Map();
@@ -777,22 +805,79 @@
   };
 
   /* ── Ships ──────────────────────────────────────────────────────────── */
-  // One per active project, and only one in the air at a time. Out is an order, back is a report.
+  // Out is an order, back is a report. In the demo one of them is always in the air; with live data they only fly for
+  // real events. A ship waits at the planet of whoever needs the user, and one waits at Central while there is
+  // something to review.
   const LEG = 9, REST = 6, SLOT = 2 * LEG + REST + 8;
-  const ships = (c, port, dock) => {
-    const flyers = M.projects.filter((p) => p.active && !p.hot && !c.workers.some((w) => w._rawProject === p.id && w.state === "review"));
-    M.projects.filter((p) => p.active).forEach((p) => {
-      const review = c.workers.find((w) => w._rawProject === p.id && w.state === "review");
-      const job = p.hot ? "held" : review ? "docked" : "flying";
-      const k = Math.ceil(64 * c.su);
-      const el = sprite(world, `<g transform="scale(${f(1.35 * c.su)})"></g>`, k, `ship ${job}`, { project: p.id });
-      M.ships.push({ p, el, job, order: M.ships.length, port, dock, turn: flyers.indexOf(p), n: flyers.length, u: c.su, mini: c.mini });
-      if (job === "docked") {
-        const d = dock(); p.dockLabel = place("para revisar", d.x, d.y + 12, 31 * c.su, d.side || "l", { jump: "review", cls: "dock-label", project: p.id });
-        p.dockRing = sprite(world, `<circle class="frame" r="${f(26 * c.su)}"/>`, Math.ceil(29 * c.su), "dock-ring st-review", { project: p.id });
-        p.dockRing.style.transform = `translate(${f(d.x)}px,${f(d.y)}px)`;
-      }
+  const addShip = (p, job, more = {}) => {
+    const c = M.sky, k = Math.ceil(64 * c.su);
+    const el = sprite(world, `<g transform="scale(${f(1.35 * c.su)})"></g>`, k, `ship ${job}`, p ? { project: p.id } : {});
+    const s = { p, el, job, order: M.ships.length, port: c.port, dock: c.dock, u: c.su, mini: c.mini, ...more };
+    M.ships.push(s);
+    return s;
+  };
+  const ships = (c) => {
+    const busy = M.projects.filter((p) => p.active), reviews = c.workers.filter((w) => w.state === "review");
+    const flyers = IS_LIVE ? [] : busy.filter((p) => !p.hot && !reviews.some((w) => w._rawProject === p.id));
+    busy.forEach((p) => {
+      if (p.hot) addShip(p, "held");
+      else if (flyers.includes(p)) addShip(p, "flying", { turn: flyers.indexOf(p), n: flyers.length });
     });
+    if (reviews.length) {
+      const d = c.dock(), from = busy.find((p) => p.id === reviews[0]._rawProject);
+      M.dockLabel = place(dockLabel(reviews.length), d.x, d.y + 12, 31 * c.su, d.side || "l", { jump: "review", cls: "dock-label" });
+      M.dockRing = sprite(world, `<circle class="frame" r="${f(26 * c.su)}"/>`, Math.ceil(29 * c.su), "dock-ring st-review");
+      M.dockRing.style.transform = `translate(${f(d.x)}px,${f(d.y)}px)`;
+      addShip(from, "docked", { count: reviews.length });
+    }
+    air = air.filter((fl) => M.projects.some((p) => p.id === fl.project));
+    air.forEach(board);
+  };
+
+  /* Flights of live data. */
+  const IN_AIR = 3, WAITING = 4, STALE = 30000;
+  let air = [], waiting = [], trips = 0;
+  // What happened between two states: a ship goes out with an order and comes back with a report.
+  const flightsBetween = (prev, next) => {
+    const was = new Map(prev.workers.map((w) => [w._rawId, w.state])), done = (s) => s === "review" || s === "stopped";
+    return next.workers.filter((w) => w._rawProject).flatMap((w) => {
+      const before = was.get(w._rawId), trip = (dir) => [{ project: w._rawProject, dir, review: w.state === "review" }];
+      if (before === undefined) return done(w.state) ? [] : trip("out");
+      if (w.state === "working" && before !== "working") return trip("out");
+      if (done(w.state) && !done(before)) return trip("back");
+      return [];
+    });
+  };
+  const queueFlights = (list, now = Date.now()) => {
+    if (calm.matches || document.hidden || root.dataset.mode === "small") { waiting = []; return; }
+    list.forEach((n) => {
+      waiting = waiting.filter((o) => o.project !== n.project || o.dir !== n.dir);
+      waiting.push({ ...n, at: now });
+    });
+    waiting = waiting.slice(-WAITING);
+    launch(now);
+  };
+  const board = (fl) => {
+    const s = addShip(M.projects.find((p) => p.id === fl.project), "event", { flight: fl });
+    if (fl.bend === undefined) { chart(rectsOf().text.filter((r) => !r.n.classList.contains("dock-label")), [s]); fl.bend = fl.dir === "out" ? s.out : s.back; }
+  };
+  const launch = (now = Date.now()) => {
+    waiting = waiting.filter((n) => now - n.at < STALE && M.projects.some((p) => p.id === n.project && p.active));
+    for (const n of [...waiting]) {
+      if (air.length >= IN_AIR) return;
+      if (air.some((a) => a.project === n.project)) continue;
+      waiting.splice(waiting.indexOf(n), 1);
+      const fl = { ...n, start: sim, model: trips++ };
+      air.push(fl); board(fl);
+    }
+  };
+  const land = () => {
+    const over = air.filter((fl) => sim - fl.start >= LEG);
+    if (over.length) {
+      air = air.filter((fl) => !over.includes(fl));
+      M.ships = M.ships.filter((s) => !over.includes(s.flight) || (s.el.remove(), false));
+    }
+    if (over.length || waiting.length) launch();
   };
   const ease = (x) => x * x * (3 - 2 * x);
   // Pages bring one drawing (ship) or a fleet (ships). It only changes between trips, never in the air.
@@ -804,13 +889,13 @@
   };
   // Both ends of a trip: the port at the star (or the dock) and the parking spot at the planet.
   const ends = (s) => {
-    const P = s.p.now, A = s.port(P), len = Math.hypot(P.x - A.x, P.y - A.y) || 1;
+    const P = s.p.now || s.p.P, A = s.port(P), len = Math.hypot(P.x - A.x, P.y - A.y) || 1;
     const stop = s.p.R * (s.p.planet === "Saturno" ? 1.2 : 1) + (s.job === "held" ? 26 : 28) * s.u;
     const B = { x: P.x + ((A.x - P.x) / len) * stop, y: P.y + ((A.y - P.y) / len) * stop };
     if (s.job === "held") { // parked under its planet, or across from its stopped moon when the name is right below
       if (s.mini && s.p.side) { B.x = P.x - s.p.side * stop; B.y = P.y; } else { B.x = P.x; B.y = P.y + stop; }
     }
-    return { home: s.job === "docked" ? s.dock() : A, B };
+    return { home: s.job === "docked" || (s.flight && s.flight.review && s.flight.dir === "back") ? s.dock() : A, B };
   };
   const curve = (home, B, bend, q) => {
     const mx = (home.x + B.x) / 2 - (B.y - home.y) * bend, my = (home.y + B.y) / 2 + (B.x - home.x) * bend;
@@ -820,7 +905,7 @@
     };
   };
   // Ships go behind the text, so each trip takes the gentlest curve that keeps clear of every label.
-  const chart = (texts) => M.ships.forEach((s) => {
+  const chart = (texts, list = M.ships.filter((s) => s.job !== "event")) => list.forEach((s) => {
     const { home, B } = ends(s), bends = Array.from({ length: 47 }, (_, i) => f(-0.92 + i * 0.04));
     const inside = (p, pad) => texts.some((r) => p.x > r.x - pad && p.x < r.r + pad && p.y > r.y - pad && p.y < r.b + pad);
     // Touching a label costs far more than passing near it, and a wide detour costs a little.
@@ -837,31 +922,36 @@
     let q = 0, dir = 0; // dir: 1 out, -1 back, 0 resting
     // Trips are counted over the whole sky, with one extra step per lap so a planet does not always get the same ship.
     const trip = s.turn + s.n * Math.max(0, Math.floor((t - s.turn * SLOT) / (s.n * SLOT)));
-    dress(s, s.job === "flying" ? trip + 1 + Math.floor(trip / 4) : s.order);
+    dress(s, s.job === "flying" ? trip + 1 + Math.floor(trip / 4) : s.flight ? s.flight.model + Math.floor(s.flight.model / 4) : s.order);
     if (s.job === "held") q = 1;
-    else if (s.job === "docked") { if (!still && t < LEG) { dir = -1; q = 1 - ease(t / LEG); } }
+    else if (s.flight) { // it follows the real clock of the sky, not the moment being rehearsed
+      const k = ease(Math.max(0, Math.min(1, (sim - s.flight.start) / LEG)));
+      dir = s.flight.dir === "out" ? 1 : -1; q = dir > 0 ? k : 1 - k;
+    } else if (s.job === "docked") { if (!IS_LIVE && !still && t < LEG) { dir = -1; q = 1 - ease(t / LEG); } }
     else {
       const k = still ? LEG * 0.55 : (((t - s.turn * SLOT) % (s.n * SLOT)) + s.n * SLOT) % (s.n * SLOT);
       if (k < LEG) { dir = 1; q = ease(k / LEG); } else if (k < LEG + REST) q = 1; else if (k < 2 * LEG + REST) { dir = -1; q = 1 - ease((k - LEG - REST) / LEG); }
     }
-    const { x, y, tx, ty } = curve(home, B, dir < 0 || s.job === "docked" ? s.back ?? -0.2 : s.out ?? 0.2, q);
+    const { x, y, tx, ty } = curve(home, B, s.flight ? s.flight.bend ?? 0.2 : dir < 0 || s.job === "docked" ? s.back ?? -0.2 : s.out ?? 0.2, q);
     let a = (Math.atan2(ty, tx) * 180) / Math.PI + (dir < 0 ? 180 : 0);
     if (s.job !== "flying" && !dir) a = -90;
+    // The only report is still on its way: nothing is waiting at Central yet.
+    const coming = s.job === "docked" && IS_LIVE && s.count === 1 && air.some((fl) => fl.review && fl.dir === "back");
     s.el.style.transform = `translate(${f(x)}px,${f(y)}px) rotate(${f(a)}deg)`;
-    const look = dir > 0 ? "out" : dir < 0 ? "back" : "rest";
+    const look = coming ? "coming" : dir > 0 ? "out" : dir < 0 ? "back" : "rest";
     if (look !== s.look) {
       s.look = look; s.el.dataset.look = look;
-      if (s.job === "docked") [s.p.dockRing, s.p.dockLabel].forEach((n) => n.classList.toggle("waiting", look !== "rest"));
+      if (s.job === "docked") [M.dockRing, M.dockLabel].forEach((n) => n.classList.toggle("waiting", look !== "rest"));
     }
     // A resting flyer is inside its port: it only shows while it travels or waits at the planet.
-    const seen = dir || q === 1 || s.job === "docked" ? 1 : 0;
+    const seen = !coming && (dir || q === 1 || s.job === "docked") ? 1 : 0;
     if (seen !== s.seen) { s.seen = seen; s.el.style.visibility = seen ? "" : "hidden"; }
   };
 
   /* ── Position of everything at simulated second t ───────────────────── */
   const seek = (t, still = false) => {
     M.projects.forEach((p) => {
-      p.now = p.amp ? p.at(p.amp * Math.sin((t * 2 * Math.PI) / 170 + p.phase) - p.amp * Math.sin(p.phase)) : p.P;
+      p.now = p.amp ? p.at(p.amp * Math.sin(t * SWAY + p.phase)) : p.P;
       if (p.amp || !p.set) {
         p.set = true;
         p.el.style.transform = `translate(${f(p.now.x)}px,${f(p.now.y)}px)`;
@@ -906,10 +996,11 @@
   };
   // The layout has to hold during the whole dance, not only at the start.
   let occupied = [];
-  const rehearse = () => {
+  const rehearse = (tight) => {
     const found = new Set(), o = stage.getBoundingClientRect(); occupied = [];
-    for (let i = 0; i < 14; i++) {
-      seek(i * 23.7);
+    // More moments when the layout itself says that things are close.
+    for (let i = 0, n = tight ? 60 : 14; i < n; i++) {
+      seek(i * (tight ? 11.3 : 23.7));
       const now = rectsOf(); occupied.push(...now.text, ...now.bodies);
       collisions(now).forEach((h) => found.add(h));
     }
@@ -932,7 +1023,7 @@
   // Closed tasks go to free sky, always in the same spots for the same window.
   // Oldest first, so a new one takes a new spot and the others stay.
   const closedStars = () => (!IS_LIVE ? DATA.closedToday : scene().closed.filter((t) => isSameLocalDay(t.closedAtMs)).sort((a, b) => a.closedAtMs - b.closedAtMs)
-    .map((t) => ({ name: t.slug, at: new Date(t.closedAtMs).toTimeString().slice(0, 5) })));
+    .map((t) => ({ id: t._rawId, name: t.slug, at: new Date(t.closedAtMs).toTimeString().slice(0, 5) })));
   const scatter = (c, stars, box = { x: 0, y: 0, w: c.W, h: c.H }) => {
     const busy = occupied.map((r) => ({ x: r.x - 26, y: r.y - 22, r: r.r + 26, b: r.b + 22 }));
     const halton = (i, b) => { let v = 0, k = 1; while (i) { k /= b; v += k * (i % b); i = Math.floor(i / b); } return v; };
@@ -949,7 +1040,7 @@
 
   /* ── Compact list ───────────────────────────────────────────────────── */
   const list = () => {
-    labels.innerHTML = renderListHtml(scene(), Date.now(), { isLive: IS_LIVE, page, back: S.asList });
+    labels.innerHTML = renderListHtml(scene(), Date.now(), { isLive: IS_LIVE, page, back: S.asList && naturalMode() !== "small" });
   };
 
   /* ── Focus & scroll preservation across live updates ────────────────── */
@@ -962,6 +1053,8 @@
       return { area: "panel", key: "title" };
     }
     if (el.matches("[data-open]")) return { area: "row", key: el.dataset.open };
+    if (el.matches("[data-more]")) return { area: "more", key: el.dataset.more };
+    if (el.matches("[data-map]")) return { area: "map" };
     if (el.matches("[data-filter]")) return { area: "filter", key: el.dataset.filter };
     if (el.matches("select")) return { area: "select" };
     if (el.matches("[data-jump]")) return { area: "jump", key: el.dataset.jump };
@@ -979,6 +1072,10 @@
       target = findRowById(saved.key);
     } else if (saved.area === "filter") {
       target = [...root.querySelectorAll("[data-filter]")].find((n) => n.dataset.filter === saved.key) || null;
+    } else if (saved.area === "more") {
+      target = [...labels.querySelectorAll("[data-more]")].find((n) => n.dataset.more === saved.key) || null;
+    } else if (saved.area === "map") {
+      target = labels.querySelector("[data-map]");
     } else if (saved.area === "select") {
       target = root.querySelector("select");
     } else if (saved.area === "jump") {
@@ -990,9 +1087,9 @@
   /* ── Layout choice ──────────────────────────────────────────────────── */
   // A half of the horizontal monitor (1280x1400) and a half of the vertical one (1440x1280) are both almost
   // square, so the window alone cannot tell them apart. In that range the monitor's own orientation decides.
-  const pickMode = () => {
+  const pickMode = () => (S.asList ? "small" : naturalMode());
+  const naturalMode = () => {
     const forced = params.get("vista"); if (forced) return forced;
-    if (S.asList) return "small";
     const w = innerWidth, h = innerHeight, a = w / h;
     if (w < 640 || h < 460 || w * h < 480000) return "small";
     if (a > 1.3) return "wide";
@@ -1000,6 +1097,11 @@
     const known = screen.width > w + 40 || screen.height > h + 40;
     return known && screen.height > screen.width ? "tall" : "wide";
   };
+
+  // Clocks and progress change in place: a little spare room keeps them inside.
+  const roomOf = (n) => ({ w: n.offsetWidth + 9, h: n.offsetHeight });
+  let before = new Map(); // where each moon was in the last drawing
+  let known = null; // workers in the last drawing of the map; null before the first one
 
   // level: 0 everything, 1 without nicknames, 2 compact (only for pages that bring a compact layout).
   const draw = (mode, level) => {
@@ -1019,26 +1121,34 @@
       W, H, mode, mini: level > 1, u: level > 1 ? Math.max(0.55, Math.min(0.85, Math.sqrt(W * H) / 1500)) : Math.max(0.78, Math.min(1.2, Math.sqrt(W * H) / 1600)), wideSky: W / H > 1.3,
       workers: scene().workers, projects: scene().projects.map((p) => ({ ...p, band: band(p) })), central: scene().central, alert: scene().workers.some(attn),
     };
+    c.fresh = (id) => known !== null && !known.has(id);
     c.su = Math.max(c.u, 0.72); // ships keep a size that can be told apart
     c.measure = (texts) => {
-      const ns = texts.map(({ html, cls }) => { const n = document.createElement("div"); n.className = `label ${cls}`; n.innerHTML = html; labels.append(n); return n; });
+      const bigOnes = group(labels, "lg big");
+      const ns = texts.map(({ html, cls, big, urgent }) => { const n = document.createElement("div"); n.className = `label ${cls}`; n.innerHTML = html; if (urgent) n.dataset.attn = ""; (big ? bigOnes : labels).append(n); return n; });
       // Clocks and progress change in place: a little spare room keeps them inside.
-      const out = ns.map((n) => ({ w: Math.ceil((n.offsetWidth + 6) / 16) * 16, h: n.offsetHeight }));
-      ns.forEach((n) => n.remove());
+      const out = ns.map(roomOf);
+      ns.forEach((n) => n.remove()); bigOnes.remove();
       return out;
     };
     const back = page.render(c);
     svg.innerHTML = `<defs>${back.defs || ""}</defs>${back.svg}`;
     if (back.under) halos.insertAdjacentHTML("afterbegin", back.under);
     (back.sun || []).forEach((l) => { const el = sprite(world, l.html, l.k, `sunlayer ${l.cls || ""}`); M.spins.push({ el, x: f(l.x), y: f(l.y), spin: l.spin || 0, sway: l.sway }); });
-    ships(c, back.port, back.dock);
-    const hits = rehearse();
+    M.sky = { su: c.su, mini: c.mini, port: back.port, dock: back.dock };
+    ships({ ...c, dock: back.dock });
+    const hits = rehearse(back.tight);
     chart(rectsOf().text.filter((r) => !r.n.classList.contains("dock-label")));
     (back.bands || []).forEach((points, i) => bandLabel(BANDS[i], points));
     const stars = closedStars(), spots = scatter(c, stars, back.starBox);
-    svg.insertAdjacentHTML("beforeend", `<g class="closed-sky">${spots.map((s, i) => closedStar(s.x, s.y, 7 + (i % 3), stars[i])).join("")}</g>`);
+    svg.insertAdjacentHTML("beforeend", `<g class="closed-sky">${spots.map((s, i) => {
+      // Whoever was a moon until now travels to its new place as a star.
+      const from = stars[i].id !== undefined && before.get(stars[i].id), star = closedStar(s.x, s.y, 7 + (i % 3), stars[i]);
+      return from ? `<g class="born" style="--fx:${f(from.x - s.x)}px;--fy:${f(from.y - s.y)}px">${star}</g>` : star;
+    }).join("")}</g>`);
     M.glows = [...halos.querySelectorAll(".glow, .breath")];
     // Labels of the same project travel together, so their boxes are kept relative to it.
+    labels.querySelectorAll(".label").forEach((n) => { n.room = roomOf(n); });
     M.boxes = M.projects.flatMap((p) => [...p.lg.children].map((n) => { const b = rect(n, stage.getBoundingClientRect()); return { p, x: b.x - p.now.x, y: b.y - p.now.y, r: b.r - p.now.x, b: b.b - p.now.y }; }));
     return hits;
   };
@@ -1046,6 +1156,7 @@
   const render = () => {
     const prevList = labels.querySelector(".list"), listScroll = prevList ? prevList.scrollTop : 0, panelScroll = panel.scrollTop;
     const focused = captureFocus();
+    if (root.dataset.mode !== "small") before = new Map(M.moons.map((m) => [m.w._rawId, { x: m.project.now.x + m.x, y: m.project.now.y + m.y }]));
     updateNotice();
     chrome();
     const mode = pickMode();
@@ -1056,34 +1167,71 @@
     if (hits.length && page.mini) hits = draw(mode, 2);
     if (hits.length) draw("small", 0);
     root.dataset.hits = hits.join(" | ");
-    if (S.selected) {
-      if (byId(S.selected)) { renderSelectedPanel(); panel.scrollTop = panelScroll; dock(); } else close();
-    }
+    drawn = sign();
+    known = IS_LIVE && !S.liveScene ? null : new Set(scene().workers.map((w) => w._rawId));
+    renderOpenPanel(panelScroll);
     applyFilter(); markSelected();
     const nextList = labels.querySelector(".list");
     if (nextList) nextList.scrollTop = listScroll;
     restoreFocus(focused);
-    if (root.dataset.mode !== "small") seek(sim);
+    if (root.dataset.mode !== "small") { seek(sim); launch(); } else { air = []; waiting = []; }
     motion();
+  };
+  const renderOpenPanel = (scroll) => {
+    if (!S.selected) return;
+    if (!byId(S.selected)) { close(); return; }
+    renderSelectedPanel(); panel.scrollTop = scroll; dock();
+  };
+
+  // Everything that decides where things go. While it stays the same, a new state only changes texts.
+  let drawn = "";
+  const sign = () => {
+    const sc = scene();
+    return JSON.stringify([root.dataset.mode, stage.clientWidth, stage.clientHeight, sc.central.open, !!sc.central.order, sc.projects.map((p) => [p._rawId, p.planet, band(p)]),
+      sc.workers.map((w) => [w._rawId, w._rawProject, w._rawParent, w._rawReviews, w.kind, w.state, w.alias]), IS_LIVE ? closedStars().map((t) => t.id) : 0]);
+  };
+  const setText = (n, html) => {
+    if (n.html !== html) { n.html = html; n.innerHTML = html; }
+    return n.offsetWidth <= n.room.w && n.offsetHeight <= n.room.h;
+  };
+  // New texts in their places. False when one of them outgrew its room, and the map has to be drawn again.
+  const retext = () => {
+    const sc = scene(), ok = [];
+    M.moons.forEach((m) => {
+      const w = byId(m.w._rawId), steps = String(m.w.steps) !== String(w.steps);
+      m.w = w; ok.push(setText(m.label, workerLabel(w)));
+      if (steps) m.el.querySelector(".shape").innerHTML = shapeOf(w, m.r, page);
+    });
+    M.projects.forEach((m) => ok.push(setText(m.name, planetLabel(sc.projects.find((p) => p._rawId === m.id), sc.workers.filter((w) => w._rawProject === m.id).length))));
+    ok.push(setText(labels.querySelector(".central-label"), centralLabel(sc.central)));
+    return ok.every(Boolean);
+  };
+  const update = () => {
+    const notices = notice.hidden; updateNotice();
+    if (root.dataset.mode === "small" || notices !== notice.hidden || sign() !== drawn || !retext()) { render(); return; }
+    const focused = captureFocus(), scroll = panel.scrollTop;
+    chrome(); renderOpenPanel(scroll); applyFilter(); markSelected(); restoreFocus(focused);
   };
 
   /* ── Live SSE connection ────────────────────────────────────────────── */
   const connectEvents = () => {
     const es = new EventSource("/events");
+    let first = true; // the first state after connecting is where things are, not something that happened
     es.addEventListener("open", () => {
       if (S.disconnected) {
         S.disconnected = false;
-        render();
+        update();
       }
     });
     es.addEventListener("state", (ev) => {
       let raw;
       try { raw = JSON.parse(ev.data); } catch (_) { return; }
       S.disconnected = false;
+      const prev = S.liveScene;
       S.liveScene = adaptLiveState(raw, Date.now());
-      // Provisional until the server sends the names.
-      [...S.liveScene.projects].sort((a, b) => b.active - a.active).forEach((p, i) => { p.planet = ["Saturno", "Júpiter", "Neptuno", "Urano", "Marte", "Tierra", "Venus", "Mercurio"][i] || ""; });
-      render();
+      update();
+      if (!first && prev) queueFlights(flightsBetween(prev, S.liveScene));
+      first = false;
     });
     es.addEventListener("source", (ev) => {
       let info;
@@ -1091,13 +1239,14 @@
       const unavailable = info && info.available === false;
       if (S.sourceUnavailable !== unavailable) {
         S.sourceUnavailable = unavailable;
-        updateNotice();
+        update();
       }
     });
     es.addEventListener("error", () => {
+      first = true;
       if (!S.disconnected) {
         S.disconnected = true;
-        render();
+        update();
       }
     });
   };
@@ -1122,7 +1271,7 @@
     const goal = holding() ? 0 : root.classList.contains("alert") ? 0.5 : scene().workers.length ? 1 : 0.35;
     pace += (goal - pace) * Math.min(1, dt * 3.5);
     if (goal === 0 && pace < 0.01) pace = 0;
-    if (pace) { sim += dt * pace; seek(sim); }
+    if (pace) { sim += dt * pace; land(); seek(sim); }
     const b = f(0.82 + 0.18 * Math.cos(t / 1100));
     M.glows.forEach((n) => { n.style.opacity = b; });
   };
@@ -1134,6 +1283,8 @@
 
   const tickClocks = () => {
     if (document.hidden || !root) return;
+    // Time alone can move a project to a further orbit, turn the day, or make a text outgrow its room.
+    if (IS_LIVE && root.dataset.mode !== "small" && (sign() !== drawn || !retext())) render();
     const nowMs = Date.now();
     root.querySelectorAll("[data-min]").forEach((n) => { n.textContent = clock(+n.dataset.min); });
     root.querySelectorAll("[data-since-ms]").forEach((n) => {
@@ -1170,7 +1321,7 @@
   };
 
   const api = {
-    mount, cluster, shown, workerLabel, planetLabel, moreLabel, centralLabel, place, glow, mark, stateText, sorted, attn, f, rad, shapeOf, planetShape, PLANETS, SHARED_DEFS,
+    mount, cluster, shown, workerLabel, planetLabel, DRIFT, moreLabel, beltLabel, dockLabel, centralLabel, belt, flightsBetween, place, glow, mark, stateText, sorted, attn, f, rad, shapeOf, planetShape, PLANETS, SHARED_DEFS,
     escapeHtml, adaptLiveState, formatDuration, formatAgo, isSameLocalDay, countClosedToday, liveTitle,
     renderTotalsHtml, renderFilterButtonsHtml, renderFilterOptionsHtml, renderListHtml, renderPanelHtml,
     STATE,

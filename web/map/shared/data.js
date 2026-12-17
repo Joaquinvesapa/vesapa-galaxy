@@ -31,9 +31,40 @@
   const patch = (changes) => workers.map((w) => ({ ...w, ...(changes[w.id] || {}) }));
   const order = "Arreglá el cierre de los líderes y verificalo aparte";
 
+  /* Any other case from the address, so a person can look at it too:
+   * ?proyectos=8&workers=5 [&reparto=uno|todos] [&lider=1] [&alerta=1] [&central=0]
+   * reparto: every worker on the first project, or dealt among all (default). alerta: some of them need the user. */
+  const custom = () => {
+    const q = new URLSearchParams(location.search);
+    if (!q.has("proyectos")) return null;
+    const count = Math.min(40, Math.max(0, Number(q.get("proyectos")) || 0)), n = count ? Math.min(60, Math.max(0, Number(q.get("workers")) || 0)) : 0;
+    const planets = ["Saturno", "Júpiter", "Neptuno", "Urano", "Marte", "Tierra", "Venus", "Mercurio"], moons = ["Titán", "Rea", "Encélado", "Jápeto", "Dione", "Tetis"];
+    const names = ["vesapa-galaxy", "vesapa-dots", "agos-25", "revista-bio-online", "vesapa-pi", "arca-judith", "herdr-core", "cortex", "notas", "portafolio-2026", "api-turnos", "lab"];
+    const tasks = ["cierre-lideres", "aviso-al-padre", "repro-worktree", "cierre-anidado", "importar-fotos", "tema-ghostty", "mapa-orbitas", "tests"];
+    const ages = [[2, "hace 2 horas"], [120, "hace 5 días"], [504, "hace 3 semanas"], [5, "hace 5 horas"]];
+    const list = Array.from({ length: n }, (_, i) => {
+      const at = q.get("reparto") === "uno" ? 0 : i % count, first = at === 0 && i > 0;
+      const w = { id: tasks[i % 8] + (i > 7 ? `-${i}` : ""), alias: moons[i] || "", project: names[at % 12] + (at > 11 ? `-${at}` : ""), kind: "worker", state: ["working", "review", "working", "stopped", "working"][i % 5], steps: i % 3 ? [i % 4, 5] : null, minutes: 7 + i * 13, branch: `orq/${tasks[i % 8]}` };
+      if (q.get("lider") && i === 0) { w.kind = "lider"; w.state = "working"; }
+      if (q.get("lider") && first && i < 4) w.parent = tasks[0];
+      if (q.get("alerta") && i % 4 === 1) Object.assign(w, { state: "needs", ask: "te pregunta", reason: "¿Uso la API vieja o la nueva?", waiting: 3 });
+      if (q.get("alerta") && i % 4 === 2) Object.assign(w, { state: "error", reason: "Falló el enlace: ya existe otro archivo de tema", waiting: 6 });
+      return w;
+    });
+    const busy = new Set(list.map((w) => w.project));
+    return {
+      label: "A medida", central: q.get("central") === "0" ? { open: false, state: "no está abierta", order: "" } : { state: n ? "escuchando" : "en reposo", order, ago: "hace 48 min" },
+      projects: Array.from({ length: count }, (_, i) => { const id = names[i % 12] + (i > 11 ? `-${i}` : ""), [hours, ago] = ages[i % 4]; return { id, planet: planets[i] || "", hours: busy.has(id) ? 0 : hours, ago }; }),
+      workers: list,
+    };
+  };
+  const made = custom();
+
   window.GALAXY_DATA = {
     closedToday,
+    custom: !!made,
     scenarios: {
+      ...(made ? { medida: made } : {}),
       trabajando: {
         label: "Trabajando",
         central: { state: "escuchando", order, ago: "hace 48 min" },

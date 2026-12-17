@@ -1,5 +1,5 @@
 (() => {
-  const { cluster, place, glow, f, rad, shown, workerLabel, planetLabel, moreLabel, centralLabel } = Galaxy;
+  const { cluster, place, glow, f, rad, shown, workerLabel, planetLabel, moreLabel, centralLabel, beltLabel, belt } = Galaxy;
   const Layout = GalaxyLayout;
 
   // Where each sky has its star and its orbits, and the angles we like for each orbit, in order. The first projects
@@ -9,15 +9,15 @@
   const VIEW = {
     landscape: {
       center: [0.53, 0.5], rings: [[0.56, 0.52], [0.72, 0.69], [0.84, 0.81], [0.94, 0.9]],
-      want: [[180, -40, 38, -96, 96, 0, -145, 145], turns(-104), turns(100), turns(-146)], bandAt: -72,
+      want: [[180, -40, 38, -96, 96, 0, -145, 145], turns(-104), turns(100), turns(-146)], belt: [76, 104, -104, -60, 130], bandAt: -72,
     },
     square: {
       center: [0.5, 0.5], rings: [[0.8, 0.55], [0.84, 0.7], [0.87, 0.82], [0.94, 0.91]],
-      want: [[-90, 152, 28, 90, -20, 200, 60, 120], turns(102), turns(48), turns(130)], bandAt: -34,
+      want: [[-90, 152, 28, 90, -20, 200, 60, 120], turns(102), turns(48), turns(130)], belt: [-60, -120, 50, 90], bandAt: -34,
     },
     tall: {
       center: [0.5, 0.13], rings: [[0.72, 0.46], [0.8, 0.68], [0.88, 0.75], [0.96, 0.8]],
-      want: [[90, 160, 20, 55, 125, 0, 180], [112, 60, 85, 140, 35], [60, 112, 85, 140, 35], [96, 60, 120, 40, 145]], bandAt: 76,
+      want: [[90, 160, 20, 55, 125, 0, 180], [112, 60, 85, 140, 35], [60, 112, 85, 140, 35], [96, 60, 120, 40, 145]], belt: [84, 100, 65, 120], bandAt: 76,
     },
   };
 
@@ -28,6 +28,9 @@
   };
   // What the map remembers between two drawings: the angle of each project in each sky, and the places of its moons.
   const seats = new Map();
+  const BELT = Symbol("belt");
+  // With few projects the sky is empty, so the planets that have workers grow to use it: how much to try, largest first.
+  const GROWTH = { 1: [2, 1.8, 1.6, 1.4, 1.2, 1], 2: [1.6, 1.4, 1.2, 1] };
   const remembered = (view) => { if (!seats.has(view)) seats.set(view, { angles: new Map(), moons: new Map() }); return seats.get(view); };
 
   // The fleet, seen from above and flying to the right. Each trip takes the next one.
@@ -69,7 +72,8 @@
         svg += `<ellipse class="orbit ${i ? "far" : ""}" cx="${f(sun.x)}" cy="${f(sun.y)}" rx="${f(rx(i))}" ry="${f(ry(i))}"/>`;
       });
       const r = 40 * (c.mini ? Math.max(c.u, 0.7) : c.u);
-      glow(sun.x, sun.y, r * (c.alert ? 4 : 6.5), "rose");
+      const lit = c.central.open !== false;
+      if (lit) glow(sun.x, sun.y, r * (c.alert ? 4 : 6.5), "rose");
       // The star: a ball with slow granules, and two ragged coronas turning against each other.
       const flames = (n, a, b, seed) => Array.from({ length: n * 2 }, (_, j) => {
         const q = j % 2 ? a : a + (b - a) * (0.35 + 0.65 * Math.abs(Math.sin(j * seed))), t = (j * Math.PI) / n;
@@ -78,48 +82,61 @@
       const grains = [[-0.4, -0.3, 0.26], [0.3, -0.5, 0.18], [0.45, 0.2, 0.28], [-0.2, 0.5, 0.22], [-0.65, 0.2, 0.14], [0.05, 0, 0.16]]
         .map(([x, y, k]) => `<ellipse class="grain" cx="${f(x * r)}" cy="${f(y * r)}" rx="${f(k * r)}" ry="${f(k * r * 0.6)}"/>`).join("");
       const layer = (html, spin, cls) => ({ html, spin, cls, k: Math.ceil(r * 1.8), x: sun.x, y: sun.y });
-      const body = [layer(`<path class="flame" d="${flames(34, r * 1.02, r * 1.5, 1.7)}"/>`, 0.9), layer(`<path class="flame" d="${flames(23, r * 1.02, r * 1.7, 2.9)}"/>`, -0.6),
+      const body = !lit ? [layer(`<circle class="ember" r="${f(r)}"/>`, 0)] : [layer(`<path class="flame" d="${flames(34, r * 1.02, r * 1.5, 1.7)}"/>`, 0.9), layer(`<path class="flame" d="${flames(23, r * 1.02, r * 1.7, 2.9)}"/>`, -0.6),
         layer(`<circle r="${f(r)}" fill="url(#sun-ball)"/>${grains}`, 1.6)];
       const top = r * 1.5 + 10;
-      place(centralLabel(c.central), sun.x, sun.y, top, "b", { cls: "central-label central" });
+      place(centralLabel(c.central), sun.x, sun.y, top, "b", { cls: `central-label central ${lit ? "" : "central-off"}` });
 
       // Every text is measured before anything is placed, so the layout knows how much room each one takes.
       const asks = [{ html: centralLabel(c.central), cls: "central-label central side-b" }];
-      const ask = (html, cls) => asks.push({ html, cls }) - 1;
-      const plans = c.projects.map((p) => {
+      const ask = (html, cls, big, urgent) => asks.push({ html, cls, big, urgent }) - 1;
+      const rocks = c.projects.filter((p) => !p.planet && !c.workers.some((w) => w._rawProject === p._rawId));
+      const crowd = new Set(c.workers.map((w) => w._rawProject)).size, growth = (!c.mini && GROWTH[crowd]) || [1];
+      const plans = c.projects.filter((p) => !rocks.includes(p)).map((p) => {
         const all = c.workers.filter((w) => w._rawProject === p._rawId), ws = shown(all);
-        return {
-          p, ws, name: ask(planetLabel(p, all.length), `planet side-b ${all.length ? "" : "quiet"}`),
-          more: all.length > ws.length ? ask(moreLabel(all.length - ws.length), "more side-r") : -1,
-          labels: new Map(ws.map((w) => [w, ask(workerLabel(w), `worker side-r st-${w.state}`)])),
-        };
+        const texts = (big) => ({
+          name: ask(planetLabel(p, all.length), `planet side-b ${all.length ? "" : "quiet"}`, big, ws.some(Galaxy.attn)),
+          more: all.length > ws.length ? ask(moreLabel(all.length - ws.length), "more side-r", big) : -1,
+          labels: new Map(ws.map((w) => [w, ask(workerLabel(w), `worker side-r st-${w.state}`, big, Galaxy.attn(w))])),
+        });
+        return { p, ws, small: texts(false), big: ws.length && growth.length > 1 ? texts(true) : null };
       });
+      const beltAt = rocks.length ? ask(beltLabel(rocks.length), "planet side-b quiet") : -1;
       const sizes = c.measure(asks), box = (P, x, y, w, h) => ({ x: P.x + x, r: P.x + x + w, y: P.y + y, b: P.y + y + h });
       const dock = () => ({ x: sun.x + r * 2.5, y: sun.y - r * 0.9, side: "r" });
       const taken = [box(sun, -r * 1.75, -r * 1.75, r * 3.5, r * 3.5), box(sun, -sizes[0].w / 2, top, sizes[0].w, sizes[0].h)];
       if (c.workers.some((w) => w.state === "review")) taken.push(box(dock(), -31 * c.su, -31 * c.su, 62 * c.su + 110, 62 * c.su));
 
-      const memory = remembered(view), bands = new Map(plans.map(({ p }) => [p._rawId, p.band]));
-      const items = plans.map(({ p, ws, name, more, labels }) => {
-        if (!memory.moons.has(p._rawId)) memory.moons.set(p._rawId, {});
-        const outer = (P) => (P.x >= sun.x ? "r" : "l"), id = p._rawId;
-        if (!ws.length) {
-          const R = Layout.planetRadius(0) * c.u, gap = p.planet === "Urano" ? 1.6 : 1.15, s = sizes[name];
-          const form = { key: "quiet", spec: { order: [], moons: new Map(), name: (R * gap) / c.u, sweep: 0 }, cost: () => 0, boxes: [{ x: -R * gap, r: R * gap, y: -R * gap, b: R * gap }, { x: -s.w / 2, r: s.w / 2, y: R * gap, b: R * gap + 8 + s.h }] };
-          return { id, band: p.band, weight: 0, pad: 4, forms: [form] };
-        }
+      const memory = remembered(view), busy = new Set(plans.filter((x) => x.ws.length).map((x) => x.p._rawId));
+      [...memory.moons.keys()].forEach((id) => busy.has(id) || memory.moons.delete(id));
+      const quietForm = (R, size) => ({ cost: () => 0, boxes: [{ x: -R.x, r: R.x, y: -R.y, b: R.y }, { x: -size.w / 2, r: size.w / 2, y: R.y, b: R.y + 8 + size.h }] });
+      const still = plans.filter((x) => !x.ws.length).map(({ p, small }) => {
+        const R = Layout.planetRadius(0) * c.u * (p.planet === "Urano" ? 1.6 : 1.15);
+        const spec = { order: [], moons: new Map(), name: R / c.u, sweep: 0 };
+        return { id: p._rawId, band: p.band, weight: 0, pad: 4, forms: [{ key: "quiet", spec, ...quietForm({ x: R, y: R }, sizes[small.name]) }] };
+      });
+      if (rocks.length) still.push({ id: BELT, band: 3, weight: -1, pad: 4, want: v.belt, forms: [{ key: "belt", ...quietForm({ x: 74 * c.u, y: 18 * c.u }, sizes[beltAt]) }] });
+      const turning = (g) => plans.filter((x) => x.ws.length).map(({ p, ws, small, big }) => {
+        const id = p._rawId, u = c.u * g, { name, more, labels } = g >= 1.3 ? big : small;
+        if (!memory.moons.has(id)) memory.moons.set(id, {});
+        const outer = (P) => (P.x >= sun.x ? "r" : "l");
         const forms = ["r", "l"].flatMap((side) => (ws.length > 1 ? [false, true] : [false]).map((split) => {
-          const spec = Layout.system(ws, { planet: p.planet, mini: c.mini, u: c.u, side, split, memory: memory.moons.get(id), sizes: { worker: (w) => sizes[labels.get(w)], name: sizes[name], more: more < 0 ? null : sizes[more] } });
+          const spec = Layout.system(ws, { planet: p.planet, mini: c.mini, u, side, split, memory: memory.moons.get(id), sizes: { worker: (w) => sizes[labels.get(w)], name: sizes[name], more: more < 0 ? null : sizes[more] } });
           return { key: side + (split ? "2" : ""), spec, boxes: spec.boxes, cost: (P) => (outer(P) === side ? 0 : 4) + (split ? 3 : 0) };
         }));
-        return { id, band: p.band, weight: ws.length, pad: 4 + (ws.some(Galaxy.attn) ? 0 : 7 * c.u), forms };
+        return { id, band: p.band, weight: ws.length, pad: 4, drift: Galaxy.DRIFT * u, forms };
       });
-      const { out } = Layout.arrange(items, { W: c.W, H: c.H, on, want: v.want, taken, memory: memory.angles });
-      [...memory.moons.keys()].forEach((id) => bands.has(id) || memory.moons.delete(id));
-      plans.forEach(({ p }) => { const s = out.get(p._rawId); cluster(c, p, (d) => on(p.band, s.angle, d), s.form.spec, sun); });
+      let plan, grown;
+      for (grown of growth) {
+        plan = Layout.arrange([...turning(grown), ...still], { W: c.W, H: c.H, on, want: v.want, taken, memory: memory.angles });
+        if (!plan.trouble) break;
+      }
+      Layout.remember(memory.angles, plan);
+      plans.forEach(({ p, ws }) => { const s = plan.out.get(p._rawId); cluster(ws.length ? { ...c, u: c.u * grown, big: grown >= 1.3 } : c, p, (d) => on(p.band, s.angle, d), s.form.spec, sun); });
+      if (rocks.length) belt(c, on(3, plan.out.get(BELT).angle), rocks.length);
       const port = (P) => { const d = Math.hypot(P.x - sun.x, P.y - sun.y); return { x: sun.x + ((P.x - sun.x) / d) * r * 1.5, y: sun.y + ((P.y - sun.y) / d) * r * 1.5 }; };
       const near = [...Array(120).keys()].map((k) => v.bandAt + (k % 2 ? -1 : 1) * Math.ceil(k / 2) * 3);
-      return { svg, sun: body, port, dock, bands: v.rings.map((_, i) => near.map((a) => on(i, a))) };
+      return { svg, tight: plan.trouble > 0, sun: body, port, dock, bands: v.rings.map((_, i) => near.map((a) => on(i, a))) };
     },
   });
 })();

@@ -1,13 +1,17 @@
-// Development check of the map (no packages): node web/map/check.mjs [filter]
+// Development check of the map (no packages): node web/map/check.mjs [filter] [-v] [--lists]
 // Opens the page in headless chromium at each size and reports the mode used, overlaps during the whole dance, and errors.
 import { spawn } from "node:child_process";
 import fs from "node:fs"; import os from "node:os"; import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const page = `file://${path.join(path.dirname(fileURLToPath(import.meta.url)), "index.html")}`;
-const only = process.argv[2] || "";
+const only = process.argv.slice(2).find((a) => !a.startsWith("-")) || "";
 const SIZES = [[2532, 1371], [1231, 1371], [1412, 807], [1231, 680], [840, 1371], [1412, 2492, 1440, 2560], [1412, 1240, 1440, 2560], [696, 1240, 1440, 2560]];
-const CASES = ["escenario=trabajando", "escenario=necesitan", "escenario=quieto"];
+const CASES = ["escenario=trabajando", "escenario=necesitan", "escenario=quieto", "proyectos=0&workers=0&central=0"];
+for (const p of [1, 3, 8, 12]) for (let w = 0; w <= 8; w++) for (const deal of p > 1 && w > 1 ? ["uno", "todos"] : ["uno"]) for (const lead of w > 1 ? ["", "&lider=1"] : [""]) {
+  CASES.push(`proyectos=${p}&workers=${w}&reparto=${deal}${lead}`);
+  if (w === 3 || w === 6) CASES.push(`proyectos=${p}&workers=${w}&reparto=${deal}${lead}&alerta=1`);
+}
 
 const prof = fs.mkdtempSync(path.join(os.tmpdir(), "galaxy-check-"));
 const ch = spawn("chromium", ["--headless", "--remote-debugging-port=0", `--user-data-dir=${prof}`, "--no-first-run", "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
@@ -39,7 +43,7 @@ const PROBE = `document.fonts.ready.then(() => new Promise((r) => requestAnimati
   return { mode: app.dataset.mode, level: +app.dataset.level, first: app.dataset.first, why: app.dataset.hits, hits: [...hits] };
 })`;
 let bad = 0;
-const tally = {};
+const tally = {}, lists = [];
 for (const [w, h, sw = 2560, sh = 1440] of SIZES) {
   await send("Emulation.setDeviceMetricsOverride", { width: w, height: h, screenWidth: sw, screenHeight: sh, deviceScaleFactor: 1, mobile: false });
   for (const q of CASES) {
@@ -52,10 +56,12 @@ for (const [w, h, sw = 2560, sh = 1440] of SIZES) {
     const v = res.result?.result?.value || { mode: "?", hits: [JSON.stringify(res.result?.exceptionDetails?.exception?.description || res)] };
     const shape = v.mode === "small" ? "list" : `${v.mode}/${v.level}`;
     (tally[`${w}x${h}`] ||= {})[shape] = (tally[`${w}x${h}`][shape] || 0) + 1;
+    if (v.mode === "small") lists.push(`${name} <- ${(v.why || "size limit").slice(0, 160)}`);
     const wrong = v.hits.length || errors.length; if (wrong) bad++;
     if (wrong || only || process.argv.includes("-v")) console.log(`${wrong ? "BAD " : "ok  "} ${name}: ${shape}${v.first ? `\n       level 0: ${v.first.slice(0, 300)}` : ""}${v.why ? `\n       last: ${v.why.slice(0, 300)}` : ""}${v.hits.map((x) => `\n       ${x}`).join("")}${errors.map((x) => `\n       error: ${x}`).join("")}`);
   }
 }
+if (process.argv.includes("--lists")) console.log(lists.join("\n"));
 console.log("Mode per size (mode/level: cases):", tally);
 console.log(bad ? `${bad} cases with problems` : "No overlaps and no errors");
 await finish(bad ? 1 : 0);

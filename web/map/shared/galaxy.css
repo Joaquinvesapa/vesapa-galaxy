@@ -74,6 +74,7 @@ button.total:hover { color: var(--text); }
 .trail { fill: currentColor; opacity: .5; } .ship[data-look="rest"] .trail { display: none; }
 .sun-a { stop-color: color-mix(in srgb, var(--rose) 70%, var(--text)); } .sun-b { stop-color: var(--rose); } .sun-c { stop-color: color-mix(in srgb, var(--rose) 78%, var(--love)); }
 .closed { pointer-events: auto; } .closed path { fill: var(--text); }
+.ember { fill: var(--overlay); stroke: var(--muted); stroke-width: 1.25; } .central-off .c-name, .central-off .c-state { color: var(--subtle); }
 .sun { fill: var(--rose); } .corona { fill: none; stroke: var(--rose); stroke-width: 1; }
 
 /* Labels */
@@ -95,6 +96,20 @@ button.label:hover .slug, .label.selected .slug { text-decoration: underline; te
 .xl .label .num { font-size: var(--fs-body-sm); } .xl .label .l-reason { font-size: var(--fs-body); line-height: var(--lh-body); max-width: 290px; }
 .xl .p-name { font-size: var(--fs-h3); line-height: var(--lh-h3); } .xl .label.quiet .p-name { font-size: var(--fs-h4); line-height: var(--lh-h4); }
 .band { position: absolute; font: italic 400 var(--fs-body-sm)/var(--lh-body-sm) var(--font-serif); color: var(--muted); background: var(--base); padding: 0 var(--s-2); transform: translate(-50%, -50%); white-space: nowrap; }
+
+/* Few projects: their planets and their texts grow one step to use the empty sky */
+.big .l-name { font-size: var(--fs-h4); line-height: var(--lh-h4); } .big .label.worker, .big .p-meta, .big .label .l-reason { font-size: var(--fs-body); line-height: var(--lh-body); } .big .label { max-width: 320px; }
+.big .label .alias { font-size: var(--fs-body); } .big .p-name { font-size: var(--fs-h3); line-height: var(--lh-h3); } .big .label .num { font-size: var(--fs-body-sm); } .big .label .l-reason { max-width: 290px; }
+.xl .big .l-name { font-size: var(--fs-h3); line-height: var(--lh-h3); } .xl .big .p-name { font-size: var(--fs-h2); line-height: var(--lh-h2); } .xl .big .label .alias { font-size: var(--fs-h4); }
+.xl .big .label.worker, .xl .big .p-meta, .xl .big .label .l-reason { font-size: var(--fs-h4); line-height: var(--lh-h4); } .xl .big .label .num { font-size: var(--fs-body); } .xl .big .label { max-width: 380px; } .xl .big .label .l-reason { max-width: 340px; }
+
+/* Stopped without a report: the same diamond as whoever needs the user, but thin and quiet */
+.world .st-stopped .frame { stroke-width: 1.25; stroke-opacity: .8; } .world .st-stopped .shape > :not(.frame) { opacity: .7; }
+
+/* Coming and going: a new moon appears softly, a closed one becomes a star */
+@keyframes arrive { from { opacity: 0; } }
+@keyframes born { from { transform: translate(var(--fx), var(--fy)); opacity: 0; } 30% { opacity: 1; } }
+.arrive { animation: arrive 1.6s ease-out; } .born { animation: born 2.4s ease-in-out; }
 
 /* Someone needs the user: everything else steps back, and stays readable */
 .alert .body.moon:not([data-attn]), .alert .dock-ring { opacity: .45; } .alert .ship { opacity: .5; }
@@ -121,7 +136,7 @@ button.label:hover .slug, .label.selected .slug { text-decoration: underline; te
 .mini .l-state { display: contents; } .mini .l-name { grid-area: name; font-size: var(--fs-body-sm); line-height: 20px; }
 .mini .label .mark { grid-area: mark; width: 10px; height: 10px; } .mini .l-state .num { grid-area: steps; color: var(--subtle); }
 .mini .l-state > span:not(.num) { grid-area: why; justify-self: start; line-height: 18px; }
-.mini .label .l-reason, .mini .label .num[data-min], .mini .label:not([data-attn]) .l-state > span:not(.num), .mini .label .p-meta, .mini .c-order, .mini .c-ago { display: none; }
+.mini .label .l-reason, .mini .label .num[data-since-ms], .mini .label:not([data-attn]) .l-state > span:not(.num), .mini .label .p-meta, .mini .c-order, .mini .c-ago { display: none; }
 .mini .p-name { font-size: var(--fs-body); line-height: 22px; } .mini .label.quiet .p-name { font-size: var(--fs-code); line-height: 18px; }
 .mini .c-name { font-size: var(--fs-h4); line-height: 24px; } .mini .c-state { display: block; line-height: 18px; } .mini .band { font-size: var(--fs-caption); }
 .mini .panel { max-height: calc(100% - 100px); } .mini .panel[data-corner^="top"] { top: 56px; } .mini .panel[data-corner^="bottom"] { bottom: 40px; }
@@ -134,7 +149,8 @@ button.label:hover .slug, .label.selected .slug { text-decoration: underline; te
 
 .label.more .l-name { color: var(--subtle); } .label.more:hover .l-name { color: var(--text); }
 
-/* Central text */
+/* Central text. A long order is cut: the map needs a known height */
+.central .c-order { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; overflow: hidden; }
 .central { position: absolute; text-align: center; transform: translateX(-50%); }
 .c-name { font: 400 var(--fs-h3)/var(--lh-h3) var(--font-serif); }
 .c-state { color: var(--rose); } .c-state b { color: var(--text); font-weight: 600; }
@@ -193,7 +209,7 @@ button.label:hover .slug, .label.selected .slug { text-decoration: underline; te
 .list .off { display: none; } .calm { padding: var(--s-4) var(--s-2); font: italic 400 var(--fs-h4)/var(--lh-h4) var(--font-serif); border-bottom: 1px solid var(--border); }
 @media (max-width: 460px) { .row .alias, .mock-tag { display: none; } .mock { gap: var(--s-1); padding: 0; } .mock button, .mock a { padding: 5px 4px; } .row { gap: var(--s-2); padding-inline: 0; } }
 @media (min-width: 900px) { .rows { display: grid; grid-template-columns: 1fr 1fr; column-gap: var(--s-5); } }
-@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
 
 /* Live mode additions */
 .notice { display: flex; align-items: center; gap: var(--s-2); padding: var(--s-2) var(--s-4); background: var(--surface); border-bottom: var(--bw-hairline) solid var(--border); font: 400 var(--fs-body-sm)/var(--lh-body-sm) var(--font-sans); color: var(--text); position: relative; z-index: 2; }
