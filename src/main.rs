@@ -7,6 +7,7 @@ use vesapa_galaxy::brain::{self, BrainAddProjectArgs, BrainInitArgs, BrainStatus
 use vesapa_galaxy::central::{self, CentralArgs};
 use vesapa_galaxy::hc::HcClient;
 use vesapa_galaxy::lifecycle::{self, CloseArgs, LsArgs, ReadArgs, SendArgs, StatusArgs};
+use vesapa_galaxy::map::{self, MapArgs};
 use vesapa_galaxy::paths::Paths;
 use vesapa_galaxy::spawn::{self, SpawnArgs};
 
@@ -55,6 +56,8 @@ enum Commands {
     Send(SendArgs),
     /// Capture learnings, prune tmp, stop hc terminal, and clean up worktree
     Close(CloseArgs),
+    /// Show the live orchestration map (currently `--json` only)
+    Map(MapArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -156,6 +159,10 @@ fn run() -> Result<ExitCode> {
             handle_close(&paths, args)?;
             Ok(ExitCode::SUCCESS)
         }
+        Commands::Map(args) => {
+            handle_map(&paths, args)?;
+            Ok(ExitCode::SUCCESS)
+        }
     }
 }
 
@@ -254,6 +261,12 @@ fn handle_close(paths: &Paths, args: CloseArgs) -> Result<()> {
     } else {
         print!("{}", lifecycle::format_close_summary(&result));
     }
+    Ok(())
+}
+
+fn handle_map(paths: &Paths, args: MapArgs) -> Result<()> {
+    let state = map::run_map_command(paths, &args)?;
+    println!("{}", serde_json::to_string_pretty(&state)?);
     Ok(())
 }
 

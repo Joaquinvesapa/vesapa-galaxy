@@ -55,9 +55,9 @@ fed by the real Central, projects and workers, updated live, with a click that t
 - [x] Bring only page 1 and its shared files to `web/map/`. Pages 2 and 3 stay in the mockups branch.
 
 ### Phase 1: real data, no window
-- [ ] `src/map/` model: turns `hc`, run metadata and the brain into one state object; worker states as in the table.
-- [ ] `vesapa-galaxy map --json` prints it.
-- [ ] Tests with stub `hc` output: blocked, error, to review, stopped, orphan run (no terminal and no `closed_at`), unnamed terminal, other machines.
+- [x] `src/map/` model: turns `hc`, run metadata and the brain into one state object; worker states as in the table.
+- [x] `vesapa-galaxy map --json` prints it.
+- [x] Tests with stub `hc` output: blocked, error, to review, stopped, orphan run (no terminal and no `closed_at`), unnamed terminal, other machines.
 - Done when: the output matches `vesapa-galaxy ls` and `hc ls` on the real machine, and contains no prompt or `argv`.
 
 ### Phase 2: live window

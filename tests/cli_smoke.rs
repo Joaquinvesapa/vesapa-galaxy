@@ -10,7 +10,7 @@ fn test_cli_help_lists_v2_subcommands() {
     assert!(output.status.success(), "help should exit 0");
     let stdout = String::from_utf8_lossy(&output.stdout);
     for cmd in [
-        "accounts", "brain", "central", "spawn", "ls", "status", "read", "send", "close",
+        "accounts", "brain", "central", "spawn", "ls", "status", "read", "send", "close", "map",
     ] {
         assert!(
             stdout.contains(cmd),
@@ -88,6 +88,7 @@ fn test_cli_lifecycle_subcommands_help_list_expected_options() {
                 "--hc-bin",
             ],
         ),
+        (&["map", "--help"], &["--json", "--hc-bin"]),
         (&["brain", "--help"], &["init", "add-project", "status"]),
         (&["brain", "init", "--help"], &["--force", "--json"]),
         (

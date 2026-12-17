@@ -185,6 +185,16 @@ vesapa-galaxy close auth-fix --force --delete-branch
 
 All lifecycle commands accept `--hc-bin <bin>` / `VESAPA_GALAXY_HC_BIN` (default `hc`).
 
+## Galaxy Map (`vesapa-galaxy map`)
+
+Print a single JSON snapshot of the current orchestration state (Centrals, projects, active/orphan workers, and runs closed in the last 48 hours):
+
+```sh
+vesapa-galaxy map --json
+```
+
+Accepts `--hc-bin <bin>` / `VESAPA_GALAXY_HC_BIN` (default `hc`). The interactive map window is not available yet.
+
 ## Development
 
 ```sh
