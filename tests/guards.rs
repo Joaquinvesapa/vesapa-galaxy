@@ -1149,6 +1149,12 @@ impl Env {
         self.git(dir, &["rev-parse", "HEAD"]).trim().to_string()
     }
 
+    /// Starts an interactive rebase on main and stops it at the first commit.
+    fn rebase_and_stop(&self, dir: &Path) {
+        let editor = "sequence.editor=sed -i 1s/pick/edit/";
+        self.git(dir, &["-c", editor, "rebase", "-q", "-i", "main"]);
+    }
+
     fn branches_with(&self, commit: &str) -> String {
         self.git(&self.repo, &["for-each-ref", "--contains", commit])
     }
@@ -1201,16 +1207,7 @@ fn test_n2_commits_of_unfinished_operations_are_saved() {
     let run = env.spawn(None, "rebasing", &[]);
     env.commit(&run.worktree, "a");
     env.commit(&run.worktree, "b");
-    let mut cmd = env.command("git", None);
-    cmd.arg("-C").arg(&run.worktree).args([
-        "-c",
-        "sequence.editor=sed -i 1s/pick/edit/",
-        "rebase",
-        "-q",
-        "-i",
-        "main",
-    ]);
-    success(finish(Running::start(cmd)), "rebase");
+    env.rebase_and_stop(&run.worktree);
     let commit = env.commit(&run.worktree, "during");
     let err = env.refused(&["close", "rebasing"]);
     env.shell(&advice(&err, "branch"));
@@ -1228,6 +1225,31 @@ fn test_n2_commits_of_unfinished_operations_are_saved() {
     env.shell(&advice(&err, "branch"));
     env.ok(&["close", "bisecting"]);
     assert!(env.branches_with(&commit).contains("orq/bisecting-saved"));
+
+    // A merge that has not been committed, of a commit that only it knows
+    let run = env.spawn(None, "merging", &[]);
+    env.git(&run.worktree, &["checkout", "-q", "--detach"]);
+    let commit = env.commit(&run.worktree, "side");
+    env.git(&run.worktree, &["checkout", "-q", "orq/merging"]);
+    env.git(
+        &run.worktree,
+        &["merge", "-q", "--no-commit", "--no-ff", &commit],
+    );
+    let err = env.refused(&["close", "merging"]);
+    env.shell(&advice(&err, "branch"));
+    env.ok(&["close", "merging", "--force"]);
+    assert!(env.branches_with(&commit).contains("orq/merging-saved"));
+
+    // A rebase that started on a detached HEAD: git only remembers the original in `rebase-merge`
+    let run = env.spawn(None, "detached", &[]);
+    env.git(&run.worktree, &["checkout", "-q", "--detach"]);
+    env.commit(&run.worktree, "first");
+    let original = env.commit(&run.worktree, "second");
+    env.rebase_and_stop(&run.worktree);
+    let err = env.refused(&["close", "detached"]);
+    env.shell(&advice(&err, "branch"));
+    env.ok(&["close", "detached"]);
+    assert!(env.branches_with(&original).contains("orq/detached-saved"));
 
     // Nothing to lose: an unfinished bisect alone does not block
     let run = env.spawn(None, "clean", &[]);
@@ -1300,22 +1322,65 @@ fn test_n3_folders_this_user_cannot_empty_are_refused_before_the_kill() {
     let dir = run.worktree.join("ignored/dist");
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("f"), "x").unwrap();
-    let as_root = |args: &[&str]| {
-        let mut cmd = env.command("unshare", None);
-        cmd.args(["--map-auto", "--map-root-user"])
-            .args(args)
-            .arg(&dir);
-        cmd.output().is_ok_and(|o| o.status.success())
-    };
-    if as_root(&["chown", "-R", "1000:1000"]) {
+    if env.as_root(&["chown", "-R", "1000:1000"], &dir) {
         let err = env.refused(&["close", "kid"]);
         assert!(env.is_live(&run.address), "{err}");
         assert!(err.contains("`sudo chown -R "), "{err}");
-        assert!(as_root(&["rm", "-rf"]));
+        assert!(env.as_root(&["rm", "-rf"], &dir));
     } else {
         eprintln!("skipped: cannot create a folder of another user");
     }
     env.ok(&["close", "kid"]);
+}
+
+impl Env {
+    /// Runs a command on `path` as root of a user namespace, where ids other than 0 are other users.
+    fn as_root(&self, args: &[&str], path: &Path) -> bool {
+        let mut cmd = self.command("unshare", None);
+        cmd.args(["--map-auto", "--map-root-user"])
+            .args(args)
+            .arg(path);
+        finish(Running::start(cmd)).status.success()
+    }
+}
+
+#[test]
+fn test_r1_the_folder_that_holds_the_worktree_only_has_to_let_it_go() {
+    let env = Env::new();
+    let holder = env.path("holder");
+    fs::create_dir(&holder).unwrap();
+    let dir = holder.join("wt");
+    let extra = ["--worktree-dir", dir.to_str().unwrap()];
+    let set_mode = |mode| fs::set_permissions(&holder, fs::Permissions::from_mode(mode)).unwrap();
+
+    // No permission to write: refused before the kill, without advice to change that folder
+    let run = env.spawn(None, "kid", &extra);
+    set_mode(0o555);
+    let err = env.refused(&["close", "kid", "--force"]);
+    assert!(err.contains("no permission to write"), "{err}");
+    assert!(!err.contains("chmod") && !err.contains("chown"), "{err}");
+    assert!(env.is_live(&run.address) && run.worktree.is_dir());
+    env.shell(&advice(&err, "vesapa-galaxy close kid --keep-worktree"));
+    assert!(env.is_closed("kid") && run.worktree.is_dir());
+    set_mode(0o755);
+    env.ok(&["close", "kid"]);
+
+    // Like /tmp: sticky, of another user, with files of others
+    env.spawn(None, "two", &extra);
+    let others = holder.join("others");
+    fs::write(&others, "x").unwrap();
+    set_mode(0o1777);
+    if env.as_root(&["chown", "1000:1000"], &others)
+        && env.as_root(&["chown", "1000:1000"], &holder)
+    {
+        let out = env.run(&["close", "two"]);
+        // Back to this user before any assertion, or the temp dir could not be deleted
+        assert!(env.as_root(&["chown", "-R", "0:0"], &holder));
+        success(out, "close in a sticky folder");
+        assert!(!dir.exists() && others.exists());
+    } else {
+        eprintln!("skipped: cannot create a folder of another user");
+    }
 }
 
 #[test]
@@ -1588,7 +1653,12 @@ fn test_closes_take_turns_to_look_at_worktrees_and_to_remove_them() {
     pause();
     assert!(run.worktree.is_dir(), "it must wait before removing");
     lock.unlock().unwrap();
-    success(finish(closing), "close");
+    let out = finish(closing);
+    let notices = String::from_utf8_lossy(&out.stderr)
+        .matches("waiting: ")
+        .count();
+    success(out, "close");
+    assert_eq!(notices, 2, "it must say each time that it waits");
     assert!(!run.worktree.exists());
 }
 
