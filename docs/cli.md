@@ -1,0 +1,593 @@
+# Commands
+
+Every command, its options, examples and JSON outputs. `vesapa-galaxy <command> --help` prints the same options.
+
+The examples use invented names. In the JSON outputs, the paths are shortened: `/work` stands for the folder of your projects, `/brain` for
+`~/.config/vesapa-galaxy`, and `/state` for `~/.local/share/vesapa-galaxy`. Real outputs have absolute paths.
+
+| Command | What it does |
+|---|---|
+| [`brain`](#brain) | Creates and inspects the notes: `init`, `add-project`, `status` |
+| [`central`](#central) | Starts Central |
+| [`spawn`](#spawn) | Starts a worker, a leader or a verifier |
+| [`ls`](#ls) | Lists the runs |
+| [`status`](#status) | Shows one run in detail |
+| [`read`](#read) | Prints the report, the learnings or the screen of a run |
+| [`send`](#send) | Sends a message to a run |
+| [`close`](#close) | Ends a run and cleans up |
+| [`map`](#map) | Opens the live map |
+| [`accounts`](#accounts) | Manages `agy` accounts: `add`, `list`, `usage`, `remove` |
+
+Also here: [options for every command](#options-for-every-command), [config.toml](#configtoml) and
+[environment variables](#environment-variables).
+
+## Options for every command
+
+| Option | Meaning |
+|---|---|
+| `--config-dir <dir>` | Folder of the brain. Default: `~/.config/vesapa-galaxy` |
+| `--data-dir <dir>` | Folder of the state. Default: `~/.local/share/vesapa-galaxy` |
+| `-h`, `--help` | Help |
+| `-V`, `--version` | Version. Only without a command |
+
+The commands end with code 0 if they went well and 1 if there was an error, which is printed as `Error: ...`. Wrong options end with code 2.
+
+When a run calls these commands from its own terminal, some are limited. See [safety.md](safety.md#who-may-touch-what).
+
+## brain
+
+### brain init
+
+Creates `config.toml`, `ORCHESTRATOR.md`, the two templates and the folder `projects/`. Files that already exist stay as they are.
+
+```sh
+vesapa-galaxy brain init
+```
+
+| Option | Meaning |
+|---|---|
+| `--force` | Overwrites `config.toml`, `ORCHESTRATOR.md` and the templates with the built-in ones. Your changes to them are lost. The notes of the projects are not touched |
+| `--json` | Output: `config_dir`, `created` and `skipped`, the last two as lists of paths |
+
+### brain add-project
+
+Creates the three files of a project: its notes, its inbox of learnings and its open items. They come almost empty, with the titles to fill in.
+
+```sh
+vesapa-galaxy brain add-project atlas-api --repo ~/work/atlas-api
+```
+
+| Argument or option | Meaning |
+|---|---|
+| `<NAME>` | Name of the project. Use the name of the folder of the repository: that is where `close` looks for the inbox |
+| `--repo <path>` | Path that is written in the notes |
+| `--force` | Overwrites the three files |
+| `--json` | Output: `project`, `projects_dir`, `created` and `skipped` |
+
+A project does not have to be added to be used. The first `close` with learnings creates its inbox.
+
+### brain status
+
+Shows which files there are, their size, and what is pending.
+
+```text
+$ vesapa-galaxy brain status
+Brain: /brain
+  config.toml:              present
+  ORCHESTRATOR.md:          present (4985 bytes, ~1247 tokens)
+  templates/worker.md:      present
+  templates/sub-orch...md:  present
+  Central cache footprint:  ~1354 tokens (ORCHESTRATOR.md + main projects/*.md)
+
+PROJECT    MAIN.MD  MAIN_BYTES  EST_TOKENS  LEARNINGS  OPEN_ITEMS
+atlas-api  yes             426         107          0           0
+```
+
+The tokens are an estimate: one for every four characters. Learnings are counted by their `##` titles, and open items by their lines that start with `- `.
+
+With `--json`:
+
+```json
+{
+  "config_dir": "/brain",
+  "has_config_toml": true,
+  "has_orchestrator_md": true,
+  "orchestrator_bytes": 4985,
+  "orchestrator_est_tokens": 1247,
+  "has_worker_template": true,
+  "has_sub_orchestrator_template": true,
+  "projects": [
+    {
+      "name": "atlas-api",
+      "has_main_md": true,
+      "main_bytes": 426,
+      "main_est_tokens": 107,
+      "learnings_entries": 0,
+      "learnings_bytes": 206,
+      "open_items": 0,
+      "open_bytes": 192
+    }
+  ],
+  "total_est_tokens": 1354
+}
+```
+
+## central
+
+Starts Claude Code in the folder of the brain, with the instructions of Central and an index of your projects.
+
+```sh
+vesapa-galaxy central                          # in a new tab of herdr-app
+vesapa-galaxy central --here                   # in this terminal
+vesapa-galaxy central --init --space work      # creates the brain if it is missing
+vesapa-galaxy central --here --resume Central  # goes on with an earlier session
+vesapa-galaxy central --dry-run --json         # only shows what it would do
+```
+
+| Option | Meaning |
+|---|---|
+| `--here` | Uses this terminal instead of a tab of `herdr-app` |
+| `--init` | Runs `brain init` if `ORCHESTRATOR.md` does not exist. Also with `--dry-run` |
+| `--model <model>` | Model. Default: `[central].model` |
+| `--effort <level>` | Reasoning effort. Default: `[central].effort` |
+| `--autocompact <value>` | When to compact: `auto` or a number of tokens. Default: `[central].autocompact` |
+| `--name <name>` | Name of the tab and the session. Default: `[central].name` |
+| `--space <space>` | Space of `herdr-app` for the tab. Not with `--here` |
+| `--resume <session>` | Session of Claude Code to go on with |
+| `--claude-bin <bin>` | Program for Claude Code. Default: `claude` |
+| `--herdr-app-bin <bin>` | Program for `herdr-app`. Default: `herdr-app` |
+| `--dry-run` | Shows the plan without starting anything |
+| `--json` | JSON output. With `--here`, only together with `--dry-run` |
+
+The JSON has `mode` (`herdr-app` or `here`), `cwd`, `argv`, `herdr_payload`, `dry_run` and `launched`, plus `herdr_output` if `herdr-app` answered something. With `--here`, the
+command ends with the code of `claude`.
+
+## spawn
+
+Creates a branch, a worktree and a terminal, and starts an agent with a task. Step by step in
+[run-lifecycle.md](run-lifecycle.md#1-spawn).
+
+```sh
+# A worker, with what config.toml says
+vesapa-galaxy spawn --name login-flow --repo ~/work/atlas-api --task-file ./login-flow.md
+
+# A worker with Claude Code
+vesapa-galaxy spawn --name flaky-test --repo ~/work/night-bus --runtime claude --model opus \
+  --task "Find out why the timetable test fails once in a while. Do not change the test."
+
+# A leader, which can start its own workers
+vesapa-galaxy spawn --name csv-import --repo ~/work/paper-trail --runtime claude \
+  --role sub-orchestrator --task-file ./csv-import.md
+
+# A verifier
+vesapa-galaxy spawn --name login-flow-check --repo ~/work/atlas-api --reviews login-flow \
+  --task "Verify: tests pass, sessions expire after one day."
+```
+
+| Option | Meaning |
+|---|---|
+| `--name <slug>` | Required. Name of the run: 1 to 32 lowercase letters, digits, `-` or `_`, starting with a letter or a digit |
+| `--repo <path>` | Required. The repository, a folder inside it, or one of its worktrees |
+| `--task <text>` | The task. Either this or `--task-file` is required |
+| `--task-file <path>` | File with the task |
+| `--runtime <agy or claude>` | Which agent. Default: `[defaults].runtime` |
+| `--role <worker or sub-orchestrator>` | Worker or leader. Default: `[defaults].role` |
+| `--account <name>` | Account of `agy`: `default`, `auto`, or an isolated one. Default: `[defaults].account`. Not with `--runtime claude` |
+| `--model <model>` | Model, passed to the agent as it is |
+| `--effort <level>` | Reasoning effort, passed as it is: `low`, `medium`, `high`, `xhigh` or `max` |
+| `--mode <mode>` | Permission mode, such as `accept-edits`, `auto` or `plan`. For Claude Code, `accept-edits` is translated to its own name |
+| `--base-ref <ref>` | Where the branch starts. Default: the commit that `--repo` is on, or the branch of the reviewed run |
+| `--reviews <slug>` | Makes it the verifier of that run. Only for workers |
+| `--worktree-dir <dir>` | Another folder for the worktree. Default: `<repository>/.orq/<slug>` |
+| `--on <machine>` | Runs the terminal on another machine of `hc`. The worktree and the folder of the run are still created on this one |
+| `--no-notify` | `hc` does not write its own notices in the terminal of the parent |
+| `--no-auto-trust` | Does not accept the question of `agy` about trusting the folder |
+| `--json` | JSON output |
+| `--hc-bin`, `--agy-bin`, `--claude-bin` `<bin>` | Other programs to use |
+
+```text
+Spawned 'login-flow' (agy/worker) -> hc t10 (login-flow)
+  account:   default
+  repo:      atlas-api (/work/atlas-api)
+  branch:    orq/login-flow
+  worktree:  /work/atlas-api/.orq/login-flow
+  prompt:    /state/runs/login-flow/prompt.md
+  report:    /state/runs/login-flow/report.md
+  learnings: /state/runs/login-flow/learnings.md
+  tmp:       /state/runs/login-flow/tmp
+  trust:     auto-accepted
+```
+
+With `--json`, the content of `meta.json` plus `auto_trusted`. The fields are explained in [architecture.md](architecture.md#metajson).
+
+```json
+{
+  "slug": "login-flow",
+  "repo_name": "atlas-api",
+  "repo_root": "/work/atlas-api",
+  "worktree": "/work/atlas-api/.orq/login-flow",
+  "branch": "orq/login-flow",
+  "runtime": "agy",
+  "role": "worker",
+  "account": "default",
+  "model": null,
+  "effort": null,
+  "mode": null,
+  "hc_address": "t10",
+  "hc_name": "login-flow",
+  "machine": null,
+  "parent_terminal": null,
+  "parent_run": null,
+  "created_at": "2026-12-17T19:32:50Z",
+  "closed_at": null,
+  "reviews": null,
+  "prompt_file": "/state/runs/login-flow/prompt.md",
+  "report_file": "/state/runs/login-flow/report.md",
+  "learnings_file": "/state/runs/login-flow/learnings.md",
+  "tmp_dir": "/state/runs/login-flow/tmp",
+  "auto_trusted": true
+}
+```
+
+**Claude Code and trust.** If Claude Code has never been opened in the repository, `spawn` refuses. Run `claude` there once, accept the question, exit, and spawn again.
+
+## ls
+
+Lists the runs with a live terminal.
+
+```text
+$ vesapa-galaxy ls
+SLUG        RUNTIME  ACCOUNT  ROLE    STATE  STATUS   BRANCH          REPORT  LEARNINGS
+csv-import  claude   -        worker  live   working  orq/csv-import  no      no
+login-flow  agy      default  worker  live   done     orq/login-flow  yes     yes
+```
+
+| Option | Meaning |
+|---|---|
+| `--all` | Adds terminals that have ended, and runs that are only on disk, with the state `gone` |
+| `--json` | A list of objects |
+| `--hc-bin <bin>` | Another program for `hc` |
+
+`STATE` is the terminal, and `STATUS` is what the agent says about itself.
+
+```json
+[
+  {
+    "slug": "login-flow",
+    "hc_address": "t10",
+    "runtime": "agy",
+    "account": "default",
+    "role": "worker",
+    "repo_name": "atlas-api",
+    "branch": "orq/login-flow",
+    "worktree": "/work/atlas-api/.orq/login-flow",
+    "hc_state": "live",
+    "hc_status": "done",
+    "has_report": true,
+    "has_learnings": true,
+    "closed_at": null
+  }
+]
+```
+
+## status
+
+Puts together the terminal, the worktree and the papers of a run.
+
+```text
+$ vesapa-galaxy status login-flow
+Run 'login-flow'
+  runtime/role: agy/worker
+  account:      default
+  repo:         atlas-api (/work/atlas-api)
+  branch:       orq/login-flow
+  created_at:   2026-12-17T19:32:50Z
+  hc:           t10 (state=live, status=done, turn=1)
+  worktree:     /work/atlas-api/.orq/login-flow
+  git:          orq/login-flow @ fd99ca6 (clean, 1 ahead)
+  run_dir:      /state/runs/login-flow
+  report.md:    present (812 bytes) — /state/runs/login-flow/report.md
+  learnings.md: present (96 bytes) — /state/runs/login-flow/learnings.md
+```
+
+| Argument or option | Meaning |
+|---|---|
+| `<SLUG>` | Name of the run |
+| `--json` | JSON output |
+| `--hc-bin <bin>` | Another program for `hc` |
+
+"Ahead" counts the commits that are not in `main`, or in `master` if there is no `main`.
+
+With `--json`, `meta` is the content of `meta.json`, shortened here:
+
+```json
+{
+  "slug": "login-flow",
+  "run_dir": "/state/runs/login-flow",
+  "worktree": "/work/atlas-api/.orq/login-flow",
+  "worktree_exists": true,
+  "meta": { "slug": "login-flow", "branch": "orq/login-flow" },
+  "hc": {
+    "address": "t10",
+    "name": "login-flow",
+    "state": "live",
+    "status": { "app": "antigravity", "msg": null, "state": "done" },
+    "turn": 1,
+    "exit_code": null
+  },
+  "git": {
+    "dirty": false,
+    "changed_files": 0,
+    "branch": "orq/login-flow",
+    "head_commit": "fd99ca6",
+    "commits_ahead": 1,
+    "recent_commits": ["fd99ca6 feat: login flow"]
+  },
+  "report": { "path": "/state/runs/login-flow/report.md", "exists": true, "bytes": 812 },
+  "learnings": { "path": "/state/runs/login-flow/learnings.md", "exists": true, "bytes": 96 }
+}
+```
+
+`meta`, `hc` and `git` are `null` when there is no metadata, terminal or worktree.
+
+## read
+
+Prints the report of a run. If there is none yet, the last lines of its screen.
+
+```sh
+vesapa-galaxy read login-flow
+vesapa-galaxy read login-flow --learnings
+vesapa-galaxy read login-flow --screen --lines 200
+```
+
+| Argument or option | Meaning |
+|---|---|
+| `<SLUG>` | Name of the run |
+| `--report` | Only the report. An error if there is none |
+| `--learnings` | What it learned. An error if there is none, also after closing, when it has moved to the inbox |
+| `--screen` | The screen of the terminal |
+| `--lines <n>` | Lines of the screen. Default: 100 |
+| `--hc-bin <bin>` | Another program for `hc` |
+
+Only one of `--report`, `--learnings` and `--screen` at a time.
+
+## send
+
+Writes a message in the terminal of a run and presses enter.
+
+```sh
+vesapa-galaxy send login-flow "Add a test for expired sessions."
+```
+
+| Argument or option | Meaning |
+|---|---|
+| `<SLUG>` | Name of the run |
+| `<MESSAGE>` | The text. It cannot be empty |
+| `--force` | Passed to `hc send` |
+| `--hc-bin <bin>` | Another program for `hc` |
+
+## close
+
+Keeps what the run learned, cleans its `tmp/`, ends its terminal and removes its worktree. The branch stays. Before touching anything it checks that
+nothing can be lost: see [safety.md](safety.md#what-close-refuses).
+
+```sh
+vesapa-galaxy close login-flow
+vesapa-galaxy close login-flow --delete-branch        # also the branch, if it is merged
+vesapa-galaxy close flaky-test --keep-worktree        # leaves the worktree where it is
+vesapa-galaxy close csv-import --force                # throws away its unsaved work
+```
+
+| Argument or option | Meaning |
+|---|---|
+| `<SLUG>` | Name of the run |
+| `--keep-worktree` | Does not remove or check the worktree. Open children still block. Not with `--delete-branch` |
+| `--delete-branch` | Deletes the branch. Refuses if it is not merged, unless `--force` is used |
+| `--force` | Discards the uncommitted files and the unsaved commits of this run. Never the work of others |
+| `--json` | JSON output |
+| `--hc-bin <bin>` | Another program for `hc` |
+
+```text
+Closed 'login-flow' at 2026-12-17T19:32:51Z
+  learnings: captured -> /brain/projects/atlas-api.learnings.md
+  tmp:       pruned 1 file(s), kept 1 file(s)
+  hc:        killed=true, removed=true
+  worktree:  removed
+  branch:    orq/login-flow (preserved)
+```
+
+```json
+{
+  "slug": "login-flow",
+  "closed_at": "2026-12-17T19:32:51Z",
+  "already_closed": false,
+  "learnings_captured": true,
+  "learnings_target": "/brain/projects/atlas-api.learnings.md",
+  "pruned_files": 1,
+  "kept_files": 1,
+  "kept_repositories": [],
+  "hc_killed": true,
+  "hc_removed": true,
+  "worktree_removed": true,
+  "worktree_kept": false,
+  "branch": "orq/login-flow",
+  "branch_deleted": false
+}
+```
+
+`kept_repositories` lists the Git repositories found in `tmp/`, which are left whole.
+
+## map
+
+Opens the live map, or brings its window to the front. Its drawings are in [map.md](map.md).
+
+```sh
+vesapa-galaxy map
+vesapa-galaxy map --port 4848
+vesapa-galaxy map --no-open     # prints the address, with its token
+vesapa-galaxy map --json        # prints the state once, without a server
+```
+
+| Option | Meaning |
+|---|---|
+| `--json` | Prints the state and exits |
+| `--port <port>` | Port on `127.0.0.1`. Default: 4747. If a server is already running, its port is kept |
+| `--no-open` | Prints the address instead of opening the window. The token gives access to the map: do not share it |
+| `--hc-bin`, `--herdr-app-bin`, `--hyprctl-bin`, `--webapp-bin`, `--xdg-open-bin` `<bin>` | Other programs to use |
+
+```json
+{
+  "generated_at": "2026-12-17T19:40:00Z",
+  "centrals": [
+    {
+      "terminal": "t12",
+      "state": "idle",
+      "order": { "text": "Add a login flow to atlas-api", "at": "2026-12-17T19:30:00Z" }
+    }
+  ],
+  "projects": [
+    { "id": "atlas-api", "planet": "Saturno", "last_activity": "2026-12-17T19:32:50Z" }
+  ],
+  "workers": [
+    {
+      "slug": "login-flow",
+      "alias": "Titán",
+      "project": "atlas-api",
+      "role": "worker",
+      "runtime": "agy",
+      "branch": "orq/login-flow",
+      "terminal": "t10",
+      "live": true,
+      "parent": null,
+      "reviews": null,
+      "central": "t12",
+      "state": "working",
+      "ask": null,
+      "message": "Running the tests",
+      "created_at": "2026-12-17T19:32:50Z",
+      "state_since": "2026-12-17T19:38:12Z",
+      "steps": [2, 4]
+    }
+  ],
+  "closed": [
+    { "slug": "flaky-test", "project": "night-bus", "closed_at": "2026-12-17T15:02:00Z" }
+  ]
+}
+```
+
+- `state` of a worker is `working`, `needs`, `error`, `review` or `stopped`. What each one means is in [map.md](map.md#the-state).
+- `ask` says what it needs, in the words of the agent: `permission`, `question`, `auth`, or something else.
+- `planet` and `alias` are `null` until the map has been opened and has given them names.
+- `closed` has the last 48 hours. The page shows only those of today.
+
+## accounts
+
+Antigravity (`agy`) keeps one login for each user. These commands create more, each one isolated in its own folder. How it works is in
+[architecture.md](architecture.md#isolated-agy-accounts). Each person must follow the terms of their provider.
+
+### accounts add
+
+```sh
+vesapa-galaxy accounts add work-1
+```
+
+Creates the folder and runs `agy acp --login` for you to log in. If the login fails, the folder is deleted.
+
+| Argument or option | Meaning |
+|---|---|
+| `<NAME>` | Name of the account, with the same rules as a run. It cannot be `default` or `auto` |
+| `--no-login` | Creates the folder without logging in |
+| `--agy-bin <bin>` | Another program for `agy` |
+
+The first time that an account is used, `agy` asks some questions. Until they are answered, `accounts usage` says `setup pending` and `--account auto` skips it. To answer them, start a run with that
+account and use `hc attach`.
+
+### accounts list
+
+```text
+$ vesapa-galaxy accounts list
+NAME     KIND      TOKEN    HOME
+default  system    keyring  ~
+work-1   isolated  yes      /state/agy-accounts/work-1
+```
+
+`--json` gives a list with `name`, `kind`, `home` and `has_token`.
+
+### accounts usage
+
+Asks every account how much quota it has left, all at the same time.
+
+| Option | Meaning |
+|---|---|
+| `--account <name>` | Only one account |
+| `--json` | JSON output |
+| `--agy-bin <bin>` | Another program for `agy` |
+
+```json
+[
+  {
+    "name": "default",
+    "kind": "system",
+    "gemini_5h": { "remaining_fraction": 0.5, "reset_time": "2026-12-17T22:00:00Z" },
+    "gemini_weekly": { "remaining_fraction": 0.75, "reset_time": "2026-12-20T00:00:00Z" },
+    "third_party_5h": null,
+    "third_party_weekly": null,
+    "setup_pending": false,
+    "error": null
+  }
+]
+```
+
+`remaining_fraction` goes from 0 to 1. The `third_party` fields are for models that are not Gemini. An account that could not be asked has its reason in `error`. There is no time limit: if `agy` hangs, the command waits, and so does `spawn` with `--account auto`. With several accounts, the table ends with the one that `--account auto`
+would choose.
+
+### accounts remove
+
+```sh
+vesapa-galaxy accounts remove work-1 --force
+```
+
+Deletes the folder of the account. It does not ask for confirmation.
+
+| Argument or option | Meaning |
+|---|---|
+| `<NAME>` | Name of the account |
+| `--force` | Deletes it even if there is a saved login or conversations. Without it, the command refuses |
+
+## config.toml
+
+Lives in the folder of the brain. `brain init` creates it with these values, and they are also the ones used if the file or a line is missing:
+
+```toml
+[central]
+model = "opus"
+effort = "high"
+# autocompact = "auto"
+name = "Central"
+
+[defaults]
+runtime = "agy"       # agy or claude
+role = "worker"       # worker or sub-orchestrator
+account = "auto"      # auto, default, or an isolated account
+```
+
+`[central]` is for `central`, and `[defaults]` for `spawn`. The options of the command always win. An unknown key is an error, so that a typing mistake is noticed. `account` is ignored with Claude Code.
+
+## Environment variables
+
+| Variable | Replaces |
+|---|---|
+| `VESAPA_GALAXY_CONFIG_DIR` | `--config-dir` |
+| `VESAPA_GALAXY_DATA_DIR` | `--data-dir` |
+| `VESAPA_GALAXY_HC_BIN` | `--hc-bin` |
+| `VESAPA_GALAXY_AGY_BIN` | `--agy-bin` |
+| `VESAPA_GALAXY_CLAUDE_BIN` | `--claude-bin` |
+| `VESAPA_GALAXY_HERDR_APP_BIN` | `--herdr-app-bin` |
+| `VESAPA_GALAXY_HYPRCTL_BIN` | `--hyprctl-bin` |
+| `VESAPA_GALAXY_WEBAPP_BIN` | `--webapp-bin` |
+| `VESAPA_GALAXY_XDG_OPEN_BIN` | `--xdg-open-bin` |
+| `VESAPA_GALAXY_TRUST_WAIT_MS` | How long `spawn` waits for the question of `agy` about trust. Default: 4000. With 0 it does not wait |
+
+Others that it reads: `HC_TERMINAL_ID`, set by `hc`, to know who is calling; `VESAPA_GALAXY_REAL_HOME`, set by `spawn` for isolated accounts; `CLAUDE_CONFIG_DIR`, to find the last order of Central; and `XDG_CONFIG_HOME` and `XDG_DATA_HOME`.
+
+The times of the map server can be changed for tests, in milliseconds: `VESAPA_GALAXY_MAP_IDLE_MS`, `VESAPA_GALAXY_MAP_STARTUP_MS`, `VESAPA_GALAXY_MAP_DEBOUNCE_MS`, `VESAPA_GALAXY_MAP_POLL_MS`, `VESAPA_GALAXY_MAP_HEARTBEAT_MS`, `VESAPA_GALAXY_MAP_RETRY_MS`, `VESAPA_GALAXY_MAP_REQ_TIMEOUT_MS` and `VESAPA_GALAXY_MAP_SNAPSHOT_TIMEOUT_MS`.
