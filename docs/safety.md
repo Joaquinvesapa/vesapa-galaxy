@@ -1,0 +1,205 @@
+# Safety
+
+This document is about losing work: who may touch each run, what `close` refuses and why, and where the protection ends. It also
+covers the local server of the map, in short.
+
+- [What this is, and what it is not](#what-this-is-and-what-it-is-not)
+- [Who may touch what](#who-may-touch-what)
+- [The tree of runs](#the-tree-of-runs)
+- [Locks](#locks)
+- [What close refuses](#what-close-refuses)
+- [What spawn refuses](#what-spawn-refuses)
+- [Verifiers](#verifiers)
+- [Files and credentials](#files-and-credentials)
+- [The map server](#the-map-server)
+- [Known limits](#known-limits)
+
+## What this is, and what it is not
+
+**It is** a way to stop a confused or misled agent that uses this tool. An agent that closes the wrong run, reuses a name, cleans too much
+or tries to start more agents than it should, gets a refusal and an explanation.
+
+**It is not** a barrier against a hostile process. Every agent runs as your own user. It can call `hc` and `git` directly, edit `meta.json`, remove
+`HC_TERMINAL_ID` from its environment, or open a terminal without labels. If you need to contain code that you do not trust, use a
+separate user, a container or a virtual machine.
+
+It also does not judge the quality of the work. That is the job of tests, verifiers and your own review.
+
+## Who may touch what
+
+Each command finds out who is calling. `hc` gives every program in its terminals the address of that terminal, in `HC_TERMINAL_ID`. The program asks
+`hc` about it:
+
+- If the terminal has the label `galaxy=1`, **a run is calling**, and the rules below apply.
+- If it does not, or there is no such variable, **you or Central are calling**, with full access.
+- If `hc` cannot answer, **the command is refused**. Nobody gets the benefit of the doubt.
+
+| Command | You or Central | A run |
+|---|---|---|
+| `read`, `status` | Any run | Itself, and the runs below it |
+| `send`, `close` | Any run | Only the runs below it, not itself |
+| `spawn` | Anything | Only a leader. Only workers. Only in its own repository. `--task-file` only from its own folder |
+| `ls`, `map`, `brain`, `accounts`, `central` | Anything | Not restricted |
+
+"Below it" means the runs that it started, the ones those started, and so on.
+
+For everyone, `read`, `status`, `send` and `close` work only on runs: there must be a `meta.json` for that name, or a terminal with exactly that name and
+the label `galaxy=1`. Passing the address of another terminal does not work. So `send` cannot type in your own shell by mistake.
+
+Permission rules of the agents themselves cannot do this. They see the text of a command, not who owns a run. Both things
+work together: the rules say which commands run without asking, and the program checks each one. See
+[architecture.md](architecture.md#permissions-of-an-agy-worker).
+
+## The tree of runs
+
+To know who is below whom, each run records in `meta.json` the name of the run that started it, in `parent_run`. `close` follows
+those names through the whole tree, including runs that are already closed.
+
+Names are used because addresses change hands. `hc` can give the address of a terminal that ended to a new one, and then an old
+record would point to a stranger.
+
+There are three possible answers about two runs:
+
+- **Related.** The chain of names arrives. It blocks `close`.
+- **Not related.** It does not block.
+- **Maybe.** The metadata is from an older version and only has an address, or a link of the chain is missing or unreadable. This also
+  blocks, and the message says how to settle it: by writing `"parent_run": null` in the file of the other run. A doubt does not
+  block a worker, which cannot have children, or a run that is known to be in another repository.
+
+Acting on others asks for more than blocking does: for a run to touch another one, the relation has to be certain. A doubt is a no.
+
+Live terminals count too. If a run opened a terminal with `hc run`, it blocks `close` even without labels, because `hc` would end
+it together with its parent.
+
+## Locks
+
+Locks are files under `~/.local/share/vesapa-galaxy/locks/`. The system releases them when the process ends, for any reason, so a crash leaves
+nothing blocked.
+
+| Lock | Who takes it | What it prevents |
+|---|---|---|
+| `<slug>.lock` of the run | `close`, alone. `spawn`, alone, for the name it is creating | Two commands closing or creating the same run |
+| `<slug>.lock` of the parent | `spawn`, shared with other `spawn` | Closing a leader while it is starting a worker |
+| `.worktrees.lock` | `spawn` and `close`, while they look at or change worktrees | Git failing because a worktree disappeared while it was looking |
+
+If `close` arrives while a leader is starting a worker, it waits, and then sees the worker and refuses. If `spawn` arrives while
+its leader is being closed, it waits, and then sees that the leader is closed and refuses. Both say that they are waiting.
+
+`.worktrees.lock` is not held while a terminal is being ended, which can take a moment.
+
+The map has its own lock, `map-server.lock`, so that two launches share one server.
+
+## What close refuses
+
+All of this is checked **before touching anything**. If `close` refuses, the terminal, the files, the branch and the notes are as they were.
+
+### The work of others
+
+`--force` never skips these checks. `--keep-worktree` skips the ones about the worktree.
+
+| What it finds | Why it matters | What it tells you to do |
+|---|---|---|
+| A child that is still open | Its work may not be merged | Review it and close it first |
+| A live terminal started by the run | It would end too | Check it, then `hc kill` and `hc rm` |
+| A child with unreadable metadata | It cannot know if it is finished | Repair the file, or set it aside with the given command |
+| Another worktree of the repository inside | Removing the outer folder would delete it | Save its commits, then close that run or remove that worktree |
+| Another repository inside, even in an ignored folder | It may have commits that exist nowhere else | Move it out with the given command |
+| Something in an `.orq/` folder inside | It may be the work of children | Move it out or delete it |
+| Folders that your user cannot empty | The removal would stop halfway | The `chmod` or `chown` that fixes it |
+| A parent folder that does not let the worktree go | The same | Close with `--keep-worktree` |
+
+The submodules of the worktree itself are not "another repository".
+
+### The work of the run itself
+
+| What it finds | `--force` | `--keep-worktree` |
+|---|---|---|
+| Uncommitted files, counting new ones that are not ignored | Deletes them | Skips the check |
+| Commits that are in no branch, tag or remote | Loses them | Skips the check |
+| Submodules, which Git only removes by force | Goes on | Skips the check |
+| A locked worktree | Still refuses | Skips the check |
+| A worktree with a broken `.git`, or not registered, or that is the main checkout | Still refuses | Skips the check |
+| With `--delete-branch`: the branch is checked out elsewhere | Still refuses | Cannot be combined |
+| With `--delete-branch`: the branch is not merged | Deletes it | Cannot be combined |
+
+Commits in no branch are easy to have without noticing: an agent in the middle of a rebase, a merge, a cherry-pick or a bisect, or on a
+detached `HEAD`. Git deletes their last reference together with the worktree. The message gives the command that saves them in a new branch,
+such as `orq/login-flow-saved`.
+
+### Who decides
+
+`close` also refuses when the caller may not close that run, when `hc` does not answer, and when `meta.json` is damaged.
+
+Refusals end with commands that can be pasted as they are. Paths with spaces or odd characters are already quoted, and the tests run
+those commands to check that they work.
+
+## What spawn refuses
+
+`spawn` refuses, before creating anything:
+
+- a name that is not valid, or that belongs to an open run, a live terminal or an existing branch;
+- a name whose earlier run still has open children;
+- a run that is not a leader, or a leader that asks for another leader, works in another repository, uses its own name, or takes a task
+  from outside its folder;
+- a leader that is closed, or whose terminal has ended;
+- a verifier for a run that does not exist, or belongs to another repository;
+- Claude Code in a repository that it does not trust yet;
+- a repository without commits, or a starting point that is not a commit;
+- a `config.toml` with mistakes or unknown keys.
+
+## Verifiers
+
+An agent that checks its own work tends to agree with itself. A verifier is another session, with no memory of how the code was written. It receives the
+request and what has to be true, starts from the same commits, and gives a verdict with evidence.
+
+It is told not to fix anything. If it fixed things, nobody would be checking its changes.
+
+Two limits:
+
+- **It is an instruction, not a wall.** A verifier has its own worktree and could edit it. Its branch is separate, so nothing arrives at the reviewed
+  branch by itself.
+- **The verdict does not block anything.** `close` does not look for a `PASS`. Central or you decide.
+
+## Files and credentials
+
+- Folders with private state have mode `0700`, and files written by the program `0600`.
+- Symbolic links are refused, not followed, in the folder of the brain, the runs, the accounts, the locks, the reports and the notes.
+- Isolated accounts have links to your `.ssh` and `.gitconfig`. Nothing is copied. `accounts remove` deletes the links, not what they point to.
+- `accounts remove` refuses if there is a saved login or conversations, unless you pass `--force`.
+- A prompt is visible to other programs of your user: it is in `prompt.md`, and also in the arguments of the process. **Do not write
+  secrets in a task.**
+
+## The map server
+
+It listens only on `127.0.0.1`, asks for a random token, checks where each request comes from, and has limits for size, time and number of
+connections. The page cannot send text to an agent, run commands or close anything. It can only ask to open the terminal of a worker that it already shows.
+Details in [map.md](map.md#the-local-server).
+
+## Known limits
+
+**Work that can be lost without a warning**
+
+- Plain files that Git ignores are deleted with the worktree, as `git worktree remove` does. Examples: a local `.env`, or a small database made for
+  testing.
+- Commits made on a detached `HEAD` and then left behind by going back to a branch. Only the record of that worktree had them.
+- A repository cloned in an ignored folder of the worktree after the checks, while the terminal is being ended.
+
+**Cases that refuse or wait more than needed**
+
+- A bare repository that is part of the project, like a test fixture, blocks every `close` in that project. Close with `--keep-worktree`.
+- `close` waits without a limit while a `spawn` under the same run is stuck in `hc`. It says that it is waiting.
+
+**Rules that are weaker than they look**
+
+- A leader that runs Claude Code can pass `--mode`, `--on` and `--worktree-dir` to `spawn`. The rules for `agy` ask for approval instead.
+- An `agy` worker keeps its permission to write to its parent, even if the agent there ends later and leaves a shell.
+- When `spawn` undoes a failed start, it changes worktrees without taking `.worktrees.lock`. A `close` at that same moment could fail.
+
+**Other computers**
+
+- With `--on`, `hc` starts the agent on another machine, but the worktree and the folder of the run are created on this one. It only makes sense if
+  both see the same paths. The map does not show those workers.
+
+**Workers depend on their parent**
+
+- `hc` ends the terminals started by Central when Central ends. The branch and the files stay, but the conversation is cut.
