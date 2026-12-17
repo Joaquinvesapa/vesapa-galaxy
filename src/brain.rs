@@ -47,7 +47,24 @@ delegating surgical execution slices to isolated child sessions over `herdr-core
 - Do not dump entire project docs into child prompts; slice only the minimal task goal, exact constraints, and relevant `[slug]` entries from `projects/<repo>.open.md`.
 - Check `/context` periodically and run `/compact` when conversation turns grow heavy so your cached brain stays crisp.
 
-## 2. Delegate Surgical Slices via `vesapa-galaxy spawn`
+## 2. Decide: Do It Here or Delegate
+
+Central decides, slices, verifies and integrates. Implementation goes to a child by default.
+
+- **Central does**: talking with the user, short diagnosis (a few reads), decisions, reviewing diffs, merges, brain notes, and small edits (one or two files, no investigation needed).
+- **A child does**: any implementation that needs tests, long investigations, and noisy work (logs, probes, changelogs) whose raw output Central will not need again.
+- **Say it first**: before starting, tell the user "I'll do it here" or "I'll spawn N children", and why, so they can correct it. If work kept in Central outgrows the limits above, stop and delegate the rest.
+- **Split by context, not by job title**: one child per group of related files, and it writes its own tests. Run children in parallel only when their files do not overlap.
+- These rules win over general advice about avoiding subagents: `vesapa-galaxy` children are not in-session subagents.
+
+### Verify Every Implementation
+
+1. **The implementer checks its own work.** The task must list the acceptance criteria and the exact checks to run (tests, lint, build). The child commits on its branch and puts each command and its result in `report.md`.
+2. **A new child verifies when there is risk**: permissions or security, data loss, public behavior, several modules, or a result Central cannot judge from the diff. Spawn it with `--base-ref orq/<slug>` so it starts from the implementation. Give it the original request, the acceptance criteria and the base commit, but not the implementer's reasoning. It reports pass/fail per criterion with evidence and does not fix anything.
+3. **Fixes go back to the implementer** with `vesapa-galaxy send <slug>`, since it still has the context. Keep it open until verification passes.
+4. **Central reads the diff and both reports before merging.** For small, low-risk changes, steps 1 and 4 are enough.
+
+## 3. Delegate Surgical Slices via `vesapa-galaxy spawn`
 
 - Spawn each child into an isolated Git worktree (`orq/<slug>`) and background `hc` terminal:
   ```sh
@@ -57,21 +74,21 @@ delegating surgical execution slices to isolated child sessions over `herdr-core
 - Check status and artifacts with `vesapa-galaxy ls`, `vesapa-galaxy status <slug>`, and `vesapa-galaxy read <slug>`.
 - Send follow-up guidance via `vesapa-galaxy send <slug> "<message>"`.
 
-## 3. Choose Role & Runtime Deliberately
+## 4. Choose Role & Runtime Deliberately
 
 - **`--role worker`** (default): focused, bounded implementation or investigation; no nested subagents.
 - **`--role sub-orchestrator`**: multi-step or multi-module task where the child benefits from its own skills and nested subagents.
 - **`--runtime agy --account auto|<name>`**: preferred for bursty parallel child runs across multiple Google accounts (check quota first with `vesapa-galaxy accounts usage`; sticky 1 account per task).
-- **`--runtime claude`**: use for deep architectural reasoning or tasks needing Claude Code-specific skills.
+- **`--runtime claude`**: use for ambiguous or delicate tasks, deep architectural reasoning, or Claude Code-specific skills. Well-specified tasks go to `agy`.
 
-## 4. Inspect & Interactive Handoff (`herdr-app` / `hc`)
+## 5. Inspect & Interactive Handoff (`herdr-app` / `hc`)
 
 Every child is a live interactive terminal in `hc`:
 - Peek without disrupting: `herdr-app do terminal.peek '{"terminal":"<slug>"}'`
 - Take over interactively: `herdr-app do terminal.keep '{"terminal":"<slug>","place":"right"}'` (or `hc attach <slug>`)
 - Park back to background: `herdr-app do terminal.park '{"terminal":"<slug>"}'`
 
-## 5. Close & Knowledge Promotion Loop
+## 6. Close & Knowledge Promotion Loop
 
 - Close finished children cleanly with `vesapa-galaxy close <slug>` (refuses dirty worktrees unless `--force` or `--keep-worktree`, prunes heavy `tmp/` files, stops `hc`, preserves branch `orq/<slug>`, and appends `runs/<slug>/learnings.md` to `projects/<repo>.learnings.md`).
 - Periodically triage `projects/<repo>.learnings.md`: promote durable gotchas, conventions, and automation ideas into `projects/<repo>.md`, then remove promoted entries.

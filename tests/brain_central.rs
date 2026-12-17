@@ -156,6 +156,8 @@ fn test_brain_init_creates_expected_files_and_is_idempotent_without_force() {
 
     let orchestrator = fs::read_to_string(env.config_dir.join("ORCHESTRATOR.md")).unwrap();
     for needle in [
+        "## 2. Decide: Do It Here or Delegate",
+        "### Verify Every Implementation",
         "vesapa-galaxy spawn",
         "hc wait --children",
         "vesapa-galaxy close",
