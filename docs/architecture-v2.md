@@ -148,23 +148,24 @@ vesapa-galaxy spawn \
   [--effort <low|medium|high|xhigh|max>] \
   [--mode <accept-edits|auto|plan>] \
   [--base-ref <branch-or-commit>] \
+  [--reviews <slug>] \
   [--on <hc-machine>] \
   [--task <text> | --task-file <path>]
 ```
 `--runtime`, `--role` and `--account` fall back to `[defaults]` in `config.toml`, then to `agy` / `worker` / `auto`.
 
 What `spawn` executes deterministically:
-1. Validates repo, slug (`[a-z0-9-_]{1,32}`), and ensures no active `hc` terminal uses `<slug>`. When `--repo` points to a linked worktree of a normal repository, `spawn` resolves the main checkout for `repo_name`, `meta.json`, Claude folder trust, and default worktree placement (`<main>/.orq/<slug>`) so worktrees never nest; without `--base-ref`, the child starts from the commit checked out in that worktree (warning if that worktree has uncommitted changes). Bare repositories with worktrees (no main checkout) keep their existing behavior.
+1. Validates repo, slug (`[a-z0-9-_]{1,32}`), and ensures no active `hc` terminal uses `<slug>`. When `--reviews <slug>` is passed, requires `--role worker` and verifies the target run exists in the same repository; without `--base-ref`, starts from the reviewed run's branch. When `--repo` points to a linked worktree of a normal repository, `spawn` resolves the main checkout for `repo_name`, `meta.json`, Claude folder trust, and default worktree placement (`<main>/.orq/<slug>`) so worktrees never nest; without `--base-ref` (or `--reviews`), the child starts from the commit checked out in that worktree (warning if that worktree has uncommitted changes). Bare repositories with worktrees (no main checkout) keep their existing behavior.
 2. Creates an isolated Git worktree (`git worktree add -b orq/<slug> <worktree-path> <base-ref>`) and `~/.local/share/vesapa-galaxy/runs/<slug>/tmp/`.
 3. Resolves account (for `agy`) and builds the rendered prompt (`runs/<slug>/prompt.md`):
-   - Task specification from Central
+   - Task specification from Central (plus a `## Verification Scope` section for `--reviews` naming the reviewed run, branch, and commit range, instructing read-only inspection and a `PASS`/`FAIL` verdict with evidence, without referencing the implementer's report)
    - Role template (`worker.md` or `sub-orchestrator.md`, where `sub-orchestrator.md` documents how leaders commit first, spawn `--role worker` children with `--task-file`, wait with `hc wait --children any`, review/merge child branches, and close children before finishing)
    - Worktree/branch/tmp guardrails (never touch main checkout, never push/PR/merge into main unless explicitly authorized)
-   - Explicit reporting contract: write final structured findings to `runs/<slug>/report.md`, optional discoveries to `runs/<slug>/learnings.md`, and notify parent via `hc send <parent terminal id> "<one-line status + report path>"` when done or blocked.
+   - Explicit reporting contract: write final structured findings to `runs/<slug>/report.md`, optional discoveries to `runs/<slug>/learnings.md`, report multi-step progress (3+ steps) via `hc label <slug> progress=0/N` and each finished step, and notify parent via `hc send <parent terminal id> "<one-line status + report path>"` when done or blocked.
 4. Launches the interactive agent via `hc run --bg`:
-   - Labels attached: `galaxy=1`, `slug=<slug>`, `repo=<repo>`, `role=<role>`, `runtime=<runtime>`, `account=<acct>`, `worktree=<path>`, `run_dir=<path>`, `branch=orq/<slug>`.
+   - Labels attached: `galaxy=1`, `slug=<slug>`, `repo=<repo>`, `role=<role>`, `runtime=<runtime>`, `account=<acct>`, `branch=orq/<slug>`, and `reviews=<target>` when `--reviews` is passed.
    - For `claude`: `hc run --bg --name <slug> --cwd <worktree> --label ... claude --model <m> --effort <e> --permission-mode <mode> "<prompt>"`
-   - For `agy`: `hc run --bg --name <slug> --cwd <worktree> --label ... env HOME=<isolated> VESAPA_GALAXY_REAL_HOME=<real-home> AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 <preserved-env...> agy --add-dir <run_dir> --settings <permissions> --model <m> --effort <e> --mode <mode> -i "<prompt>"` (`--add-dir` lets the child write its report, learnings and `tmp/` without approval prompts; `--settings` carries the saved permission rules plus an anchored rule for `hc send <parent> "<plain text>"`, and for `--role sub-orchestrator` only, anchored rules for safe worker-delegation commands: `vesapa-galaxy spawn` with `--task-file`, `ls`, `status`, `read`, `send`, `close`, and `hc wait --children any|all`, with no shell metacharacters and never `--force`, `--delete-branch`, `--mode`, `--on`, or binary/directory override flags)
+   - For `agy`: `hc run --bg --name <slug> --cwd <worktree> --label ... env HOME=<isolated> VESAPA_GALAXY_REAL_HOME=<real-home> AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 <preserved-env...> agy --add-dir <run_dir> --settings <permissions> --model <m> --effort <e> --mode <mode> -i "<prompt>"` (`--add-dir` lets the child write its report, learnings and `tmp/` without approval prompts; `--settings` carries the saved permission rules plus anchored rules for `hc label <slug> progress=[0-9]{1,2}/[0-9]{1,2}` and `hc send <parent> "<plain text>"`, and for `--role sub-orchestrator` only, anchored rules for safe worker-delegation commands: `vesapa-galaxy spawn` with `--task-file` and optional `--reviews`, `ls`, `status`, `read`, `send`, `close`, and `hc wait --children any|all`, with no shell metacharacters and never `--force`, `--delete-branch`, `--mode`, `--on`, or binary/directory override flags)
 5. Prints structured JSON (when piped) or concise status with `hc` address, worktree path, branch, account, and `report.md` path.
 
 ### `vesapa-galaxy ls | status | read | send | close`

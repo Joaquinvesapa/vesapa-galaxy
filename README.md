@@ -123,21 +123,40 @@ vesapa-galaxy spawn \
   --mode accept-edits \
   --task-file ./task.md \
   --json
+
+# Spawn a read-only verifier for an existing run in the same repository
+vesapa-galaxy spawn \
+  --name verify-auth-fix \
+  --repo /path/to/repo \
+  --reviews auth-fix \
+  --task "Verify auth-fix against acceptance criteria"
 ```
 
 `--runtime`, `--role` and `--account` are optional: when omitted they come from `[defaults]` in
 `config.toml`, then from the built-in `agy` / `worker` / `auto`. The default account is ignored
 for `claude` children.
 
+`--reviews <slug>` launches a `--role worker` verifier (not valid with `--role sub-orchestrator`)
+for an existing run of the same repository. Without `--base-ref`, it starts from the reviewed run's
+branch, stores `reviews` in `meta.json` and as an `hc` label, and adds a verification section to
+the prompt (run, branch, commit range, read-only rules, and `PASS`/`FAIL` verdict with evidence,
+without pointing to the implementer's report).
+
 `--account auto` skips accounts whose `agy` first-run setup is unfinished (`setup pending` in
 `accounts usage`). To finish it, spawn a child with that account explicitly and `hc attach` to it.
 
-Local `agy` children launched from an `hc` terminal get a session-only permission rule (`--settings`) for
-`hc send <parent> "<plain text>"`, on top of the rules saved in the account. For `--role sub-orchestrator`
+Local `agy` children get session-only anchored permission rules (`--settings`), on top of the rules
+saved in the account: `hc label <slug> progress=[0-9]{1,2}/[0-9]{1,2}` (own slug only) and, when
+launched from an `hc` terminal, `hc send <parent> "<plain text>"`. For `--role sub-orchestrator`
 only, `spawn` also adds exact anchored rules for safe worker delegation (`vesapa-galaxy spawn` with
-`--task-file` and worker role, `ls`, `status`, `read`, `send`, `close`, and `hc wait --children any|all`)
-with no shell metacharacters and never `--force`, `--delete-branch`, `--mode`, `--on`, or binary/directory
-override flags. Other commands, including `hc send --force`, keep going through the usual approval.
+`--task-file`, optional `--reviews`, and worker role, `ls`, `status`, `read`, `send`, `close`, and
+`hc wait --children any|all`) with no shell metacharacters and never `--force`, `--delete-branch`,
+`--mode`, `--on`, or binary/directory override flags. Other commands, including `hc send --force`,
+keep going through the usual approval.
+
+For plans of three or more steps, `spawn` tells both roles to report progress via
+`hc label <slug> progress=0/N` and update it after each finished step (counts real steps, not a
+percentage; `N/N` does not mark a run finished).
 
 When `--repo` points inside a linked worktree of a normal repository, `spawn` resolves the main checkout for
 project name, run metadata, Claude trust, and default worktree placement (`<main>/.orq/<slug>`) so child
@@ -159,7 +178,7 @@ creating anything if Claude Code does not trust the repository's main checkout y
 
 A server left running by another build of `vesapa-galaxy` is stopped and replaced, so an update never shows the old page.
 
-Each project keeps its planet and each worker a moon of that planet until its run is closed. The server remembers them in `~/.local/share/vesapa-galaxy/map-names.json` (mode `0600`); `map --json` shows them but never writes the file. With more than eight projects, the ones without a planet share an asteroid belt.
+Each project keeps its planet, each worker a moon of that planet, and each verifier a real probe or telescope of that planet (even for planets without moons) until its run is closed. The server remembers them in `~/.local/share/vesapa-galaxy/map-names.json` (mode `0600`); `map --json` shows them but never writes the file. With more than eight projects, the ones without a planet share an asteroid belt.
 
 Override binary paths with `--hc-bin`/`VESAPA_GALAXY_HC_BIN`,
 `--agy-bin`/`VESAPA_GALAXY_AGY_BIN`, and `--claude-bin`/`VESAPA_GALAXY_CLAUDE_BIN`.
@@ -204,7 +223,7 @@ All lifecycle commands accept `--hc-bin <bin>` / `VESAPA_GALAXY_HC_BIN` (default
 
 ## Galaxy Map (`vesapa-galaxy map`)
 
-Open a live browser window with the orbital map: Central is the star, projects are planets (nearer when they have workers, then today, this week, further away) and workers are their moons. Only working moons move and leave a trail; ships fly when a worker gets an order or stops; tasks closed today are stars. The `?` button explains every drawing. Positions are computed from the data, and small or very crowded windows show a list instead. Selecting a worker opens its details with an **Abrir terminal** button (via `herdr-app do pane.focus`, falling back to `terminal.peek`, plus best-effort `hyprctl` window focus), or print a single JSON snapshot:
+Open a live browser window with the orbital map: Central is the star, projects are planets (nearer when they have workers, then today, this week, further away), workers are their moons (showing moon phase and step counts while working from the `progress` label), and verifiers are probes orbiting the moon they review (or the planet if the reviewed run is gone). Only working bodies move and leave a trail; ships fly when a worker gets an order or stops; tasks closed today are stars. The `?` button explains every drawing. Positions are computed from the data, and small or very crowded windows show a list instead. Selecting a worker opens its details (including who reviews whom) with an **Abrir terminal** button (via `herdr-app do pane.focus`, falling back to `terminal.peek`, plus best-effort `hyprctl` window focus), or print a single JSON snapshot:
 
 ```sh
 # Start (or reuse) the on-demand localhost server and open/focus the map window
