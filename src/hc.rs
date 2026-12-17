@@ -652,14 +652,24 @@ esac
     #[test]
     fn test_hc_query_gives_up_at_the_deadline_even_if_a_grandchild_keeps_the_pipe() {
         let tmp = TempDir::new().unwrap();
-        let hc = make_stub_hc(tmp.path(), "#!/usr/bin/env sh\nsleep 5\necho '{}'\n");
+        let pid_file = tmp.path().join("sleep.pid");
+        let script = format!(
+            "#!/usr/bin/env sh\nsleep 5 &\necho $! > '{}'\nwait\n",
+            pid_file.display()
+        );
+        let hc = make_stub_hc(tmp.path(), &script);
         let start = Instant::now();
         let err = hc
-            .query(Command::new(hc.bin()), "ls", Duration::from_millis(200))
+            .query(Command::new(hc.bin()), "ls", Duration::from_millis(500))
             .unwrap_err()
             .to_string();
-        assert!(err.contains("did not answer within 200 ms"), "{err}");
-        assert!(start.elapsed() < Duration::from_secs(3));
+        let elapsed = start.elapsed();
+        let _ = Command::new("sh")
+            .args(["-c", r#"kill "$(cat "$0")""#])
+            .arg(&pid_file)
+            .status();
+        assert!(err.contains("did not answer within 500 ms"), "{err}");
+        assert!(elapsed < Duration::from_secs(3));
     }
 
     #[test]

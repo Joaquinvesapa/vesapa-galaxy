@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -23,7 +24,7 @@ const has = (f) => fs.existsSync(at(f));
 const text = (f) => fs.readFileSync(at(f), 'utf8');
 const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 fs.appendFileSync(at('log'), JSON.stringify([sub, ...args]) + '\n');
-if (has(`hang-${sub}`)) sleep(60000);
+if (has(`hang-${sub}`)) sleep(20000);
 if (has(`delay-${sub}`)) sleep(Number(text(`delay-${sub}`)));
 if (has(`out-${sub}`)) { process.stdout.write(text(`out-${sub}`)); process.exit(0); }
 if (has(`err-${sub}`)) { process.stderr.write(text(`err-${sub}`)); process.exit(1); }
@@ -47,7 +48,15 @@ const labels = (argv) => Object.fromEntries(argv.flatMap((a, i) =>
 if (sub === 'run') {
   const own = args.slice(0, args.indexOf('--'));
   let n = 10;
-  for (;; n++) { try { fs.closeSync(fs.openSync(at(`ids-${n}`), 'wx')); break; } catch {} }
+  for (;; n++) {
+    try {
+      fs.closeSync(fs.openSync(at(`ids-${n}`), 'wx'));
+      break;
+    } catch (err) {
+      // Only a taken id is worth another try: the folder may be gone, and then this never ends
+      if (err.code !== 'EEXIST') throw err;
+    }
+  }
   const t = { address: `t${n}`, name: option('--name'), cwd: option('--cwd'), state: 'live',
     parent: process.env.HC_TERMINAL_ID || null, labels: labels(own), turn: 0 };
   save(t);
@@ -140,14 +149,10 @@ impl Env {
         cmd
     }
 
-    fn start(&self, caller: Option<&str>, args: &[&str]) -> Child {
-        self.command(env!("CARGO_BIN_EXE_vesapa-galaxy"), caller)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap()
+    fn start(&self, caller: Option<&str>, args: &[&str]) -> Running {
+        let mut cmd = self.command(env!("CARGO_BIN_EXE_vesapa-galaxy"), caller);
+        cmd.args(args);
+        Running::start(cmd)
     }
 
     fn run_as(&self, caller: Option<&str>, args: &[&str]) -> Output {
@@ -169,14 +174,9 @@ impl Env {
     }
 
     fn git(&self, dir: &Path, args: &[&str]) -> String {
-        let out = self
-            .command("git", None)
-            .arg("-C")
-            .arg(dir)
-            .args(args)
-            .output()
-            .unwrap();
-        success(out, &format!("git {args:?}"))
+        let mut cmd = self.command("git", None);
+        cmd.arg("-C").arg(dir).args(args);
+        success(finish(Running::start(cmd)), &format!("git {args:?}"))
     }
 
     /// Runs a command copied from a message, from a folder that has nothing to do with it.
@@ -188,13 +188,9 @@ impl Env {
             bin.join("vesapa-galaxy"),
         );
         let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
-        let out = self
-            .command("sh", None)
-            .env("PATH", path)
-            .args(["-c", line])
-            .output()
-            .unwrap();
-        success(out, line);
+        let mut cmd = self.command("sh", None);
+        cmd.env("PATH", path).args(["-c", line]);
+        success(finish(Running::start(cmd)), line);
     }
 
     fn spawn_as(&self, caller: Option<&str>, name: &str, repo: &Path, extra: &[&str]) -> Output {
@@ -290,29 +286,58 @@ fn write_executable(path: &Path, content: &str) {
     assert!(writer.wait().unwrap().success());
 }
 
+/// A command in a process group of its own. If the test ends first, failed or timed out, the whole
+/// group goes with it: the command and the stubs it started.
+struct Running(Child);
+
+impl Running {
+    fn start(mut cmd: Command) -> Self {
+        let child = cmd
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        Self(child)
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        // While it is not reaped, its id cannot belong to anybody else
+        if matches!(self.0.try_wait(), Ok(None)) {
+            let _ = signal_group(self.0.id(), "KILL");
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
+/// Whether the signal reached any process of the group (`0` only asks).
+fn signal_group(group: u32, signal: &str) -> bool {
+    Command::new("sh")
+        .args(["-c", r#"kill -s "$0" -- "-$1" 2>/dev/null"#, signal])
+        .arg(group.to_string())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 /// Waits with a limit, so that a command that hangs fails its test instead of blocking the suite.
-fn finish(mut child: Child) -> Output {
+fn finish(mut running: Running) -> Output {
+    let child = &mut running.0;
     let deadline = Instant::now() + LIMIT;
     while child.try_wait().unwrap().is_none() {
-        if Instant::now() > deadline {
-            let _ = child.kill();
-            panic!("the command did not end within {LIMIT:?}");
-        }
+        assert!(
+            Instant::now() < deadline,
+            "the command did not end within {LIMIT:?}"
+        );
         std::thread::sleep(Duration::from_millis(5));
     }
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-    child
-        .stdout
-        .take()
-        .unwrap()
-        .read_to_end(&mut stdout)
-        .unwrap();
-    child
-        .stderr
-        .take()
-        .unwrap()
-        .read_to_end(&mut stderr)
-        .unwrap();
+    let (mut out, mut err) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+    out.read_to_end(&mut stdout).unwrap();
+    err.read_to_end(&mut stderr).unwrap();
     Output {
         status: child.wait().unwrap(),
         stdout,
@@ -351,6 +376,41 @@ fn advice(message: &str, part: &str) -> String {
 
 fn shell_terminal(address: &str) -> Value {
     json!({"address": address, "name": "", "state": "live", "parent": null, "labels": {}})
+}
+
+// The harness itself ----------------------------------------------------------------------------
+
+#[test]
+fn test_stub_hc_fails_instead_of_looping_when_it_cannot_take_an_id() {
+    let env = Env::new();
+    fs::write(env.stub.join("log"), "").unwrap();
+    fs::set_permissions(&env.stub, fs::Permissions::from_mode(0o555)).unwrap();
+    let mut cmd = env.command(env.path("hc").to_str().unwrap(), None);
+    cmd.args(["run", "--name", "x", "--cwd", "/", "--", "true"]);
+    let err = refused(finish(Running::start(cmd)), "stub run");
+    fs::set_permissions(&env.stub, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(err.contains("EACCES"), "{err}");
+}
+
+#[test]
+fn test_an_abandoned_command_leaves_no_process_behind() {
+    let env = Env::new();
+    env.lead("lead");
+    env.behave("hang-ls", "");
+    let before = env.calls("ls");
+    let running = env.start(None, &["close", "lead"]);
+    let group = running.0.id();
+    let deadline = Instant::now() + LIMIT;
+    while env.calls("ls") == before {
+        assert!(Instant::now() < deadline, "close never asked hc");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(signal_group(group, "0"));
+    drop(running);
+    while signal_group(group, "0") {
+        assert!(Instant::now() < deadline, "something of the group is left");
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 // C1 -------------------------------------------------------------------------------------------
@@ -1155,9 +1215,8 @@ fn test_m6_real_home_is_treated_exactly_like_home() {
             cmd.env("VESAPA_GALAXY_REAL_HOME", real);
         }
         cmd.args(["spawn", "--name", "kid", "--repo", repo, "--task", "x"])
-            .args(["--runtime", "claude"])
-            .output()
-            .unwrap()
+            .args(["--runtime", "claude"]);
+        finish(Running::start(cmd))
     };
     let untrusted = env.path("untrusted");
     let unreadable = env.path("unreadable");
