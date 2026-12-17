@@ -70,8 +70,8 @@ pub struct HcTerminalSummary {
     pub agent: Option<String>,
     #[serde(default)]
     pub cwd: Option<String>,
-    /// Empty when the terminal is unnamed (`hc` omits the field).
-    #[serde(default)]
+    /// Empty when the terminal is unnamed (`hc ls` omits the field, `hc get` says `null`).
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub name: String,
     #[serde(default)]
     pub parent: Option<String>,
@@ -102,8 +102,8 @@ pub struct HcTerminalDetail {
     pub agent: Option<String>,
     #[serde(default)]
     pub cwd: Option<String>,
-    /// Empty when the terminal is unnamed (`hc` omits the field).
-    #[serde(default)]
+    /// Empty when the terminal is unnamed (`hc ls` omits the field, `hc get` says `null`).
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub name: String,
     #[serde(default)]
     pub parent: Option<String>,
@@ -117,7 +117,7 @@ pub struct HcTerminalDetail {
     pub turn: Option<u64>,
     #[serde(default)]
     pub exit_code: Option<i32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_labels")]
     pub labels: BTreeMap<String, String>,
 }
 
