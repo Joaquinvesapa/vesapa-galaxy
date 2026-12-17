@@ -133,8 +133,18 @@ for `claude` children.
 `accounts usage`). To finish it, spawn a child with that account explicitly and `hc attach` to it.
 
 Local `agy` children launched from an `hc` terminal get a session-only permission rule (`--settings`) for
-`hc send <parent> "<plain text>"`, on top of the rules saved in the account. Other commands,
-including `hc send --force`, keep going through the usual approval.
+`hc send <parent> "<plain text>"`, on top of the rules saved in the account. For `--role sub-orchestrator`
+only, `spawn` also adds exact anchored rules for safe worker delegation (`vesapa-galaxy spawn` with
+`--task-file` and worker role, `ls`, `status`, `read`, `send`, `close`, and `hc wait --children any|all`)
+with no shell metacharacters and never `--force`, `--delete-branch`, `--mode`, `--on`, or binary/directory
+override flags. Other commands, including `hc send --force`, keep going through the usual approval.
+
+When `--repo` points inside a linked worktree of a normal repository, `spawn` resolves the main checkout for
+project name, run metadata, Claude trust, and default worktree placement (`<main>/.orq/<slug>`) so child
+worktrees are never nested. Without `--base-ref`, the child starts from the commit checked out in that
+worktree and warns if it has uncommitted changes; bare repositories with worktrees keep their existing
+behavior. Isolated `agy` children also receive `VESAPA_GALAXY_REAL_HOME` so leaders running in an isolated
+account directory still resolve `--account default` and `~/.claude.json` against the user's real home.
 
 Role templates default to built-in `worker` and `sub-orchestrator` rules and can be
 overridden at `~/.config/vesapa-galaxy/templates/{worker,sub-orchestrator}.md`.
@@ -178,6 +188,9 @@ vesapa-galaxy send auth-fix "Add a regression test for expired refresh tokens"
 vesapa-galaxy send auth-fix "Wrap up and write report.md" --force
 
 # Safely close a child:
+# - fails closed if `hc` is unreachable, and refuses before mutating if open child runs or nested
+#   git worktrees / non-empty `.orq/` exist (`--force` only discards this run's own changes, never
+#   other runs' work; `--keep-worktree` skips only worktree checks while open child runs still block)
 # - refuses dirty worktrees before mutating anything unless --force or --keep-worktree
 # - captures runs/<slug>/learnings.md into ~/.config/vesapa-galaxy/projects/<repo>.learnings.md
 # - prunes binary or >64 KiB files from runs/<slug>/tmp/ (keeping small text & tmp/.keep)

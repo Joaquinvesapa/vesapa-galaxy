@@ -81,8 +81,8 @@ fed by the real Central, projects and workers, updated live, with a click that t
 - [ ] Verifiers: `spawn --reviews <slug>`, stored as a label and in `meta.json`.
 
 ### Phase 5: leaders
-- [ ] `[nested-close]`: `close` refuses when there are live children or nested worktrees with changes.
-- [ ] `[nested-spawn]`: resolve the main checkout when `--repo` is a worktree.
+- [x] `[nested-close]`: `close` refuses when there are live children or nested worktrees with changes.
+- [x] `[nested-spawn]`: resolve the main checkout when `--repo` is a worktree.
 - [ ] Live test with a `claude` leader and an `agy` leader.
 
 ## How the work is split

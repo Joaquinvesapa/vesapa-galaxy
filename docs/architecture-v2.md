@@ -107,6 +107,7 @@ Verified facts on `agy 1.5.25`:
 Because a coding child running under `agy` spawns `git`, `ssh`, `gh`, `cargo`, `rustup`, `npm`, `go`, etc., setting `HOME=<isolated-home>` naively would break those tools. `vesapa-galaxy accounts add <name>` prepares each account directory (`0700`) so **only `.gemini/` is isolated**:
 
 1. Real environment variables forwarded explicitly at spawn time (when unset or pointing to real `$HOME`):
+   - `VESAPA_GALAXY_REAL_HOME` (so nested `vesapa-galaxy` invocations inside an isolated `agy` leader still resolve the system `default` account and `~/.claude.json` against the real home, used only when it is an absolute existing directory)
    - `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`
    - `CARGO_HOME`, `RUSTUP_HOME`, `GOPATH`, `NPM_CONFIG_CACHE`, `GIT_CONFIG_GLOBAL`, `GNUPGHOME`
 2. Read-only convenience symlinks inside `<isolated-home>` pointing to the real user home (never copying private material):
@@ -153,17 +154,17 @@ vesapa-galaxy spawn \
 `--runtime`, `--role` and `--account` fall back to `[defaults]` in `config.toml`, then to `agy` / `worker` / `auto`.
 
 What `spawn` executes deterministically:
-1. Validates repo, slug (`[a-z0-9-_]{1,32}`), and ensures no active `hc` terminal uses `<slug>`.
+1. Validates repo, slug (`[a-z0-9-_]{1,32}`), and ensures no active `hc` terminal uses `<slug>`. When `--repo` points to a linked worktree of a normal repository, `spawn` resolves the main checkout for `repo_name`, `meta.json`, Claude folder trust, and default worktree placement (`<main>/.orq/<slug>`) so worktrees never nest; without `--base-ref`, the child starts from the commit checked out in that worktree (warning if that worktree has uncommitted changes). Bare repositories with worktrees (no main checkout) keep their existing behavior.
 2. Creates an isolated Git worktree (`git worktree add -b orq/<slug> <worktree-path> <base-ref>`) and `~/.local/share/vesapa-galaxy/runs/<slug>/tmp/`.
 3. Resolves account (for `agy`) and builds the rendered prompt (`runs/<slug>/prompt.md`):
    - Task specification from Central
-   - Role template (`worker.md` or `sub-orchestrator.md`)
-   - Worktree/branch/tmp guardrails (never touch main checkout, never push/PR/merge unless explicitly authorized)
+   - Role template (`worker.md` or `sub-orchestrator.md`, where `sub-orchestrator.md` documents how leaders commit first, spawn `--role worker` children with `--task-file`, wait with `hc wait --children any`, review/merge child branches, and close children before finishing)
+   - Worktree/branch/tmp guardrails (never touch main checkout, never push/PR/merge into main unless explicitly authorized)
    - Explicit reporting contract: write final structured findings to `runs/<slug>/report.md`, optional discoveries to `runs/<slug>/learnings.md`, and notify parent via `hc send <parent terminal id> "<one-line status + report path>"` when done or blocked.
 4. Launches the interactive agent via `hc run --bg`:
    - Labels attached: `galaxy=1`, `slug=<slug>`, `repo=<repo>`, `role=<role>`, `runtime=<runtime>`, `account=<acct>`, `worktree=<path>`, `run_dir=<path>`, `branch=orq/<slug>`.
    - For `claude`: `hc run --bg --name <slug> --cwd <worktree> --label ... claude --model <m> --effort <e> --permission-mode <mode> "<prompt>"`
-   - For `agy`: `hc run --bg --name <slug> --cwd <worktree> --label ... env HOME=<isolated> AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 <preserved-env...> agy --add-dir <run_dir> --settings <permissions> --model <m> --effort <e> --mode <mode> -i "<prompt>"` (`--add-dir` lets the child write its report, learnings and `tmp/` without approval prompts; `--settings` carries the saved permission rules plus one for the exact `hc send <parent> "<plain text>"` notification)
+   - For `agy`: `hc run --bg --name <slug> --cwd <worktree> --label ... env HOME=<isolated> VESAPA_GALAXY_REAL_HOME=<real-home> AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 <preserved-env...> agy --add-dir <run_dir> --settings <permissions> --model <m> --effort <e> --mode <mode> -i "<prompt>"` (`--add-dir` lets the child write its report, learnings and `tmp/` without approval prompts; `--settings` carries the saved permission rules plus an anchored rule for `hc send <parent> "<plain text>"`, and for `--role sub-orchestrator` only, anchored rules for safe worker-delegation commands: `vesapa-galaxy spawn` with `--task-file`, `ls`, `status`, `read`, `send`, `close`, and `hc wait --children any|all`, with no shell metacharacters and never `--force`, `--delete-branch`, `--mode`, `--on`, or binary/directory override flags)
 5. Prints structured JSON (when piped) or concise status with `hc` address, worktree path, branch, account, and `report.md` path.
 
 ### `vesapa-galaxy ls | status | read | send | close`
@@ -171,12 +172,13 @@ What `spawn` executes deterministically:
 - `status <slug>`: combines `hc get <slug>` + git diff/commit summary in the worktree + report/learnings presence.
 - `read <slug> [--report | --learnings | --screen]`: reads structured `report.md`, `learnings.md`, or forwards to `hc read <slug>`.
 - `send <slug> <message>`: forwards follow-up to `hc send <slug>`.
-- `close <slug> [--keep-worktree] [--keep-branch] [--force]`:
-  1. Checks for uncommitted changes in the worktree (refuses without `--force`).
-  2. Appends non-empty `runs/<slug>/learnings.md` into `~/.config/vesapa-galaxy/projects/<project>.learnings.md` with date + slug header (for Central triage).
-  3. Prunes heavy files from `runs/<slug>/tmp/` while keeping small text files (`<= 64 KiB`) and anything marked under `tmp/.keep` / `report.md`.
-  4. Stops and removes the `hc` terminal (`hc kill` + `hc rm`).
-  5. Removes the Git worktree (preserving the `orq/<slug>` branch when it has unmerged commits unless `--force` / explicit delete).
+- `close <slug> [--keep-worktree] [--delete-branch] [--force]`:
+  1. Before any mutation, fails closed if `hc` cannot be reached and refuses if there are open child runs (live `galaxy=1` terminals whose parent chain reaches the run, or unclosed run metadata whose `parent_terminal` matches its address within its lifetime) or, unless `--keep-worktree`, any registered Git worktree or non-empty `.orq/` directory inside the run's worktree. `--force` only discards this run's own uncommitted changes (and force-deletes its branch with `--delete-branch`) and never overrides open child runs or nested worktrees; `--keep-worktree` skips only the worktree checks while open child runs still block.
+  2. Checks for this run's own uncommitted changes in the worktree (refuses without `--force` or `--keep-worktree`).
+  3. Appends non-empty `runs/<slug>/learnings.md` into `~/.config/vesapa-galaxy/projects/<project>.learnings.md` with date + slug header (for Central triage).
+  4. Prunes heavy files from `runs/<slug>/tmp/` while keeping small text files (`<= 64 KiB`) and anything marked under `tmp/.keep` / `report.md`.
+  5. Stops and removes the `hc` terminal (`hc kill` + `hc rm`).
+  6. Removes the Git worktree (preserving the `orq/<slug>` branch unless `--delete-branch`).
 
 ### `vesapa-galaxy central`
 - Launches native Claude Code (`claude --model opus --name Central --append-system-prompt-file ...`) inside `herdr-app` (or current terminal with `--here`), pointing Central at `~/.config/vesapa-galaxy/ORCHESTRATOR.md` and the index of `projects/*.md`.
