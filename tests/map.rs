@@ -63,6 +63,7 @@ fn map_cmd(tmp: &Path, hc_bin: &Path) -> Command {
         .env_remove("VESAPA_GALAXY_XDG_OPEN_BIN")
         .env_remove("VESAPA_GALAXY_CONFIG_DIR")
         .env_remove("VESAPA_GALAXY_DATA_DIR")
+        .env_remove("VESAPA_GALAXY_REAL_HOME")
         .env_remove("VESAPA_GALAXY_MAP_IDLE_MS")
         .env_remove("VESAPA_GALAXY_MAP_STARTUP_MS")
         .env_remove("VESAPA_GALAXY_MAP_DEBOUNCE_MS")

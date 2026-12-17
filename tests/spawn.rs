@@ -2102,3 +2102,115 @@ fn test_spawn_keeps_working_for_subdirectory_submodule_and_bare_repo_worktree() 
         canonical_bare_wt.join(".orq/from-bare-wt")
     );
 }
+
+#[test]
+fn test_spawn_isolated_agy_carries_real_home_so_leader_resolves_default_account() {
+    let env = SpawnTestEnv::new();
+    add_account(&env, "acct-lead");
+    add_account(&env, "acct-other");
+
+    let repo_str = env.repo_dir.to_string_lossy().into_owned();
+    let real_home_str = env.real_home.to_string_lossy().into_owned();
+
+    // 1. Spawning an isolated agy leader carries VESAPA_GALAXY_REAL_HOME=<real_home> in its env.
+    let lead_out = env.run(&[
+        "spawn",
+        "--name",
+        "agy-lead",
+        "--repo",
+        &repo_str,
+        "--runtime",
+        "agy",
+        "--role",
+        "sub-orchestrator",
+        "--account",
+        "acct-lead",
+        "--no-auto-trust",
+        "--task",
+        "Lead from isolated agy account",
+        "--json",
+    ]);
+    assert!(
+        lead_out.status.success(),
+        "spawn agy-lead failed: {}",
+        String::from_utf8_lossy(&lead_out.stderr)
+    );
+    let lead_hc_args = env.read_hc_run_args();
+    assert!(
+        lead_hc_args.contains(&format!("VESAPA_GALAXY_REAL_HOME={real_home_str}")),
+        "isolated agy spawn must pass VESAPA_GALAXY_REAL_HOME=<real_home>: {lead_hc_args:?}"
+    );
+
+    // 2. Simulate running `spawn --account default` from inside that isolated agy leader:
+    // HOME is the leader's account dir, while VESAPA_GALAXY_REAL_HOME is the real home.
+    let isolated_home = env.data_dir.join("agy-accounts/acct-lead");
+    let isolated_home_str = isolated_home.to_string_lossy().into_owned();
+
+    let default_child = env.run_with_env(
+        &[
+            "spawn",
+            "--name",
+            "kid-default",
+            "--repo",
+            &repo_str,
+            "--runtime",
+            "agy",
+            "--account",
+            "default",
+            "--no-auto-trust",
+            "--task",
+            "Spawn default from isolated leader",
+            "--json",
+        ],
+        &[
+            ("HOME", &isolated_home_str),
+            ("VESAPA_GALAXY_REAL_HOME", &real_home_str),
+            ("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1"),
+        ],
+    );
+    assert!(
+        default_child.status.success(),
+        "spawn default from isolated leader failed: {}",
+        String::from_utf8_lossy(&default_child.stderr)
+    );
+    let default_hc_args = env.read_hc_run_args();
+    let sep = default_hc_args.iter().position(|a| a == "--").unwrap();
+    let child_argv = &default_hc_args[sep + 1..];
+    assert!(
+        child_argv.contains(&format!("HOME={real_home_str}")),
+        "default account from isolated leader must resolve to real_home, got: {child_argv:?}"
+    );
+    assert!(
+        !child_argv.contains(&format!("HOME={isolated_home_str}")),
+        "default account must NOT point at leader's isolated account dir: {child_argv:?}"
+    );
+
+    // 3. Spawning another isolated account from the isolated leader still forwards the true real_home.
+    let other_child = env.run_with_env(
+        &[
+            "spawn",
+            "--name",
+            "kid-other",
+            "--repo",
+            &repo_str,
+            "--runtime",
+            "agy",
+            "--account",
+            "acct-other",
+            "--no-auto-trust",
+            "--task",
+            "Spawn other isolated from isolated leader",
+            "--json",
+        ],
+        &[
+            ("HOME", &isolated_home_str),
+            ("VESAPA_GALAXY_REAL_HOME", &real_home_str),
+        ],
+    );
+    assert!(other_child.status.success());
+    let other_hc_args = env.read_hc_run_args();
+    assert!(
+        other_hc_args.contains(&format!("VESAPA_GALAXY_REAL_HOME={real_home_str}")),
+        "nested isolated spawn must preserve true real_home: {other_hc_args:?}"
+    );
+}

@@ -109,9 +109,9 @@ struct RawUsageBucket {
 
 /// Builds the environment variable overrides for an isolated `agy` account directory.
 ///
-/// Sets `HOME=<account_dir>` and `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`, while keeping
-/// developer tooling paths anchored at `paths.real_home` (or their existing non-empty
-/// environment values).
+/// Sets `HOME=<account_dir>`, `VESAPA_GALAXY_REAL_HOME=<real_home>`, and
+/// `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`, while keeping developer tooling paths anchored at
+/// `paths.real_home` (or their existing non-empty environment values).
 pub fn build_isolated_env(paths: &Paths, account_dir: &Path) -> Vec<(String, String)> {
     build_isolated_env_with(paths, account_dir, |key| std::env::var_os(key))
 }
@@ -124,10 +124,14 @@ fn build_isolated_env_with<F>(
 where
     F: FnMut(&str) -> Option<OsString>,
 {
-    let mut env = Vec::with_capacity(3 + PRESERVED_ENV_FALLBACKS.len());
+    let mut env = Vec::with_capacity(4 + PRESERVED_ENV_FALLBACKS.len());
     env.push((
         "HOME".to_string(),
         account_dir.to_string_lossy().into_owned(),
+    ));
+    env.push((
+        crate::paths::REAL_HOME_ENV.to_string(),
+        paths.real_home.to_string_lossy().into_owned(),
     ));
     env.push((
         "AGY_CLI_FORCE_FILE_TOKEN_STORAGE".to_string(),
@@ -1021,6 +1025,10 @@ mod tests {
         assert_eq!(
             env_map.get("HOME").map(String::as_str),
             Some("/real/data/agy-accounts/acct-1")
+        );
+        assert_eq!(
+            env_map.get(crate::paths::REAL_HOME_ENV).map(String::as_str),
+            Some("/real/home")
         );
         assert_eq!(
             env_map

@@ -45,6 +45,7 @@ impl TestEnv {
         Command::new(env!("CARGO_BIN_EXE_vesapa-galaxy"))
             .env("HOME", &self.real_home)
             .env("VESAPA_GALAXY_AGY_BIN", &self.fake_agy)
+            .env_remove("VESAPA_GALAXY_REAL_HOME")
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("XDG_DATA_HOME")
             .env_remove("XDG_CACHE_HOME")
@@ -356,6 +357,7 @@ exit 1
     let single_out = Command::new(env!("CARGO_BIN_EXE_vesapa-galaxy"))
         .env("HOME", &env.real_home)
         .env("EXPECTED_REAL_HOME", &env.real_home)
+        .env_remove("VESAPA_GALAXY_REAL_HOME")
         .env_remove("VESAPA_GALAXY_AGY_BIN")
         .arg("--config-dir")
         .arg(&env.config_dir)
@@ -388,6 +390,7 @@ exit 1
     let default_out = Command::new(env!("CARGO_BIN_EXE_vesapa-galaxy"))
         .env("HOME", &env.real_home)
         .env("EXPECTED_REAL_HOME", &env.real_home)
+        .env_remove("VESAPA_GALAXY_REAL_HOME")
         .env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1")
         .env("VESAPA_GALAXY_AGY_BIN", &env.fake_agy)
         .arg("--config-dir")
@@ -576,6 +579,7 @@ fn test_accounts_remove_nested_default_data_dir_does_not_follow_local_cycle() {
     let run_default_data = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_vesapa-galaxy"))
             .env("HOME", &env.real_home)
+            .env_remove("VESAPA_GALAXY_REAL_HOME")
             .env_remove("XDG_DATA_HOME")
             .env_remove("XDG_CONFIG_HOME")
             .args(args)
@@ -616,4 +620,66 @@ fn test_accounts_remove_nested_default_data_dir_does_not_follow_local_cycle() {
             .is_dir()
     );
     assert_eq!(fs::read_to_string(&sentinel).unwrap(), "do-not-delete");
+}
+
+#[test]
+fn test_accounts_list_from_isolated_agy_home_resolves_default_to_real_home_only_when_valid() {
+    let env = TestEnv::new(DEFAULT_FAKE_AGY);
+    assert!(
+        env.run(&["accounts", "add", "leader-acct", "--no-login"])
+            .status
+            .success()
+    );
+    let isolated_home = env.data_dir.join("agy-accounts/leader-acct");
+    let regular_file = env._root.path().join("not-a-dir");
+    fs::write(&regular_file, "file").unwrap();
+
+    // When running inside an isolated agy leader (HOME=<account dir>, VESAPA_GALAXY_REAL_HOME=<real home>),
+    // `default` resolves to `<real home>`, not `<account dir>`.
+    let out = Command::new(env!("CARGO_BIN_EXE_vesapa-galaxy"))
+        .env("HOME", &isolated_home)
+        .env("VESAPA_GALAXY_REAL_HOME", &env.real_home)
+        .arg("--config-dir")
+        .arg(&env.config_dir)
+        .arg("--data-dir")
+        .arg(&env.data_dir)
+        .args(["accounts", "list", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let list: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(list[0]["name"], "default");
+    assert_eq!(
+        PathBuf::from(list[0]["home"].as_str().unwrap()),
+        env.real_home
+    );
+
+    // Invalid VESAPA_GALAXY_REAL_HOME values (relative, missing, regular file) are ignored.
+    for bad in [
+        "relative/home".to_string(),
+        env._root
+            .path()
+            .join("missing-home")
+            .to_string_lossy()
+            .into_owned(),
+        regular_file.to_string_lossy().into_owned(),
+    ] {
+        let out_bad = Command::new(env!("CARGO_BIN_EXE_vesapa-galaxy"))
+            .env("HOME", &isolated_home)
+            .env("VESAPA_GALAXY_REAL_HOME", &bad)
+            .arg("--config-dir")
+            .arg(&env.config_dir)
+            .arg("--data-dir")
+            .arg(&env.data_dir)
+            .args(["accounts", "list", "--json"])
+            .output()
+            .unwrap();
+        assert!(out_bad.status.success());
+        let bad_list: Value = serde_json::from_slice(&out_bad.stdout).unwrap();
+        assert_eq!(
+            PathBuf::from(bad_list[0]["home"].as_str().unwrap()),
+            isolated_home,
+            "invalid VESAPA_GALAXY_REAL_HOME '{bad}' must be ignored"
+        );
+    }
 }
