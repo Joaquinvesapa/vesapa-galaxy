@@ -6,7 +6,7 @@ button, select { font: inherit; color: inherit; background: none; border: 0; bor
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 .app { height: 100%; display: flex; flex-direction: column; font: 400 var(--fs-body-sm)/var(--lh-body-sm) var(--font-sans); }
 .icon { flex: none; }
-.mark { flex: none; }
+.mark { flex: none; overflow: visible; }
 .num { font-family: var(--font-mono); font-size: var(--fs-code); white-space: nowrap; }
 i, .alias { font-family: var(--font-serif); font-style: italic; }
 
@@ -20,14 +20,18 @@ i, .alias { font-family: var(--font-serif); font-style: italic; }
 .total { display: inline-flex; align-items: center; gap: var(--s-2); min-height: 32px; color: var(--subtle); white-space: nowrap; }
 .total b { font-weight: 600; color: var(--text); }
 button.total:hover { color: var(--text); }
-.total.st-needs, .total.st-error { color: var(--text); }
+.total.st-needs, .total.st-error, .total.st-working { color: var(--text); }
+.total.st-review, .total.st-stopped { color: var(--muted); } .total.st-review b, .total.st-stopped b { color: var(--subtle); font-weight: 400; }
+.app:not(.alert) .total.st-working { font-size: var(--fs-body); font-weight: 500; }
+.help { width: 28px; height: 28px; flex: none; text-align: center; color: var(--subtle); border: 1px solid var(--muted); border-radius: 50%; } .help:hover, .help[aria-expanded="true"] { color: var(--text); border-color: var(--text); }
 .filter { display: flex; margin-left: auto; }
 .filter button { min-height: 32px; padding: 0 var(--s-2); color: var(--subtle); border-bottom: 2px solid transparent; white-space: nowrap; }
 .filter button:hover { color: var(--text); }
 .filter button[aria-pressed="true"] { color: var(--text); border-bottom-color: var(--rose); border-radius: 0; }
 .filter-select { display: none; }
 .filter-select select { min-height: 32px; padding: 0 var(--s-2); background: var(--surface); border: 1px solid var(--muted); max-width: 190px; }
-@media (max-width: 1500px) { .filter { margin-left: calc(-1 * var(--s-2)); flex-basis: 100%; } }
+.help { order: 2; }
+@media (max-width: 1500px) { .help { order: 0; margin-left: auto; } .filter { order: 1; margin-left: calc(-1 * var(--s-2)); flex-basis: 100%; } }
 
 /* Mock controls: kept apart from the design on purpose */
 .mock { display: flex; align-items: center; justify-content: center; gap: var(--s-4); background: var(--crust); border-top: 1px dashed var(--border); font: 400 var(--fs-caption)/var(--lh-caption) var(--font-mono); color: var(--subtle); padding: 0 var(--s-3); min-height: 28px; position: relative; z-index: 2; }
@@ -58,7 +62,9 @@ button.total:hover { color: var(--text); }
 .moon { cursor: pointer; }
 .dark { fill: var(--base); } .rim { fill: none; stroke: currentColor; stroke-width: 1.25; }
 .lit { fill: currentColor; }
-.cloud { fill: var(--overlay); } .haze { fill: none; stroke: currentColor; stroke-linecap: round; opacity: .85; }
+.sign, .cut { fill: none; stroke: var(--base); stroke-linecap: round; stroke-linejoin: round; } .cut { stroke-width: 1.5; }
+:is(.st-review, .st-stopped) .sign { stroke: currentColor; } .bus.lit { fill: currentColor; }
+.wake { fill: url(#wake); }
 .frame { fill: none; stroke: currentColor; stroke-width: 2; }
 .bus { fill: var(--base); stroke: currentColor; stroke-width: 1.5; }
 .truss { fill: none; stroke: currentColor; stroke-width: 1.5; }
@@ -103,8 +109,12 @@ button.label:hover .slug, .label.selected .slug { text-decoration: underline; te
 .xl .big .l-name { font-size: var(--fs-h3); line-height: var(--lh-h3); } .xl .big .p-name { font-size: var(--fs-h2); line-height: var(--lh-h2); } .xl .big .label .alias { font-size: var(--fs-h4); }
 .xl .big .label.worker, .xl .big .p-meta, .xl .big .label .l-reason { font-size: var(--fs-h4); line-height: var(--lh-h4); } .xl .big .label .num { font-size: var(--fs-body); } .xl .big .label { max-width: 380px; } .xl .big .label .l-reason { max-width: 340px; }
 
-/* Stopped without a report: the same diamond as whoever needs the user, but thin and quiet */
-.world .st-stopped .frame { stroke-width: 1.25; stroke-opacity: .8; } .world .st-stopped .shape > :not(.frame) { opacity: .7; }
+/* Whoever is not working steps back, and stays readable. Who needs the user has its own, stronger look. */
+.world .st-stopped .frame { stroke-width: 1.25; }
+.world .moon:is(.st-review, .st-stopped) { opacity: .8; }
+.label.worker:is(.st-review, .st-stopped) :is(.l-name, .alias, .l-state, .num) { color: var(--muted); } .label.worker:is(.st-review, .st-stopped) .l-name { color: var(--subtle); font-weight: 400; }
+.row:is(.st-review, .st-stopped) .l-name { color: var(--subtle); font-weight: 400; } .row:is(.st-review, .st-stopped) .l-state > span { color: var(--subtle); }
+.label.worker:is(.st-review, .st-stopped) .mark { opacity: .85; }
 
 /* Coming and going: a new moon appears softly, a closed one becomes a star */
 @keyframes arrive { from { opacity: 0; } }
@@ -112,7 +122,7 @@ button.label:hover .slug, .label.selected .slug { text-decoration: underline; te
 .arrive { animation: arrive 1.6s ease-out; } .born { animation: born 2.4s ease-in-out; }
 
 /* Someone needs the user: everything else steps back, and stays readable */
-.alert .body.moon:not([data-attn]), .alert .dock-ring { opacity: .45; } .alert .ship { opacity: .5; }
+.alert .body.moon:not([data-attn], .st-working), .alert .dock-ring { opacity: .45; } .alert .ship { opacity: .5; }
 .alert .body.planet { opacity: .4; } .alert .body.planet[data-attn] { opacity: .7; } .alert .body.planet.quiet { opacity: .3; }
 .alert .orbits, .alert .closed-sky { opacity: .5; } .alert .tie:not([data-attn]) { opacity: calc(.2 * var(--far, 1)); } .alert .sunlayer { opacity: .55; }
 .alert .label:not([data-attn]) .l-name, .alert .label:not([data-attn]) .p-name { color: var(--subtle); font-weight: 400; }
@@ -122,15 +132,19 @@ button.label:hover .slug, .label.selected .slug { text-decoration: underline; te
 .alert .label[data-attn].worker.st-needs .l-state > span:not(.num) { color: var(--gold); font-weight: 500; }
 .alert .label[data-attn].worker.st-error .l-state > span:not(.num) { color: var(--love); font-weight: 500; }
 .off { opacity: .35 !important; }
-.body.selected .rim, .body.selected .cloud { stroke: var(--text); stroke-width: 2.5; }
+.body.selected .rim { stroke: var(--text); stroke-width: 2.5; }
 
 .dock-ring, .dock-label { transition: opacity .6s; } .waiting { opacity: 0 !important; pointer-events: none !important; }
 .tie.paired { opacity: 1 !important; } .label.paired .slug { text-decoration: underline; text-decoration-color: var(--rose); text-underline-offset: 4px; text-decoration-thickness: 2px; }
 .body.moon.paired { opacity: 1 !important; } .body.moon.paired .rim { stroke: var(--text); stroke-width: 2.5; }
 .dock-label { color: var(--subtle); } .dock-label:hover { color: var(--text); }
 
+/* Who is working still shows it, also while someone else needs the user */
+.alert .label.worker.st-working .l-name { color: var(--text); } .alert .label.worker.st-working .l-state { color: var(--subtle); } .alert .label.worker.st-working .mark { opacity: 1; }
+
 /* Compact map: one line per worker. What needs the user keeps its short reason, the rest is one click away. */
 .mini .filter { display: none; } .mini .filter-select { display: block; margin-left: auto; }
+.mini .help, [data-mode="small"] .help { order: 2; margin-left: 0; }
 .mini .bar { padding-block: var(--s-1); flex-wrap: nowrap; }
 .mini .label.worker { display: grid; grid-template-columns: auto auto auto; grid-template-areas: "mark name steps" ". why why"; column-gap: 6px; align-items: center; }
 .mini .l-state { display: contents; } .mini .l-name { grid-area: name; font-size: var(--fs-body-sm); line-height: 20px; }
@@ -138,7 +152,7 @@ button.label:hover .slug, .label.selected .slug { text-decoration: underline; te
 .mini .l-state > span:not(.num) { grid-area: why; justify-self: start; line-height: 18px; }
 .mini .label .l-reason, .mini .label .num[data-since-ms], .mini .label:not([data-attn]) .l-state > span:not(.num), .mini .label .p-meta, .mini .c-order, .mini .c-ago { display: none; }
 .mini .p-name { font-size: var(--fs-body); line-height: 22px; } .mini .label.quiet .p-name { font-size: var(--fs-code); line-height: 18px; }
-.mini .c-name { font-size: var(--fs-h4); line-height: 24px; } .mini .c-state { display: block; line-height: 18px; } .mini .band { font-size: var(--fs-caption); }
+.mini .c-name { font-size: var(--fs-h4); line-height: 24px; } .mini :is(.c-state, .c-sum) { display: block; line-height: 18px; } .mini .band { font-size: var(--fs-caption); }
 .mini .panel { max-height: calc(100% - 100px); } .mini .panel[data-corner^="top"] { top: 56px; } .mini .panel[data-corner^="bottom"] { bottom: 40px; }
 
 @media (max-width: 900px) {
@@ -155,7 +169,7 @@ button.label:hover .slug, .label.selected .slug { text-decoration: underline; te
 .c-name { font: 400 var(--fs-h3)/var(--lh-h3) var(--font-serif); }
 .c-state { color: var(--rose); } .c-state b { color: var(--text); font-weight: 600; }
 .c-order { font: italic 400 var(--fs-body)/24px var(--font-serif); color: var(--text); text-wrap: balance; }
-.c-ago { color: var(--subtle); }
+.c-ago { color: var(--subtle); } .c-sum { color: var(--text); text-wrap: balance; }
 .alert .central .c-order, .alert .central .c-name { color: var(--subtle); }
 
 .xl .c-order { font-size: var(--fs-h4); line-height: var(--lh-h4); } .xl .c-state, .xl .c-ago { font-size: var(--fs-body); }
@@ -177,6 +191,9 @@ button.label:hover .slug, .label.selected .slug { text-decoration: underline; te
 .primary:disabled:active { transform: none; }
 .p-note { margin-top: var(--s-2); color: var(--subtle); font-size: var(--fs-caption); line-height: var(--lh-caption); }
 .p-error { margin-top: var(--s-2); color: var(--danger); font-size: var(--fs-body-sm); line-height: var(--lh-body-sm); }
+.legend { position: fixed; z-index: 6; top: 52px; right: var(--s-4); width: 400px; max-width: calc(100% - 2 * var(--s-3)); max-height: calc(100% - 72px); overflow: auto; padding: var(--s-4); background: var(--surface); border-top: 2px solid var(--text); box-shadow: var(--shadow-level-2); }
+.legend h2 { font: 600 var(--fs-h4)/var(--lh-h4) var(--font-serif); outline: none; } .legend ul { list-style: none; padding: 0; margin-top: var(--s-2); }
+.legend li { display: grid; grid-template-columns: 44px 1fr; gap: var(--s-3); align-items: center; padding: var(--s-1) 0; border-top: 1px solid var(--border); } .legend p { color: var(--subtle); } .legend b { color: var(--text); font-weight: 500; }
 .ghost.close { float: right; width: 32px; height: 32px; display: grid; place-items: center; margin: -8px -8px 0 0; } .ghost:hover { background: var(--overlay); }
 [data-mode="tall"] .panel, [data-mode="small"] .panel { top: auto; bottom: 28px; left: 0; right: 0; width: auto; max-width: 760px; margin: 0 auto; max-height: 70%; }
 [data-mode="tall"] .panel dl { display: grid; grid-template-columns: 1fr 1fr; column-gap: var(--s-4); }
@@ -202,7 +219,7 @@ button.label:hover .slug, .label.selected .slug { text-decoration: underline; te
 .row-side { display: flex; flex-direction: column; align-items: flex-end; color: var(--subtle); } .row-side > span:last-child { display: flex; gap: var(--s-3); }
 .row.selected :is(.row-sub, .row-side, .l-state, .l-state > span, .alias) { color: var(--text); }
 .row.st-needs { border-bottom-color: var(--gold); } .row.st-error { border-bottom-color: var(--love); }
-.row.st-needs .l-state > span, .row.st-stopped .l-state > span { color: var(--gold); } .row.st-error .l-state > span { color: var(--love); }
+.row.st-needs .l-state > span { color: var(--gold); } .row.st-error .l-state > span { color: var(--love); }
 .alert .row:not([data-attn]) .l-name { color: var(--subtle); font-weight: 400; }
 .sleep { padding: var(--s-3) var(--s-2) 0; color: var(--subtle); } .sleep h2 { font: 500 var(--fs-body-sm)/var(--lh-body-sm) var(--font-sans); }
 .sleep ul { list-style: none; padding: 0; columns: 2 240px; column-gap: var(--s-5); } .sleep li { display: flex; gap: var(--s-2); break-inside: avoid; } .sleep .ago { margin-left: auto; white-space: nowrap; } .sleep .slug { color: var(--text); }
@@ -224,6 +241,7 @@ button.label:hover .slug, .label.selected .slug { text-decoration: underline; te
   .live[data-mode="small"] .brand, .live[data-mode="small"] .closed-total { display: inline-flex; }
   .live[data-mode="small"] .totals { display: flex; }
 }
+@media (min-width: 900px) and (max-width: 1500px) { .live[data-mode="small"] .help { order: 0; margin-left: auto; } }
 @media (min-width: 900px) {
   .live[data-mode="small"] .filter { display: flex; }
   .live[data-mode="small"] .filter-select { display: none; }

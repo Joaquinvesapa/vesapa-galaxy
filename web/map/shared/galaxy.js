@@ -8,12 +8,13 @@
   const params = HAS_DOM ? new URLSearchParams(location.search) : new URLSearchParams();
 
   const hasOwn = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
+  // In order of importance: who needs the user, then who is working, then who is not.
   const STATE = {
     needs: { label: "te necesita", rank: 0 },
     error: { label: "con error", rank: 1 },
-    stopped: { label: "se detuvo sin informe", rank: 2 },
-    review: { label: "para revisar", rank: 3 },
-    working: { label: "trabajando", rank: 4 },
+    working: { label: "trabajando", rank: 2 },
+    review: { label: "terminó", rank: 3, note: "La Central lo tiene que revisar." },
+    stopped: { label: "frenó sin avisar", rank: 4, full: "se detuvo y no dejó informe" },
   };
   const ASK_LABEL = {
     permission: "pide permiso",
@@ -22,11 +23,11 @@
   };
   const KIND = { lider: "Líder", worker: "Worker", verificador: "Verificador" };
   const MARK_SVG = {
-    working: '<circle cx="6" cy="6" r="4" fill="currentColor"/>',
-    needs: '<path d="M6 0 12 6 6 12 0 6Z" fill="currentColor"/>',
-    stopped: '<path d="M6 1.5 10.5 6 6 10.5 1.5 6Z" fill="none" stroke="currentColor" stroke-width="1.8"/>',
-    review: '<circle cx="6" cy="6" r="4.5" fill="none" stroke="currentColor" stroke-width="2"/>',
-    error: '<path d="M1 1h10v10H1Z" fill="currentColor"/>',
+    working: '<circle cx="6" cy="6" r="5" fill="currentColor"/>',
+    needs: '<path d="M6 0 12 6 6 12 0 6Z" fill="currentColor"/><path class="cut" d="M6 3v3.6M6 8.2v1"/>',
+    stopped: '<path d="M6 .8 11.2 6 6 11.2 .8 6Z" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M4.8 4.2v3.6M7.2 4.2v3.6" fill="none" stroke="currentColor" stroke-width="1.3"/>',
+    review: '<path d="M1.2 6.6 4.5 9.8 10.8 2.6" fill="none" stroke="currentColor" stroke-width="2"/>',
+    error: '<path d="M.5 .5h11v11H.5Z" fill="currentColor"/><path class="cut" d="M3.4 3.4l5.2 5.2M8.6 3.4 3.4 8.6"/>',
     closed: '<path d="M6 0 7.2 4.8 12 6 7.2 7.2 6 12 4.8 7.2 0 6 4.8 4.8Z" fill="currentColor"/>',
   };
   const BANDS = ["ahora", "hoy", "esta semana", "más lejos"];
@@ -130,6 +131,7 @@
       const kind = mapRoleToKind(rw && rw.role);
       const rawAsk = rw && rw.ask;
       const ask = state === "needs" ? (hasOwn(ASK_LABEL, rawAsk) ? ASK_LABEL[rawAsk] : STATE.needs.label) : "";
+      const now = state === "working" && rw && rw.message ? escapeHtml(rw.message) : "";
       const reason = (state === "needs" || state === "error") && rw && rw.message ? escapeHtml(rw.message) : "";
       return {
         _rawId: rawSlug,
@@ -143,6 +145,7 @@
         state,
         ask,
         reason,
+        now,
         branch: rw && rw.branch ? escapeHtml(rw.branch) : "",
         parent: rawParent ? escapeHtml(rawParent) : "",
         reviews: rawReviews ? escapeHtml(rawReviews) : "",
@@ -245,7 +248,7 @@
   // The demo data is trusted and has no raw ids nor timestamps: give it the ones live data has, so the map reads only one shape.
   if (DATA) Object.values(DATA.scenarios).forEach((sc) => {
     sc.projects.forEach((p) => { p._rawId = p.id; });
-    sc.workers.forEach((w) => Object.assign(w, { _rawId: w.id, _rawProject: w.project, _rawParent: w.parent || "", _rawReviews: w.reviews || "", createdAtMs: bornAt - w.minutes * 60000 }));
+    sc.workers.forEach((w) => Object.assign(w, { _rawId: w.id, _rawProject: w.project, _rawParent: w.parent || "", _rawReviews: w.reviews || "", createdAtMs: bornAt - w.minutes * 60000, now: w.now || "" }));
   });
   const clock = (min) => {
     const m = Math.floor(min + (Date.now() - bornAt) / 60000);
@@ -271,35 +274,37 @@
     return `M0 ${-r}A${r} ${r} 0 0 0 0 ${r}A${a} ${r} 0 0 ${p < 0.5 ? 1 : 0} 0 ${-r}Z`;
   };
 
-  // Frame around the body. It makes the state readable from its outline alone.
+  // Frame around the body. It makes the state readable from its outline alone. Whoever finished asks for nothing: no frame.
   const frame = (state, r) => {
-    if (state === "needs") { const k = f(r * 1.45 + 6); return `<path class="frame" d="M0 ${-k}L${k} 0L0 ${k}L${-k} 0Z"/>`; }
-    if (state === "stopped") { const k = f(r * 1.45 + 6); return `<path class="frame" stroke-dasharray="3 2" d="M0 ${-k}L${k} 0L0 ${k}L${-k} 0Z"/>`; }
+    if (state === "needs" || state === "stopped") { const k = f(r * 1.45 + 6); return `<path class="frame" d="M0 ${-k}L${k} 0L0 ${k}L${-k} 0Z"/>`; }
     if (state === "error") { const k = f(r + 6); return `<rect class="frame" x="${-k}" y="${-k}" width="${2 * k}" height="${2 * k}"/>`; }
-    if (state === "review") return `<circle class="frame" r="${f(r + 6)}"/>`;
     return "";
   };
-  const reach = (w, r) => (w.state === "needs" || w.state === "stopped" ? r * 1.45 + 6 : w.state === "working" ? r : r + 6);
+  const reach = (w, r) => (w.state === "needs" || w.state === "stopped" ? r * 1.45 + 6 : w.state === "error" ? r + 6 : r);
 
-  const moonShape = (w, r, opt = {}) => {
-    const dark = opt.hatch ? `<circle r="${r}" class="hatch"/>` : "";
-    let body;
-    if (w.steps) {
-      body = `<circle r="${r}" class="dark"/>${dark}<path class="lit" d="${phasePath(r, w.steps[0] / w.steps[1])}"/><circle r="${r}" class="rim"/>`;
-    } else {
-      // Covered by clouds: the phase exists, but nobody can see it. It cannot be taken for a new moon.
-      const rows = [-0.55, -0.18, 0.2, 0.56].map((k, i) => {
-        const y = f(k * r), x = f(Math.sqrt(1 - k * k) * r), cut = f(x * [0.2, -0.35, 0.3, -0.15][i]);
-        return `M${-x} ${y}H${f(cut - r * 0.14)}M${f(cut + r * 0.14)} ${y}H${x}`;
-      }).join("");
-      body = `<circle r="${r}" class="cloud"/><path class="haze" d="${rows}" stroke-width="${f(Math.max(1.5, r * 0.15))}"/>`;
-    }
-    return body + frame(w.state, r);
+  // What a body that is not working says, drawn inside it.
+  const sign = (state, r) => {
+    const n = (k) => f(k * r), d = {
+      needs: `M0 ${n(-0.55)}V${n(0.12)}M0 ${n(0.5)}V${n(0.54)}`,
+      error: `M${n(-0.36)} ${n(-0.36)}L${n(0.36)} ${n(0.36)}M${n(0.36)} ${n(-0.36)}L${n(-0.36)} ${n(0.36)}`,
+      review: `M${n(-0.46)} ${n(0.04)}L${n(-0.12)} ${n(0.38)}L${n(0.48)} ${n(-0.34)}`,
+      stopped: `M${n(-0.24)} ${n(-0.38)}V${n(0.38)}M${n(0.24)} ${n(-0.38)}V${n(0.38)}`,
+    }[state];
+    return d ? `<path class="sign" stroke-width="${f(Math.max(1.6, r * 0.2))}" d="${d}"/>` : "";
+  };
+  // Light left behind by whoever is working, pointing to the left. Only they have it.
+  const trailShape = (r) => `<path class="wake" d="M0 ${f(-r * 0.82)}Q${f(-r * 1.5)} ${f(-r * 0.5)} ${f(-r * 3)} 0Q${f(-r * 1.5)} ${f(r * 0.5)} 0 ${f(r * 0.82)}Z"/>`;
+
+  // Working: a bright moon, with its phase when it reports steps. Who needs the user is lit too; the others are dark.
+  const moonShape = (w, r) => {
+    const hot = attn(w), lit = w.state === "working" && w.steps ? phasePath(r, w.steps[0] / w.steps[1]) : "";
+    const full = hot || (w.state === "working" && !w.steps);
+    return `<circle r="${r}" class="${full ? "lit" : "dark"}"/>${lit ? `<path class="lit" d="${lit}"/>` : ""}<circle r="${r}" class="rim"/>${sign(w.state, r)}${frame(w.state, r)}`;
   };
 
   // Verifier: a probe. Its solar cells light up one by one, so it never borrows the moon's phase.
   const probeShape = (w, r) => {
-    const [done, total] = w.steps || [0, 6];
+    const on = w.state === "working", [done, total] = (on && w.steps) || [on ? 6 : 0, 6];
     const half = Math.ceil(total / 2), cw = f(r * 0.5), ch = f(r * 0.95), bw = f(r * 0.42);
     let cells = "";
     for (let i = 0; i < total; i++) {
@@ -309,10 +314,12 @@
     }
     const arm = f(bw + 3);
     return `<g transform="rotate(-24)"><path class="truss" d="M${-arm} 0H${arm}M0 ${f(-r * 0.6)}V${f(-r * 1.05)}"/>${cells}` +
-      `<rect class="bus" x="${-bw}" y="${f(-r * 0.6)}" width="${2 * bw}" height="${f(r * 1.2)}"/>` +
-      `<path class="truss" d="M${f(-r * 0.4)} ${f(-r * 1.3)}Q0 ${f(-r * 0.8)} ${f(r * 0.4)} ${f(-r * 1.3)}"/></g>${frame(w.state, r * 1.5)}`;
+      `<rect class="${attn(w) ? "bus lit" : "bus"}" x="${-bw}" y="${f(-r * 0.6)}" width="${2 * bw}" height="${f(r * 1.2)}"/>` +
+      `<path class="truss" d="M${f(-r * 0.4)} ${f(-r * 1.3)}Q0 ${f(-r * 0.8)} ${f(r * 0.4)} ${f(-r * 1.3)}"/></g>${sign(w.state, r * 0.62)}${frame(w.state, r * 1.5)}`;
   };
-  const shapeOf = (w, r, opt) => (w.kind === "verificador" ? probeShape(w, r) : moonShape(w, r, opt));
+  const shapeOf = (w, r) => (w.kind === "verificador" ? probeShape(w, r) : moonShape(w, r));
+  // The same drawing for the list and the legend, where nothing moves: the light goes along.
+  const iconOf = (w, r) => (w.state === "working" ? `<g transform="translate(${f(r * 0.7)} 0)">${trailShape(r)}${shapeOf(w, r)}</g>` : shapeOf(w, r));
 
   // Planets recall the real one. Their palettes (--p1 light, --p2 body, --p3 dark) live in planets.css.
   const PLANETS = ["Mercurio", "Venus", "Tierra", "Marte", "Júpiter", "Saturno", "Urano", "Neptuno"];
@@ -372,24 +379,31 @@
   const SHARED_DEFS = [...PLANETS, ROCK].map((p) => `<radialGradient id="${palette(p)}-ball" class="${palette(p)}" cx=".25" cy=".5" r=".85"><stop offset="0" stop-color="var(--p1)"/><stop offset=".45" stop-color="var(--p2)"/><stop offset="1" stop-color="var(--p3)"/></radialGradient>`).join("") +
     `<linearGradient id="terminator"><stop offset=".42" stop-color="var(--base)" stop-opacity="0"/><stop offset="1" stop-color="var(--base)" stop-opacity=".82"/></linearGradient>
     <radialGradient id="sun-ball"><stop offset="0" class="sun-a"/><stop offset=".62" class="sun-b"/><stop offset="1" class="sun-c"/></radialGradient>
+    <linearGradient id="wake"><stop offset="0" stop-color="var(--blue)" stop-opacity="0"/><stop offset="1" stop-color="var(--blue)" stop-opacity=".6"/></linearGradient>
     <pattern id="hatch" width="4" height="4" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><path d="M0 0V4" stroke="var(--subtle)" stroke-width="1"/></pattern>`;
 
   /* ── Pure HTML renderers (shared by browser and unit tests) ─────────── */
   const progress = (w) => (w.steps ? `${w.steps[0]}/${w.steps[1]}` : "");
 
+  // One line that sums up everyone, in the order of the header.
+  const summary = (ws) => {
+    const n = (s) => ws.filter((w) => w.state === s).length, say = (s, one, many) => (n(s) ? [`${n(s)} ${n(s) === 1 ? one : many}`] : []);
+    return [...say("needs", "te necesita", "te necesitan"), ...say("error", "con error", "con error"), ...(n("working") ? say("working", "trabajando", "trabajando") : ["nadie trabajando"]),
+      ...say("review", "terminó", "terminaron"), ...say("stopped", "frenó sin avisar", "frenaron sin avisar")].join(", ");
+  };
+
   const renderTotalsHtml = (sc, closedCount) => {
     const ws = sc.workers, n = (s) => ws.filter((w) => w.state === s).length;
-    const total = (s, one, many, jump = true) => {
+    const total = (s, one, many) => {
       const k = n(s); if (!k) return "";
-      const inner = `${mark(s)}<b>${k}</b> ${k === 1 ? one : many}`;
-      return jump ? `<button class="total st-${s}" data-jump="${s}">${inner}</button>` : `<span class="total st-${s}">${inner}</span>`;
+      return `<button class="total st-${s}" data-jump="${s}">${mark(s)}<b>${k}</b> ${k === 1 ? one : many}</button>`;
     };
     return (
       total("needs", "te necesita", "te necesitan") +
       total("error", "con error", "con error") +
-      total("stopped", "se detuvo sin informe", "se detuvieron sin informe") +
-      total("review", "para revisar", "para revisar") +
-      total("working", "trabajando", "trabajando", false) +
+      total("working", "trabajando", "trabajando") +
+      total("review", "terminó", "terminaron") +
+      total("stopped", "frenó sin avisar", "frenaron sin avisar") +
       (ws.length ? "" : '<span class="total">Nadie trabajando</span>') +
       `<span class="total closed-total">${mark("closed")}<b>${closedCount}</b> cerradas hoy</span>`
     );
@@ -432,9 +446,11 @@
       <button class="ghost close" data-close aria-label="Cerrar detalle">${icon("close")}</button>
       <p class="p-kind">${hasOwn(KIND, w.kind) ? KIND[w.kind] : KIND.worker}${w.alias ? ` <i>${w.alias}</i>` : ""}</p>
       <h2 id="panel-title" tabindex="-1">${w.id}</h2>
-      <p class="p-state st-${w.state}">${mark(w.state)} ${stateText(w)}</p>
+      <p class="p-state st-${w.state}">${mark(w.state)} ${STATE[w.state].full || stateText(w)}</p>
+      ${STATE[w.state].note ? `<p class="p-note">${STATE[w.state].note}</p>` : ""}
       ${w.reason ? `<p class="p-reason">${w.reason}</p>` : ""}
       <dl>
+        ${row("Ahora", w.now)}
         ${row("Proyecto", projectVal)}
         ${row("Avance", w.steps ? `${progress(w)} pasos` : "No informa pasos")}
         ${row("En marcha", runningVal)}
@@ -447,9 +463,23 @@
       ${actionHtml}`;
   };
 
+  // What every drawing means. `ship` is the drawing of one of the ships.
+  const renderLegendHtml = (ship = "") => {
+    const row = (drawing, name, text) => `<li><svg class="legend-art" viewBox="-25 -25 50 50" width="44" height="44" aria-hidden="true">${drawing}</svg><p><b>${name}</b> ${text}</p></li>`;
+    const body = (state) => `<g class="st-${state}">${iconOf({ state, kind: "worker", steps: null }, 12)}</g>`;
+    return `<button class="ghost close" type="button" data-legend-close aria-label="Cerrar la ayuda">${icon("close")}</button>
+      <h2 id="legend-title" tabindex="-1">Qué significa cada dibujo</h2>
+      <ul>${row(body("needs"), "Te necesita.", "Espera tu permiso, tu respuesta o que inicies sesión.")}
+        ${row(body("error"), "Con error.", "Algo falló y no puede seguir.")}
+        ${row(body("working"), "Trabajando.", "Es la única luna que se mueve y deja una estela.")}
+        ${row(body("review"), "Terminó.", "Dejó su informe. Lo revisa la Central, vos no tenés que hacer nada.")}
+        ${row(body("stopped"), "Frenó sin avisar.", "Se detuvo y no dejó informe. La Central se ocupa.")}
+        ${row(`<g class="ship" transform="scale(1.35)">${ship}</g>`, "Naves.", "Salen cuando la Central da una orden y vuelven cuando un worker termina.")}
+        ${row('<g class="closed"><path d="M0 -12L2 -2L12 0L2 2L0 12L-2 2L-12 0L-2 -2Z"/></g>', "Estrellas.", "Tareas cerradas hoy.")}</ul>`;
+  };
+
   const renderListHtml = (sc, nowMs = Date.now(), opts = {}) => {
     const liveMode = Boolean(opts.isLive);
-    const pageOpt = opts.page || {};
     const rows = sorted(sc).map((w) => {
       const subParts = [];
       if (w.project) subParts.push(w.project);
@@ -459,10 +489,10 @@
       const timeHtml = liveMode ? timeSince(w.createdAtMs, nowMs) : time(w.minutes);
       return `
       <button class="row st-${w.state}" data-open="${w.id}" data-project="${w.project}"${attn(w) ? " data-attn" : ""}>
-        <svg class="row-body st-${w.state}" viewBox="-25 -25 50 50" width="44" height="44" aria-hidden="true">${shapeOf(w, w.kind === "verificador" ? 10 : 12, pageOpt)}</svg>
+        <svg class="row-body st-${w.state}" viewBox="-25 -25 50 50" width="44" height="44" aria-hidden="true">${iconOf(w, w.kind === "verificador" ? 10 : 12)}</svg>
         <span class="row-main"><span class="l-name"><span class="slug">${w.id}</span>${w.alias ? ` <i class="alias">${w.alias}</i>` : ""}</span>
           ${subHtml ? `<span class="row-sub">${subHtml}</span>` : ""}
-          ${attn(w) && w.reason ? `<span class="l-reason">${w.reason}</span>` : ""}</span>
+          ${attn(w) && w.reason ? `<span class="l-reason">${w.reason}</span>` : ""}${STATE[w.state].note ? `<span class="row-sub">${STATE[w.state].note}</span>` : ""}</span>
         <span class="row-side"><span class="l-state">${mark(w.state)}<span>${stateText(w)}</span></span><span>${w.steps ? `<span class="num">${progress(w)}</span>` : ""}${timeHtml}</span></span>
       </button>`;
     }).join("");
@@ -478,18 +508,18 @@
     const back = opts.back ? '<button class="back" type="button" data-map>Volver al mapa</button>' : "";
     const centralOpen = !liveMode || sc.central.open;
     const centralBody = centralOpen
-      ? `<p class="c-state"><b>Central</b> ${sc.central.state}</p>${sc.central.order ? `<p class="c-order">“${sc.central.order}”${liveMode && sc.central.orderAtMs != null ? `<span class="c-ago" data-ago-ms="${sc.central.orderAtMs}">${formatAgo(sc.central.orderAtMs, nowMs)}</span>` : ""}</p>` : ""}`
+      ? `<p class="c-state"><b>Central</b> ${sc.central.state}</p><p class="c-sum">${summary(sc.workers)}</p>${sc.central.order ? `<p class="c-order">“${sc.central.order}”${liveMode && sc.central.orderAtMs != null ? `<span class="c-ago" data-ago-ms="${sc.central.orderAtMs}">${formatAgo(sc.central.orderAtMs, nowMs)}</span>` : ""}</p>` : ""}`
       : `<p class="c-state c-off"><b>Central</b> no está abierta</p>`;
 
     return `<div class="list">${back}
       <section class="l-central"><svg width="28" height="28" viewBox="-14 -14 28 28" aria-hidden="true"><circle r="9" class="sun"/><circle r="13" class="corona"/></svg>
         <div>${centralBody}</div></section>
-      ${rows ? `<section class="rows" aria-label="Workers">${rows}</section>` : '<p class="calm">Nadie trabajando. Todo en calma.</p>'}
+      ${rows ? `<section class="rows" aria-label="Workers">${rows}</section>` : '<p class="calm">Todo en calma.</p>'}
       ${quiet ? `<section class="sleep"><h2>Proyectos quietos</h2><ul>${quiet}</ul></section>` : ""}</div>`;
   };
 
   /* ── Page skeleton ──────────────────────────────────────────────────── */
-  let page, root, notice, stage, svg, halos, world, labels, panel, lastFocus = null;
+  let page, root, notice, stage, svg, halos, world, labels, panel, legend, lastFocus = null;
   // What moves: projects drift, moons turn, ships travel, the star spins.
   let sim = 0; // simulated seconds; a new drawing goes on from the same moment
   let M = { projects: [], moons: [], ships: [], spins: [], glows: [] };
@@ -528,21 +558,26 @@
         <h1 class="brand">Galaxia</h1>
         <div class="totals" aria-live="polite"></div>
         <nav class="filter" aria-label="Filtrar por proyecto"></nav>
+        <button class="help" type="button" data-legend aria-expanded="false" aria-controls="legend" aria-label="Qué significa cada dibujo" title="Qué significa cada dibujo">?</button>
         <label class="filter-select"><span class="sr">Proyecto</span><select></select></label>
       </header>
       <div class="notice" role="status" aria-live="polite" hidden></div>
       <svg class="defs" width="0" height="0" aria-hidden="true"><defs>${SHARED_DEFS}</defs></svg>
       <main class="stage"><div class="halos" aria-hidden="true"></div><svg class="sky" aria-hidden="true"></svg><div class="world" aria-hidden="true"></div><div class="labels"></div></main>
       <aside class="panel" role="dialog" aria-labelledby="panel-title" hidden></aside>
+      <aside class="legend" id="legend" role="dialog" aria-labelledby="legend-title" hidden>${renderLegendHtml(page.ships ? page.ships[0].craft : "")}</aside>
       ${mockFooter}`;
     document.body.append(root);
     notice = root.querySelector(".notice");
     stage = root.querySelector(".stage"); svg = root.querySelector(".sky"); halos = root.querySelector(".halos");
-    labels = root.querySelector(".labels"); world = root.querySelector(".world"); panel = root.querySelector(".panel");
+    labels = root.querySelector(".labels"); world = root.querySelector(".world"); panel = root.querySelector(".panel"); legend = root.querySelector(".legend");
 
     root.addEventListener("click", (e) => {
-      const t = e.target.closest("[data-scenario],[data-open],[data-filter],[data-jump],[data-close],[data-open-terminal],[data-more],[data-map]");
+      const t = e.target.closest("[data-scenario],[data-open],[data-filter],[data-jump],[data-close],[data-open-terminal],[data-more],[data-map],[data-legend],[data-legend-close]");
+      if (!legend.hidden && !e.target.closest(".legend") && !(t && "legend" in t.dataset)) toggleLegend(false, false);
       if (!t) return;
+      if ("legend" in t.dataset) { toggleLegend(legend.hidden); return; }
+      if ("legendClose" in t.dataset) { toggleLegend(false); return; }
       if (t.dataset.scenario && !IS_LIVE) { S.scenario = t.dataset.scenario; S.filter = ""; close(); sim = 0; known = null; turnsOf.clear(); drifts.clear(); page.forget?.(); render(); }
       else if (t.hasAttribute("data-open-terminal")) { openTerminal(); }
       else if ("more" in t.dataset) { S.asList = true; S.filter = t.dataset.more; render(); labels.querySelector("[data-map]")?.focus(); }
@@ -561,7 +596,13 @@
     };
     ["pointerover", "pointerout", "focusin"].forEach((k) => stage.addEventListener(k, pair));
     root.querySelector("select").addEventListener("change", (e) => { S.filter = e.target.value; applyFilter(); });
-    addEventListener("keydown", (e) => { if (e.key === "Escape") close(); });
+    addEventListener("keydown", (e) => { if (e.key === "Escape") { if (legend.hidden) close(); else toggleLegend(false); } });
+  };
+
+  const toggleLegend = (show, refocus = true) => {
+    const button = root.querySelector("[data-legend]");
+    legend.hidden = !show; button.setAttribute("aria-expanded", String(show));
+    if (show) legend.querySelector("h2").focus({ preventScroll: true }); else if (refocus) button.focus({ preventScroll: true });
   };
 
   const chrome = () => {
@@ -684,9 +725,9 @@
   const planetLabel = (p, n) =>
     `<span class="p-name">${p.id}</span><span class="p-meta">${p.planet ? `<i class="alias">${p.planet}</i>` : ""}${n ? `<span>${n} ${n === 1 ? "worker" : "workers"}</span>` : agoSpan(p.lastActivityMs, p.ago)}</span>`;
   const beltLabel = (n) => `<span class="p-name">Cinturón de asteroides</span><span class="p-meta"><span>${n} ${n === 1 ? "proyecto" : "proyectos"}</span></span>`;
-  const dockLabel = (n) => (n > 1 ? `<span><b class="num">${n}</b> para revisar</span>` : "para revisar");
+  const dockLabel = (n) => (n > 1 ? `${n} terminaron` : "terminó");
   const moreLabel = (n) => `<span class="l-name">+${n} más</span>`;
-  const centralLabel = (c) => `<span class="c-name">Central</span><span class="c-state">${c.state}</span>${c.order ? `<span class="c-order">“${c.order}”</span>${c.ago ? `<span class="c-ago">tu última orden, ${agoSpan(c.orderAtMs, c.ago)}</span>` : ""}` : ""}`;
+  const centralLabel = (c, ws) => `<span class="c-name">Central</span><span class="c-state">${c.state}</span><span class="c-sum">${summary(ws)}</span>${c.order ? `<span class="c-order">“${c.order}”</span>${c.ago ? `<span class="c-ago">tu última orden, ${agoSpan(c.orderAtMs, c.ago)}</span>` : ""}` : ""}`;
   // The workers of one planet that get a label and a moon: the ones that matter most, in the order of the list.
   const shown = (ws) => sorted({ workers: ws }).slice(0, LAYOUT.SHOWN);
 
@@ -762,12 +803,13 @@
       }
       if (host) { host.el.insertAdjacentHTML("afterbegin", `<ellipse class="orbit local" rx="${f(rx)}" ry="${f(rx * FLAT)}"/>`); }
       const k = Math.ceil(reach(w, probe ? r * 1.5 : r) + 4);
-      mo.el = sprite(el, `<g class="shape">${shapeOf(w, r, page)}</g>`, k, `body moon st-${w.state}`, data(w));
+      mo.el = sprite(el, `<g class="shape">${shapeOf(w, r)}</g>`, k, `body moon st-${w.state}`, data(w));
+      if (w.state === "working") mo.wake = sprite(el, trailShape(r * (probe ? 0.8 : 1)), Math.ceil(r * 3), "wake-layer", { project: id });
       const side = m.side, sx = m.slot[0] * u, sy = m.slot[1] * u;
       mo.label = place(workerLabel(w), sx, sy, 8, side, { open: w._rawId, project: id, attn: attn(w), cls: `worker st-${w.state}`, into: lg });
       mo.tie = group(el, `tie st-${w.state}`); mo.tie.dataset.project = id; if (attn(w)) mo.tie.dataset.attn = "";
       mo.slot = { x: sx, y: sy - 12 }; mo.edge = reach(w, probe ? r * 1.2 : r) + 2;
-      if (c.fresh(w._rawId)) [mo.el, mo.label, mo.tie].forEach((x) => x.classList.add("arrive"));
+      if (c.fresh(w._rawId)) [mo.el, mo.label, mo.tie, mo.wake].forEach((x) => x && x.classList.add("arrive"));
       if (ws.length === 1) project.side = Math.sign(sx);
       models.set(w._rawId, mo); M.moons.push(mo);
     });
@@ -967,6 +1009,11 @@
       const z = (h ? h.z : 20) + (oy < 0 ? -1 : 1) * (h ? 1 : 8);
       if (z !== m.z) { m.z = z; m.el.style.zIndex = z; }
       m.el.style.transform = `translate(${f(m.x)}px,${f(m.y)}px)`;
+      if (m.wake) { // along its own orbit, away from where it is going
+        const fx = m.fixed ? ox : Math.cos(a), fy = m.fixed ? oy / FLAT : Math.sin(a);
+        m.wake.style.zIndex = z - 1;
+        m.wake.style.transform = `translate(${f(m.x)}px,${f(m.y)}px) rotate(${f((Math.atan2(-fx * FLAT, fy) * 180) / Math.PI)}deg)`;
+      }
       const dx = m.x - m.slot.x, dy = m.y - m.slot.y, d = Math.hypot(dx, dy);
       m.tie.style.transform = `translate(${f(m.slot.x)}px,${f(m.slot.y)}px) rotate(${f((Math.atan2(dy, dx) * 180) / Math.PI)}deg) scaleX(${f(Math.max(0, d - m.edge))})`;
       // Far from its label the hairline steps back instead of crossing the whole system.
@@ -1167,7 +1214,7 @@
     if (hits.length && page.mini) hits = draw(mode, 2);
     if (hits.length) draw("small", 0);
     root.dataset.hits = hits.join(" | ");
-    drawn = sign();
+    drawn = signature();
     known = IS_LIVE && !S.liveScene ? null : new Set(scene().workers.map((w) => w._rawId));
     renderOpenPanel(panelScroll);
     applyFilter(); markSelected();
@@ -1185,7 +1232,7 @@
 
   // Everything that decides where things go. While it stays the same, a new state only changes texts.
   let drawn = "";
-  const sign = () => {
+  const signature = () => {
     const sc = scene();
     return JSON.stringify([root.dataset.mode, stage.clientWidth, stage.clientHeight, sc.central.open, !!sc.central.order, sc.projects.map((p) => [p._rawId, p.planet, band(p)]),
       sc.workers.map((w) => [w._rawId, w._rawProject, w._rawParent, w._rawReviews, w.kind, w.state, w.alias]), IS_LIVE ? closedStars().map((t) => t.id) : 0]);
@@ -1203,12 +1250,12 @@
       if (steps) m.el.querySelector(".shape").innerHTML = shapeOf(w, m.r, page);
     });
     M.projects.forEach((m) => ok.push(setText(m.name, planetLabel(sc.projects.find((p) => p._rawId === m.id), sc.workers.filter((w) => w._rawProject === m.id).length))));
-    ok.push(setText(labels.querySelector(".central-label"), centralLabel(sc.central)));
+    ok.push(setText(labels.querySelector(".central-label"), centralLabel(sc.central, sc.workers)));
     return ok.every(Boolean);
   };
   const update = () => {
     const notices = notice.hidden; updateNotice();
-    if (root.dataset.mode === "small" || notices !== notice.hidden || sign() !== drawn || !retext()) { render(); return; }
+    if (root.dataset.mode === "small" || notices !== notice.hidden || signature() !== drawn || !retext()) { render(); return; }
     const focused = captureFocus(), scroll = panel.scrollTop;
     chrome(); renderOpenPanel(scroll); applyFilter(); markSelected(); restoreFocus(focused);
   };
@@ -1284,7 +1331,7 @@
   const tickClocks = () => {
     if (document.hidden || !root) return;
     // Time alone can move a project to a further orbit, turn the day, or make a text outgrow its room.
-    if (IS_LIVE && root.dataset.mode !== "small" && (sign() !== drawn || !retext())) render();
+    if (IS_LIVE && root.dataset.mode !== "small" && (signature() !== drawn || !retext())) render();
     const nowMs = Date.now();
     root.querySelectorAll("[data-min]").forEach((n) => { n.textContent = clock(+n.dataset.min); });
     root.querySelectorAll("[data-since-ms]").forEach((n) => {
@@ -1323,7 +1370,7 @@
   const api = {
     mount, cluster, shown, workerLabel, planetLabel, DRIFT, moreLabel, beltLabel, dockLabel, centralLabel, belt, flightsBetween, place, glow, mark, stateText, sorted, attn, f, rad, shapeOf, planetShape, PLANETS, SHARED_DEFS,
     escapeHtml, adaptLiveState, formatDuration, formatAgo, isSameLocalDay, countClosedToday, liveTitle,
-    renderTotalsHtml, renderFilterButtonsHtml, renderFilterOptionsHtml, renderListHtml, renderPanelHtml,
+    renderTotalsHtml, renderFilterButtonsHtml, renderFilterOptionsHtml, renderListHtml, renderPanelHtml, renderLegendHtml, summary,
     STATE,
     get closed() { return IS_LIVE ? (S.liveScene ? S.liveScene.closed : []) : (DATA ? DATA.closedToday : []); },
     check(t) { cancelAnimationFrame(raf); seek(t); return collisions(); }, // used by the screenshots script

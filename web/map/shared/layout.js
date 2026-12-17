@@ -16,7 +16,7 @@
   // Half of what a moon covers, with the frame of its state.
   const bodyReach = (w, hosted) => {
     const r = bodyRadius(w, hosted) * (w.kind === "verificador" ? 1.5 : 1);
-    return w.state === "needs" || w.state === "stopped" ? r * 1.45 + 6 : w.state === "working" ? r : r + 6;
+    return w.state === "needs" || w.state === "stopped" ? r * 1.45 + 6 : w.state === "error" ? r + 6 : r;
   };
 
   // Gives each id a number and never changes it: who was here keeps it, who arrives takes the lowest free one.

@@ -85,10 +85,10 @@
       const body = !lit ? [layer(`<circle class="ember" r="${f(r)}"/>`, 0)] : [layer(`<path class="flame" d="${flames(34, r * 1.02, r * 1.5, 1.7)}"/>`, 0.9), layer(`<path class="flame" d="${flames(23, r * 1.02, r * 1.7, 2.9)}"/>`, -0.6),
         layer(`<circle r="${f(r)}" fill="url(#sun-ball)"/>${grains}`, 1.6)];
       const top = r * 1.5 + 10;
-      place(centralLabel(c.central), sun.x, sun.y, top, "b", { cls: `central-label central ${lit ? "" : "central-off"}` });
+      place(centralLabel(c.central, c.workers), sun.x, sun.y, top, "b", { cls: `central-label central ${lit ? "" : "central-off"}` });
 
       // Every text is measured before anything is placed, so the layout knows how much room each one takes.
-      const asks = [{ html: centralLabel(c.central), cls: "central-label central side-b" }];
+      const asks = [{ html: centralLabel(c.central, c.workers), cls: "central-label central side-b" }];
       const ask = (html, cls, big, urgent) => asks.push({ html, cls, big, urgent }) - 1;
       const rocks = c.projects.filter((p) => !p.planet && !c.workers.some((w) => w._rawProject === p._rawId));
       const crowd = new Set(c.workers.map((w) => w._rawProject)).size, growth = (!c.mini && GROWTH[crowd]) || [1];
