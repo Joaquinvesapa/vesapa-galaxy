@@ -234,7 +234,7 @@ case "$sub" in
 
     # The caller: a terminal of the user, not a run
     if [ "$target" = "t74" ]; then
-      echo '{"address":"t74","agent":"claude","state":"live","turn":1,"labels":{}}'
+      echo '{"address":"t74","agent":"claude-code","state":"live","status":{"app":"claude-code","msg":"","state":"working"},"turn":1,"labels":{}}'
       exit 0
     fi
     if [ "$target" = "t10f" ] && [ -f "$state_dir/last-name" ]; then
@@ -1171,7 +1171,7 @@ fn test_spawn_agy_allows_only_the_parent_notification() {
         settings_for("notify", &agy, &parent),
         Some(serde_json::json!({"permissions": {"allow": [
             "command(ls)",
-            r#"command(regex:^hc send t74 "[^"$`\\\r\n]*"$)"#,
+            r#"command(regex:^hc send t74 "[^"$`\\!/\x00-\x20\x7f-\x9f][^"$`\\\x00-\x1f\x7f-\x9f]*"$)"#,
             r#"command(regex:^hc label notify progress=[0-9]{1,2}/[0-9]{1,2}$)"#,
         ]}}))
     );
@@ -2318,7 +2318,7 @@ fn test_spawn_agy_sub_orchestrator_gets_leader_rules_only_for_that_role_and_matc
     assert_eq!(leader_allow[0], "command(git status)");
     assert_eq!(
         leader_allow[1],
-        r#"command(regex:^hc send t74 "[^"$`\\\r\n]*"$)"#
+        r#"command(regex:^hc send t74 "[^"$`\\!/\x00-\x20\x7f-\x9f][^"$`\\\x00-\x1f\x7f-\x9f]*"$)"#
     );
     assert_eq!(
         leader_allow[2],

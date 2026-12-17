@@ -2,17 +2,19 @@
 //! they are never split by line, since a path may contain line breaks.
 
 use anyhow::{Context, Result, bail};
-use std::ffi::{OsStr, OsString};
+use std::ffi::{CString, OsStr, OsString};
 use std::fs;
 use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WorktreeEntry {
     pub path: PathBuf,
+    /// `None` for a bare repository or a branch without commits.
+    pub head: Option<String>,
     pub branch: Option<String>,
     pub locked: bool,
 }
@@ -113,6 +115,12 @@ fn is_non_bare(git_dir: &Path) -> bool {
         .is_ok_and(|out| out.status.success() && out.stdout.trim_ascii() == b"false")
 }
 
+/// True only when both repositories can be read and are not the same one.
+pub(crate) fn are_different_repositories(a: &Path, b: &Path) -> bool {
+    let common = |dir| rev_parse_path(dir, "--git-common-dir").ok();
+    common(a).zip(common(b)).is_some_and(|(a, b)| a != b)
+}
+
 /// Every worktree of the repository at `dir`; the first one is the main one.
 pub(crate) fn list_worktrees(dir: &Path) -> Result<Vec<WorktreeEntry>> {
     git_stdout(dir, &["worktree", "list", "--porcelain", "-z"]).map(|raw| parse_worktrees(&raw))
@@ -124,11 +132,15 @@ fn parse_worktrees(raw: &[u8]) -> Vec<WorktreeEntry> {
         if let Some(path) = record.strip_prefix(b"worktree ") {
             entries.push(WorktreeEntry {
                 path: PathBuf::from(OsString::from_vec(path.to_vec())),
+                head: None,
                 branch: None,
                 locked: false,
             });
         } else if let Some(entry) = entries.last_mut() {
-            if let Some(branch) = record.strip_prefix(b"branch ") {
+            if let Some(head) = record.strip_prefix(b"HEAD ") {
+                let head = String::from_utf8_lossy(head).into_owned();
+                entry.head = Some(head).filter(|h| h.bytes().any(|b| b != b'0'));
+            } else if let Some(branch) = record.strip_prefix(b"branch ") {
                 let branch = String::from_utf8_lossy(branch);
                 entry.branch = Some(
                     branch
@@ -160,6 +172,66 @@ pub(crate) fn dirty_count(worktree: &Path) -> Result<usize> {
     Ok(out.split(|&b| b == 0).filter(|r| !r.is_empty()).count())
 }
 
+/// Commits that only this worktree holds, `HEAD` first: no branch, tag or remote ref has them, so
+/// removing the worktree would lose them. Besides `HEAD`, git keeps commits for an unfinished
+/// rebase, merge, cherry-pick, revert or bisect. `dying_branch` does not count as a safe place.
+pub(crate) fn unsaved_commits(
+    repo: &Path,
+    entry: &WorktreeEntry,
+    dying_branch: Option<&str>,
+) -> Result<Vec<String>> {
+    let mut held: Vec<String> = entry.head.iter().cloned().collect();
+    if has_own_git_dir(&entry.path) {
+        let git_dir = rev_parse_path(&entry.path, "--git-dir")?;
+        for file in [
+            "MERGE_HEAD",
+            "MERGE_AUTOSTASH",
+            "CHERRY_PICK_HEAD",
+            "REVERT_HEAD",
+            "rebase-merge/orig-head",
+            "rebase-merge/autostash",
+            "rebase-apply/orig-head",
+            "rebase-apply/autostash",
+        ] {
+            let ids = fs::read_to_string(git_dir.join(file)).unwrap_or_default();
+            held.extend(ids.split_whitespace().map(str::to_string));
+        }
+        let refs = git_stdout(
+            &entry.path,
+            &[
+                "for-each-ref",
+                "--format=%(objectname)",
+                "refs/bisect",
+                "refs/rewritten",
+            ],
+        )?;
+        held.extend(
+            String::from_utf8_lossy(&refs)
+                .split_whitespace()
+                .map(str::to_string),
+        );
+    }
+
+    let exclude = dying_branch.map(|b| format!("--exclude={b}"));
+    let mut unsaved: Vec<String> = Vec::new();
+    for commit in held {
+        let mut args = vec!["rev-list", "--max-count=1", &commit, "--not"];
+        args.extend(exclude.as_deref());
+        args.extend(["--branches", "--tags", "--remotes"]);
+        args.extend(unsaved.iter().map(String::as_str));
+        if !git_stdout(repo, &args)?.is_empty() {
+            unsaved.push(commit);
+        }
+    }
+    Ok(unsaved)
+}
+
+/// False when the folder is gone or its `.git` is broken: git would answer for an outer checkout.
+pub(crate) fn has_own_git_dir(worktree: &Path) -> bool {
+    worktree.is_dir()
+        && rev_parse_path(worktree, "--show-toplevel").is_ok_and(|top| top == canonical(worktree))
+}
+
 /// Same test as `git worktree remove`, which then demands `--force`.
 pub(crate) fn has_submodules(worktree: &Path) -> Result<bool> {
     if rev_parse_path(worktree, "--git-dir")?
@@ -176,10 +248,62 @@ pub(crate) fn has_submodules(worktree: &Path) -> Result<bool> {
 
 #[derive(Debug, Default)]
 pub(crate) struct Scan {
-    /// Folders below the root with their own `.git`, except the root's own submodules.
-    pub checkouts: Vec<PathBuf>,
-    /// Folders git could not empty.
-    pub read_only: Vec<PathBuf>,
+    /// Checkouts and bare repositories below the root, except the root's own submodules.
+    pub repositories: Vec<PathBuf>,
+    /// Folders this user could not empty.
+    pub stuck: Vec<PathBuf>,
+}
+
+mod sys {
+    use std::ffi::{c_char, c_int};
+
+    pub const R_OK: c_int = 4;
+    pub const W_OK: c_int = 2;
+    pub const X_OK: c_int = 1;
+
+    unsafe extern "C" {
+        pub fn eaccess(path: *const c_char, mode: c_int) -> c_int;
+        pub fn geteuid() -> u32;
+    }
+}
+
+pub(crate) fn current_uid() -> u32 {
+    // SAFETY: takes nothing and cannot fail
+    unsafe { sys::geteuid() }
+}
+
+/// Whether this user may list `dir` and delete what is directly in it, as the system sees it
+/// (owner, groups, ACLs).
+fn can_empty(dir: &Path) -> bool {
+    let Ok(path) = CString::new(dir.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `path` is a NUL-terminated string that outlives the call
+    if unsafe { sys::eaccess(path.as_ptr(), sys::R_OK | sys::W_OK | sys::X_OK) } != 0 {
+        return false;
+    }
+    let uid = current_uid();
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return false;
+    };
+    // In a sticky folder of somebody else, like /tmp, only one's own files can be deleted
+    if uid == 0 || meta.mode() & 0o1000 == 0 || meta.uid() == uid {
+        return true;
+    }
+    fs::read_dir(dir).is_ok_and(|mut entries| {
+        entries.all(|e| e.and_then(|e| e.metadata()).is_ok_and(|m| m.uid() == uid))
+    })
+}
+
+/// What git itself looks for in a bare repository.
+fn is_bare_layout(has: impl Fn(&str) -> bool) -> bool {
+    ["HEAD", "objects", "refs"].iter().all(|name| has(name))
+}
+
+/// Whether `dir` is a checkout or a bare repository.
+pub(crate) fn is_repository(dir: &Path) -> bool {
+    let has = |name: &str| fs::symlink_metadata(dir.join(name)).is_ok();
+    has(".git") || is_bare_layout(has)
 }
 
 /// Walks everything below `root`, ignored folders included, without following symlinks. It only
@@ -187,42 +311,56 @@ pub(crate) struct Scan {
 pub(crate) fn scan(root: &Path) -> Result<Scan> {
     let modules = rev_parse_path(root, "--git-dir")?.join("modules");
     let mut found = Scan::default();
+    // Removing the root itself takes write permission on its parent
+    if let Some(parent) = root.parent().filter(|p| !can_empty(p)) {
+        found.stuck.push(parent.to_path_buf());
+    }
     let mut pending = vec![root.to_path_buf()];
     while let Some(dir) = pending.pop() {
         let entries = match fs::read_dir(&dir) {
             Ok(entries) => entries,
             // Something may be building in there
             Err(err) if err.kind() == io::ErrorKind::NotFound && dir != root => continue,
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                found.stuck.push(dir);
+                continue;
+            }
             Err(err) => {
                 return Err(err)
                     .with_context(|| format!("failed to look inside {}", dir.display()));
             }
         };
         let mut subdirs = Vec::new();
-        let mut has_git = false;
+        let mut git_names = Vec::new();
         let mut is_empty = true;
         for entry in entries {
             let entry = entry.with_context(|| format!("failed to list {}", dir.display()))?;
             is_empty = false;
-            if entry.file_name() == ".git" {
-                has_git = true;
-            } else if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            let name = entry.file_name();
+            if [".git", "HEAD", "objects", "refs"]
+                .iter()
+                .any(|n| name == *n)
+            {
+                git_names.push(name.clone());
+            }
+            if name != ".git" && entry.file_type().is_ok_and(|t| t.is_dir()) {
                 subdirs.push(entry.path());
             }
         }
-        if has_git && dir != root && !is_submodule_under(&dir, &modules) {
-            found.checkouts.push(dir);
+        let has = |name: &str| git_names.iter().any(|n| n == name);
+        if dir != root
+            && (is_bare_layout(has) || has(".git") && !is_submodule_under(&dir, &modules))
+        {
+            found.repositories.push(dir);
             continue;
         }
-        if !is_empty
-            && fs::symlink_metadata(&dir).is_ok_and(|m| m.permissions().mode() & 0o200 == 0)
-        {
-            found.read_only.push(dir);
+        if !is_empty && !can_empty(&dir) {
+            found.stuck.push(dir);
         }
         pending.append(&mut subdirs);
     }
-    found.checkouts.sort();
-    found.read_only.sort();
+    found.repositories.sort();
+    found.stuck.sort();
     Ok(found)
 }
 
@@ -312,17 +450,18 @@ mod tests {
     #[test]
     fn test_parse_worktrees_handles_branches_detached_locked_and_newlines() {
         let raw = b"worktree /tmp/repo\0HEAD aaa\0branch refs/heads/main\0\0worktree /tmp/a\nb\0HEAD bbb\0detached\0locked\0\0worktree /tmp/c\0HEAD ccc\0branch refs/heads/orq/c\0locked on a\nusb disk\0\0";
-        let entry = |path: &str, branch: Option<&str>, locked| WorktreeEntry {
+        let entry = |path: &str, head: &str, branch: Option<&str>, locked| WorktreeEntry {
             path: PathBuf::from(path),
+            head: Some(head.to_string()),
             branch: branch.map(str::to_string),
             locked,
         };
         assert_eq!(
             parse_worktrees(raw),
             vec![
-                entry("/tmp/repo", Some("main"), false),
-                entry("/tmp/a\nb", None, true),
-                entry("/tmp/c", Some("orq/c"), true),
+                entry("/tmp/repo", "aaa", Some("main"), false),
+                entry("/tmp/a\nb", "bbb", None, true),
+                entry("/tmp/c", "ccc", Some("orq/c"), true),
             ]
         );
     }

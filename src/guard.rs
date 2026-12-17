@@ -225,6 +225,7 @@ enum Parent {
 struct Link {
     parent: Parent,
     address: Option<String>,
+    repo_root: Option<PathBuf>,
     closed: bool,
 }
 
@@ -250,6 +251,7 @@ impl Link {
         Self {
             parent,
             address: text("hc_address"),
+            repo_root: text("repo_root").map(PathBuf::from),
             closed: text("closed_at").is_some(),
         }
     }
@@ -355,6 +357,11 @@ impl RunTree {
                 .iter()
                 .filter(|t| t.name == slug && self.is_galaxy(t)),
         )
+    }
+
+    /// The repository of a run, if its metadata says so.
+    pub(crate) fn repo_of(&self, slug: &str) -> Option<&Path> {
+        self.links.get(slug)?.repo_root.as_deref()
     }
 
     /// Runs on disk that are not closed.
@@ -532,6 +539,23 @@ pub(crate) fn caller_terminal_id() -> Option<String> {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+}
+
+/// Whether `hc` reports one of the agents this tool works with in the terminal. The status comes
+/// from the agent itself, and `hc` clears it when the terminal goes back to its shell, even if the
+/// agent was started from that shell.
+fn runs_agent(detail: &HcTerminalDetail) -> bool {
+    detail.state.as_deref() == Some("live")
+        && detail.status.as_ref().is_some_and(|status| {
+            status.state.is_some()
+                && matches!(status.app.as_deref(), Some("claude-code" | "antigravity"))
+        })
+}
+
+/// Whether text sent to terminal `id` reaches an agent, and not a shell that would run it. False
+/// when it cannot be known.
+pub(crate) fn is_agent_terminal(hc: &HcClient, id: &str) -> bool {
+    hc.get(id).is_ok_and(|detail| runs_agent(&detail))
 }
 
 /// Tells who is calling from `HC_TERMINAL_ID`. If `hc` cannot say, nobody gets the benefit of the

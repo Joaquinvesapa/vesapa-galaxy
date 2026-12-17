@@ -49,7 +49,7 @@ Delegating to `vesapa-galaxy` workers:
 - Write each child's task to a file inside your assigned `tmp/` directory (files outside your run directory are refused) and spawn it with:
   `vesapa-galaxy spawn --name <child-slug> --repo <your assigned worktree> --task-file <your tmp dir>/<child-slug>.md`
   (Put paths with spaces or accents between double quotes, keep commands free of other shell metacharacters, and never pass `--force`, `--delete-branch`, `--mode`, `--on`, or binary/directory override flags.)
-- Wait for child updates with `hc wait --children any` (or `hc wait --children all`). Inspect or message children with `vesapa-galaxy ls`, `vesapa-galaxy status <child-slug>`, `vesapa-galaxy read <child-slug>`, and `vesapa-galaxy send <child-slug> "<message>"` (one line, free of double quotes, backticks, `$`, and backslashes). You can only `send` to and `close` the runs you spawned, and `read` and `status` those and yourself.
+- Wait for child updates with `hc wait --children any` (or `hc wait --children all`). Inspect or message children with `vesapa-galaxy ls`, `vesapa-galaxy status <child-slug>`, `vesapa-galaxy read <child-slug>`, and `vesapa-galaxy send <child-slug> "<message>"` (one line, not starting with `!` or `/`, free of double quotes, backticks, `$`, and backslashes). You can only `send` to and `close` the runs you spawned, and `read` and `status` those and yourself.
 - Review each child's report and diff, then merge its `orq/<child-slug>` branch into your own assigned branch inside your assigned worktree.
 - Close every child with `vesapa-galaxy close <child-slug>` before finishing and notifying your parent; open children, live terminals you started with `hc run`, and other git checkouts inside your worktree block your parent from closing your run. If a close is refused, follow the commands in its message.
 "#;
@@ -347,6 +347,10 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
     let repo_ctx = resolve_repo(&args.repo)?;
     if let Caller::Run(run) = &caller {
         check_own_repository(paths, &repo_ctx, &run.slug)?;
+        // Both locks below would be the same file, and it would wait for itself forever
+        if run.slug == slug {
+            bail!("refusing to spawn: '{slug}' is this run's own name; choose another --name");
+        }
     }
 
     // Validate `--reviews` target early (before mutating git, run dirs, or launching `hc`).
@@ -535,7 +539,10 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
         Some(acct) if args.on.is_none() => agy_settings_for_child(
             &accounts::account_home(paths, acct),
             &slug,
-            env_parent_terminal.as_deref(),
+            // A shell would run the text of a message as a command
+            env_parent_terminal
+                .as_deref()
+                .filter(|id| guard::is_agent_terminal(hc, id)),
             role,
         ),
         _ => None,
@@ -1128,12 +1135,9 @@ fn ensure_orq_dir(repo_root: &Path) -> Result<()> {
             Ok(())
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            DirBuilder::new()
-                .mode(0o755)
-                .create(&orq_dir)
-                .with_context(|| {
-                    format!("failed to create .orq directory {}", orq_dir.display())
-                })?;
+            create_dir(&orq_dir, 0o755).with_context(|| {
+                format!("failed to create .orq directory {}", orq_dir.display())
+            })?;
             fs::set_permissions(&orq_dir, fs::Permissions::from_mode(0o755)).with_context(
                 || format!("failed to set 0755 permissions on {}", orq_dir.display()),
             )?;
@@ -1262,6 +1266,14 @@ fn prepare_run_dirs(paths: &Paths, run_dir: &Path) -> Result<bool> {
     Ok(created_run_dir)
 }
 
+/// Creates a folder, or leaves it be if another process has just created it.
+pub(crate) fn create_dir(path: &Path, mode: u32) -> io::Result<()> {
+    match DirBuilder::new().mode(mode).create(path) {
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        result => result,
+    }
+}
+
 pub(crate) fn ensure_private_dir(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
@@ -1274,11 +1286,9 @@ pub(crate) fn ensure_private_dir(path: &Path) -> Result<()> {
             set_mode_0700(path)
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            DirBuilder::new()
-                .mode(0o700)
-                .create(path)
+            create_dir(path, 0o700)
                 .with_context(|| format!("failed to create directory {}", path.display()))?;
-            set_mode_0700(path)
+            ensure_private_dir(path)
         }
         Err(err) => Err(err).with_context(|| format!("failed to inspect {}", path.display())),
     }
@@ -1433,7 +1443,7 @@ fn render_prompt(ctx: &PromptContext<'_>) -> String {
         Some(parent) => {
             let _ = writeln!(
                 out,
-                "- Parent terminal: `{parent}` (report completion or blockers via `hc send {parent} \"<status + report path>\"`; run it as its own command and keep the message free of double quotes, backticks, `$` and backslashes, or it will wait for approval)"
+                "- Parent terminal: `{parent}` (report completion or blockers via `hc send {parent} \"<status + report path>\"`; run it as its own command, start the message with a word, not `!` or `/`, and keep it on one line and free of double quotes, backticks, `$` and backslashes, or it will wait for approval)"
             );
         }
         None => {
@@ -1446,7 +1456,11 @@ fn render_prompt(ctx: &PromptContext<'_>) -> String {
     out
 }
 
-/// Commands a leader may run without approval. A pattern cannot know who owns a run or a file:
+/// One line of plain text between double quotes: nothing the shell expands, no control characters,
+/// and not starting with what an agent takes as a command (`!`, `/`) or with a space before it.
+const MESSAGE: &str = r#""[^"$`\\!/\x00-\x20\x7f-\x9f][^"$`\\\x00-\x1f\x7f-\x9f]*""#;
+
+/// Commands a leader may run without approval. `MESSAGE` stands for the pattern above. A pattern cannot know who owns a run or a file:
 /// `guard` checks that in every command.
 const LEADER_AGY_PERMISSION_RULES: &[&str] = &[
     // `vesapa-galaxy spawn` requiring `--task-file`, worker-only role, no shell metacharacters,
@@ -1457,7 +1471,7 @@ const LEADER_AGY_PERMISSION_RULES: &[&str] = &[
     r#"command(regex:^vesapa-galaxy ls( +(--all|--json))*$)"#,
     r#"command(regex:^vesapa-galaxy status( +--json)? +[a-z0-9][a-z0-9_-]{0,31}( +--json)?$)"#,
     r#"command(regex:^vesapa-galaxy read( +(--report|--learnings|--screen|--lines( +|=)[0-9]+))* +[a-z0-9][a-z0-9_-]{0,31}( +(--report|--learnings|--screen|--lines( +|=)[0-9]+))*$)"#,
-    r#"command(regex:^vesapa-galaxy send +[a-z0-9][a-z0-9_-]{0,31} +"[^"$`\\\r\n]*"$)"#,
+    r#"command(regex:^vesapa-galaxy send +[a-z0-9][a-z0-9_-]{0,31} +MESSAGE$)"#,
     r#"command(regex:^vesapa-galaxy close( +(--keep-worktree|--json))* +[a-z0-9][a-z0-9_-]{0,31}( +(--keep-worktree|--json))*$)"#,
     r#"command(regex:^hc wait( +(--json|--timeout( +|=)[0-9]+))* +--children( +|=)(any|all)( +(--json|--timeout( +|=)[0-9]+))*$)"#,
 ];
@@ -1491,7 +1505,7 @@ fn agy_settings_for_child(
             return None;
         }
         extra_rules.push(format!(
-            r#"command(regex:^hc send {} "[^"$`\\\r\n]*"$)"#,
+            r#"command(regex:^hc send {} {MESSAGE}$)"#,
             parent.replace('.', r"\.")
         ));
     }
@@ -1501,7 +1515,11 @@ fn agy_settings_for_child(
     ));
 
     if role == RoleKind::SubOrchestrator {
-        extra_rules.extend(LEADER_AGY_PERMISSION_RULES.iter().map(|s| (*s).to_string()));
+        extra_rules.extend(
+            LEADER_AGY_PERMISSION_RULES
+                .iter()
+                .map(|rule| rule.replace("MESSAGE", MESSAGE)),
+        );
     }
 
     if extra_rules.is_empty() {
@@ -1749,7 +1767,7 @@ mod tests {
     fn test_agy_settings_allowing_notify_keeps_saved_rules() {
         let tmp = tempfile::TempDir::new().unwrap();
         let home = tmp.path();
-        let send_rule = r#"command(regex:^hc send t74 "[^"$`\\\r\n]*"$)"#;
+        let send_rule = format!("command(regex:^hc send t74 {MESSAGE}$)");
         let progress_rule = r#"command(regex:^hc label child-1 progress=[0-9]{1,2}/[0-9]{1,2}$)"#;
         let settings = |parent: &str| {
             agy_settings_for_child(home, "child-1", Some(parent), RoleKind::Worker)
@@ -1791,7 +1809,7 @@ mod tests {
         let remote = settings("box.lan/t7").unwrap();
         assert_eq!(
             remote["permissions"]["allow"][1],
-            r#"command(regex:^hc send box\.lan/t7 "[^"$`\\\r\n]*"$)"#
+            format!(r"command(regex:^hc send box\.lan/t7 {MESSAGE}$)")
         );
         assert_eq!(remote["permissions"]["allow"][2], progress_rule);
         assert_eq!(settings("t7|.*"), None);
@@ -1859,6 +1877,7 @@ mod tests {
         let must_match: &[&str] = &[
             // Parent notification
             r#"hc send t74 "Done: report at /tmp/report.md""#,
+            r#"hc send t74 "¡Listo! Terminó bien: 3/3""#,
             // Own-slug progress reporting
             "hc label my-lead progress=0/3",
             "hc label my-lead progress=3/7",
@@ -1970,6 +1989,15 @@ mod tests {
             r#"hc send t99 "hi""#,
             "hc send t74 \"line1\nline2\"",
             "hc send t74 \"line1\rline2\"",
+            r#"hc send t74 "!id""#,
+            r#"hc send t74 "/clear""#,
+            r#"hc send t74 " !id""#,
+            "hc send t74 \"a\u{1b}[201~!id\"",
+            "hc send t74 \"a\u{9b}x\"",
+            "hc send t74 \"a\tb\"",
+            r#"vesapa-galaxy send kid-1 "!id""#,
+            r#"vesapa-galaxy send kid-1 "/clear""#,
+            "vesapa-galaxy send kid-1 \"a\u{7f}b\"",
             // Quoted paths
             "vesapa-galaxy spawn --name kid --repo \"$(id)\" --task-file /tmp/t.md",
             "vesapa-galaxy spawn --name kid --repo \"--on=box\" --task-file /tmp/t.md",
