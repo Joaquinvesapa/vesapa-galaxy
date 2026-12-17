@@ -117,7 +117,7 @@ Because a coding child running under `agy` spawns `git`, `ssh`, `gh`, `cargo`, `
 
 - **Sticky 1 account per child task**: once a child starts on account `X`, all turns and interactive handoffs for that child stay on account `X`.
 - No request-level round-robin pooling across accounts.
-- `vesapa-galaxy accounts usage` queries `agy usage --json` per configured account in parallel so either the human or Central can pick the healthiest account explicitly (or `--account auto` picks the highest remaining `5h`/`weekly` bucket at spawn time, sticky for the whole run).
+- `vesapa-galaxy accounts usage` queries `agy usage --json` per configured account in parallel so either the human or Central can pick the healthiest account explicitly (or `--account auto` picks the highest remaining `5h`/`weekly` bucket among accounts with finished first-run setup at spawn time, sticky for the whole run).
 
 ---
 
@@ -140,7 +140,7 @@ Single Rust crate/binary (`crates/cli` or workspace root crate) with zero backgr
 vesapa-galaxy spawn \
   --name <slug> \
   --repo <path-or-project-name> \
-  --runtime <agy|claude> \
+  [--runtime <agy|claude>] \
   [--role <worker|sub-orchestrator>] \
   [--account <name|auto>] \
   [--model <model>] \
@@ -150,6 +150,8 @@ vesapa-galaxy spawn \
   [--on <hc-machine>] \
   [--task <text> | --task-file <path>]
 ```
+`--runtime`, `--role` and `--account` fall back to `[defaults]` in `config.toml`, then to `agy` / `worker` / `auto`.
+
 What `spawn` executes deterministically:
 1. Validates repo, slug (`[a-z0-9-_]{1,32}`), and ensures no active `hc` terminal uses `<slug>`.
 2. Creates an isolated Git worktree (`git worktree add -b orq/<slug> <worktree-path> <base-ref>`) and `~/.local/share/vesapa-galaxy/runs/<slug>/tmp/`.
@@ -161,7 +163,7 @@ What `spawn` executes deterministically:
 4. Launches the interactive agent via `hc run --bg`:
    - Labels attached: `galaxy=1`, `slug=<slug>`, `repo=<repo>`, `role=<role>`, `runtime=<runtime>`, `account=<acct>`, `worktree=<path>`, `run_dir=<path>`, `branch=orq/<slug>`.
    - For `claude`: `hc run --bg --name <slug> --cwd <worktree> --label ... claude --model <m> --effort <e> --permission-mode <mode> "<prompt>"`
-   - For `agy`: `hc run --bg --name <slug> --cwd <worktree> --label ... env HOME=<isolated> AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 <preserved-env...> agy --add-dir <run_dir> --model <m> --effort <e> --mode <mode> -i "<prompt>"` (`--add-dir` lets the child write its report, learnings and `tmp/` without approval prompts)
+   - For `agy`: `hc run --bg --name <slug> --cwd <worktree> --label ... env HOME=<isolated> AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 <preserved-env...> agy --add-dir <run_dir> --settings <permissions> --model <m> --effort <e> --mode <mode> -i "<prompt>"` (`--add-dir` lets the child write its report, learnings and `tmp/` without approval prompts; `--settings` carries the saved permission rules plus one for the exact `hc send <parent> "<plain text>"` notification)
 5. Prints structured JSON (when piped) or concise status with `hc` address, worktree path, branch, account, and `report.md` path.
 
 ### `vesapa-galaxy ls | status | read | send | close`

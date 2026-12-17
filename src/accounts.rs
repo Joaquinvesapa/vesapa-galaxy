@@ -25,6 +25,8 @@ const PRESERVED_ENV_FALLBACKS: &[(&str, &str)] = &[
 
 const TOKEN_REL_PATH: &str = ".gemini/antigravity-cli/antigravity-oauth-token";
 const CONVERSATIONS_REL_PATH: &str = ".gemini/antigravity-cli/conversations";
+const ONBOARDING_REL_PATH: &str = ".gemini/antigravity-cli/cache/onboarding.json";
+const SETTINGS_REL_PATH: &str = ".gemini/antigravity-cli/settings.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AccountInfo {
@@ -48,6 +50,9 @@ pub struct AccountUsage {
     pub gemini_weekly: Option<QuotaBucket>,
     pub third_party_5h: Option<QuotaBucket>,
     pub third_party_weekly: Option<QuotaBucket>,
+    /// The interactive first-run setup (theme, terms) is unfinished, so a child would block on it.
+    #[serde(default)]
+    pub setup_pending: bool,
     pub error: Option<String>,
 }
 
@@ -60,6 +65,7 @@ impl AccountUsage {
             gemini_weekly: None,
             third_party_5h: None,
             third_party_weekly: None,
+            setup_pending: is_setup_pending(&account.home),
             error: Some(error),
         }
     }
@@ -506,6 +512,7 @@ fn parse_usage_json(account: &AccountInfo, stdout: &[u8], agy_bin: &str) -> Acco
         gemini_weekly: None,
         third_party_5h: None,
         third_party_weekly: None,
+        setup_pending: is_setup_pending(&account.home),
         error: None,
     };
 
@@ -529,12 +536,13 @@ fn parse_usage_json(account: &AccountInfo, stdout: &[u8], agy_bin: &str) -> Acco
 }
 
 /// Picks the account with the highest `(gemini_5h, gemini_weekly)` remaining fraction
-/// among error-free accounts that report at least one Gemini quota bucket.
+/// among error-free accounts that finished first-run setup and report at least one Gemini
+/// quota bucket.
 pub fn pick_best_account(reports: &[AccountUsage]) -> Option<&str> {
     let mut best: Option<(&str, f64, f64)> = None;
 
     for report in reports {
-        if report.error.is_some() {
+        if report.error.is_some() || report.setup_pending {
             continue;
         }
         if report.gemini_5h.is_none() && report.gemini_weekly.is_none() {
@@ -637,6 +645,7 @@ pub fn format_usage_table(reports: &[AccountUsage]) -> String {
         .map(|r| {
             let status = match &r.error {
                 Some(err) => format!("error: {err}"),
+                None if r.setup_pending => "setup pending".to_string(),
                 None => "ok".to_string(),
             };
             [
@@ -755,6 +764,31 @@ fn has_token_file(home: &Path) -> bool {
     fs::symlink_metadata(home.join(TOKEN_REL_PATH))
         .map(|meta| meta.file_type().is_file())
         .unwrap_or(false)
+}
+
+/// Home directory holding the `.gemini/` state of `account`.
+pub(crate) fn account_home(paths: &Paths, account: &str) -> PathBuf {
+    if account == "default" {
+        paths.real_home.clone()
+    } else {
+        paths.agy_accounts_dir().join(account)
+    }
+}
+
+/// Path of the `agy` user settings under an account home.
+pub(crate) fn settings_path(home: &Path) -> PathBuf {
+    home.join(SETTINGS_REL_PATH)
+}
+
+/// Whether `agy` recorded its first-run setup as unfinished. `agy` rewrites this file on every
+/// start, including `agy usage`. A missing or unrecognized file counts as "not pending" so a
+/// format change in `agy` cannot disable every account.
+pub(crate) fn is_setup_pending(home: &Path) -> bool {
+    fs::read(home.join(ONBOARDING_REL_PATH))
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+        .and_then(|value| value.get("onboardingComplete")?.as_bool())
+        == Some(false)
 }
 
 fn has_conversations(home: &Path) -> bool {
@@ -899,6 +933,7 @@ mod tests {
             }),
             third_party_5h: None,
             third_party_weekly: None,
+            setup_pending: false,
             error: error.map(str::to_string),
         }
     }
@@ -919,6 +954,39 @@ mod tests {
         ];
 
         assert_eq!(pick_best_account(&reports), Some("acct-b"));
+    }
+
+    #[test]
+    fn test_pick_best_account_skips_accounts_with_pending_setup() {
+        let mut pending = sample_usage("acct-new", Some(1.0), Some(1.0), None);
+        pending.setup_pending = true;
+        let reports = vec![
+            sample_usage("default", Some(0.40), Some(0.50), None),
+            pending.clone(),
+        ];
+        assert_eq!(pick_best_account(&reports), Some("default"));
+        assert!(format_usage_table(&reports).contains("setup pending"));
+
+        assert_eq!(pick_best_account(&[pending]), None);
+    }
+
+    #[test]
+    fn test_is_setup_pending_only_when_agy_says_so() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        assert!(!is_setup_pending(home), "missing file is not pending");
+
+        let file = home.join(ONBOARDING_REL_PATH);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        for (raw, expected) in [
+            (r#"{"onboardingComplete": false}"#, true),
+            (r#"{"onboardingComplete": true}"#, false),
+            (r#"{"somethingElse": false}"#, false),
+            ("not json", false),
+        ] {
+            fs::write(&file, raw).unwrap();
+            assert_eq!(is_setup_pending(home), expected, "content: {raw}");
+        }
     }
 
     #[test]
