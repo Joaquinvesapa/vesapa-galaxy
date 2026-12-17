@@ -1,13 +1,22 @@
 /* Engine of the map: state, drawing pieces, header, panel, list and slow motion.
  * The page provides its own sky: Galaxy.mount({ id, render(c) }). Plain script, works over file://. */
-(function () {
-  const DATA = window.GALAXY_DATA;
-  const params = new URLSearchParams(location.search);
+(function (global) {
+  const HAS_DOM = typeof document !== "undefined" && typeof window !== "undefined";
+  const IS_LIVE = HAS_DOM && document.documentElement && document.documentElement.dataset.live === "1";
+  const DATA = HAS_DOM ? window.GALAXY_DATA : null;
+  const params = HAS_DOM ? new URLSearchParams(location.search) : new URLSearchParams();
+
   const STATE = {
-    working: { label: "trabajando", rank: 3 },
     needs: { label: "te necesita", rank: 0 },
     error: { label: "con error", rank: 1 },
-    review: { label: "para revisar", rank: 2 },
+    stopped: { label: "se detuvo sin informe", rank: 2 },
+    review: { label: "para revisar", rank: 3 },
+    working: { label: "trabajando", rank: 4 },
+  };
+  const ASK_LABEL = {
+    permission: "pide permiso",
+    question: "te pregunta",
+    auth: "necesita que inicies sesión",
   };
   const KIND = { lider: "Líder", worker: "Worker", verificador: "Verificador" };
   const BANDS = ["ahora", "hoy", "esta semana", "más lejos"];
@@ -19,30 +28,214 @@
   const rad = (d) => (d * Math.PI) / 180;
   const f = (n) => Math.round(n * 100) / 100;
 
-  const S = {
-    scenario: DATA.scenarios[params.get("escenario")] ? params.get("escenario") : "trabajando",
-    filter: "", selected: null,
+  /* ── Single-place HTML escaping & live state adapter ────────────────── */
+  const escapeHtml = (value) =>
+    String(value)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+
+  const parseTs = (raw) => {
+    if (typeof raw !== "string" || !raw.trim()) return null;
+    const ms = Date.parse(raw);
+    return Number.isFinite(ms) ? ms : null;
   };
-  const scene = () => DATA.scenarios[S.scenario];
+
+  const formatDuration = (sinceMs, nowMs = Date.now()) => {
+    const m = Math.max(0, Math.floor((nowMs - sinceMs) / 60000));
+    if (m < 60) return `${m} min`;
+    const h = Math.floor(m / 60);
+    if (h < 24) return `${h} h ${String(m % 60).padStart(2, "0")}`;
+    const d = Math.floor(h / 24);
+    return `${d} d ${h % 24} h`;
+  };
+
+  const formatAgo = (sinceMs, nowMs = Date.now()) => {
+    const m = Math.max(0, Math.floor((nowMs - sinceMs) / 60000));
+    if (m < 1) return "recién";
+    if (m < 60) return `hace ${m} min`;
+    const h = Math.floor(m / 60);
+    if (h === 1) return "hace 1 hora";
+    if (h < 24) return `hace ${h} horas`;
+    const d = Math.floor(h / 24);
+    if (d === 1) return "ayer";
+    if (d < 14) return `hace ${d} días`;
+    const weeks = Math.floor(d / 7);
+    return weeks === 1 ? "hace 1 semana" : `hace ${weeks} semanas`;
+  };
+
+  const isSameLocalDay = (tsMs, nowMs = Date.now()) => {
+    if (!Number.isFinite(tsMs)) return false;
+    const a = new Date(tsMs);
+    const b = new Date(nowMs);
+    return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+  };
+
+  const countClosedToday = (closed, nowMs = Date.now()) =>
+    (closed || []).filter((c) => isSameLocalDay(c.closedAtMs, nowMs)).length;
+
+  const mapRoleToKind = (role) => {
+    if (role === "sub-orchestrator" || role === "lider") return "lider";
+    if (role === "verificador" || role === "verifier") return "verificador";
+    return "worker";
+  };
+
+  const mapCentralState = (rawState, hasWorkers) => {
+    const s = typeof rawState === "string" ? rawState.trim() : "";
+    if (s === "working") return "trabajando";
+    if (s === "idle" || s === "done") return hasWorkers ? "escuchando" : "en reposo";
+    if (s === "blocked") return "te necesita";
+    if (s === "error") return "con error";
+    if (!s || s === "unknown") return "activo";
+    return escapeHtml(s);
+  };
+
+  const sanitizeSteps = (rawSteps) => {
+    if (!Array.isArray(rawSteps) || rawSteps.length !== 2) return null;
+    const done = Number(rawSteps[0]);
+    const total = Number(rawSteps[1]);
+    if (!Number.isFinite(done) || !Number.isFinite(total) || total <= 0) return null;
+    return [Math.max(0, Math.floor(done)), Math.floor(total)];
+  };
+
+  // Every string from live state is escaped here once before it reaches any HTML template.
+  const adaptLiveState = (raw, nowMs = Date.now()) => {
+    const rawWorkers = Array.isArray(raw && raw.workers) ? raw.workers : [];
+    const rawProjects = Array.isArray(raw && raw.projects) ? raw.projects : [];
+    const rawCentrals = Array.isArray(raw && raw.centrals) ? raw.centrals : [];
+    const rawClosed = Array.isArray(raw && raw.closed) ? raw.closed : [];
+
+    const workers = rawWorkers.map((rw) => {
+      const rawSlug = rw && rw.slug != null ? String(rw.slug) : "";
+      const rawProject = rw && rw.project != null ? String(rw.project) : "";
+      const rawParent = rw && rw.parent != null ? String(rw.parent) : "";
+      const rawReviews = rw && rw.reviews != null ? String(rw.reviews) : "";
+      const state = rw && Object.prototype.hasOwnProperty.call(STATE, rw.state) ? rw.state : "stopped";
+      const kind = mapRoleToKind(rw && rw.role);
+      const ask = state === "needs" ? (ASK_LABEL[rw && rw.ask] || STATE.needs.label) : "";
+      const reason = (state === "needs" || state === "error") && rw && rw.message ? escapeHtml(rw.message) : "";
+      return {
+        _rawId: rawSlug,
+        _rawProject: rawProject,
+        _rawParent: rawParent,
+        id: escapeHtml(rawSlug),
+        alias: "",
+        project: rawProject ? escapeHtml(rawProject) : "",
+        kind,
+        state,
+        ask,
+        reason,
+        branch: rw && rw.branch ? escapeHtml(rw.branch) : "",
+        parent: rawParent ? escapeHtml(rawParent) : "",
+        reviews: rawReviews ? escapeHtml(rawReviews) : "",
+        live: Boolean(rw && rw.live === true),
+        steps: sanitizeSteps(rw && rw.steps),
+        createdAtMs: parseTs(rw && rw.created_at),
+        stateSinceMs: parseTs(rw && rw.state_since),
+      };
+    });
+
+    const activeProjects = new Set(workers.map((w) => w._rawProject).filter(Boolean));
+    const projectMap = new Map();
+    rawProjects.forEach((rp) => {
+      const rawId = rp && rp.id != null ? String(rp.id) : "";
+      if (!rawId) return;
+      const lastActivityMs = parseTs(rp && rp.last_activity);
+      const active = activeProjects.has(rawId);
+      projectMap.set(rawId, {
+        _rawId: rawId,
+        id: escapeHtml(rawId),
+        planet: "",
+        active,
+        lastActivityMs,
+        hours: active ? 0 : (lastActivityMs != null ? Math.max(0.01, (nowMs - lastActivityMs) / 3600000) : 9999),
+        ago: lastActivityMs != null ? formatAgo(lastActivityMs, nowMs) : "",
+      });
+    });
+    activeProjects.forEach((rawId) => {
+      if (!projectMap.has(rawId)) {
+        projectMap.set(rawId, {
+          _rawId: rawId,
+          id: escapeHtml(rawId),
+          planet: "",
+          active: true,
+          lastActivityMs: null,
+          hours: 0,
+          ago: "",
+        });
+      }
+    });
+    const projects = [...projectMap.values()];
+
+    let central;
+    if (rawCentrals.length === 0) {
+      central = { open: false, state: "no está abierto", order: "", orderAtMs: null, ago: "" };
+    } else {
+      const c0 = rawCentrals[0] || {};
+      const orderText = c0.order && c0.order.text ? escapeHtml(c0.order.text) : "";
+      const orderAtMs = parseTs(c0.order && c0.order.at);
+      central = {
+        open: true,
+        state: mapCentralState(c0.state, workers.length > 0),
+        order: orderText,
+        orderAtMs,
+        ago: orderAtMs != null ? formatAgo(orderAtMs, nowMs) : "",
+      };
+    }
+
+    const closed = rawClosed.map((rc) => ({
+      slug: rc && rc.slug != null ? escapeHtml(rc.slug) : "",
+      project: rc && rc.project != null ? escapeHtml(rc.project) : "",
+      closedAtMs: parseTs(rc && rc.closed_at),
+    }));
+
+    return { central, projects, workers, closed };
+  };
+
+  /* ── App state ──────────────────────────────────────────────────────── */
+  const defaultScenario = DATA && DATA.scenarios && DATA.scenarios[params.get("escenario")] ? params.get("escenario") : "trabajando";
+  const S = {
+    scenario: defaultScenario,
+    filter: "",
+    selected: null,
+    liveScene: null,
+    sourceUnavailable: false,
+    disconnected: false,
+    openError: "",
+    opening: false,
+  };
+  const emptyLiveScene = () => ({
+    central: { open: false, state: "no está abierto", order: "", orderAtMs: null, ago: "" },
+    projects: [],
+    workers: [],
+    closed: [],
+  });
+  const scene = () => (IS_LIVE ? (S.liveScene || emptyLiveScene()) : DATA.scenarios[S.scenario]);
   const attn = (w) => w.state === "needs" || w.state === "error";
-  const byId = (id) => scene().workers.find((w) => w.id === id);
+  const rawIdOf = (w) => (IS_LIVE ? w._rawId : w.id);
+  const byId = (id, sc = scene()) => sc.workers.find((w) => (IS_LIVE ? w._rawId === id : w.id === id));
   const stateText = (w) => (w.state === "needs" && w.ask) || STATE[w.state].label;
   const band = (p) => (p.hours === 0 ? 0 : p.hours < 24 ? 1 : p.hours < 168 ? 2 : 3);
-  const sorted = () => [...scene().workers].sort((a, b) => STATE[a.state].rank - STATE[b.state].rank);
+  const sorted = (sc = scene()) => [...sc.workers].sort((a, b) => STATE[a.state].rank - STATE[b.state].rank);
   const bornAt = Date.now();
   const clock = (min) => {
     const m = Math.floor(min + (Date.now() - bornAt) / 60000);
     return m < 60 ? `${m} min` : `${Math.floor(m / 60)} h ${String(m % 60).padStart(2, "0")}`;
   };
   const time = (min) => `<span class="num" data-min="${min}">${clock(min)}</span>`;
+  const timeSince = (sinceMs, nowMs = Date.now()) =>
+    sinceMs != null ? `<span class="num" data-since-ms="${sinceMs}">${formatDuration(sinceMs, nowMs)}</span>` : "";
 
   /* ── Pieces ─────────────────────────────────────────────────────────── */
 
-  // Small state mark for text: disc, diamond, ring, square. Never only a color.
+  // Small state mark for text: disc, diamond, outlined diamond, ring, square. Never only a color.
   const mark = (state) => {
     const d = {
       working: '<circle cx="6" cy="6" r="4" fill="currentColor"/>',
       needs: '<path d="M6 0 12 6 6 12 0 6Z" fill="currentColor"/>',
+      stopped: '<path d="M6 1.5 10.5 6 6 10.5 1.5 6Z" fill="none" stroke="currentColor" stroke-width="1.8"/>',
       review: '<circle cx="6" cy="6" r="4.5" fill="none" stroke="currentColor" stroke-width="2"/>',
       error: '<path d="M1 1h10v10H1Z" fill="currentColor"/>',
       closed: '<path d="M6 0 7.2 4.8 12 6 7.2 7.2 6 12 4.8 7.2 0 6 4.8 4.8Z" fill="currentColor"/>',
@@ -61,11 +254,12 @@
   // Frame around the body. It makes the state readable from its outline alone.
   const frame = (state, r) => {
     if (state === "needs") { const k = f(r * 1.45 + 6); return `<path class="frame" d="M0 ${-k}L${k} 0L0 ${k}L${-k} 0Z"/>`; }
+    if (state === "stopped") { const k = f(r * 1.45 + 6); return `<path class="frame" stroke-dasharray="3 2" d="M0 ${-k}L${k} 0L0 ${k}L${-k} 0Z"/>`; }
     if (state === "error") { const k = f(r + 6); return `<rect class="frame" x="${-k}" y="${-k}" width="${2 * k}" height="${2 * k}"/>`; }
     if (state === "review") return `<circle class="frame" r="${f(r + 6)}"/>`;
     return "";
   };
-  const reach = (w, r) => (w.state === "needs" ? r * 1.45 + 6 : w.state === "working" ? r : r + 6);
+  const reach = (w, r) => (w.state === "needs" || w.state === "stopped" ? r * 1.45 + 6 : w.state === "working" ? r : r + 6);
 
   const moonShape = (w, r, opt = {}) => {
     const dark = opt.hatch ? `<circle r="${r}" class="hatch"/>` : "";
@@ -153,14 +347,152 @@
     <radialGradient id="sun-ball"><stop offset="0" class="sun-a"/><stop offset=".62" class="sun-b"/><stop offset="1" class="sun-c"/></radialGradient>
     <pattern id="hatch" width="4" height="4" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><path d="M0 0V4" stroke="var(--subtle)" stroke-width="1"/></pattern>`;
 
+  /* ── Pure HTML renderers (shared by browser and unit tests) ─────────── */
+  const progress = (w) => (w.steps ? `${w.steps[0]}/${w.steps[1]}` : "");
+
+  const renderTotalsHtml = (sc, closedCount) => {
+    const ws = sc.workers, n = (s) => ws.filter((w) => w.state === s).length;
+    const total = (s, one, many, jump = true) => {
+      const k = n(s); if (!k) return "";
+      const inner = `${mark(s)}<b>${k}</b> ${k === 1 ? one : many}`;
+      return jump ? `<button class="total st-${s}" data-jump="${s}">${inner}</button>` : `<span class="total st-${s}">${inner}</span>`;
+    };
+    return (
+      total("needs", "te necesita", "te necesitan") +
+      total("error", "con error", "con error") +
+      total("stopped", "se detuvo sin informe", "se detuvieron sin informe") +
+      total("review", "para revisar", "para revisar") +
+      total("working", "trabajando", "trabajando", false) +
+      (ws.length ? "" : '<span class="total">Nadie trabajando</span>') +
+      `<span class="total closed-total">${mark("closed")}<b>${closedCount}</b> cerradas hoy</span>`
+    );
+  };
+
+  const renderFilterButtonsHtml = (ps) =>
+    [["", "Todos"], ...ps.map((p) => [p.id, p.id])].map(([id, l]) => `<button data-filter="${id}">${l}</button>`).join("");
+
+  const renderFilterOptionsHtml = (ps) =>
+    [["", "Todos los proyectos"], ...ps.map((p) => [p.id, p.id])].map(([id, l]) => `<option value="${id}">${l}</option>`).join("");
+
+  const renderPanelHtml = (w, sc, nowMs = Date.now(), opts = {}) => {
+    const liveMode = Boolean(opts.isLive);
+    const p = sc.projects.find((x) => (liveMode ? x._rawId === w._rawProject : x.id === w.project));
+    const kids = sc.workers.filter((x) => (liveMode ? x._rawParent === w._rawId : x.parent === w.id));
+    const row = (k, v, cls = "") => (v ? `<div><dt>${k}</dt><dd class="${cls}">${v}</dd></div>` : "");
+    const projectVal = w.project ? (p && p.planet ? `${w.project} <i>${p.planet}</i>` : w.project) : "";
+    const runningVal = liveMode ? timeSince(w.createdAtMs, nowMs) : time(w.minutes);
+    const waitingVal = liveMode
+      ? (attn(w) && w.stateSinceMs != null ? `hace ${timeSince(w.stateSinceMs, nowMs)}` : "")
+      : (w.waiting ? `hace ${time(w.waiting)}` : "");
+
+    let actionHtml = "";
+    if (!liveMode) {
+      actionHtml = `<button class="primary" type="button">${icon("terminal", 20)} Abrir terminal</button>`;
+    } else if (!opts.disconnected) {
+      if (w.live) {
+        const disabled = opts.opening ? " disabled" : "";
+        actionHtml =
+          `<button class="primary" type="button" data-open-terminal${disabled}>${icon("terminal", 20)} Abrir terminal</button>` +
+          (opts.openError ? `<p class="p-error" role="alert">${escapeHtml(opts.openError)}</p>` : "");
+      } else {
+        actionHtml =
+          `<button class="primary" type="button" disabled>${icon("terminal", 20)} Abrir terminal</button>` +
+          `<p class="p-note">Sin terminal abierto.</p>`;
+      }
+    }
+
+    return `
+      <button class="ghost close" data-close aria-label="Cerrar detalle">${icon("close")}</button>
+      <p class="p-kind">${KIND[w.kind]}${w.alias ? ` <i>${w.alias}</i>` : ""}</p>
+      <h2 id="panel-title" tabindex="-1">${w.id}</h2>
+      <p class="p-state st-${w.state}">${mark(w.state)} ${stateText(w)}</p>
+      ${w.reason ? `<p class="p-reason">${w.reason}</p>` : ""}
+      <dl>
+        ${row("Proyecto", projectVal)}
+        ${row("Avance", w.steps ? `${progress(w)} pasos` : "No informa pasos")}
+        ${row("En marcha", runningVal)}
+        ${row("Te espera", waitingVal)}
+        ${row("Depende de", w.parent, "mono")}
+        ${row("Revisa a", w.reviews, "mono")}
+        ${row("Dirige a", kids.map((x) => x.id).join(", "), "mono")}
+        ${row("Rama", w.branch, "mono")}
+      </dl>
+      ${actionHtml}`;
+  };
+
+  const renderListHtml = (sc, nowMs = Date.now(), opts = {}) => {
+    const liveMode = Boolean(opts.isLive);
+    const pageOpt = opts.page || {};
+    const rows = sorted(sc).map((w) => {
+      const subParts = [];
+      if (w.project) subParts.push(w.project);
+      if (w.parent) subParts.push(`de ${w.parent}`);
+      if (w.reviews) subParts.push(`revisa ${w.reviews}`);
+      const subHtml = subParts.join(", ");
+      const timeHtml = liveMode ? timeSince(w.createdAtMs, nowMs) : time(w.minutes);
+      return `
+      <button class="row st-${w.state}" data-open="${w.id}" data-project="${w.project}"${attn(w) ? " data-attn" : ""}>
+        <svg class="row-body st-${w.state}" viewBox="-25 -25 50 50" width="44" height="44" aria-hidden="true">${shapeOf(w, w.kind === "verificador" ? 10 : 12, pageOpt)}</svg>
+        <span class="row-main"><span class="l-name"><span class="slug">${w.id}</span>${w.alias ? ` <i class="alias">${w.alias}</i>` : ""}</span>
+          ${subHtml ? `<span class="row-sub">${subHtml}</span>` : ""}
+          ${attn(w) && w.reason ? `<span class="l-reason">${w.reason}</span>` : ""}</span>
+        <span class="row-side"><span class="l-state">${mark(w.state)}<span>${stateText(w)}</span></span><span>${w.steps ? `<span class="num">${progress(w)}</span>` : ""}${timeHtml}</span></span>
+      </button>`;
+    }).join("");
+
+    const quietList = liveMode ? sc.projects.filter((p) => !p.active) : sc.projects.filter((p) => p.hours > 0);
+    const quiet = quietList.map((p) => {
+      const agoHtml = liveMode
+        ? (p.lastActivityMs != null ? `<span class="ago" data-ago-ms="${p.lastActivityMs}">${formatAgo(p.lastActivityMs, nowMs)}</span>` : "")
+        : `<span class="ago">${p.ago}</span>`;
+      return `<li data-project="${p.id}"><span class="slug">${p.id}</span>${p.planet ? ` <i class="alias">${p.planet}</i>` : ""}${agoHtml}</li>`;
+    }).join("");
+
+    const centralOpen = !liveMode || sc.central.open;
+    const centralBody = centralOpen
+      ? `<p class="c-state"><b>Central</b> ${sc.central.state}</p>${sc.central.order ? `<p class="c-order">“${sc.central.order}”${liveMode && sc.central.orderAtMs != null ? `<span class="c-ago" data-ago-ms="${sc.central.orderAtMs}">${formatAgo(sc.central.orderAtMs, nowMs)}</span>` : ""}</p>` : ""}`
+      : `<p class="c-state c-off"><b>Central</b> no está abierto</p>`;
+
+    return `<div class="list">
+      <section class="l-central"><svg width="28" height="28" viewBox="-14 -14 28 28" aria-hidden="true"><circle r="9" class="sun"/><circle r="13" class="corona"/></svg>
+        <div>${centralBody}</div></section>
+      ${rows ? `<section class="rows" aria-label="Workers">${rows}</section>` : '<p class="calm">Nadie trabajando. Todo en calma.</p>'}
+      ${quiet ? `<section class="sleep"><h2>Proyectos quietos</h2><ul>${quiet}</ul></section>` : ""}</div>`;
+  };
+
   /* ── Page skeleton ──────────────────────────────────────────────────── */
-  let page, root, stage, svg, halos, world, labels, panel, lastFocus = null;
+  let page, root, notice, stage, svg, halos, world, labels, panel, lastFocus = null;
   // What moves: projects drift, moons turn, ships travel, the star spins.
   let M = { projects: [], moons: [], ships: [], spins: [], glows: [] };
 
+  const findRowById = (id) => [...labels.querySelectorAll("[data-open]")].find((n) => n.dataset.open === id) || null;
+
+  const updateNotice = () => {
+    if (!notice) return;
+    if (S.disconnected) {
+      notice.className = "notice notice-err";
+      notice.innerHTML = 'Sin conexión. Volvé a abrirla con <code>vesapa-galaxy map</code>';
+      notice.hidden = false;
+    } else if (S.sourceUnavailable) {
+      notice.className = "notice notice-warn";
+      notice.textContent = "Sin datos de hc por ahora. Reintentando…";
+      notice.hidden = false;
+    } else {
+      notice.hidden = true;
+      notice.textContent = "";
+    }
+  };
+
   const build = () => {
+    if (IS_LIVE) document.title = "Galaxia de agentes";
     root = document.createElement("div");
-    root.className = `app page-${page.id}`;
+    root.className = `app page-${page.id}${IS_LIVE ? " live" : ""}`;
+    const mockFooter = IS_LIVE
+      ? ""
+      : `<footer class="mock" aria-label="Controles de la maqueta">
+        <span class="mock-tag">maqueta</span>
+        <span class="mock-group">${Object.entries(DATA.scenarios).map(([k, v]) => `<button data-scenario="${k}">${v.label}</button>`).join("")}</span>
+      </footer>`;
     root.innerHTML = `
       <header class="bar">
         <h1 class="brand">Galaxia</h1>
@@ -168,25 +500,25 @@
         <nav class="filter" aria-label="Filtrar por proyecto"></nav>
         <label class="filter-select"><span class="sr">Proyecto</span><select></select></label>
       </header>
+      <div class="notice" role="status" aria-live="polite" hidden></div>
       <svg class="defs" width="0" height="0" aria-hidden="true"><defs>${SHARED_DEFS}</defs></svg>
       <main class="stage"><div class="halos" aria-hidden="true"></div><svg class="sky" aria-hidden="true"></svg><div class="world" aria-hidden="true"></div><div class="labels"></div></main>
       <aside class="panel" role="dialog" aria-labelledby="panel-title" hidden></aside>
-      <footer class="mock" aria-label="Controles de la maqueta">
-        <span class="mock-tag">maqueta</span>
-        <span class="mock-group">${Object.entries(DATA.scenarios).map(([k, v]) => `<button data-scenario="${k}">${v.label}</button>`).join("")}</span>
-      </footer>`;
+      ${mockFooter}`;
     document.body.append(root);
+    notice = root.querySelector(".notice");
     stage = root.querySelector(".stage"); svg = root.querySelector(".sky"); halos = root.querySelector(".halos");
     labels = root.querySelector(".labels"); world = root.querySelector(".world"); panel = root.querySelector(".panel");
 
     root.addEventListener("click", (e) => {
-      const t = e.target.closest("[data-scenario],[data-open],[data-filter],[data-jump],[data-close]");
+      const t = e.target.closest("[data-scenario],[data-open],[data-filter],[data-jump],[data-close],[data-open-terminal]");
       if (!t) return;
-      if (t.dataset.scenario) { S.scenario = t.dataset.scenario; S.filter = ""; close(); render(); }
+      if (t.dataset.scenario && !IS_LIVE) { S.scenario = t.dataset.scenario; S.filter = ""; close(); render(); }
+      else if (t.hasAttribute("data-open-terminal")) { openTerminal(); }
       else if (t.dataset.open) open(t.dataset.open);
       else if (t.dataset.jump) {
         const list = scene().workers.filter((w) => w.state === t.dataset.jump);
-        if (list.length) open(list[(list.findIndex((w) => w.id === S.selected) + 1) % list.length].id);
+        if (list.length) open(rawIdOf(list[(list.findIndex((w) => rawIdOf(w) === S.selected) + 1) % list.length]));
       } else if ("filter" in t.dataset) { S.filter = t.dataset.filter; applyFilter(); }
       else close();
     });
@@ -201,23 +533,18 @@
   };
 
   const chrome = () => {
-    const ws = scene().workers, n = (s) => ws.filter((w) => w.state === s).length;
-    const total = (s, one, many, jump = true) => {
-      const k = n(s); if (!k) return "";
-      const inner = `${mark(s)}<b>${k}</b> ${k === 1 ? one : many}`;
-      return jump ? `<button class="total st-${s}" data-jump="${s}">${inner}</button>` : `<span class="total st-${s}">${inner}</span>`;
-    };
-    root.querySelector(".totals").innerHTML =
-      total("needs", "te necesita", "te necesitan") + total("error", "con error", "con error") +
-      total("review", "para revisar", "para revisar") + total("working", "trabajando", "trabajando", false) +
-      (ws.length ? "" : '<span class="total">Nadie trabajando</span>') +
-      `<span class="total closed-total">${mark("closed")}<b>${DATA.closedToday.length}</b> cerradas hoy</span>`;
-    const ps = scene().projects;
-    root.querySelector(".filter").innerHTML = [["", "Todos"], ...ps.map((p) => [p.id, p.id])].map(([id, l]) => `<button data-filter="${id}">${l}</button>`).join("");
-    root.querySelector("select").innerHTML = [["", "Todos los proyectos"], ...ps.map((p) => [p.id, p.id])].map(([id, l]) => `<option value="${id}">${l}</option>`).join("");
-    root.querySelectorAll("[data-scenario]").forEach((b) => b.setAttribute("aria-pressed", b.dataset.scenario === S.scenario));
-    const q = `?escenario=${S.scenario}`;
-    try { history.replaceState(null, "", q + (params.get("vista") ? `&vista=${params.get("vista")}` : "")); } catch (_) { /* file:// may refuse it */ }
+    const sc = scene();
+    const closedCount = IS_LIVE ? countClosedToday(sc.closed, Date.now()) : DATA.closedToday.length;
+    root.querySelector(".totals").innerHTML = renderTotalsHtml(sc, closedCount);
+    const ps = sc.projects;
+    if (IS_LIVE && S.filter && !ps.some((p) => p._rawId === S.filter)) S.filter = "";
+    root.querySelector(".filter").innerHTML = renderFilterButtonsHtml(ps);
+    root.querySelector("select").innerHTML = renderFilterOptionsHtml(ps);
+    if (!IS_LIVE) {
+      root.querySelectorAll("[data-scenario]").forEach((b) => b.setAttribute("aria-pressed", b.dataset.scenario === S.scenario));
+      const q = `?escenario=${S.scenario}`;
+      try { history.replaceState(null, "", q + (params.get("vista") ? `&vista=${params.get("vista")}` : "")); } catch (_) { /* file:// may refuse it */ }
+    }
   };
 
   // A filter makes other projects recede, but it never hides someone who needs the user.
@@ -229,37 +556,68 @@
   };
 
   /* ── Worker detail ──────────────────────────────────────────────────── */
-  const progress = (w) => (w.steps ? `${w.steps[0]}/${w.steps[1]}` : "");
+  const renderSelectedPanel = () => {
+    if (!S.selected) return;
+    const w = byId(S.selected);
+    if (!w) { close(); return; }
+    panel.innerHTML = renderPanelHtml(w, scene(), Date.now(), {
+      isLive: IS_LIVE,
+      disconnected: S.disconnected,
+      openError: S.openError,
+      opening: S.opening,
+    });
+  };
+
   const open = (id) => {
     const w = byId(id); if (!w) return;
     if (panel.hidden) lastFocus = document.activeElement;
+    if (S.selected !== id) { S.openError = ""; S.opening = false; }
     S.selected = id;
-    const p = scene().projects.find((x) => x.id === w.project);
-    const kids = scene().workers.filter((x) => x.parent === id);
-    const row = (k, v, cls = "") => (v ? `<div><dt>${k}</dt><dd class="${cls}">${v}</dd></div>` : "");
-    panel.innerHTML = `
-      <button class="ghost close" data-close aria-label="Cerrar detalle">${icon("close")}</button>
-      <p class="p-kind">${KIND[w.kind]} <i>${w.alias}</i></p>
-      <h2 id="panel-title" tabindex="-1">${w.id}</h2>
-      <p class="p-state st-${w.state}">${mark(w.state)} ${stateText(w)}</p>
-      ${w.reason ? `<p class="p-reason">${w.reason}</p>` : ""}
-      <dl>
-        ${row("Proyecto", `${w.project} <i>${p.planet}</i>`)}
-        ${row("Avance", w.steps ? `${progress(w)} pasos` : "No informa pasos")}
-        ${row("En marcha", time(w.minutes))}
-        ${row("Te espera", w.waiting ? `hace ${time(w.waiting)}` : "")}
-        ${row("Depende de", w.parent, "mono")}
-        ${row("Revisa a", w.reviews, "mono")}
-        ${row("Dirige a", kids.map((x) => x.id).join(", "), "mono")}
-        ${row("Rama", w.branch, "mono")}
-      </dl>
-      <button class="primary" type="button">${icon("terminal", 20)} Abrir terminal</button>`;
+    renderSelectedPanel();
     panel.hidden = false;
     dock();
-    if (root.dataset.mode === "small") labels.querySelector(`[data-open="${id}"]`).scrollIntoView({ block: "start" });
+    if (root.dataset.mode === "small") {
+      const row = findRowById(id);
+      if (row) row.scrollIntoView({ block: "start" });
+    }
     markSelected();
     panel.querySelector("h2").focus({ preventScroll: true });
   };
+
+  const openTerminal = async () => {
+    if (!IS_LIVE || S.disconnected || S.opening || !S.selected) return;
+    const w = byId(S.selected);
+    if (!w || !w.live) return;
+    S.opening = true;
+    S.openError = "";
+    renderSelectedPanel();
+    const slug = w._rawId;
+    try {
+      const res = await fetch("/open", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ slug }),
+      });
+      let body = null;
+      try { body = await res.json(); } catch (_) { body = null; }
+      if (!res.ok || !body || !body.ok) {
+        S.openError = (body && typeof body.error === "string" && body.error) || "No se pudo abrir el terminal.";
+      }
+    } catch (_) {
+      S.openError = "No se pudo conectar con el servidor.";
+    } finally {
+      S.opening = false;
+      if (S.selected === slug && !panel.hidden) {
+        const hadBtnFocus = document.activeElement && panel.contains(document.activeElement);
+        renderSelectedPanel();
+        if (hadBtnFocus) {
+          const btn = panel.querySelector("[data-open-terminal]") || panel.querySelector("#panel-title");
+          if (btn) btn.focus({ preventScroll: true });
+        }
+      }
+    }
+  };
+
   // The detail takes the corner that covers the least: never the selected worker, nor another one that needs the user.
   const dock = () => {
     if (root.dataset.mode !== "wide") { delete panel.dataset.corner; return; }
@@ -278,8 +636,8 @@
   const close = () => {
     if (panel.hidden) return;
     const id = S.selected;
-    panel.hidden = true; S.selected = null; markSelected();
-    const back = lastFocus && lastFocus.isConnected ? lastFocus : labels.querySelector(`[data-open="${id}"]`);
+    panel.hidden = true; S.selected = null; S.openError = ""; S.opening = false; markSelected();
+    const back = lastFocus && lastFocus.isConnected ? lastFocus : findRowById(id);
     if (back) back.focus({ preventScroll: true });
   };
   const markSelected = () => root.querySelectorAll("[data-open],[data-body]").forEach((n) =>
@@ -287,7 +645,7 @@
 
   /* ── Map labels ─────────────────────────────────────────────────────── */
   const workerLabel = (w, extra = "") => `
-    <span class="l-name">${extra}<span class="slug">${w.id}</span> <i class="alias">${w.alias}</i></span>
+    <span class="l-name">${extra}<span class="slug">${w.id}</span>${w.alias ? ` <i class="alias">${w.alias}</i>` : ""}</span>
     <span class="l-state">${mark(w.state)}<span>${stateText(w)}</span>${w.steps && w.state !== "review" ? `<span class="num">${progress(w)}</span>` : ""}${time(w.minutes)}</span>
     ${attn(w) ? `<span class="l-reason">${w.reason}</span>` : ""}`;
 
@@ -320,11 +678,6 @@
   const FLAT = 0.6; // moon orbits are seen at an angle, so a moon passes in front of its planet and then behind
   const TURN = { lider: 260, worker: 200, child: 130, verificador: 100 }; // seconds for a full turn
 
-  /* Draws a project. Its moons turn around it; their labels do not: each one keeps a fixed place beside the
-     planet, tied to its moon by a hairline. That is what keeps every label readable and apart at any moment.
-     at(s) = point of the project when it drifted s pixels along its orbit.
-     spec.moons[id] = { r: orbit radius, a: resting angle, slot: [x, y], side } in units of c.u, or
-     { at: [x, y] } for a moon that rests outside the sweep of the others. */
   const cluster = (c, p, at, spec, sun) => {
     const ws = c.workers.filter((w) => w.project === p.id), u = c.u, P = at(0);
     const R = f(u * (ws.length ? 24 + 5.5 * Math.min(ws.length, 5) : 15));
@@ -370,12 +723,11 @@
     if (orbits) { const k = Math.ceil(reachX + 2); const n = sprite(el, orbits, k, "orbits", { project: p.id }); if (hot) n.dataset.attn = ""; }
     sprite(el, planetShape(p.planet, R, ang, page), Math.ceil(R * 1.1 + 2), `body planet ${ws.length ? "" : "quiet"}`, data());
     const meta = ws.length ? `${ws.length} ${ws.length === 1 ? "worker" : "workers"}` : p.ago;
-    place(`<span class="p-name">${p.id}</span><span class="p-meta"><i class="alias">${p.planet}</i><span>${meta}</span></span>`,
+    place(`<span class="p-name">${p.id}</span><span class="p-meta">${p.planet ? `<i class="alias">${p.planet}</i>` : ""}<span>${meta}</span></span>`,
       0, ws.length ? spec.name * u : R * (p.planet === "Urano" ? 1.6 : 1.15), 8, "b", { project: p.id, attn: hot, cls: `planet ${ws.length ? "" : "quiet"}`, into: lg });
   };
 
   /* ── Ships ──────────────────────────────────────────────────────────── */
-  // One per active project, and only one in the air at a time. Out is an order, back is a report.
   const LEG = 9, REST = 6, SLOT = 2 * LEG + REST + 8;
   const ships = (c, port, dock) => {
     const flyers = M.projects.filter((p) => p.active && !p.hot && !c.workers.some((w) => w.project === p.id && w.state === "review"));
@@ -393,19 +745,17 @@
     });
   };
   const ease = (x) => x * x * (3 - 2 * x);
-  // Pages bring one drawing (ship) or a fleet (ships). It only changes between trips, never in the air.
   const dress = (s, i) => {
     const fleet = page.ships || [{ trail: "", craft: page.ship }], m = i % fleet.length;
     if (m === s.model) return;
     s.model = m; s.el.dataset.model = m;
     s.el.firstElementChild.innerHTML = `<g class="trail">${fleet[m].trail}</g><g class="craft">${fleet[m].craft}</g>`;
   };
-  // Both ends of a trip: the port at the star (or the dock) and the parking spot at the planet.
   const ends = (s) => {
     const P = s.p.now, A = s.port(P), len = Math.hypot(P.x - A.x, P.y - A.y) || 1;
     const stop = s.p.R * (s.p.id === "vesapa-galaxy" ? 1.2 : 1) + (s.job === "held" ? 26 : 28) * s.u;
     const B = { x: P.x + ((A.x - P.x) / len) * stop, y: P.y + ((A.y - P.y) / len) * stop };
-    if (s.job === "held") { // parked under its planet, or across from its stopped moon when the name is right below
+    if (s.job === "held") {
       if (s.mini && s.p.side) { B.x = P.x - s.p.side * stop; B.y = P.y; } else { B.x = P.x; B.y = P.y + stop; }
     }
     return { home: s.job === "docked" ? s.dock() : A, B };
@@ -417,11 +767,9 @@
       tx: 2 * (1 - q) * (mx - home.x) + 2 * q * (B.x - mx), ty: 2 * (1 - q) * (my - home.y) + 2 * q * (B.y - my),
     };
   };
-  // Ships go behind the text, so each trip takes the gentlest curve that keeps clear of every label.
   const chart = (texts) => M.ships.forEach((s) => {
     const { home, B } = ends(s), bends = Array.from({ length: 47 }, (_, i) => f(-0.92 + i * 0.04));
     const inside = (p, pad) => texts.some((r) => p.x > r.x - pad && p.x < r.r + pad && p.y > r.y - pad && p.y < r.b + pad);
-    // Touching a label costs far more than passing near it, and a wide detour costs a little.
     const cost = (bend, want) => {
       let n = Math.abs(bend - want);
       for (let q = 0.02; q < 0.99; q += 0.02) { const p = curve(home, B, bend, q); n += inside(p, 27 * s.u) ? 20 : inside(p, 36 * s.u) ? 1 : 0; }
@@ -432,8 +780,7 @@
   });
   const moveShip = (s, t, still) => {
     const { home, B } = ends(s);
-    let q = 0, dir = 0; // dir: 1 out, -1 back, 0 resting
-    // Trips are counted over the whole sky, with one extra step per lap so a planet does not always get the same ship.
+    let q = 0, dir = 0;
     const trip = s.turn + s.n * Math.max(0, Math.floor((t - s.turn * SLOT) / (s.n * SLOT)));
     dress(s, s.job === "flying" ? trip + 1 + Math.floor(trip / 4) : s.order);
     if (s.job === "held") q = 1;
@@ -451,7 +798,6 @@
       s.look = look; s.el.dataset.look = look;
       if (s.job === "docked") [s.p.dockRing, s.p.dockLabel].forEach((n) => n.classList.toggle("waiting", look !== "rest"));
     }
-    // A resting flyer is inside its port: it only shows while it travels or waits at the planet.
     const seen = dir || q === 1 || s.job === "docked" ? 1 : 0;
     if (seen !== s.seen) { s.seen = seen; s.el.style.visibility = seen ? "" : "hidden"; }
   };
@@ -477,7 +823,6 @@
       m.el.style.transform = `translate(${f(m.x)}px,${f(m.y)}px)`;
       const dx = m.x - m.slot.x, dy = m.y - m.slot.y, d = Math.hypot(dx, dy);
       m.tie.style.transform = `translate(${f(m.slot.x)}px,${f(m.slot.y)}px) rotate(${f((Math.atan2(dy, dx) * 180) / Math.PI)}deg) scaleX(${f(Math.max(0, d - m.edge))})`;
-      // Far from its label the hairline steps back instead of crossing the whole system.
       if (!attn(m.w)) m.tie.style.setProperty("--far", f(Math.max(0.2, Math.min(1, 1.5 - d / (260 * m.u)))));
     });
     M.ships.forEach((s) => moveShip(s, t, still));
@@ -490,7 +835,6 @@
     const o = stage.getBoundingClientRect();
     return { text: [...labels.querySelectorAll(".label, .band")].map((n) => rect(n, o)), bodies: [...world.querySelectorAll(".body, .dock-ring")].map((n) => rect(n, o)) };
   };
-  // Looks for trouble at one moment: text over text, text over a body, two projects touching, or text cut by the window.
   const collisions = ({ text, bodies } = rectsOf()) => {
     const W = stage.clientWidth, H = stage.clientHeight, out = [];
     const name = (r) => r.n.dataset.open || r.n.dataset.project || r.n.textContent.trim().slice(0, 24);
@@ -502,7 +846,6 @@
     bodies.forEach((a, i) => bodies.slice(i + 1).forEach((b) => a.n.dataset.project !== b.n.dataset.project && overlaps(a, b) && out.push(`choque: ${name(a)} × ${name(b)}`)));
     return out;
   };
-  // The layout has to hold during the whole dance, not only at the start.
   let occupied = [];
   const rehearse = () => {
     const found = new Set(), o = stage.getBoundingClientRect(); occupied = [];
@@ -515,7 +858,6 @@
     occupied.push(...M.projects.filter((p) => p.active).map((p) => rect(p.el.querySelector(".orbits"), o, p.sweep)));
     return [...found];
   };
-  // Orbit names are secondary: each one takes the first free point of its orbit, or stays out.
   const bandLabel = (text, points) => {
     const n = document.createElement("span");
     n.className = "band keep-out"; n.textContent = text; labels.append(n);
@@ -527,7 +869,6 @@
     n.style.left = `${p.x}px`; n.style.top = `${p.y}px`;
     occupied.push(rect(n, stage.getBoundingClientRect()));
   };
-  // Closed tasks go to free sky, always in the same spots for the same window.
   const scatter = (c, box = { x: 0, y: 0, w: c.W, h: c.H }) => {
     const busy = occupied.map((r) => ({ x: r.x - 26, y: r.y - 22, r: r.r + 26, b: r.b + 22 }));
     const halton = (i, b) => { let v = 0, k = 1; while (i) { k /= b; v += k * (i % b); i = Math.floor(i / b); } return v; };
@@ -544,27 +885,47 @@
 
   /* ── Compact list ───────────────────────────────────────────────────── */
   const list = () => {
-    const sc = scene();
-    const rows = sorted().map((w) => `
-      <button class="row st-${w.state}" data-open="${w.id}" data-project="${w.project}"${attn(w) ? " data-attn" : ""}>
-        <svg class="row-body st-${w.state}" viewBox="-25 -25 50 50" width="44" height="44" aria-hidden="true">${shapeOf(w, w.kind === "verificador" ? 10 : 12, page)}</svg>
-        <span class="row-main"><span class="l-name"><span class="slug">${w.id}</span> <i class="alias">${w.alias}</i></span>
-          <span class="row-sub">${w.project}${w.parent ? `, de ${w.parent}` : ""}${w.reviews ? `, revisa ${w.reviews}` : ""}</span>
-          ${attn(w) ? `<span class="l-reason">${w.reason}</span>` : ""}</span>
-        <span class="row-side"><span class="l-state">${mark(w.state)}<span>${stateText(w)}</span></span><span>${w.steps ? `<span class="num">${progress(w)}</span>` : ""}${time(w.minutes)}</span></span>
-      </button>`).join("");
-    const quiet = sc.projects.filter((p) => p.hours > 0).map((p) => `<li data-project="${p.id}"><span class="slug">${p.id}</span> <i class="alias">${p.planet}</i><span class="ago">${p.ago}</span></li>`).join("");
-    labels.innerHTML = `<div class="list">
-      <section class="l-central"><svg width="28" height="28" viewBox="-14 -14 28 28" aria-hidden="true"><circle r="9" class="sun"/><circle r="13" class="corona"/></svg>
-        <div><p class="c-state"><b>Central</b> ${sc.central.state}</p><p class="c-order">“${sc.central.order}”</p></div></section>
-      ${rows ? `<section class="rows" aria-label="Workers">${rows}</section>` : '<p class="calm">Nadie trabajando. Todo en calma.</p>'}
-      <section class="sleep"><h2>Proyectos quietos</h2><ul>${quiet}</ul></section></div>`;
+    labels.innerHTML = renderListHtml(scene(), Date.now(), { isLive: IS_LIVE, page });
+  };
+
+  /* ── Focus & scroll preservation across live updates ────────────────── */
+  const captureFocus = () => {
+    const el = document.activeElement;
+    if (!el || !root || !root.contains(el)) return null;
+    if (panel.contains(el)) {
+      if (el.hasAttribute("data-close")) return { area: "panel", key: "close" };
+      if (el.hasAttribute("data-open-terminal")) return { area: "panel", key: "open-terminal" };
+      return { area: "panel", key: "title" };
+    }
+    if (el.matches("[data-open]")) return { area: "row", key: el.dataset.open };
+    if (el.matches("[data-filter]")) return { area: "filter", key: el.dataset.filter };
+    if (el.matches("select")) return { area: "select" };
+    if (el.matches("[data-jump]")) return { area: "jump", key: el.dataset.jump };
+    return null;
+  };
+
+  const restoreFocus = (saved) => {
+    if (!saved || !root) return;
+    let target = null;
+    if (saved.area === "panel" && !panel.hidden) {
+      if (saved.key === "close") target = panel.querySelector("[data-close]");
+      else if (saved.key === "open-terminal") target = panel.querySelector("[data-open-terminal]");
+      if (!target) target = panel.querySelector("#panel-title");
+    } else if (saved.area === "row") {
+      target = findRowById(saved.key);
+    } else if (saved.area === "filter") {
+      target = [...root.querySelectorAll("[data-filter]")].find((n) => n.dataset.filter === saved.key) || null;
+    } else if (saved.area === "select") {
+      target = root.querySelector("select");
+    } else if (saved.area === "jump") {
+      target = [...root.querySelectorAll("[data-jump]")].find((n) => n.dataset.jump === saved.key) || null;
+    }
+    if (target) target.focus({ preventScroll: true });
   };
 
   /* ── Layout choice ──────────────────────────────────────────────────── */
-  // A half of the horizontal monitor (1280x1400) and a half of the vertical one (1440x1280) are both almost
-  // square, so the window alone cannot tell them apart. In that range the monitor's own orientation decides.
   const pickMode = () => {
+    if (IS_LIVE) return "small";
     const forced = params.get("vista"); if (forced) return forced;
     const w = innerWidth, h = innerHeight, a = w / h;
     if (w < 640 || h < 460 || w * h < 480000) return "small";
@@ -574,7 +935,6 @@
     return known && screen.height > screen.width ? "tall" : "wide";
   };
 
-  // level: 0 everything, 1 without nicknames, 2 compact (only for pages that bring a compact layout).
   const draw = (mode, level) => {
     root.dataset.mode = mode;
     root.dataset.level = level;
@@ -592,7 +952,7 @@
       W, H, mode, mini: level > 1, u: level > 1 ? Math.max(0.55, Math.min(0.85, Math.sqrt(W * H) / 1500)) : Math.max(0.78, Math.min(1.2, Math.sqrt(W * H) / 1600)), wideSky: W / H > 1.3,
       workers: scene().workers, projects: scene().projects.map((p) => ({ ...p, band: band(p) })), central: scene().central, alert: scene().workers.some(attn),
     };
-    c.su = Math.max(c.u, 0.72); // ships keep a size that can be told apart
+    c.su = Math.max(c.u, 0.72);
     const back = page.render(c);
     svg.innerHTML = `<defs>${back.defs || ""}</defs>${back.svg}`;
     if (back.under) halos.insertAdjacentHTML("afterbegin", back.under);
@@ -604,17 +964,43 @@
     const spots = scatter(c, back.starBox);
     svg.insertAdjacentHTML("beforeend", `<g class="closed-sky">${spots.map((s, i) => closedStar(s.x, s.y, 7 + (i % 3), DATA.closedToday[i])).join("")}</g>`);
     M.glows = [...halos.querySelectorAll(".glow, .breath")];
-    // Labels of the same project travel together, so their boxes are kept relative to it.
     M.boxes = M.projects.flatMap((p) => [...p.lg.children].map((n) => { const b = rect(n, stage.getBoundingClientRect()); return { p, x: b.x - p.now.x, y: b.y - p.now.y, r: b.r - p.now.x, b: b.b - p.now.y }; }));
     return hits;
   };
 
+  const renderLive = () => {
+    const prevList = labels.querySelector(".list");
+    const listScroll = prevList ? prevList.scrollTop : 0;
+    const panelScroll = panel ? panel.scrollTop : 0;
+    const focused = captureFocus();
+
+    updateNotice();
+    chrome();
+    draw("small", 0);
+
+    if (S.selected) {
+      if (byId(S.selected)) {
+        renderSelectedPanel();
+        panel.scrollTop = panelScroll;
+      } else {
+        close();
+      }
+    }
+
+    applyFilter();
+    markSelected();
+
+    const nextList = labels.querySelector(".list");
+    if (nextList) nextList.scrollTop = listScroll;
+    restoreFocus(focused);
+  };
+
   const render = () => {
+    if (IS_LIVE) { renderLive(); return; }
     chrome();
     const mode = pickMode();
     let hits = draw(mode, 0);
     root.dataset.first = hits.join(" | ");
-    // Crowded: nicknames go first, then the compact map. Still crowded: the list always reads well.
     if (hits.length) hits = draw(mode, 1);
     if (hits.length && page.mini) hits = draw(mode, 2);
     if (hits.length) draw("small", 0);
@@ -623,10 +1009,42 @@
     applyFilter(); markSelected(); if (!panel.hidden) dock(); motion();
   };
 
+  /* ── Live SSE connection ────────────────────────────────────────────── */
+  const connectEvents = () => {
+    const es = new EventSource("/events");
+    es.addEventListener("open", () => {
+      if (S.disconnected) {
+        S.disconnected = false;
+        renderLive();
+      }
+    });
+    es.addEventListener("state", (ev) => {
+      let raw;
+      try { raw = JSON.parse(ev.data); } catch (_) { return; }
+      S.disconnected = false;
+      S.liveScene = adaptLiveState(raw, Date.now());
+      renderLive();
+    });
+    es.addEventListener("source", (ev) => {
+      let info;
+      try { info = JSON.parse(ev.data); } catch (_) { return; }
+      const unavailable = info && info.available === false;
+      if (S.sourceUnavailable !== unavailable) {
+        S.sourceUnavailable = unavailable;
+        updateNotice();
+      }
+    });
+    es.addEventListener("error", () => {
+      if (!S.disconnected) {
+        S.disconnected = true;
+        renderLive();
+      }
+    });
+  };
+
   /* ── Motion: one loop, 30 fps at most, off when hidden or when reduced motion is on ── */
-  const calm = matchMedia("(prefers-reduced-motion: reduce)");
+  const calm = HAS_DOM && typeof matchMedia === "function" ? matchMedia("(prefers-reduced-motion: reduce)") : { matches: false, addEventListener() {} };
   let raf = 0, last = 0, sim = 0, pace = 1, pointer = null;
-  // The sky holds still while the user is about to pick something.
   const holding = () => {
     if (!panel.hidden) return true;
     const focus = document.activeElement;
@@ -653,10 +1071,34 @@
     if (calm.matches) { seek(0, true); M.glows.forEach((n) => { n.style.opacity = 1; }); } else if (!document.hidden) raf = requestAnimationFrame(loop);
   };
 
+  const tickClocks = () => {
+    if (document.hidden || !root) return;
+    const nowMs = Date.now();
+    root.querySelectorAll("[data-min]").forEach((n) => { n.textContent = clock(+n.dataset.min); });
+    root.querySelectorAll("[data-since-ms]").forEach((n) => {
+      const ms = Number(n.dataset.sinceMs);
+      if (Number.isFinite(ms)) n.textContent = formatDuration(ms, nowMs);
+    });
+    root.querySelectorAll("[data-ago-ms]").forEach((n) => {
+      const ms = Number(n.dataset.agoMs);
+      if (Number.isFinite(ms)) n.textContent = formatAgo(ms, nowMs);
+    });
+    if (IS_LIVE && S.liveScene) {
+      const closedEl = root.querySelector(".closed-total b");
+      if (closedEl) closedEl.textContent = String(countClosedToday(S.liveScene.closed, nowMs));
+    }
+  };
+
   const mount = (p) => {
     page = p; build();
     root.addEventListener("pointermove", (e) => { pointer = { x: e.clientX, y: e.clientY }; });
     document.documentElement.addEventListener("pointerleave", () => { pointer = null; });
+    if (IS_LIVE) {
+      renderLive();
+      connectEvents();
+      setInterval(tickClocks, 15000);
+      return;
+    }
     let size = "", wait = 0;
     const onSize = () => {
       const now = `${innerWidth}x${innerHeight}x${screen.width}x${screen.height}x${devicePixelRatio}`;
@@ -668,12 +1110,21 @@
     document.fonts.ready.then(render);
     document.addEventListener("visibilitychange", motion);
     calm.addEventListener("change", motion);
-    setInterval(() => { if (!document.hidden) root.querySelectorAll("[data-min]").forEach((n) => { n.textContent = clock(+n.dataset.min); }); }, 15000);
+    setInterval(tickClocks, 15000);
   };
 
-  window.Galaxy = {
+  const api = {
     mount, cluster, place, glow, mark, stateText, sorted, attn, f, rad, shapeOf, planetShape, PLANETS, SHARED_DEFS,
-    get closed() { return DATA.closedToday; },
+    escapeHtml, adaptLiveState, formatDuration, formatAgo, isSameLocalDay, countClosedToday,
+    renderTotalsHtml, renderFilterButtonsHtml, renderFilterOptionsHtml, renderListHtml, renderPanelHtml,
+    STATE,
+    get closed() { return IS_LIVE ? (S.liveScene ? S.liveScene.closed : []) : (DATA ? DATA.closedToday : []); },
     check(t) { cancelAnimationFrame(raf); seek(t); return collisions(); }, // used by the screenshots script
   };
-})();
+
+  if (typeof module !== "undefined" && module.exports) {
+    module.exports = api;
+  } else if (global) {
+    global.Galaxy = api;
+  }
+})(typeof window !== "undefined" ? window : globalThis);
