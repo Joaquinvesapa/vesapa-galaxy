@@ -76,8 +76,42 @@
   };
   const made = custom();
 
+  /* The buttons that make things happen. The demo turns into the JSON the server would send, and every button returns a
+   * whole new one, so the page goes through the same code as with live data. */
+  const MIN = 60000, ASK = { "pide permiso": "permission", "te pregunta": "question" };
+  const iso = (ms) => new Date(ms).toISOString();
+  const state = (sc, closed) => {
+    const now = Date.now(), ago = /(\d+) (min|hora)/.exec(sc.central.ago || "") || [0, 0, "min"];
+    return {
+      centrals: sc.central.open === false ? [] : [{ state: "idle", order: { text: sc.central.order, at: iso(now - ago[1] * (ago[2] === "min" ? 1 : 60) * MIN) } }],
+      projects: sc.projects.map((p) => ({ id: p.id, planet: p.planet, last_activity: iso(now - p.hours * 60 * MIN) })),
+      workers: sc.workers.map((w) => ({ slug: w.id, alias: w.alias, project: w.project, role: w.kind, parent: w.parent, reviews: w.reviews, state: w.state, ask: ASK[w.ask], message: w.reason || w.now, live: true, steps: w.steps, branch: w.branch, created_at: iso(w.createdAtMs), state_since: iso(now - (w.waiting || 0) * MIN) })),
+      closed: closed.map((t, i) => { const at = new Date(now); at.setHours(...t.at.split(":"), 0, 0); return { slug: t.name, project: "", closed_at: iso(Math.min(at.getTime(), now - (closed.length - i) * MIN)) }; }),
+    };
+  };
+  const NEW = ["importar-datos", "pantalla-inicio", "tests-de-carga", "menu-teclado", "ajustar-colores", "migrar-notas", "arreglar-enlaces", "medir-tiempos"];
+  let count = 0, latest = "";
+  const busy = (s) => s.projects.filter((p) => s.workers.some((w) => w.project === p.id)), quiet = (s) => s.projects.filter((p) => !busy(s).includes(p));
+  const hero = (s) => busy(s).find((p) => p.id === latest) || busy(s)[0];
+  // Nobody that still has others below, and first the ones that are over.
+  const next = (s, ok) => [...s.workers].sort((a, b) => (b.project === latest) - (a.project === latest)).filter((w) => ok(w) && !s.workers.some((x) => x.parent === w.slug || x.reviews === w.slug)).sort((a, b) => (a.state === "working") - (b.state === "working"))[0];
+  const worker = (project) => { const i = count++; return { slug: NEW[i % 8] + (i > 7 ? `-${i}` : ""), alias: "", project, role: "worker", state: "working", live: true, steps: [i % 3, 4 + (i % 3)], branch: `orq/${NEW[i % 8]}`, created_at: iso(Date.now()) }; };
+  const shut = (s, gone) => ({ ...s, workers: s.workers.filter((w) => !gone(w)), closed: [...s.closed, ...s.workers.filter(gone).map((w, i) => ({ slug: w.slug, project: w.project, closed_at: iso(Date.now() + i) }))],
+    projects: s.projects.map((p) => (s.workers.some((w) => w.project === p.id) ? { ...p, last_activity: iso(Date.now()) } : p)) });
+  const ACTS = {
+    start: (s) => { const p = quiet(s).find((x) => x.planet) || quiet(s)[0]; if (!p) return null; return () => { latest = p.id; return { ...s, workers: [...s.workers, worker(p.id), worker(p.id)] }; }; },
+    add: (s) => { const p = hero(s); return p && (() => ({ ...s, workers: [...s.workers, worker(p.id)] })); },
+    finish: (s) => { const w = next(s, (x) => x.state === "working"); return w && (() => ({ ...s, workers: s.workers.map((x) => (x === w ? { ...w, state: "review" } : x)) })); },
+    close: (s) => { const w = next(s, () => true); return w && (() => shut(s, (x) => x === w)); },
+    stop: (s) => { const p = hero(s); return p && (() => shut(s, (x) => x.project === p.id)); },
+  };
+  const demo = {
+    acts: { start: "Arrancar proyecto", add: "Sumar worker", finish: "Terminar worker", close: "Cerrar worker", stop: "Cerrar proyecto" },
+    state, can: (s, k) => !!ACTS[k](s), act: (s, k) => { const go = ACTS[k](s); return go ? go() : s; },
+  };
+
   window.GALAXY_DATA = {
-    closedToday,
+    closedToday, demo,
     custom: !!made,
     scenarios: {
       ...(made ? { medida: made } : {}),

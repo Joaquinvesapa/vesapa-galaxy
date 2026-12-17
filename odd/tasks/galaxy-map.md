@@ -84,7 +84,14 @@ fed by the real Central, projects and workers, updated live, with a click that t
 - [x] `[nested-close]`: `close` refuses when there are live children or nested worktrees with changes.
 - [x] `[nested-spawn]`: resolve the main checkout when `--repo` is a worktree.
 - [x] Live test with a `claude` leader (2026-12-17): two workers, a `--reviews` verifier, six refusals, and `close` refused while children were open.
-- [ ] Live test with an `agy` leader.
+- [x] Live test with an `agy` leader (2026-12-17).
+
+### Phase 6: motion
+- [x] A new state is drawn at once where it ends, and everything that stays glides there from where it was; the layout does not change.
+- [x] One ship per project drops new moons, picks up closed ones, and takes orders and reports, over one smooth curve along the orbit. Whoever needs the user never waits for it.
+- [x] Planets and asteroids turn on small canvases, at full pace with workers and almost asleep without them.
+- [x] Pure logic in `shared/motion.js` (errands, routes, who is on the way) with tests; `shared/paint.js` paints planets and engine light.
+- [x] Buttons in the demo that start, add, finish and close workers through the same code as live data.
 
 ## How the work is split
 

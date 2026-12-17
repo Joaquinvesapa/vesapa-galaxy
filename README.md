@@ -251,7 +251,7 @@ All lifecycle commands accept `--hc-bin <bin>` / `VESAPA_GALAXY_HC_BIN` (default
 
 ## Galaxy Map (`vesapa-galaxy map`)
 
-Open a live browser window with the orbital map: Central is the star, projects are planets (nearer when they have workers, then today, this week, further away), workers are their moons (showing moon phase and step counts while working from the `progress` label), and verifiers are probes orbiting the moon they review (or the planet if the reviewed run is gone). Only working bodies move and leave a trail; ships fly when a worker gets an order or stops; tasks closed today are stars. The `?` button explains every drawing. Positions are computed from the data, and small or very crowded windows show a list instead. Selecting a worker opens its details (including who reviews whom) with an **Abrir terminal** button (via `herdr-app do pane.focus`, falling back to `terminal.peek`, plus best-effort `hyprctl` window focus), or print a single JSON snapshot:
+Open a live browser window with the orbital map: Central is the star, projects are planets (nearer when they have workers, then today, this week, further away), workers are their moons (showing moon phase and step counts while working from the `progress` label), and verifiers are probes orbiting the moon they review (or the planet if the reviewed run is gone). Only working bodies move and leave a trail; tasks closed today are stars. Changes glide from the old place to the new one: a ship from Central drops the moons of new workers, picks up the ones of closed workers (they become stars when it is back), and brings the report of whoever finished. A worker that needs you is shown at once, without waiting for a ship. With `prefers-reduced-motion`, nothing is animated. The `?` button explains every drawing. Positions are computed from the data, and small or very crowded windows show a list instead. Selecting a worker opens its details (including who reviews whom) with an **Abrir terminal** button (via `herdr-app do pane.focus`, falling back to `terminal.peek`, plus best-effort `hyprctl` window focus), or print a single JSON snapshot:
 
 ```sh
 # Start (or reuse) the on-demand localhost server and open/focus the map window
@@ -279,4 +279,4 @@ node --test web/map/galaxy.test.mjs
 node web/map/check.mjs   # headless chromium: overlaps of the map in about 1100 cases, takes 1 to 2 minutes
 ```
 
-Open `web/map/index.html` from disk to see the map with demo data, or any other case from the address, for example `?proyectos=8&workers=5&lider=1` (see `web/map/shared/data.js`).
+Open `web/map/index.html` from disk to see the map with demo data (the buttons at the bottom start, add, finish and close workers through the same code as live data), or any other case from the address, for example `?proyectos=8&workers=5&lider=1` (see `web/map/shared/data.js`).
