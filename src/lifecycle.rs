@@ -1559,16 +1559,20 @@ fn nested_checkout_blockers(
         }
     }
 
+    // That folder is not this run's: say what is wrong, but never advise to change it
+    if let (Some(why), Some(parent)) = (worktree::pinned_by_parent(&own), own.parent()) {
+        blockers.push(CloseBlocker {
+            detail: format!("the worktree cannot be removed from {}", quote(parent)),
+            action: format!(
+                "{why}; run `vesapa-galaxy close {slug} --keep-worktree` to close the run and leave the worktree there"
+            ),
+        });
+    }
     if let Some(first) = scan.stuck.first() {
-        // Either the folder that holds the worktree, or something inside it
-        let (target, recursive) = match scan.stuck.iter().find(|p| !p.starts_with(&own)) {
-            Some(parent) => (parent.as_path(), ""),
-            None => (own.as_path(), "-R "),
-        };
         let uid = worktree::current_uid();
         let is_foreign = |p: &PathBuf| fs::symlink_metadata(p).is_ok_and(|m| m.uid() != uid);
         let chown = if scan.stuck.iter().any(is_foreign) {
-            format!("sudo chown {recursive}{uid} {} && ", quote(target))
+            format!("sudo chown -R {uid} {} && ", quote(&own))
         } else {
             String::new()
         };
@@ -1578,10 +1582,7 @@ fn nested_checkout_blockers(
                 scan.stuck.len(),
                 quote(first)
             ),
-            action: format!(
-                "run `{chown}chmod {recursive}u+rwX {}` first {keep}",
-                quote(target)
-            ),
+            action: format!("run `{chown}chmod -R u+rwX {}` first {keep}", quote(&own)),
         });
     }
     Ok(())

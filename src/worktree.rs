@@ -2,7 +2,7 @@
 //! they are never split by line, since a path may contain line breaks.
 
 use anyhow::{Context, Result, bail};
-use std::ffi::{CString, OsStr, OsString};
+use std::ffi::{CString, OsStr, OsString, c_int};
 use std::fs;
 use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -272,27 +272,45 @@ pub(crate) fn current_uid() -> u32 {
     unsafe { sys::geteuid() }
 }
 
-/// Whether this user may list `dir` and delete what is directly in it, as the system sees it
-/// (owner, groups, ACLs).
+/// Asks the system for this user's permissions on `path`: owner, groups and ACLs included.
+fn has_access(path: &Path, mode: c_int) -> bool {
+    CString::new(path.as_os_str().as_bytes())
+        // SAFETY: the argument is a NUL-terminated string that outlives the call
+        .is_ok_and(|path| unsafe { sys::eaccess(path.as_ptr(), mode) } == 0)
+}
+
+/// In a sticky folder, like /tmp, an entry can be removed only by its owner or the folder's.
+fn sticky_allows(uid: u32, dir_mode: u32, dir_uid: u32, entry_uid: u32) -> bool {
+    dir_mode & 0o1000 == 0 || [0, dir_uid, entry_uid].contains(&uid)
+}
+
+/// Whether this user may list `dir` and delete everything that is directly in it.
 fn can_empty(dir: &Path) -> bool {
-    let Ok(path) = CString::new(dir.as_os_str().as_bytes()) else {
-        return false;
-    };
-    // SAFETY: `path` is a NUL-terminated string that outlives the call
-    if unsafe { sys::eaccess(path.as_ptr(), sys::R_OK | sys::W_OK | sys::X_OK) } != 0 {
+    if !has_access(dir, sys::R_OK | sys::W_OK | sys::X_OK) {
         return false;
     }
-    let uid = current_uid();
     let Ok(meta) = fs::symlink_metadata(dir) else {
         return false;
     };
-    // In a sticky folder of somebody else, like /tmp, only one's own files can be deleted
-    if uid == 0 || meta.mode() & 0o1000 == 0 || meta.uid() == uid {
-        return true;
+    let allows = |entry_uid| sticky_allows(current_uid(), meta.mode(), meta.uid(), entry_uid);
+    // No need to look at each entry unless it depends on its owner
+    allows(u32::MAX)
+        || fs::read_dir(dir).is_ok_and(|mut entries| {
+            entries.all(|e| e.and_then(|e| e.metadata()).is_ok_and(|m| allows(m.uid())))
+        })
+}
+
+/// Why this user may not remove the folder `root` itself from the one that holds it, if so.
+pub(crate) fn pinned_by_parent(root: &Path) -> Option<&'static str> {
+    let parent = root.parent()?;
+    if !has_access(parent, sys::W_OK | sys::X_OK) {
+        return Some("this user has no permission to write in it");
     }
-    fs::read_dir(dir).is_ok_and(|mut entries| {
-        entries.all(|e| e.and_then(|e| e.metadata()).is_ok_and(|m| m.uid() == uid))
-    })
+    let (dir, entry) = fs::symlink_metadata(parent)
+        .and_then(|dir| Ok((dir, fs::symlink_metadata(root)?)))
+        .ok()?;
+    (!sticky_allows(current_uid(), dir.mode(), dir.uid(), entry.uid()))
+        .then_some("it is sticky and the worktree belongs to another user")
 }
 
 /// What git itself looks for in a bare repository.
@@ -311,10 +329,6 @@ pub(crate) fn is_repository(dir: &Path) -> bool {
 pub(crate) fn scan(root: &Path) -> Result<Scan> {
     let modules = rev_parse_path(root, "--git-dir")?.join("modules");
     let mut found = Scan::default();
-    // Removing the root itself takes write permission on its parent
-    if let Some(parent) = root.parent().filter(|p| !can_empty(p)) {
-        found.stuck.push(parent.to_path_buf());
-    }
     let mut pending = vec![root.to_path_buf()];
     while let Some(dir) = pending.pop() {
         let entries = match fs::read_dir(&dir) {
@@ -464,6 +478,25 @@ mod tests {
                 entry("/tmp/c", "ccc", Some("orq/c"), true),
             ]
         );
+    }
+
+    #[test]
+    fn test_sticky_folder_lets_only_owners_remove_an_entry() {
+        let (me, other, third) = (1000, 1001, 1002);
+        for (uid, mode, dir_uid, entry_uid, allowed) in [
+            (me, 0o1777, 0, me, true),
+            (me, 0o1777, 0, other, false),
+            (me, 0o1777, me, other, true),
+            (me, 0o1777, other, third, false),
+            (me, 0o777, 0, other, true),
+            (0, 0o1777, other, third, true),
+        ] {
+            assert_eq!(
+                sticky_allows(uid, mode, dir_uid, entry_uid),
+                allowed,
+                "{uid} {mode:o} {dir_uid} {entry_uid}"
+            );
+        }
     }
 
     #[test]
