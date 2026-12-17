@@ -70,7 +70,7 @@ Central decides, slices, verifies and integrates. Implementation goes to a child
   ```sh
   vesapa-galaxy spawn --name <slug> --repo <path> --runtime <agy|claude> --role <worker|sub-orchestrator> --task "<surgical slice>"
   ```
-- Wait without polling using `hc wait --children any` (or `hc wait --children all`).
+- Never block the chat waiting for a child. Say what is running, stay available, and resume when its message arrives. If a wait is needed, run `hc wait --children any` (or `hc wait --children all`) in the background.
 - Check status and artifacts with `vesapa-galaxy ls`, `vesapa-galaxy status <slug>`, and `vesapa-galaxy read <slug>`.
 - Send follow-up guidance via `vesapa-galaxy send <slug> "<message>"`.
 
