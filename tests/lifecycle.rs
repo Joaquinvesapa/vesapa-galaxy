@@ -213,12 +213,22 @@ state_dir="${FAKE_HC_STATE_DIR:?FAKE_HC_STATE_DIR must be set}"
 sub="${1:-}"
 shift || true
 
+# Every terminal answers to its name and to its address, `t_<name>`
+not_found() {
+  printf '{"error":{"hint":"see `hc ls --all`","kind":"not_found","message":"no terminal \\"%s\\""}}\n' "$1" >&2
+  exit 3
+}
+
 case "$sub" in
   run)
     name=""
     cwd=""
+    role=""
     prev=""
     for arg in "$@"; do
+      case "$arg" in
+        role=*) role="${arg#role=}" ;;
+      esac
       if [ "$prev" = "--name" ]; then
         name="$arg"
       elif [ "$prev" = "--cwd" ]; then
@@ -227,7 +237,7 @@ case "$sub" in
       prev="$arg"
     done
     addr="t_${name}"
-    printf '{"address":"%s","agent":"claude","cwd":"%s","name":"%s","parent":"t0","state":"live","status":{"app":"claude","msg":"","state":"working"},"turn":1,"labels":{"galaxy":"1","slug":"%s","branch":"orq/%s"}}\n' "$addr" "$cwd" "$name" "$name" "$name" > "$state_dir/get-${name}.json"
+    printf '{"address":"%s","agent":"claude","cwd":"%s","name":"%s","parent":"t0","state":"live","status":{"app":"claude","msg":"","state":"working"},"turn":1,"labels":{"galaxy":"1","slug":"%s","role":"%s","branch":"orq/%s"}}\n' "$addr" "$cwd" "$name" "$name" "$role" "$name" > "$state_dir/get-${name}.json"
     printf '{"address":"%s","agent":"claude","cwd":"%s","name":"%s","parent":"t0","state":"live","turn":0}\n' "$addr" "$cwd" "$name"
     exit 0
     ;;
@@ -257,12 +267,12 @@ case "$sub" in
         *) target="$arg" ;;
       esac
     done
+    target="${target#t_}"
     if [ -f "$state_dir/get-${target}.json" ]; then
       cat "$state_dir/get-${target}.json"
       exit 0
     fi
-    echo "terminal '${target}' not found" >&2
-    exit 1
+    not_found "$target"
     ;;
   read)
     printf '%s\n' "$*" >> "$state_dir/read-log.txt"
@@ -273,7 +283,7 @@ case "$sub" in
       if [ "$prev" = "--lines" ]; then
         lines="$arg"
       else
-        target="$arg"
+        target="${arg#t_}"
       fi
       prev="$arg"
     done
@@ -293,7 +303,7 @@ case "$sub" in
     exit 0
     ;;
   kill)
-    target="${1:-}"
+    target="${1#t_}"
     printf 'kill %s\n' "$target" >> "$state_dir/cmd-log.txt"
     touch "$state_dir/killed-${target}"
     if [ -f "$state_dir/get-${target}.json" ]; then
@@ -302,7 +312,7 @@ case "$sub" in
     exit 0
     ;;
   rm)
-    target="${1:-}"
+    target="${1#t_}"
     printf 'rm %s\n' "$target" >> "$state_dir/cmd-log.txt"
     retry_file="$state_dir/rm-retry-${target}"
     if [ -f "$retry_file" ]; then
@@ -354,7 +364,7 @@ fn test_ls_lists_galaxy_children_with_meta_and_all_flag() {
         ]}"#,
     );
     env.set_hc_get(
-        "t_orphan",
+        "orphan",
         r#"{"address":"t_orphan","agent":"agy","cwd":"/tmp/wt-orphan","name":"orphan-term","parent":"t0","state":"live","status":{"app":"antigravity","msg":"","state":"done"},"turn":1,"labels":{"galaxy":"1","slug":"orphan-term","runtime":"agy","account":"work-1","role":"worker","branch":"orq/orphan-term","repo":"demo-repo"}}"#,
     );
 
@@ -539,7 +549,7 @@ fn test_read_defaults_to_report_falls_back_to_screen_and_honors_explicit_flags()
     );
     assert!(
         env.read_log("read-log.txt")
-            .contains("--lines 100 read-run")
+            .contains("--lines 100 t_read-run")
     );
 
     // Explicit --report fails clearly naming path when missing
@@ -600,7 +610,10 @@ fn test_read_defaults_to_report_falls_back_to_screen_and_honors_explicit_flags()
         String::from_utf8_lossy(&explicit_screen.stdout),
         "live terminal line 1\nlive terminal line 2\n"
     );
-    assert!(env.read_log("read-log.txt").contains("--lines 42 read-run"));
+    assert!(
+        env.read_log("read-log.txt")
+            .contains("--lines 42 t_read-run")
+    );
 
     // 4. Mutually exclusive flags rejected by clap
     let conflict = env.run(&["read", "read-run", "--report", "--screen"]);
@@ -610,6 +623,7 @@ fn test_read_defaults_to_report_falls_back_to_screen_and_honors_explicit_flags()
 #[test]
 fn test_send_forwards_message_and_force_flag_to_hc() {
     let env = LifecycleTestEnv::new();
+    env.spawn_claude("worker-1", "worker", "Send test");
 
     let normal = env.run(&["send", "worker-1", "Please run cargo test"]);
     assert!(
@@ -630,8 +644,8 @@ fn test_send_forwards_message_and_force_flag_to_hc() {
     assert_eq!(
         lines,
         vec![
-            "worker-1 Please run cargo test",
-            "--force worker-1 Wrap up now"
+            "t_worker-1 Please run cargo test",
+            "--force t_worker-1 Wrap up now"
         ]
     );
 
@@ -965,7 +979,7 @@ fn test_close_refuses_nested_git_worktree_with_uncommitted_files_even_with_force
         "error should name nested worktree: {stderr}"
     );
     assert!(
-        stderr.contains("git worktree remove"),
+        stderr.contains("worktree remove") && stderr.contains("commit its 1 uncommitted file(s)"),
         "error should explain what to do: {stderr}"
     );
     assert!(
@@ -1206,16 +1220,16 @@ fn test_close_refuses_open_child_runs_live_chain_and_unclosed_meta_even_with_for
 }
 
 #[test]
-fn test_close_avoids_false_match_with_older_run_from_reused_terminal_address() {
+fn test_close_blocks_on_older_metadata_in_doubt_until_it_names_its_parent() {
     let env = LifecycleTestEnv::new();
     let leader = env.spawn_claude("lead-new", "sub-orchestrator", "New leader");
     let leader_addr = leader["hc_address"].as_str().unwrap().to_string();
 
-    // Create an older unclosed run on disk whose parent_terminal happens to equal leader_addr,
-    // with created_at strictly older than leader's created_at (simulating terminal address reuse).
+    // An open run from before `parent_run` existed whose parent_terminal equals leader_addr: maybe
+    // a child, maybe the child of somebody who had that address before. No clock can tell.
     let old_run_dir = env.data_dir.join("runs/old-orphan");
     fs::create_dir_all(old_run_dir.join("tmp")).unwrap();
-    let old_meta = serde_json::json!({
+    let mut old_meta = serde_json::json!({
         "slug": "old-orphan",
         "repo_name": "demo-repo",
         "repo_root": env.repo_dir,
@@ -1244,11 +1258,22 @@ fn test_close_avoids_false_match_with_older_run_from_reused_terminal_address() {
     )
     .unwrap();
 
-    // Closing `lead-new` MUST succeed because `old-orphan` predates `lead-new`.
+    let refused = env.run(&["close", "lead-new", "--json"]);
+    assert!(!refused.status.success(), "in doubt, close MUST refuse");
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("vesapa-galaxy close old-orphan")
+            && stderr.contains(r#"set `"parent_run": null`"#),
+        "stderr={stderr}"
+    );
+
+    // The way out of the message works
+    old_meta["parent_run"] = Value::Null;
+    fs::write(old_run_dir.join("meta.json"), old_meta.to_string()).unwrap();
     let out = env.run(&["close", "lead-new", "--json"]);
     assert!(
         out.status.success(),
-        "older run from reused terminal address must not block close: stderr={}",
+        "a run without a parent run must not block: stderr={}",
         String::from_utf8_lossy(&out.stderr)
     );
 
@@ -1310,7 +1335,7 @@ fn test_close_fails_closed_when_hc_is_unreachable() {
     // Also test when `hc get` returns not-found, but `hc ls` is unreachable: must still refuse!
     let ls_broken_hc = write_executable(
         &env.root.path().join("ls-broken-hc"),
-        "#!/usr/bin/env sh\nif [ \"$1\" = \"get\" ]; then echo \"terminal '$3' not found\" >&2; exit 1; fi\necho 'daemon socket error' >&2\nexit 1\n",
+        "#!/usr/bin/env sh\nif [ \"$1\" = \"get\" ]; then echo '{\"error\":{\"kind\":\"not_found\"}}' >&2; exit 3; fi\necho 'daemon socket error' >&2\nexit 1\n",
     );
     let ls_broken_str = ls_broken_hc.to_string_lossy().into_owned();
     let out_ls = env.run_with_env(

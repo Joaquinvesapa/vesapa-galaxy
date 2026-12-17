@@ -1,6 +1,8 @@
 use crate::accounts;
-use crate::hc::{HcClient, HcRunSpec, HcTerminalSummary};
+use crate::guard::{self, Caller, RunLock, RunTree, Tie};
+use crate::hc::{HcClient, HcRunSpec};
 use crate::paths::{Paths, validate_slug};
+use crate::worktree::{dirty_count, main_checkout, resolve_commit, rev_parse_path};
 use anyhow::{Context, Result, bail};
 use clap::{Args, ValueEnum};
 use serde::{Deserialize, Serialize};
@@ -43,13 +45,13 @@ Rules:
 
 Delegating to `vesapa-galaxy` workers:
 - Commit your changes in your assigned worktree before spawning children: children start from the last commit checked out in your worktree and do not see uncommitted files.
-- Your children must be workers (`--role worker`, the default) — never spawn nested `sub-orchestrator` leaders.
-- Write each child's task to a file inside your assigned `tmp/` directory and spawn it with:
+- Your children are always workers (`--role worker`, the default for you), in your own repository: `vesapa-galaxy` refuses anything else from you.
+- Write each child's task to a file inside your assigned `tmp/` directory (files outside your run directory are refused) and spawn it with:
   `vesapa-galaxy spawn --name <child-slug> --repo <your assigned worktree> --task-file <your tmp dir>/<child-slug>.md`
-  (Keep commands free of shell metacharacters, and never pass `--force`, `--delete-branch`, `--mode`, `--on`, or binary/directory override flags.)
-- Wait for child updates with `hc wait --children any` (or `hc wait --children all`). Inspect or message children with `vesapa-galaxy ls`, `vesapa-galaxy status <child-slug>`, `vesapa-galaxy read <child-slug>`, and `vesapa-galaxy send <child-slug> "<message>"` (keep messages free of double quotes, backticks, `$`, and backslashes).
+  (Put paths with spaces or accents between double quotes, keep commands free of other shell metacharacters, and never pass `--force`, `--delete-branch`, `--mode`, `--on`, or binary/directory override flags.)
+- Wait for child updates with `hc wait --children any` (or `hc wait --children all`). Inspect or message children with `vesapa-galaxy ls`, `vesapa-galaxy status <child-slug>`, `vesapa-galaxy read <child-slug>`, and `vesapa-galaxy send <child-slug> "<message>"` (one line, free of double quotes, backticks, `$`, and backslashes). You can only `send` to and `close` the runs you spawned, and `read` and `status` those and yourself.
 - Review each child's report and diff, then merge its `orq/<child-slug>` branch into your own assigned branch inside your assigned worktree.
-- Close every child with `vesapa-galaxy close <child-slug>` before finishing and notifying your parent; open children block your parent from closing your run.
+- Close every child with `vesapa-galaxy close <child-slug>` before finishing and notifying your parent; open children, live terminals you started with `hc run`, and other git checkouts inside your worktree block your parent from closing your run. If a close is refused, follow the commands in its message.
 "#;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
@@ -192,6 +194,14 @@ pub struct RunMeta {
     pub hc_name: String,
     pub machine: Option<String>,
     pub parent_terminal: Option<String>,
+    /// Slug of the run that spawned this one: `Some(None)` (`null`) when no run did, and `None`
+    /// (no such key) in metadata older than this field or when it cannot be known.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_or_null"
+    )]
+    pub parent_run: Option<Option<String>>,
     pub created_at: String,
     #[serde(default)]
     pub closed_at: Option<String>,
@@ -201,6 +211,13 @@ pub struct RunMeta {
     pub report_file: PathBuf,
     pub learnings_file: PathBuf,
     pub tmp_dir: PathBuf,
+}
+
+fn present_or_null<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -226,14 +243,14 @@ impl RepoContext {
 
 struct RollbackGuard<'a> {
     hc: &'a HcClient,
-    slug: String,
     repo_root: PathBuf,
     worktree: PathBuf,
     branch: String,
     run_dir: PathBuf,
     created_worktree: bool,
     created_run_dir: bool,
-    launched_hc: bool,
+    /// Address of the launched terminal. Not its name: that could be another terminal's address.
+    launched: Option<String>,
     armed: bool,
 }
 
@@ -248,9 +265,9 @@ impl<'a> RollbackGuard<'a> {
         }
         self.armed = false;
 
-        if self.launched_hc {
-            let _ = self.hc.kill(&self.slug);
-            let _ = self.hc.rm(&self.slug);
+        if let Some(address) = self.launched.as_deref() {
+            let _ = self.hc.kill(address);
+            let _ = self.hc.rm(address);
         }
 
         if self.created_worktree {
@@ -297,13 +314,25 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
     let slug = args.name.clone();
     validate_slug(&slug)?;
 
-    // 2. Validate task (--task vs --task-file)
-    let task_text = resolve_task_text(args.task.as_deref(), args.task_file.as_deref())?;
+    // 2. A run may only spawn workers for its own task
+    let caller = guard::resolve_caller(hc)?;
+    let task_file = match (&caller, args.task_file.as_deref()) {
+        (Caller::Run(run), file) => {
+            guard::check_run_may_spawn(run, args.role)?;
+            file.map(|f| guard::check_task_file(paths, run, f))
+                .transpose()?
+        }
+        (Caller::User { .. }, file) => file.map(Path::to_path_buf),
+    };
+    let task_text = resolve_task_text(args.task.as_deref(), task_file.as_deref())?;
 
     // Flags win over `[defaults]` in config.toml, which falls back to built-in defaults
     let defaults = crate::brain::load_config(paths)?.defaults;
     let runtime = args.runtime.unwrap_or(defaults.runtime);
-    let role = args.role.unwrap_or(defaults.role);
+    let role = match &caller {
+        Caller::Run(_) => RoleKind::Worker,
+        Caller::User { .. } => args.role.unwrap_or(defaults.role),
+    };
 
     // Validate runtime-specific flags early before mutating any state. Only the flag is
     // rejected: a configured default account is simply irrelevant to `claude`.
@@ -316,6 +345,9 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
 
     // 3. Resolve target git repository
     let repo_ctx = resolve_repo(&args.repo)?;
+    if let Caller::Run(run) = &caller {
+        check_own_repository(paths, &repo_ctx, &run.slug)?;
+    }
 
     // Validate `--reviews` target early (before mutating git, run dirs, or launching `hc`).
     let reviewed_run = match args.reviews.as_deref() {
@@ -329,9 +361,21 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
         check_claude_repo_trust(paths, &repo_ctx)?;
     }
 
-    // 4. Reject if a live terminal already exists for <slug> or existing meta.json
+    // 4. Hold the new run's lock and its parent's until the child is on record, so that neither a
+    // second `spawn` of this slug nor a `close` of the parent can miss it.
     let run_dir = paths.run_dir(&slug)?;
-    check_no_duplicate_live_terminal(paths, hc, &slug, &run_dir)?;
+    let Some(_own_lock) = RunLock::try_exclusive(paths, &slug)? else {
+        bail!("another command is spawning or closing '{slug}' right now; try again when it ends");
+    };
+    let parent_lock = match &caller {
+        Caller::Run(run) => {
+            let lock = RunLock::wait_shared(paths, &run.slug)?;
+            check_parent_still_open(paths, hc, run)?;
+            Some(lock)
+        }
+        Caller::User { .. } => None,
+    };
+    check_slug_is_free(paths, hc, &slug, &run_dir)?;
 
     // 5. Resolve agy account (if applicable) before creating worktree
     let agy_bin = resolve_bin(&args.agy_bin, "agy");
@@ -369,13 +413,16 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
     // Load role template before mutating git so template read errors fail cleanly
     let template_text = load_role_template(paths, role)?;
 
-    // Resolve the base commit/ref before mutating git: without `--base-ref`, a verifier starts
-    // from the reviewed run's branch, and spawning from a linked worktree starts from the commit
-    // that worktree has checked out (not main's HEAD).
-    let (effective_base_ref, base_ref_desc) = match args.base_ref.as_deref() {
-        Some(explicit) => (explicit.to_string(), format!("ref '{explicit}'")),
-        None if reviewed_run.is_some() => {
-            let target = reviewed_run.as_ref().expect("checked is_some");
+    // Resolve the base commit before mutating git, always as seen from the `--repo` checkout:
+    // `--base-ref`, or the reviewed run's branch, or the commit that checkout is on.
+    let source = &repo_ctx.source_root;
+    let (base_commit, base_desc) = match (args.base_ref.as_deref(), reviewed_run.as_ref()) {
+        (Some(explicit), _) => (
+            resolve_commit(source, explicit)
+                .with_context(|| format!("--base-ref '{explicit}' does not name a commit"))?,
+            format!("ref '{explicit}'"),
+        ),
+        (None, Some(target)) => {
             if !git_branch_exists(&repo_ctx.repo_root, &target.branch)? {
                 bail!(
                     "reviewed run '{}' branch '{}' does not exist in {}; pass --base-ref to verify another ref",
@@ -385,32 +432,36 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
                 );
             }
             (
-                target.branch.clone(),
+                resolve_commit(source, &format!("refs/heads/{}", target.branch))?,
                 format!("reviewed branch '{}'", target.branch),
             )
         }
-        None if repo_ctx.source_root != repo_ctx.repo_root => {
-            let commit = resolve_head_commit(&repo_ctx.source_root)?;
-            let short = &commit[..commit.len().min(12)];
-            (commit.clone(), format!("commit {short}"))
+        (None, None) => {
+            let commit = resolve_commit(source, "HEAD").with_context(|| {
+                format!(
+                    "{} has no commit to start from; make a first commit and spawn again",
+                    source.display()
+                )
+            })?;
+            let desc = format!("commit {}", &commit[..commit.len().min(12)]);
+            (commit, desc)
         }
-        None => ("HEAD".to_string(), "HEAD".to_string()),
     };
 
     let review_commit_range = reviewed_run
         .as_ref()
-        .map(|_| resolve_review_commit_range(&repo_ctx, &effective_base_ref));
+        .map(|_| resolve_review_commit_range(&repo_ctx, &base_commit));
 
     if repo_ctx.is_linked_worktree()
-        && let Ok(dirty_count) = git_dirty_count(&repo_ctx.source_root)
-        && dirty_count > 0
+        && let Ok(dirty) = dirty_count(source)
+        && dirty > 0
     {
         eprintln!(
             "warning: worktree {} has {} uncommitted change(s); child '{}' starts from {} and will not see uncommitted changes",
-            repo_ctx.source_root.display(),
-            dirty_count,
+            source.display(),
+            dirty,
             slug,
-            base_ref_desc,
+            base_desc,
         );
     }
 
@@ -427,30 +478,24 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
         })?;
     }
 
-    create_git_worktree(
-        &repo_ctx.repo_root,
-        &branch,
-        &worktree_path,
-        &effective_base_ref,
-    )?;
+    create_git_worktree(&repo_ctx.repo_root, &branch, &worktree_path, &base_commit)?;
     let canonical_worktree = fs::canonicalize(&worktree_path).unwrap_or(worktree_path);
 
-    let mut guard = RollbackGuard {
+    let mut rollback = RollbackGuard {
         hc,
-        slug: slug.clone(),
         repo_root: repo_ctx.repo_root.clone(),
         worktree: canonical_worktree.clone(),
         branch: branch.clone(),
         run_dir: run_dir.clone(),
         created_worktree: true,
         created_run_dir: false,
-        launched_hc: false,
+        launched: None,
         armed: true,
     };
 
     // 7. Create runs/<slug> (0700) and runs/<slug>/tmp (0700) and render prompt.md (0600)
     let created_run_dir = prepare_run_dirs(paths, &run_dir)?;
-    guard.created_run_dir = created_run_dir;
+    rollback.created_run_dir = created_run_dir;
 
     let tmp_dir = run_dir.join("tmp");
     let prompt_file = run_dir.join("prompt.md");
@@ -458,17 +503,12 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
     let learnings_file = run_dir.join("learnings.md");
     let meta_file = run_dir.join("meta.json");
 
-    let env_parent_terminal = std::env::var("HC_TERMINAL_ID")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let env_parent_terminal = guard::caller_terminal_id();
 
     let review_ctx = reviewed_run.as_ref().map(|target| ReviewContext {
         slug: &target.slug,
         branch: &target.branch,
-        commit_range: review_commit_range
-            .as_deref()
-            .unwrap_or(&effective_base_ref),
+        commit_range: review_commit_range.as_deref().unwrap_or(&base_commit),
     });
 
     let prompt_text = render_prompt(&PromptContext {
@@ -541,7 +581,7 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
         })
         .with_context(|| format!("failed to launch child '{slug}' via `{}`", hc.bin()))?;
 
-    guard.launched_hc = true;
+    rollback.launched = Some(hc_result.address.clone());
 
     // 9. Write runs/<slug>/meta.json (0600, atomic)
     let parent_terminal = hc_result
@@ -566,6 +606,12 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
         hc_name: hc_result.name,
         machine: args.on,
         parent_terminal,
+        parent_run: match caller {
+            Caller::Run(run) => Some(Some(run.slug)),
+            Caller::User { has_parent: false } => Some(None),
+            // A helper terminal, maybe of a run: let `close` find out through `parent_terminal`
+            Caller::User { has_parent: true } => None,
+        },
         created_at: utc_now_rfc3339(),
         closed_at: None,
         reviews: reviewed_run.map(|r| r.slug),
@@ -580,11 +626,12 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
     write_file_atomic_0600(&meta_file, &meta_bytes)?;
 
     // Child is live and metadata is durably persisted; disarm rollback.
-    guard.disarm();
+    rollback.disarm();
+    drop(parent_lock);
 
     // 10. Bounded agy "Trust this folder?" watcher
     let auto_trusted = if runtime == RuntimeKind::Agy && !args.no_auto_trust {
-        watch_and_auto_trust(hc, &slug)
+        watch_and_auto_trust(hc, &meta.hc_address, &slug)
     } else {
         false
     };
@@ -670,81 +717,15 @@ fn resolve_repo(repo: &Path) -> Result<RepoContext> {
     let canonical_input = fs::canonicalize(repo)
         .with_context(|| format!("failed to canonicalize repository path {}", repo.display()))?;
 
-    let toplevel_out = Command::new("git")
-        .arg("-C")
-        .arg(&canonical_input)
-        .args(["rev-parse", "--show-toplevel"])
-        .output()
-        .with_context(|| format!("failed to execute `git` for {}", canonical_input.display()))?;
+    let source_root = rev_parse_path(&canonical_input, "--show-toplevel")
+        .with_context(|| format!("path is not inside a Git repository: {}", repo.display()))?;
+    let git_dir = rev_parse_path(&source_root, "--git-dir")?;
+    let git_common_dir = rev_parse_path(&source_root, "--git-common-dir")?;
 
-    if !toplevel_out.status.success() {
-        let stderr = String::from_utf8_lossy(&toplevel_out.stderr)
-            .trim()
-            .to_string();
-        bail!(
-            "path is not inside a Git repository: {} ({stderr})",
-            repo.display()
-        );
-    }
-
-    let raw_toplevel = String::from_utf8_lossy(&toplevel_out.stdout)
-        .trim()
-        .to_string();
-    let source_root =
-        fs::canonicalize(&raw_toplevel).unwrap_or_else(|_| PathBuf::from(&raw_toplevel));
-
-    let dirs_out = Command::new("git")
-        .arg("-C")
-        .arg(&source_root)
-        .args(["rev-parse", "--git-dir", "--git-common-dir"])
-        .output()
-        .with_context(|| {
-            format!(
-                "failed to resolve git directories for {}",
-                source_root.display()
-            )
-        })?;
-
-    if !dirs_out.status.success() {
-        let stderr = String::from_utf8_lossy(&dirs_out.stderr).trim().to_string();
-        bail!(
-            "failed to resolve git directories for {}: {stderr}",
-            source_root.display()
-        );
-    }
-
-    let dirs_stdout = String::from_utf8_lossy(&dirs_out.stdout);
-    let mut lines = dirs_stdout.lines();
-    let resolve_git_path = |raw: &str| {
-        let path = PathBuf::from(raw.trim());
-        let abs = if path.is_absolute() {
-            path
-        } else {
-            source_root.join(path)
-        };
-        fs::canonicalize(&abs).unwrap_or(abs)
-    };
-    let git_dir = lines
-        .next()
-        .filter(|s| !s.trim().is_empty())
-        .map(resolve_git_path)
-        .with_context(|| format!("failed to resolve git dir for {}", source_root.display()))?;
-    let git_common_dir = lines
-        .next()
-        .filter(|s| !s.trim().is_empty())
-        .map(resolve_git_path)
-        .with_context(|| {
-            format!(
-                "failed to resolve git common dir for {}",
-                source_root.display()
-            )
-        })?;
-
-    // When `--repo` is a linked worktree of a normal repository, resolve the main checkout so
-    // project name, run metadata, and default `.orq/<slug>` placement stay flat under the main
-    // checkout instead of nesting inside the leader's worktree. Bare repos with worktrees (and
-    // linked worktrees of submodules) have no unambiguous main checkout and keep `source_root`.
-    let repo_root = resolve_main_checkout_dir(&source_root, &git_dir, &git_common_dir)
+    // When `--repo` is a linked worktree, resolve the main checkout so project name, run metadata,
+    // and default `.orq/<slug>` placement stay flat under it instead of nesting inside the
+    // leader's worktree. Bare repos with worktrees have no main checkout and keep `source_root`.
+    let repo_root = main_checkout(&source_root, &git_dir, &git_common_dir)
         .unwrap_or_else(|| source_root.clone());
 
     let repo_name = repo_root
@@ -768,25 +749,38 @@ fn resolve_repo(repo: &Path) -> Result<RepoContext> {
     })
 }
 
-fn resolve_head_commit(worktree: &Path) -> Result<String> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(worktree)
-        .args(["rev-parse", "--verify", "HEAD"])
-        .output()
-        .with_context(|| format!("failed to resolve HEAD commit in {}", worktree.display()))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+/// A leader spawns only in the repository it works on.
+fn check_own_repository(paths: &Paths, repo_ctx: &RepoContext, leader: &str) -> Result<()> {
+    let meta = guard::load_run_meta(paths, &paths.run_dir(leader)?)?.with_context(|| {
+        format!("refusing to spawn: the leader '{leader}' has no metadata to tell its repository")
+    })?;
+    if !is_same_repository(&meta, repo_ctx) {
         bail!(
-            "`git -C {} rev-parse --verify HEAD` failed: {stderr}",
-            worktree.display()
+            "refusing to spawn in {}: the leader '{leader}' may only spawn children in its own repository {}",
+            repo_ctx.source_root.display(),
+            meta.repo_root.display()
         );
     }
-    let commit = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if commit.is_empty() {
-        bail!("failed to resolve HEAD commit in {}", worktree.display());
+    Ok(())
+}
+
+/// Checked while holding the parent's lock.
+fn check_parent_still_open(paths: &Paths, hc: &HcClient, parent: &guard::CallerRun) -> Result<()> {
+    let is_open = guard::load_run_meta(paths, &paths.run_dir(&parent.slug)?)?
+        .is_some_and(|m| m.closed_at.is_none());
+    let is_live = guard::get_terminal(hc, &parent.address)?
+        .is_some_and(|t| t.state.as_deref() != Some("finished"));
+    if !is_open || !is_live {
+        bail!("refusing to spawn: the leader '{}' is closed", parent.slug);
     }
-    Ok(commit)
+    Ok(())
+}
+
+fn is_same_repository(run: &RunMeta, repo_ctx: &RepoContext) -> bool {
+    let root = fs::canonicalize(&run.repo_root).unwrap_or_else(|_| run.repo_root.clone());
+    root == repo_ctx.repo_root
+        || rev_parse_path(&root, "--git-common-dir")
+            .is_ok_and(|common| common == repo_ctx.git_common_dir)
 }
 
 fn resolve_reviewed_run(
@@ -881,12 +875,7 @@ fn resolve_reviewed_run(
     let reviewed: RunMeta = serde_json::from_str(&raw)
         .with_context(|| format!("failed to parse metadata file {}", meta_file.display()))?;
 
-    let reviewed_root =
-        fs::canonicalize(&reviewed.repo_root).unwrap_or_else(|_| reviewed.repo_root.clone());
-    let same_repo = reviewed_root == repo_ctx.repo_root
-        || git_common_dir_of(&reviewed_root)
-            .is_some_and(|common| common == repo_ctx.git_common_dir);
-    if !same_repo {
+    if !is_same_repository(&reviewed, repo_ctx) {
         bail!(
             "reviewed run '{target_slug}' belongs to repository '{}' ({}), not '{}' ({})",
             reviewed.repo_name,
@@ -897,32 +886,6 @@ fn resolve_reviewed_run(
     }
 
     Ok(reviewed)
-}
-
-fn git_common_dir_of(repo_dir: &Path) -> Option<PathBuf> {
-    if !repo_dir.is_dir() {
-        return None;
-    }
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(repo_dir)
-        .args(["rev-parse", "--git-common-dir"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if raw.is_empty() {
-        return None;
-    }
-    let path = PathBuf::from(&raw);
-    let abs = if path.is_absolute() {
-        path
-    } else {
-        repo_dir.join(path)
-    };
-    Some(fs::canonicalize(&abs).unwrap_or(abs))
 }
 
 fn resolve_review_commit_range(repo_ctx: &RepoContext, target_ref: &str) -> String {
@@ -940,9 +903,9 @@ fn resolve_review_commit_range(repo_ctx: &RepoContext, target_ref: &str) -> Stri
         return target_ref.to_string();
     };
 
-    let mut base_head = resolve_head_commit(&repo_ctx.source_root).ok();
+    let mut base_head = resolve_commit(&repo_ctx.source_root, "HEAD").ok();
     if base_head.as_deref() == Some(tip.as_str()) && repo_ctx.source_root != repo_ctx.repo_root {
-        base_head = resolve_head_commit(&repo_ctx.repo_root).ok();
+        base_head = resolve_commit(&repo_ctx.repo_root, "HEAD").ok();
     }
 
     let merge_base = base_head.and_then(|head| {
@@ -967,77 +930,23 @@ fn resolve_review_commit_range(repo_ctx: &RepoContext, target_ref: &str) -> Stri
     }
 }
 
-fn git_dirty_count(worktree: &Path) -> Result<usize> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(worktree)
-        .args(["status", "--porcelain"])
-        .output()
-        .with_context(|| format!("failed to run `git status` in {}", worktree.display()))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        bail!(
-            "`git -C {} status --porcelain` failed: {stderr}",
-            worktree.display()
-        );
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    Ok(stdout.lines().filter(|l| !l.trim().is_empty()).count())
-}
-
 #[derive(Deserialize)]
 struct ClaudeConfig {
     projects: Option<HashMap<String, Value>>,
 }
 
-/// Resolves the main checkout root when it can be determined with certainty.
-///
-/// When `git_dir == git_common_dir` (normal checkouts and direct submodules), `source_root` is
-/// that root. For a linked worktree, `<main_root>/.git` is only a real main checkout when
-/// `git_common_dir` is named `.git` and is not bare; otherwise (bare repo named `.git` or `*.git`,
-/// or a linked worktree of a submodule) we return `None`.
-fn resolve_main_checkout_dir(
-    source_root: &Path,
-    git_dir: &Path,
-    git_common_dir: &Path,
-) -> Option<PathBuf> {
-    let git_dir = fs::canonicalize(git_dir).unwrap_or_else(|_| git_dir.to_path_buf());
-    let common_dir =
-        fs::canonicalize(git_common_dir).unwrap_or_else(|_| git_common_dir.to_path_buf());
-    if git_dir == common_dir {
-        return Some(source_root.to_path_buf());
-    }
-    if common_dir.file_name().is_some_and(|n| n == ".git")
-        && let Some(parent) = common_dir.parent()
-        && is_non_bare_git_dir(&common_dir)
-    {
-        return Some(fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf()));
-    }
-    None
-}
-
-/// Resolves the main checkout root for `repo_ctx` when it can be determined with certainty.
-///
 /// Claude Code keys folder trust in `~/.claude.json` on the main checkout root rather than
-/// individual linked worktrees.
+/// individual linked worktrees. Which key it uses for a linked worktree of a submodule is not known,
+/// so that case is `None`.
 fn main_checkout_root(repo_ctx: &RepoContext) -> Option<PathBuf> {
-    resolve_main_checkout_dir(
+    if repo_ctx.is_linked_worktree() && !repo_ctx.git_common_dir.ends_with(".git") {
+        return None;
+    }
+    main_checkout(
         &repo_ctx.source_root,
         &repo_ctx.git_dir,
         &repo_ctx.git_common_dir,
     )
-}
-
-fn is_non_bare_git_dir(git_dir: &Path) -> bool {
-    Command::new("git")
-        .env_remove("GIT_WORK_TREE")
-        .arg("--git-dir")
-        .arg(git_dir)
-        .args(["rev-parse", "--is-bare-repository"])
-        .output()
-        .ok()
-        .filter(|out| out.status.success())
-        .is_some_and(|out| String::from_utf8_lossy(&out.stdout).trim() == "false")
 }
 
 /// Checks whether Claude Code has accepted folder trust for `repo_root` itself
@@ -1046,7 +955,8 @@ fn is_non_bare_git_dir(git_dir: &Path) -> bool {
 /// Claude Code keys trust on the git repository root and does not inherit trust from parent
 /// folders. Unrelated entries in `projects` may have any JSON shape; returns `None` when the
 /// file is missing, unreadable, invalid JSON, lacks a `projects` object, or this repository's
-/// entry has an unexpected type.
+/// entry has an unexpected type. `None` does not stop the spawn: this check only spares a child
+/// stuck at Claude Code's own trust dialog, which is what protects the folder.
 fn claude_repo_trust(real_home: &Path, repo_root: &Path) -> Option<bool> {
     let raw = fs::read(real_home.join(".claude.json")).ok()?;
     let cfg: ClaudeConfig = serde_json::from_slice(&raw).ok()?;
@@ -1084,77 +994,49 @@ fn check_claude_repo_trust(paths: &Paths, repo_ctx: &RepoContext) -> Result<()> 
     Ok(())
 }
 
-fn check_no_duplicate_live_terminal(
-    paths: &Paths,
-    hc: &HcClient,
-    slug: &str,
-    run_dir: &Path,
-) -> Result<()> {
-    // Reject symlinks on runs/ or runs/<slug> before inspecting metadata
-    let runs_dir = paths.runs_dir();
-    if let Ok(meta) = fs::symlink_metadata(&runs_dir) {
-        if meta.file_type().is_symlink() {
-            bail!(
-                "refusing to use symlinked runs directory: {}",
-                runs_dir.display()
-            );
-        }
-        if !meta.is_dir() {
-            bail!(
-                "runs path exists and is not a directory: {}",
-                runs_dir.display()
-            );
-        }
-    }
-    if let Ok(meta) = fs::symlink_metadata(run_dir) {
-        if meta.file_type().is_symlink() {
-            bail!(
-                "refusing to use symlinked run directory: {}",
-                run_dir.display()
-            );
-        }
-        if !meta.is_dir() {
-            bail!(
-                "run path exists and is not a directory: {}",
-                run_dir.display()
-            );
-        }
-    }
+/// A slug names one open run at a time: children are found by name, so reusing the name of a run
+/// that is open, or that still has open descendants, would lose them.
+fn check_slug_is_free(paths: &Paths, hc: &HcClient, slug: &str, run_dir: &Path) -> Result<()> {
+    let existing = guard::load_run_meta(paths, run_dir).with_context(|| {
+        format!(
+            "there is already a run '{slug}' with unreadable metadata; repair it, set it aside with `{}`, or choose another --name",
+            guard::set_aside_command(paths, slug)
+        )
+    })?;
+    let tree = RunTree::load(paths, hc)?;
+    let mut live = tree.terminals.iter().filter(|t| guard::is_live(t));
 
-    let terminals = hc.ls(true, &[])?;
-
-    if let Some(existing) = terminals
-        .iter()
-        .find(|t| t.name == slug && is_terminal_live(t))
-    {
+    if let Some(found) = live.clone().find(|t| t.name == slug) {
         bail!(
             "a live hc terminal named '{slug}' already exists (address: {})",
-            existing.address
+            found.address
         );
     }
-
-    let meta_file = run_dir.join("meta.json");
-    if meta_file.is_file()
-        && let Ok(content) = fs::read_to_string(&meta_file)
-        && let Ok(existing_meta) = serde_json::from_str::<RunMeta>(&content)
-        && let Some(live) = terminals.iter().find(|t| {
-            is_terminal_live(t)
-                && (t.name == existing_meta.hc_name || t.address == existing_meta.hc_address)
-        })
+    if let Some(meta) = &existing
+        && let Some(found) = live.find(|t| t.name == meta.hc_name || t.address == meta.hc_address)
     {
         bail!(
             "run '{slug}' ({}) is already tracked by a live hc terminal '{}' ({})",
-            meta_file.display(),
-            live.name,
-            live.address
+            run_dir.join("meta.json").display(),
+            found.name,
+            found.address
         );
     }
-
+    if existing.is_some_and(|m| m.closed_at.is_none()) {
+        bail!(
+            "there is already an open run '{slug}' ({}); run `vesapa-galaxy close {slug}` first or choose another --name",
+            run_dir.join("meta.json").display()
+        );
+    }
+    if let Some(child) = tree
+        .open_runs()
+        .find(|run| tree.tie_of_run(run, slug, &[]) == Tie::Descendant)
+    {
+        bail!(
+            "an earlier run '{slug}' still has an open child '{child}'; run `vesapa-galaxy close {child}` first or choose another --name"
+        );
+    }
     Ok(())
-}
-
-fn is_terminal_live(term: &HcTerminalSummary) -> bool {
-    term.state.as_deref() != Some("finished")
 }
 
 fn resolve_agy_account(paths: &Paths, requested: &str, agy_bin: &str) -> Result<String> {
@@ -1380,7 +1262,7 @@ fn prepare_run_dirs(paths: &Paths, run_dir: &Path) -> Result<bool> {
     Ok(created_run_dir)
 }
 
-fn ensure_private_dir(path: &Path) -> Result<()> {
+pub(crate) fn ensure_private_dir(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -1564,11 +1446,14 @@ fn render_prompt(ctx: &PromptContext<'_>) -> String {
     out
 }
 
+/// Commands a leader may run without approval. A pattern cannot know who owns a run or a file:
+/// `guard` checks that in every command.
 const LEADER_AGY_PERMISSION_RULES: &[&str] = &[
     // `vesapa-galaxy spawn` requiring `--task-file`, worker-only role, no shell metacharacters,
     // and none of `--force`, `--delete-branch`, `--mode`, `--agy-bin`, `--claude-bin`, `--hc-bin`,
-    // `--config-dir`, `--data-dir`, `--on`, `--worktree-dir`, or inline `--task`.
-    r#"command(regex:^vesapa-galaxy spawn( +(--name( +|=)[a-z0-9][a-z0-9_-]{0,31}|--repo( +|=)[A-Za-z0-9._/][A-Za-z0-9._/-]*|--runtime( +|=)(agy|claude)|--role( +|=)worker|--account( +|=)[a-z0-9][a-z0-9_-]{0,31}|--model( +|=)[A-Za-z0-9][A-Za-z0-9._:-]*|--effort( +|=)(low|medium|high|xhigh|max)|--base-ref( +|=)[A-Za-z0-9._/][A-Za-z0-9._/-]*|--reviews( +|=)[a-z0-9][a-z0-9_-]{0,31}|--no-notify|--no-auto-trust|--json))* +--task-file( +|=)[A-Za-z0-9._/][A-Za-z0-9._/-]*( +(--name( +|=)[a-z0-9][a-z0-9_-]{0,31}|--repo( +|=)[A-Za-z0-9._/][A-Za-z0-9._/-]*|--runtime( +|=)(agy|claude)|--role( +|=)worker|--account( +|=)[a-z0-9][a-z0-9_-]{0,31}|--model( +|=)[A-Za-z0-9][A-Za-z0-9._:-]*|--effort( +|=)(low|medium|high|xhigh|max)|--base-ref( +|=)[A-Za-z0-9._/][A-Za-z0-9._/-]*|--reviews( +|=)[a-z0-9][a-z0-9_-]{0,31}|--no-notify|--no-auto-trust|--json))*$)"#,
+    // `--config-dir`, `--data-dir`, `--on`, `--worktree-dir`, or inline `--task`. Paths with spaces
+    // or accents go between double quotes.
+    r#"command(regex:^vesapa-galaxy spawn( +(--name( +|=)[a-z0-9][a-z0-9_-]{0,31}|--repo( +|=)([A-Za-z0-9._/][A-Za-z0-9._/-]*|"[^"$`\\\r\n-][^"$`\\\r\n]*")|--runtime( +|=)(agy|claude)|--role( +|=)worker|--account( +|=)[a-z0-9][a-z0-9_-]{0,31}|--model( +|=)[A-Za-z0-9][A-Za-z0-9._:-]*|--effort( +|=)(low|medium|high|xhigh|max)|--base-ref( +|=)[A-Za-z0-9._/][A-Za-z0-9._/-]*|--reviews( +|=)[a-z0-9][a-z0-9_-]{0,31}|--no-notify|--no-auto-trust|--json))* +--task-file( +|=)([A-Za-z0-9._/][A-Za-z0-9._/-]*|"[^"$`\\\r\n-][^"$`\\\r\n]*")( +(--name( +|=)[a-z0-9][a-z0-9_-]{0,31}|--repo( +|=)([A-Za-z0-9._/][A-Za-z0-9._/-]*|"[^"$`\\\r\n-][^"$`\\\r\n]*")|--runtime( +|=)(agy|claude)|--role( +|=)worker|--account( +|=)[a-z0-9][a-z0-9_-]{0,31}|--model( +|=)[A-Za-z0-9][A-Za-z0-9._:-]*|--effort( +|=)(low|medium|high|xhigh|max)|--base-ref( +|=)[A-Za-z0-9._/][A-Za-z0-9._/-]*|--reviews( +|=)[a-z0-9][a-z0-9_-]{0,31}|--no-notify|--no-auto-trust|--json))*$)"#,
     r#"command(regex:^vesapa-galaxy ls( +(--all|--json))*$)"#,
     r#"command(regex:^vesapa-galaxy status( +--json)? +[a-z0-9][a-z0-9_-]{0,31}( +--json)?$)"#,
     r#"command(regex:^vesapa-galaxy read( +(--report|--learnings|--screen|--lines( +|=)[0-9]+))* +[a-z0-9][a-z0-9_-]{0,31}( +(--report|--learnings|--screen|--lines( +|=)[0-9]+))*$)"#,
@@ -1606,7 +1491,7 @@ fn agy_settings_for_child(
             return None;
         }
         extra_rules.push(format!(
-            r#"command(regex:^hc send {} "[^"$`\\]*"$)"#,
+            r#"command(regex:^hc send {} "[^"$`\\\r\n]*"$)"#,
             parent.replace('.', r"\.")
         ));
     }
@@ -1754,7 +1639,7 @@ fn normalize_claude_permission_mode(mode: &str) -> &str {
     }
 }
 
-fn watch_and_auto_trust(hc: &HcClient, slug: &str) -> bool {
+fn watch_and_auto_trust(hc: &HcClient, address: &str, slug: &str) -> bool {
     let wait_ms = std::env::var("VESAPA_GALAXY_TRUST_WAIT_MS")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
@@ -1768,7 +1653,7 @@ fn watch_and_auto_trust(hc: &HcClient, slug: &str) -> bool {
     let poll_interval = Duration::from_millis((wait_ms / 4).clamp(25, TRUST_POLL_MAX_INTERVAL_MS));
 
     loop {
-        if let Ok(detail) = hc.get(slug) {
+        if let Ok(detail) = hc.get(address) {
             if let Some(status) = detail.status.as_ref()
                 && status.state.as_deref() == Some("blocked")
                 && status
@@ -1776,7 +1661,7 @@ fn watch_and_auto_trust(hc: &HcClient, slug: &str) -> bool {
                     .as_deref()
                     .is_some_and(|m| m.to_ascii_lowercase().contains("trust this folder"))
             {
-                match hc.keys(slug, &["enter"]) {
+                match hc.keys(address, &["enter"]) {
                     Ok(()) => return true,
                     Err(err) => {
                         eprintln!(
@@ -1864,7 +1749,7 @@ mod tests {
     fn test_agy_settings_allowing_notify_keeps_saved_rules() {
         let tmp = tempfile::TempDir::new().unwrap();
         let home = tmp.path();
-        let send_rule = r#"command(regex:^hc send t74 "[^"$`\\]*"$)"#;
+        let send_rule = r#"command(regex:^hc send t74 "[^"$`\\\r\n]*"$)"#;
         let progress_rule = r#"command(regex:^hc label child-1 progress=[0-9]{1,2}/[0-9]{1,2}$)"#;
         let settings = |parent: &str| {
             agy_settings_for_child(home, "child-1", Some(parent), RoleKind::Worker)
@@ -1906,7 +1791,7 @@ mod tests {
         let remote = settings("box.lan/t7").unwrap();
         assert_eq!(
             remote["permissions"]["allow"][1],
-            r#"command(regex:^hc send box\.lan/t7 "[^"$`\\]*"$)"#
+            r#"command(regex:^hc send box\.lan/t7 "[^"$`\\\r\n]*"$)"#
         );
         assert_eq!(remote["permissions"]["allow"][2], progress_rule);
         assert_eq!(settings("t7|.*"), None);
@@ -1985,6 +1870,7 @@ mod tests {
             "vesapa-galaxy spawn --repo /work/repo --name kid3 --runtime claude --role worker --task-file /tmp/t.md --json",
             "vesapa-galaxy spawn --name verify-kid --repo /work/repo/.orq/lead --reviews kid-1 --task-file /tmp/verify.md",
             "vesapa-galaxy spawn --task-file=/tmp/verify.md --name=verify_2 --repo=. --reviews=kid_2 --json",
+            r#"vesapa-galaxy spawn --name kid --repo "/work/Mis Proyectos/año/.orq/lead" --task-file="/data/runs/lead/tmp/kid 1.md""#,
             // ls
             "vesapa-galaxy ls",
             "vesapa-galaxy ls --all",
@@ -2082,6 +1968,13 @@ mod tests {
             // hc send restrictions
             r#"hc send t74 --force "hi""#,
             r#"hc send t99 "hi""#,
+            "hc send t74 \"line1\nline2\"",
+            "hc send t74 \"line1\rline2\"",
+            // Quoted paths
+            "vesapa-galaxy spawn --name kid --repo \"$(id)\" --task-file /tmp/t.md",
+            "vesapa-galaxy spawn --name kid --repo \"--on=box\" --task-file /tmp/t.md",
+            "vesapa-galaxy spawn --name kid --repo /work/repo --task-file \"/tmp/a\nb.md\"",
+            "vesapa-galaxy spawn --name kid --repo /work/repo --task-file \"/tmp/a\"; id \"b\"",
             // hc label restrictions (own slug and progress=DD/DD only)
             "hc label other-slug progress=3/7",
             "hc label my-lead2 progress=3/7",

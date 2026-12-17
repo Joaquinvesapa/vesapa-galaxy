@@ -860,6 +860,7 @@ mod tests {
             hc_name: slug.to_string(),
             machine: None,
             parent_terminal: None,
+            parent_run: Some(None),
             created_at: created_at.to_string(),
             closed_at: closed_at.map(str::to_string),
             reviews: None,

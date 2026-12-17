@@ -152,7 +152,7 @@ fn run() -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Commands::Send(args) => {
-            handle_send(args)?;
+            handle_send(&paths, args)?;
             Ok(ExitCode::SUCCESS)
         }
         Commands::Close(args) => {
@@ -245,9 +245,9 @@ fn handle_read(paths: &Paths, args: ReadArgs) -> Result<()> {
     Ok(())
 }
 
-fn handle_send(args: SendArgs) -> Result<()> {
+fn handle_send(paths: &Paths, args: SendArgs) -> Result<()> {
     let hc = HcClient::new(args.hc_bin.clone());
-    lifecycle::send_message(&hc, &args)?;
+    lifecycle::send_message(paths, &hc, &args)?;
     println!("Sent message to '{}'", args.slug);
     Ok(())
 }

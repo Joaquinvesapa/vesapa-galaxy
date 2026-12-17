@@ -232,6 +232,15 @@ case "$sub" in
       esac
     done
 
+    # The caller: a terminal of the user, not a run
+    if [ "$target" = "t74" ]; then
+      echo '{"address":"t74","agent":"claude","state":"live","turn":1,"labels":{}}'
+      exit 0
+    fi
+    if [ "$target" = "t10f" ] && [ -f "$state_dir/last-name" ]; then
+      target=$(cat "$state_dir/last-name")
+    fi
+
     count=0
     if [ -f "$state_dir/get-count" ]; then
       count=$(cat "$state_dir/get-count")
@@ -451,10 +460,10 @@ fn test_spawn_agy_isolated_account_creates_worktree_meta_prompt_and_auto_trusts(
         "agy argv should add the run dir to the workspace: {child_argv:?}"
     );
 
-    // Verify auto-trust sent `hc keys auth-fix enter` exactly once
+    // Verify auto-trust pressed enter exactly once, on the terminal that `hc run` returned
     let keys_log = env.read_keys_log();
     let lines: Vec<_> = keys_log.lines().collect();
-    assert_eq!(lines, vec!["auth-fix enter"]);
+    assert_eq!(lines, vec!["t10f enter"]);
 }
 
 #[test]
@@ -914,18 +923,34 @@ fn test_spawn_guards_existing_branch_worktree_dir_and_exclude_idempotency() {
         ".orq/ must not be duplicated in exclude:\n{exclude}"
     );
 
+    // A slug names one open run at a time, even if its terminal is gone
+    let collide = || {
+        env.run(&[
+            "spawn",
+            "--name",
+            "first-wt",
+            "--repo",
+            &repo_str,
+            "--runtime",
+            "claude",
+            "--task",
+            "collision task",
+        ])
+    };
+    let open_collision = collide();
+    assert!(!open_collision.status.success());
+    assert!(
+        String::from_utf8_lossy(&open_collision.stderr).contains("vesapa-galaxy close first-wt"),
+        "stderr={}",
+        String::from_utf8_lossy(&open_collision.stderr)
+    );
+    let meta_file = env.data_dir.join("runs/first-wt/meta.json");
+    let mut meta: Value = serde_json::from_slice(&fs::read(&meta_file).unwrap()).unwrap();
+    meta["closed_at"] = "2026-01-01T00:00:00Z".into();
+    fs::write(&meta_file, meta.to_string()).unwrap();
+
     // Reusing a slug whose git branch orq/<slug> already exists fails cleanly without clobbering
-    let branch_collision = env.run(&[
-        "spawn",
-        "--name",
-        "first-wt",
-        "--repo",
-        &repo_str,
-        "--runtime",
-        "claude",
-        "--task",
-        "collision task",
-    ]);
+    let branch_collision = collide();
     assert!(!branch_collision.status.success());
     assert!(
         String::from_utf8_lossy(&branch_collision.stderr).contains("orq/first-wt"),
@@ -1146,7 +1171,7 @@ fn test_spawn_agy_allows_only_the_parent_notification() {
         settings_for("notify", &agy, &parent),
         Some(serde_json::json!({"permissions": {"allow": [
             "command(ls)",
-            r#"command(regex:^hc send t74 "[^"$`\\]*"$)"#,
+            r#"command(regex:^hc send t74 "[^"$`\\\r\n]*"$)"#,
             r#"command(regex:^hc label notify progress=[0-9]{1,2}/[0-9]{1,2}$)"#,
         ]}}))
     );
@@ -2293,7 +2318,7 @@ fn test_spawn_agy_sub_orchestrator_gets_leader_rules_only_for_that_role_and_matc
     assert_eq!(leader_allow[0], "command(git status)");
     assert_eq!(
         leader_allow[1],
-        r#"command(regex:^hc send t74 "[^"$`\\]*"$)"#
+        r#"command(regex:^hc send t74 "[^"$`\\\r\n]*"$)"#
     );
     assert_eq!(
         leader_allow[2],

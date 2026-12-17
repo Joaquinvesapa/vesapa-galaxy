@@ -85,6 +85,11 @@ impl Paths {
         Ok(self.runs_dir().join(slug))
     }
 
+    /// Lock files live outside `runs/<slug>/` so that they outlast the run they protect.
+    pub fn locks_dir(&self) -> PathBuf {
+        self.data_dir.join("locks")
+    }
+
     pub fn map_server_file(&self) -> PathBuf {
         self.data_dir.join("map-server.json")
     }
