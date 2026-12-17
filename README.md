@@ -187,13 +187,23 @@ All lifecycle commands accept `--hc-bin <bin>` / `VESAPA_GALAXY_HC_BIN` (default
 
 ## Galaxy Map (`vesapa-galaxy map`)
 
-Print a single JSON snapshot of the current orchestration state (Centrals, projects, active/orphan workers, and runs closed in the last 48 hours):
+Open a live browser window showing Central, projects, and active/orphan workers as a live list with an **Abrir terminal** button (via `herdr-app do pane.focus`, falling back to `terminal.peek`, plus best-effort `hyprctl` window focus), or print a single JSON snapshot:
 
 ```sh
+# Start (or reuse) the on-demand localhost server and open/focus the map window
+vesapa-galaxy map
+
+# Choose a port or print the authenticated URL without launching a browser
+vesapa-galaxy map --port 4848
+vesapa-galaxy map --no-open
+
+# Print a single JSON snapshot of the current orchestration state
 vesapa-galaxy map --json
 ```
 
-Accepts `--hc-bin <bin>` / `VESAPA_GALAXY_HC_BIN` (default `hc`). The interactive map window is not available yet.
+The map server listens on `127.0.0.1` only with a random per-run token (stored in `~/.local/share/vesapa-galaxy/map-server.json`, mode `0600`), streams updates over Server-Sent Events from one `hc events` process (plus a 5 s file refresh), and exits automatically 30 s after the last window closes (or 60 s after startup if no page connects).
+
+Override binary paths with `--hc-bin`/`VESAPA_GALAXY_HC_BIN`, `--herdr-app-bin`/`VESAPA_GALAXY_HERDR_APP_BIN`, `--hyprctl-bin`/`VESAPA_GALAXY_HYPRCTL_BIN`, `--webapp-bin`/`VESAPA_GALAXY_WEBAPP_BIN`, and `--xdg-open-bin`/`VESAPA_GALAXY_XDG_OPEN_BIN`.
 
 ## Development
 

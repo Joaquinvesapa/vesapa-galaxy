@@ -88,7 +88,19 @@ fn test_cli_lifecycle_subcommands_help_list_expected_options() {
                 "--hc-bin",
             ],
         ),
-        (&["map", "--help"], &["--json", "--hc-bin"]),
+        (
+            &["map", "--help"],
+            &[
+                "--json",
+                "--port",
+                "--no-open",
+                "--hc-bin",
+                "--herdr-app-bin",
+                "--hyprctl-bin",
+                "--webapp-bin",
+                "--xdg-open-bin",
+            ],
+        ),
         (&["brain", "--help"], &["init", "add-project", "status"]),
         (&["brain", "init", "--help"], &["--force", "--json"]),
         (

@@ -1,9 +1,13 @@
+pub mod assets;
+pub mod http;
+pub mod open;
 pub mod order;
+pub mod server;
 
-use crate::hc::{HcClient, HcEventTerminal};
+use crate::hc::{DEFAULT_EVENTS_SNAPSHOT_TIMEOUT, HcClient, HcEventTerminal};
 use crate::paths::{Paths, validate_slug};
 use crate::spawn::{RunMeta, format_unix_secs_rfc3339};
-use anyhow::{Result, bail};
+use anyhow::Result;
 use clap::Args;
 use order::{CentralOrder, claude_config_dir, read_central_order, truncate_chars};
 use serde::{Deserialize, Serialize};
@@ -12,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const CLOSED_WINDOW_SECS: i64 = 48 * 3600;
 const MAX_MESSAGE_CHARS: usize = 200;
@@ -23,9 +27,48 @@ pub struct MapArgs {
     #[arg(long)]
     pub json: bool,
 
+    /// Port on 127.0.0.1 for the local map server
+    #[arg(long, default_value_t = 4747)]
+    pub port: u16,
+
+    /// Print the full URL with auth token instead of opening the window
+    #[arg(long)]
+    pub no_open: bool,
+
     /// Path or command name for `herdr-core` (`hc`) binary
     #[arg(long, env = "VESAPA_GALAXY_HC_BIN", default_value = "hc")]
     pub hc_bin: String,
+
+    /// Path or command name for `herdr-app` binary
+    #[arg(long, env = "VESAPA_GALAXY_HERDR_APP_BIN", default_value = "herdr-app")]
+    pub herdr_app_bin: String,
+
+    /// Path or command name for `hyprctl` binary
+    #[arg(long, env = "VESAPA_GALAXY_HYPRCTL_BIN", default_value = "hyprctl")]
+    pub hyprctl_bin: String,
+
+    /// Path or command name for `omarchy-launch-or-focus-webapp` binary
+    #[arg(
+        long,
+        env = "VESAPA_GALAXY_WEBAPP_BIN",
+        default_value = "omarchy-launch-or-focus-webapp"
+    )]
+    pub webapp_bin: String,
+
+    /// Path or command name for `xdg-open` binary
+    #[arg(long, env = "VESAPA_GALAXY_XDG_OPEN_BIN", default_value = "xdg-open")]
+    pub xdg_open_bin: String,
+
+    /// Internal: run the local map HTTP/SSE server in the foreground
+    #[arg(long, hide = true)]
+    pub serve: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum MapCommandOutput {
+    Json(MapState),
+    Launched(String),
+    Served,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -35,6 +78,16 @@ pub struct MapState {
     pub projects: Vec<ProjectEntry>,
     pub workers: Vec<WorkerEntry>,
     pub closed: Vec<ClosedEntry>,
+}
+
+impl MapState {
+    /// Compares two states ignoring `generated_at`.
+    pub fn content_eq(&self, other: &Self) -> bool {
+        self.centrals == other.centrals
+            && self.projects == other.projects
+            && self.workers == other.workers
+            && self.closed == other.closed
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -68,6 +121,7 @@ pub struct WorkerEntry {
     pub runtime: Option<String>,
     pub branch: Option<String>,
     pub terminal: Option<String>,
+    pub live: bool,
     pub parent: Option<String>,
     pub central: Option<String>,
     pub state: WorkerState,
@@ -107,7 +161,16 @@ pub struct MapInput {
 /// Collects live inputs from `hc events`, the Markdown brain, on-disk run metadata, and
 /// best-effort Claude transcripts, then constructs the [`MapState`].
 pub fn collect_map_state(paths: &Paths, hc: &HcClient) -> Result<MapState> {
-    let terminals = hc.events_snapshot()?;
+    collect_map_state_with_timeout(paths, hc, DEFAULT_EVENTS_SNAPSHOT_TIMEOUT)
+}
+
+/// Same as [`collect_map_state`], bounding how long `hc events` may take to emit its snapshot.
+pub fn collect_map_state_with_timeout(
+    paths: &Paths,
+    hc: &HcClient,
+    snapshot_timeout: Duration,
+) -> Result<MapState> {
+    let terminals = hc.events_snapshot_with_timeout(snapshot_timeout)?;
     let brain_dir =
         fs::canonicalize(&paths.config_dir).unwrap_or_else(|_| paths.config_dir.clone());
     let brain_projects = scan_brain_projects(&paths.projects_dir());
@@ -275,6 +338,7 @@ pub fn build_map_state(input: &MapInput) -> MapState {
             .map(str::to_string);
 
         let terminal = term.map(|t| t.address.clone());
+        let live = term.is_some_and(is_live_terminal);
         let parent_addr = term
             .and_then(|t| non_empty(t.parent.as_deref()))
             .or_else(|| {
@@ -317,6 +381,7 @@ pub fn build_map_state(input: &MapInput) -> MapState {
             runtime,
             branch,
             terminal,
+            live,
             parent,
             central,
             state,
@@ -371,12 +436,18 @@ pub fn build_map_state(input: &MapInput) -> MapState {
     }
 }
 
-pub fn run_map_command(paths: &Paths, args: &MapArgs) -> Result<MapState> {
-    if !args.json {
-        bail!("the galaxy map window is not available yet; pass --json to print the current state");
+pub fn run_map_command(paths: &Paths, args: &MapArgs) -> Result<MapCommandOutput> {
+    if args.json {
+        let hc = HcClient::new(args.hc_bin.clone());
+        let state = collect_map_state(paths, &hc)?;
+        return Ok(MapCommandOutput::Json(state));
     }
-    let hc = HcClient::new(args.hc_bin.clone());
-    collect_map_state(paths, &hc)
+    if args.serve {
+        server::serve_map(paths, args)?;
+        return Ok(MapCommandOutput::Served);
+    }
+    let output_url = server::launch_or_reuse_map(paths, args)?;
+    Ok(MapCommandOutput::Launched(output_url))
 }
 
 fn is_local_terminal(term: &HcEventTerminal) -> bool {
@@ -1022,18 +1093,26 @@ mod tests {
         assert_eq!(by_slug["w-needs"].message.as_deref(), Some("Allow read?"));
 
         assert_eq!(by_slug["w-error"].state, WorkerState::Error);
+        assert!(by_slug["w-error"].live);
         assert_eq!(by_slug["w-working"].state, WorkerState::Working);
+        assert!(by_slug["w-working"].live);
         assert_eq!(by_slug["w-start-turn0"].state, WorkerState::Working);
         assert_eq!(by_slug["w-start-nostatus"].state, WorkerState::Working);
         assert_eq!(by_slug["w-review-live"].state, WorkerState::Review);
+        assert!(by_slug["w-review-live"].live);
         assert_eq!(by_slug["w-stopped-live"].state, WorkerState::Stopped);
+        assert!(by_slug["w-stopped-live"].live);
         assert_eq!(by_slug["w-review-finished"].state, WorkerState::Review);
+        assert!(!by_slug["w-review-finished"].live);
         assert_eq!(by_slug["w-stopped-finished"].state, WorkerState::Stopped);
+        assert!(!by_slug["w-stopped-finished"].live);
 
         assert_eq!(by_slug["orphan-review"].state, WorkerState::Review);
         assert_eq!(by_slug["orphan-review"].terminal, None);
+        assert!(!by_slug["orphan-review"].live);
         assert_eq!(by_slug["orphan-stopped"].state, WorkerState::Stopped);
         assert_eq!(by_slug["orphan-stopped"].terminal, None);
+        assert!(!by_slug["orphan-stopped"].live);
 
         assert_eq!(by_slug["t11"].state, WorkerState::Working);
         assert_eq!(by_slug["t11"].project.as_deref(), Some("label-repo"));

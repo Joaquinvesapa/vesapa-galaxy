@@ -1,15 +1,33 @@
 /* Engine of the map: state, drawing pieces, header, panel, list and slow motion.
  * The page provides its own sky: Galaxy.mount({ id, render(c) }). Plain script, works over file://. */
-(function () {
-  const DATA = window.GALAXY_DATA;
-  const params = new URLSearchParams(location.search);
+(function (global) {
+  const HAS_DOM = typeof document !== "undefined" && typeof window !== "undefined";
+  const IS_LIVE = HAS_DOM && document.documentElement && document.documentElement.dataset.live === "1";
+  const DATA = HAS_DOM ? window.GALAXY_DATA : null;
+  const params = HAS_DOM ? new URLSearchParams(location.search) : new URLSearchParams();
+
+  const hasOwn = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
   const STATE = {
-    working: { label: "trabajando", rank: 3 },
     needs: { label: "te necesita", rank: 0 },
     error: { label: "con error", rank: 1 },
-    review: { label: "para revisar", rank: 2 },
+    stopped: { label: "se detuvo sin informe", rank: 2 },
+    review: { label: "para revisar", rank: 3 },
+    working: { label: "trabajando", rank: 4 },
+  };
+  const ASK_LABEL = {
+    permission: "pide permiso",
+    question: "te pregunta",
+    auth: "necesita que inicies sesión",
   };
   const KIND = { lider: "Líder", worker: "Worker", verificador: "Verificador" };
+  const MARK_SVG = {
+    working: '<circle cx="6" cy="6" r="4" fill="currentColor"/>',
+    needs: '<path d="M6 0 12 6 6 12 0 6Z" fill="currentColor"/>',
+    stopped: '<path d="M6 1.5 10.5 6 6 10.5 1.5 6Z" fill="none" stroke="currentColor" stroke-width="1.8"/>',
+    review: '<circle cx="6" cy="6" r="4.5" fill="none" stroke="currentColor" stroke-width="2"/>',
+    error: '<path d="M1 1h10v10H1Z" fill="currentColor"/>',
+    closed: '<path d="M6 0 7.2 4.8 12 6 7.2 7.2 6 12 4.8 7.2 0 6 4.8 4.8Z" fill="currentColor"/>',
+  };
   const BANDS = ["ahora", "hoy", "esta semana", "más lejos"];
   const ICON = {
     terminal: "M128,128a8,8,0,0,1-3,6.25l-40,32a8,8,0,1,1-10-12.5L107.19,128,75,102.25a8,8,0,1,1,10-12.5l40,32A8,8,0,0,1,128,128Zm48,24H136a8,8,0,0,0,0,16h40a8,8,0,0,0,0-16Zm56-96V200a16,16,0,0,1-16,16H40a16,16,0,0,1-16-16V56A16,16,0,0,1,40,40H216A16,16,0,0,1,232,56ZM216,200V56H40V200H216Z",
@@ -19,34 +37,217 @@
   const rad = (d) => (d * Math.PI) / 180;
   const f = (n) => Math.round(n * 100) / 100;
 
-  const S = {
-    scenario: DATA.scenarios[params.get("escenario")] ? params.get("escenario") : "trabajando",
-    filter: "", selected: null,
+  /* ── Single-place HTML escaping & live state adapter ────────────────── */
+  const escapeHtml = (value) =>
+    String(value)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+
+  const parseTs = (raw) => {
+    if (typeof raw !== "string" || !raw.trim()) return null;
+    const ms = Date.parse(raw);
+    return Number.isFinite(ms) ? ms : null;
   };
-  const scene = () => DATA.scenarios[S.scenario];
+
+  const formatDuration = (sinceMs, nowMs = Date.now()) => {
+    const m = Math.max(0, Math.floor((nowMs - sinceMs) / 60000));
+    if (m < 60) return `${m} min`;
+    const h = Math.floor(m / 60);
+    if (h < 24) return `${h} h ${String(m % 60).padStart(2, "0")}`;
+    const d = Math.floor(h / 24);
+    return `${d} d ${h % 24} h`;
+  };
+
+  const formatAgo = (sinceMs, nowMs = Date.now()) => {
+    const m = Math.max(0, Math.floor((nowMs - sinceMs) / 60000));
+    if (m < 1) return "recién";
+    if (m < 60) return `hace ${m} min`;
+    const h = Math.floor(m / 60);
+    if (h === 1) return "hace 1 hora";
+    if (h < 24) return `hace ${h} horas`;
+    const d = Math.floor(h / 24);
+    if (d === 1) return "ayer";
+    if (d < 14) return `hace ${d} días`;
+    const weeks = Math.floor(d / 7);
+    return weeks === 1 ? "hace 1 semana" : `hace ${weeks} semanas`;
+  };
+
+  const isSameLocalDay = (tsMs, nowMs = Date.now()) => {
+    if (!Number.isFinite(tsMs)) return false;
+    const a = new Date(tsMs);
+    const b = new Date(nowMs);
+    return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+  };
+
+  const countClosedToday = (closed, nowMs = Date.now()) =>
+    (closed || []).filter((c) => isSameLocalDay(c.closedAtMs, nowMs)).length;
+
+  const mapRoleToKind = (role) => {
+    if (role === "sub-orchestrator" || role === "lider") return "lider";
+    if (role === "verificador" || role === "verifier") return "verificador";
+    return "worker";
+  };
+
+  const LIVE_TITLE = "Galaxia de agentes";
+  const DISCONNECTED_TITLE = "Galaxia sin conexión";
+  const liveTitle = (disconnected) => (disconnected ? DISCONNECTED_TITLE : LIVE_TITLE);
+
+  const mapCentralState = (rawState, hasWorkers) => {
+    const s = typeof rawState === "string" ? rawState.trim() : "";
+    if (s === "working") return "trabajando";
+    if (s === "idle" || s === "done") return hasWorkers ? "escuchando" : "en reposo";
+    if (s === "blocked") return "te necesita";
+    if (s === "error") return "con error";
+    if (!s || s === "unknown") return "activa";
+    return escapeHtml(s);
+  };
+
+  const sanitizeSteps = (rawSteps) => {
+    if (!Array.isArray(rawSteps) || rawSteps.length !== 2) return null;
+    const done = Number(rawSteps[0]);
+    const total = Number(rawSteps[1]);
+    if (!Number.isFinite(done) || !Number.isFinite(total) || total <= 0) return null;
+    return [Math.max(0, Math.floor(done)), Math.floor(total)];
+  };
+
+  // Every string from live state is escaped here once before it reaches any HTML template.
+  const adaptLiveState = (raw, nowMs = Date.now()) => {
+    const rawWorkers = Array.isArray(raw && raw.workers) ? raw.workers : [];
+    const rawProjects = Array.isArray(raw && raw.projects) ? raw.projects : [];
+    const rawCentrals = Array.isArray(raw && raw.centrals) ? raw.centrals : [];
+    const rawClosed = Array.isArray(raw && raw.closed) ? raw.closed : [];
+
+    const workers = rawWorkers.map((rw) => {
+      const rawSlug = rw && rw.slug != null ? String(rw.slug) : "";
+      const rawProject = rw && rw.project != null ? String(rw.project) : "";
+      const rawParent = rw && rw.parent != null ? String(rw.parent) : "";
+      const rawReviews = rw && rw.reviews != null ? String(rw.reviews) : "";
+      const state = rw && hasOwn(STATE, rw.state) ? rw.state : "stopped";
+      const kind = mapRoleToKind(rw && rw.role);
+      const rawAsk = rw && rw.ask;
+      const ask = state === "needs" ? (hasOwn(ASK_LABEL, rawAsk) ? ASK_LABEL[rawAsk] : STATE.needs.label) : "";
+      const reason = (state === "needs" || state === "error") && rw && rw.message ? escapeHtml(rw.message) : "";
+      return {
+        _rawId: rawSlug,
+        _rawProject: rawProject,
+        _rawParent: rawParent,
+        id: escapeHtml(rawSlug),
+        alias: "",
+        project: rawProject ? escapeHtml(rawProject) : "",
+        kind,
+        state,
+        ask,
+        reason,
+        branch: rw && rw.branch ? escapeHtml(rw.branch) : "",
+        parent: rawParent ? escapeHtml(rawParent) : "",
+        reviews: rawReviews ? escapeHtml(rawReviews) : "",
+        live: Boolean(rw && rw.live === true),
+        steps: sanitizeSteps(rw && rw.steps),
+        createdAtMs: parseTs(rw && rw.created_at),
+        stateSinceMs: parseTs(rw && rw.state_since),
+      };
+    });
+
+    const activeProjects = new Set(workers.map((w) => w._rawProject).filter(Boolean));
+    const projectMap = new Map();
+    rawProjects.forEach((rp) => {
+      const rawId = rp && rp.id != null ? String(rp.id) : "";
+      if (!rawId) return;
+      const lastActivityMs = parseTs(rp && rp.last_activity);
+      const active = activeProjects.has(rawId);
+      projectMap.set(rawId, {
+        _rawId: rawId,
+        id: escapeHtml(rawId),
+        planet: "",
+        active,
+        lastActivityMs,
+        hours: active ? 0 : (lastActivityMs != null ? Math.max(0.01, (nowMs - lastActivityMs) / 3600000) : 9999),
+        ago: lastActivityMs != null ? formatAgo(lastActivityMs, nowMs) : "",
+      });
+    });
+    activeProjects.forEach((rawId) => {
+      if (!projectMap.has(rawId)) {
+        projectMap.set(rawId, {
+          _rawId: rawId,
+          id: escapeHtml(rawId),
+          planet: "",
+          active: true,
+          lastActivityMs: null,
+          hours: 0,
+          ago: "",
+        });
+      }
+    });
+    const projects = [...projectMap.values()];
+
+    let central;
+    if (rawCentrals.length === 0) {
+      central = { open: false, state: "no está abierta", order: "", orderAtMs: null, ago: "" };
+    } else {
+      const c0 = rawCentrals[0] || {};
+      const orderText = c0.order && c0.order.text ? escapeHtml(c0.order.text) : "";
+      const orderAtMs = parseTs(c0.order && c0.order.at);
+      central = {
+        open: true,
+        state: mapCentralState(c0.state, workers.length > 0),
+        order: orderText,
+        orderAtMs,
+        ago: orderAtMs != null ? formatAgo(orderAtMs, nowMs) : "",
+      };
+    }
+
+    const closed = rawClosed.map((rc) => ({
+      slug: rc && rc.slug != null ? escapeHtml(rc.slug) : "",
+      project: rc && rc.project != null ? escapeHtml(rc.project) : "",
+      closedAtMs: parseTs(rc && rc.closed_at),
+    }));
+
+    return { central, projects, workers, closed };
+  };
+
+  /* ── App state ──────────────────────────────────────────────────────── */
+  const scenarioParam = params.get("escenario");
+  const defaultScenario = DATA && DATA.scenarios && hasOwn(DATA.scenarios, scenarioParam) ? scenarioParam : "trabajando";
+  const S = {
+    scenario: defaultScenario,
+    filter: "",
+    selected: null,
+    liveScene: null,
+    sourceUnavailable: false,
+    disconnected: false,
+    openError: "",
+    opening: false,
+  };
+  const emptyLiveScene = () => ({
+    central: { open: false, state: "no está abierta", order: "", orderAtMs: null, ago: "" },
+    projects: [],
+    workers: [],
+    closed: [],
+  });
+  const scene = () => (IS_LIVE ? (S.liveScene || emptyLiveScene()) : DATA.scenarios[S.scenario]);
   const attn = (w) => w.state === "needs" || w.state === "error";
-  const byId = (id) => scene().workers.find((w) => w.id === id);
+  const rawIdOf = (w) => (IS_LIVE ? w._rawId : w.id);
+  const byId = (id, sc = scene()) => sc.workers.find((w) => (IS_LIVE ? w._rawId === id : w.id === id));
   const stateText = (w) => (w.state === "needs" && w.ask) || STATE[w.state].label;
   const band = (p) => (p.hours === 0 ? 0 : p.hours < 24 ? 1 : p.hours < 168 ? 2 : 3);
-  const sorted = () => [...scene().workers].sort((a, b) => STATE[a.state].rank - STATE[b.state].rank);
+  const sorted = (sc = scene()) => [...sc.workers].sort((a, b) => STATE[a.state].rank - STATE[b.state].rank);
   const bornAt = Date.now();
   const clock = (min) => {
     const m = Math.floor(min + (Date.now() - bornAt) / 60000);
     return m < 60 ? `${m} min` : `${Math.floor(m / 60)} h ${String(m % 60).padStart(2, "0")}`;
   };
   const time = (min) => `<span class="num" data-min="${min}">${clock(min)}</span>`;
+  const timeSince = (sinceMs, nowMs = Date.now()) =>
+    sinceMs != null ? `<span class="num" data-since-ms="${sinceMs}">${formatDuration(sinceMs, nowMs)}</span>` : "";
 
   /* ── Pieces ─────────────────────────────────────────────────────────── */
 
-  // Small state mark for text: disc, diamond, ring, square. Never only a color.
+  // Small state mark for text: disc, diamond, outlined diamond, ring, square. Never only a color.
   const mark = (state) => {
-    const d = {
-      working: '<circle cx="6" cy="6" r="4" fill="currentColor"/>',
-      needs: '<path d="M6 0 12 6 6 12 0 6Z" fill="currentColor"/>',
-      review: '<circle cx="6" cy="6" r="4.5" fill="none" stroke="currentColor" stroke-width="2"/>',
-      error: '<path d="M1 1h10v10H1Z" fill="currentColor"/>',
-      closed: '<path d="M6 0 7.2 4.8 12 6 7.2 7.2 6 12 4.8 7.2 0 6 4.8 4.8Z" fill="currentColor"/>',
-    }[state];
+    const d = hasOwn(MARK_SVG, state) ? MARK_SVG[state] : "";
     return `<svg class="mark st-${state}" width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">${d}</svg>`;
   };
 
@@ -61,11 +262,12 @@
   // Frame around the body. It makes the state readable from its outline alone.
   const frame = (state, r) => {
     if (state === "needs") { const k = f(r * 1.45 + 6); return `<path class="frame" d="M0 ${-k}L${k} 0L0 ${k}L${-k} 0Z"/>`; }
+    if (state === "stopped") { const k = f(r * 1.45 + 6); return `<path class="frame" stroke-dasharray="3 2" d="M0 ${-k}L${k} 0L0 ${k}L${-k} 0Z"/>`; }
     if (state === "error") { const k = f(r + 6); return `<rect class="frame" x="${-k}" y="${-k}" width="${2 * k}" height="${2 * k}"/>`; }
     if (state === "review") return `<circle class="frame" r="${f(r + 6)}"/>`;
     return "";
   };
-  const reach = (w, r) => (w.state === "needs" ? r * 1.45 + 6 : w.state === "working" ? r : r + 6);
+  const reach = (w, r) => (w.state === "needs" || w.state === "stopped" ? r * 1.45 + 6 : w.state === "working" ? r : r + 6);
 
   const moonShape = (w, r, opt = {}) => {
     const dark = opt.hatch ? `<circle r="${r}" class="hatch"/>` : "";
@@ -153,14 +355,153 @@
     <radialGradient id="sun-ball"><stop offset="0" class="sun-a"/><stop offset=".62" class="sun-b"/><stop offset="1" class="sun-c"/></radialGradient>
     <pattern id="hatch" width="4" height="4" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><path d="M0 0V4" stroke="var(--subtle)" stroke-width="1"/></pattern>`;
 
+  /* ── Pure HTML renderers (shared by browser and unit tests) ─────────── */
+  const progress = (w) => (w.steps ? `${w.steps[0]}/${w.steps[1]}` : "");
+
+  const renderTotalsHtml = (sc, closedCount) => {
+    const ws = sc.workers, n = (s) => ws.filter((w) => w.state === s).length;
+    const total = (s, one, many, jump = true) => {
+      const k = n(s); if (!k) return "";
+      const inner = `${mark(s)}<b>${k}</b> ${k === 1 ? one : many}`;
+      return jump ? `<button class="total st-${s}" data-jump="${s}">${inner}</button>` : `<span class="total st-${s}">${inner}</span>`;
+    };
+    return (
+      total("needs", "te necesita", "te necesitan") +
+      total("error", "con error", "con error") +
+      total("stopped", "se detuvo sin informe", "se detuvieron sin informe") +
+      total("review", "para revisar", "para revisar") +
+      total("working", "trabajando", "trabajando", false) +
+      (ws.length ? "" : '<span class="total">Nadie trabajando</span>') +
+      `<span class="total closed-total">${mark("closed")}<b>${closedCount}</b> cerradas hoy</span>`
+    );
+  };
+
+  const renderFilterButtonsHtml = (ps) =>
+    [["", "Todos"], ...ps.map((p) => [p.id, p.id])].map(([id, l]) => `<button data-filter="${id}">${l}</button>`).join("");
+
+  const renderFilterOptionsHtml = (ps) =>
+    [["", "Todos los proyectos"], ...ps.map((p) => [p.id, p.id])].map(([id, l]) => `<option value="${id}">${l}</option>`).join("");
+
+  const renderPanelHtml = (w, sc, nowMs = Date.now(), opts = {}) => {
+    const liveMode = Boolean(opts.isLive);
+    const p = sc.projects.find((x) => (liveMode ? x._rawId === w._rawProject : x.id === w.project));
+    const kids = sc.workers.filter((x) => (liveMode ? x._rawParent === w._rawId : x.parent === w.id));
+    const row = (k, v, cls = "") => (v ? `<div><dt>${k}</dt><dd class="${cls}">${v}</dd></div>` : "");
+    const projectVal = w.project ? (p && p.planet ? `${w.project} <i>${p.planet}</i>` : w.project) : "";
+    const runningVal = liveMode ? timeSince(w.createdAtMs, nowMs) : time(w.minutes);
+    const waitingVal = liveMode
+      ? (attn(w) && w.stateSinceMs != null ? `hace ${timeSince(w.stateSinceMs, nowMs)}` : "")
+      : (w.waiting ? `hace ${time(w.waiting)}` : "");
+
+    let actionHtml = "";
+    if (!liveMode) {
+      actionHtml = `<button class="primary" type="button">${icon("terminal", 20)} Abrir terminal</button>`;
+    } else if (!opts.disconnected) {
+      if (w.live) {
+        const disabled = opts.opening ? " disabled" : "";
+        actionHtml =
+          `<button class="primary" type="button" data-open-terminal${disabled}>${icon("terminal", 20)} Abrir terminal</button>` +
+          (opts.openError ? `<p class="p-error" role="alert">${escapeHtml(opts.openError)}</p>` : "");
+      } else {
+        actionHtml =
+          `<button class="primary" type="button" disabled>${icon("terminal", 20)} Abrir terminal</button>` +
+          `<p class="p-note">Sin terminal abierta.</p>`;
+      }
+    }
+
+    return `
+      <button class="ghost close" data-close aria-label="Cerrar detalle">${icon("close")}</button>
+      <p class="p-kind">${hasOwn(KIND, w.kind) ? KIND[w.kind] : KIND.worker}${w.alias ? ` <i>${w.alias}</i>` : ""}</p>
+      <h2 id="panel-title" tabindex="-1">${w.id}</h2>
+      <p class="p-state st-${w.state}">${mark(w.state)} ${stateText(w)}</p>
+      ${w.reason ? `<p class="p-reason">${w.reason}</p>` : ""}
+      <dl>
+        ${row("Proyecto", projectVal)}
+        ${row("Avance", w.steps ? `${progress(w)} pasos` : "No informa pasos")}
+        ${row("En marcha", runningVal)}
+        ${row("Te espera", waitingVal)}
+        ${row("Depende de", w.parent, "mono")}
+        ${row("Revisa a", w.reviews, "mono")}
+        ${row("Dirige a", kids.map((x) => x.id).join(", "), "mono")}
+        ${row("Rama", w.branch, "mono")}
+      </dl>
+      ${actionHtml}`;
+  };
+
+  const renderListHtml = (sc, nowMs = Date.now(), opts = {}) => {
+    const liveMode = Boolean(opts.isLive);
+    const pageOpt = opts.page || {};
+    const rows = sorted(sc).map((w) => {
+      const subParts = [];
+      if (w.project) subParts.push(w.project);
+      if (w.parent) subParts.push(`de ${w.parent}`);
+      if (w.reviews) subParts.push(`revisa ${w.reviews}`);
+      const subHtml = subParts.join(", ");
+      const timeHtml = liveMode ? timeSince(w.createdAtMs, nowMs) : time(w.minutes);
+      return `
+      <button class="row st-${w.state}" data-open="${w.id}" data-project="${w.project}"${attn(w) ? " data-attn" : ""}>
+        <svg class="row-body st-${w.state}" viewBox="-25 -25 50 50" width="44" height="44" aria-hidden="true">${shapeOf(w, w.kind === "verificador" ? 10 : 12, pageOpt)}</svg>
+        <span class="row-main"><span class="l-name"><span class="slug">${w.id}</span>${w.alias ? ` <i class="alias">${w.alias}</i>` : ""}</span>
+          ${subHtml ? `<span class="row-sub">${subHtml}</span>` : ""}
+          ${attn(w) && w.reason ? `<span class="l-reason">${w.reason}</span>` : ""}</span>
+        <span class="row-side"><span class="l-state">${mark(w.state)}<span>${stateText(w)}</span></span><span>${w.steps ? `<span class="num">${progress(w)}</span>` : ""}${timeHtml}</span></span>
+      </button>`;
+    }).join("");
+
+    const quietList = liveMode ? sc.projects.filter((p) => !p.active) : sc.projects.filter((p) => p.hours > 0);
+    const quiet = quietList.map((p) => {
+      const agoHtml = liveMode
+        ? (p.lastActivityMs != null ? `<span class="ago" data-ago-ms="${p.lastActivityMs}">${formatAgo(p.lastActivityMs, nowMs)}</span>` : "")
+        : `<span class="ago">${p.ago}</span>`;
+      return `<li data-project="${p.id}"><span class="slug">${p.id}</span>${p.planet ? ` <i class="alias">${p.planet}</i>` : ""}${agoHtml}</li>`;
+    }).join("");
+
+    const centralOpen = !liveMode || sc.central.open;
+    const centralBody = centralOpen
+      ? `<p class="c-state"><b>Central</b> ${sc.central.state}</p>${sc.central.order ? `<p class="c-order">“${sc.central.order}”${liveMode && sc.central.orderAtMs != null ? `<span class="c-ago" data-ago-ms="${sc.central.orderAtMs}">${formatAgo(sc.central.orderAtMs, nowMs)}</span>` : ""}</p>` : ""}`
+      : `<p class="c-state c-off"><b>Central</b> no está abierta</p>`;
+
+    return `<div class="list">
+      <section class="l-central"><svg width="28" height="28" viewBox="-14 -14 28 28" aria-hidden="true"><circle r="9" class="sun"/><circle r="13" class="corona"/></svg>
+        <div>${centralBody}</div></section>
+      ${rows ? `<section class="rows" aria-label="Workers">${rows}</section>` : '<p class="calm">Nadie trabajando. Todo en calma.</p>'}
+      ${quiet ? `<section class="sleep"><h2>Proyectos quietos</h2><ul>${quiet}</ul></section>` : ""}</div>`;
+  };
+
   /* ── Page skeleton ──────────────────────────────────────────────────── */
-  let page, root, stage, svg, halos, world, labels, panel, lastFocus = null;
+  let page, root, notice, stage, svg, halos, world, labels, panel, lastFocus = null;
   // What moves: projects drift, moons turn, ships travel, the star spins.
   let M = { projects: [], moons: [], ships: [], spins: [], glows: [] };
 
+  const findRowById = (id) => [...labels.querySelectorAll("[data-open]")].find((n) => n.dataset.open === id) || null;
+
+  const updateNotice = () => {
+    if (IS_LIVE) document.title = liveTitle(S.disconnected);
+    if (!notice) return;
+    if (S.disconnected) {
+      notice.className = "notice notice-err";
+      notice.innerHTML = 'Sin conexión. Volvé a abrirla con <code>vesapa-galaxy map</code>';
+      notice.hidden = false;
+    } else if (S.sourceUnavailable) {
+      notice.className = "notice notice-warn";
+      notice.textContent = "Sin datos de hc por ahora. Reintentando…";
+      notice.hidden = false;
+    } else {
+      notice.hidden = true;
+      notice.textContent = "";
+    }
+  };
+
   const build = () => {
+    if (IS_LIVE) document.title = liveTitle(S.disconnected);
     root = document.createElement("div");
-    root.className = `app page-${page.id}`;
+    root.className = `app page-${page.id}${IS_LIVE ? " live" : ""}`;
+    const mockFooter = IS_LIVE
+      ? ""
+      : `<footer class="mock" aria-label="Controles de la maqueta">
+        <span class="mock-tag">maqueta</span>
+        <span class="mock-group">${Object.entries(DATA.scenarios).map(([k, v]) => `<button data-scenario="${k}">${v.label}</button>`).join("")}</span>
+      </footer>`;
     root.innerHTML = `
       <header class="bar">
         <h1 class="brand">Galaxia</h1>
@@ -168,25 +509,25 @@
         <nav class="filter" aria-label="Filtrar por proyecto"></nav>
         <label class="filter-select"><span class="sr">Proyecto</span><select></select></label>
       </header>
+      <div class="notice" role="status" aria-live="polite" hidden></div>
       <svg class="defs" width="0" height="0" aria-hidden="true"><defs>${SHARED_DEFS}</defs></svg>
       <main class="stage"><div class="halos" aria-hidden="true"></div><svg class="sky" aria-hidden="true"></svg><div class="world" aria-hidden="true"></div><div class="labels"></div></main>
       <aside class="panel" role="dialog" aria-labelledby="panel-title" hidden></aside>
-      <footer class="mock" aria-label="Controles de la maqueta">
-        <span class="mock-tag">maqueta</span>
-        <span class="mock-group">${Object.entries(DATA.scenarios).map(([k, v]) => `<button data-scenario="${k}">${v.label}</button>`).join("")}</span>
-      </footer>`;
+      ${mockFooter}`;
     document.body.append(root);
+    notice = root.querySelector(".notice");
     stage = root.querySelector(".stage"); svg = root.querySelector(".sky"); halos = root.querySelector(".halos");
     labels = root.querySelector(".labels"); world = root.querySelector(".world"); panel = root.querySelector(".panel");
 
     root.addEventListener("click", (e) => {
-      const t = e.target.closest("[data-scenario],[data-open],[data-filter],[data-jump],[data-close]");
+      const t = e.target.closest("[data-scenario],[data-open],[data-filter],[data-jump],[data-close],[data-open-terminal]");
       if (!t) return;
-      if (t.dataset.scenario) { S.scenario = t.dataset.scenario; S.filter = ""; close(); render(); }
+      if (t.dataset.scenario && !IS_LIVE) { S.scenario = t.dataset.scenario; S.filter = ""; close(); render(); }
+      else if (t.hasAttribute("data-open-terminal")) { openTerminal(); }
       else if (t.dataset.open) open(t.dataset.open);
       else if (t.dataset.jump) {
         const list = scene().workers.filter((w) => w.state === t.dataset.jump);
-        if (list.length) open(list[(list.findIndex((w) => w.id === S.selected) + 1) % list.length].id);
+        if (list.length) open(rawIdOf(list[(list.findIndex((w) => rawIdOf(w) === S.selected) + 1) % list.length]));
       } else if ("filter" in t.dataset) { S.filter = t.dataset.filter; applyFilter(); }
       else close();
     });
@@ -201,23 +542,18 @@
   };
 
   const chrome = () => {
-    const ws = scene().workers, n = (s) => ws.filter((w) => w.state === s).length;
-    const total = (s, one, many, jump = true) => {
-      const k = n(s); if (!k) return "";
-      const inner = `${mark(s)}<b>${k}</b> ${k === 1 ? one : many}`;
-      return jump ? `<button class="total st-${s}" data-jump="${s}">${inner}</button>` : `<span class="total st-${s}">${inner}</span>`;
-    };
-    root.querySelector(".totals").innerHTML =
-      total("needs", "te necesita", "te necesitan") + total("error", "con error", "con error") +
-      total("review", "para revisar", "para revisar") + total("working", "trabajando", "trabajando", false) +
-      (ws.length ? "" : '<span class="total">Nadie trabajando</span>') +
-      `<span class="total closed-total">${mark("closed")}<b>${DATA.closedToday.length}</b> cerradas hoy</span>`;
-    const ps = scene().projects;
-    root.querySelector(".filter").innerHTML = [["", "Todos"], ...ps.map((p) => [p.id, p.id])].map(([id, l]) => `<button data-filter="${id}">${l}</button>`).join("");
-    root.querySelector("select").innerHTML = [["", "Todos los proyectos"], ...ps.map((p) => [p.id, p.id])].map(([id, l]) => `<option value="${id}">${l}</option>`).join("");
-    root.querySelectorAll("[data-scenario]").forEach((b) => b.setAttribute("aria-pressed", b.dataset.scenario === S.scenario));
-    const q = `?escenario=${S.scenario}`;
-    try { history.replaceState(null, "", q + (params.get("vista") ? `&vista=${params.get("vista")}` : "")); } catch (_) { /* file:// may refuse it */ }
+    const sc = scene();
+    const closedCount = IS_LIVE ? countClosedToday(sc.closed, Date.now()) : DATA.closedToday.length;
+    root.querySelector(".totals").innerHTML = renderTotalsHtml(sc, closedCount);
+    const ps = sc.projects;
+    if (IS_LIVE && S.filter && !ps.some((p) => p._rawId === S.filter)) S.filter = "";
+    root.querySelector(".filter").innerHTML = renderFilterButtonsHtml(ps);
+    root.querySelector("select").innerHTML = renderFilterOptionsHtml(ps);
+    if (!IS_LIVE) {
+      root.querySelectorAll("[data-scenario]").forEach((b) => b.setAttribute("aria-pressed", b.dataset.scenario === S.scenario));
+      const q = `?escenario=${S.scenario}`;
+      try { history.replaceState(null, "", q + (params.get("vista") ? `&vista=${params.get("vista")}` : "")); } catch (_) { /* file:// may refuse it */ }
+    }
   };
 
   // A filter makes other projects recede, but it never hides someone who needs the user.
@@ -229,37 +565,68 @@
   };
 
   /* ── Worker detail ──────────────────────────────────────────────────── */
-  const progress = (w) => (w.steps ? `${w.steps[0]}/${w.steps[1]}` : "");
+  const renderSelectedPanel = () => {
+    if (!S.selected) return;
+    const w = byId(S.selected);
+    if (!w) { close(); return; }
+    panel.innerHTML = renderPanelHtml(w, scene(), Date.now(), {
+      isLive: IS_LIVE,
+      disconnected: S.disconnected,
+      openError: S.openError,
+      opening: S.opening,
+    });
+  };
+
   const open = (id) => {
     const w = byId(id); if (!w) return;
     if (panel.hidden) lastFocus = document.activeElement;
+    if (S.selected !== id) { S.openError = ""; S.opening = false; }
     S.selected = id;
-    const p = scene().projects.find((x) => x.id === w.project);
-    const kids = scene().workers.filter((x) => x.parent === id);
-    const row = (k, v, cls = "") => (v ? `<div><dt>${k}</dt><dd class="${cls}">${v}</dd></div>` : "");
-    panel.innerHTML = `
-      <button class="ghost close" data-close aria-label="Cerrar detalle">${icon("close")}</button>
-      <p class="p-kind">${KIND[w.kind]} <i>${w.alias}</i></p>
-      <h2 id="panel-title" tabindex="-1">${w.id}</h2>
-      <p class="p-state st-${w.state}">${mark(w.state)} ${stateText(w)}</p>
-      ${w.reason ? `<p class="p-reason">${w.reason}</p>` : ""}
-      <dl>
-        ${row("Proyecto", `${w.project} <i>${p.planet}</i>`)}
-        ${row("Avance", w.steps ? `${progress(w)} pasos` : "No informa pasos")}
-        ${row("En marcha", time(w.minutes))}
-        ${row("Te espera", w.waiting ? `hace ${time(w.waiting)}` : "")}
-        ${row("Depende de", w.parent, "mono")}
-        ${row("Revisa a", w.reviews, "mono")}
-        ${row("Dirige a", kids.map((x) => x.id).join(", "), "mono")}
-        ${row("Rama", w.branch, "mono")}
-      </dl>
-      <button class="primary" type="button">${icon("terminal", 20)} Abrir terminal</button>`;
+    renderSelectedPanel();
     panel.hidden = false;
     dock();
-    if (root.dataset.mode === "small") labels.querySelector(`[data-open="${id}"]`).scrollIntoView({ block: "start" });
+    if (root.dataset.mode === "small") {
+      const row = findRowById(id);
+      if (row) row.scrollIntoView({ block: "start" });
+    }
     markSelected();
     panel.querySelector("h2").focus({ preventScroll: true });
   };
+
+  const openTerminal = async () => {
+    if (!IS_LIVE || S.disconnected || S.opening || !S.selected) return;
+    const w = byId(S.selected);
+    if (!w || !w.live) return;
+    S.opening = true;
+    S.openError = "";
+    renderSelectedPanel();
+    const slug = w._rawId;
+    try {
+      const res = await fetch("/open", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ slug }),
+      });
+      let body = null;
+      try { body = await res.json(); } catch (_) { body = null; }
+      if (!res.ok || !body || !body.ok) {
+        S.openError = (body && typeof body.error === "string" && body.error) || "No se pudo abrir la terminal.";
+      }
+    } catch (_) {
+      S.openError = "No se pudo conectar con el servidor.";
+    } finally {
+      S.opening = false;
+      if (S.selected === slug && !panel.hidden) {
+        const hadBtnFocus = document.activeElement && panel.contains(document.activeElement);
+        renderSelectedPanel();
+        if (hadBtnFocus) {
+          const btn = panel.querySelector("[data-open-terminal]") || panel.querySelector("#panel-title");
+          if (btn) btn.focus({ preventScroll: true });
+        }
+      }
+    }
+  };
+
   // The detail takes the corner that covers the least: never the selected worker, nor another one that needs the user.
   const dock = () => {
     if (root.dataset.mode !== "wide") { delete panel.dataset.corner; return; }
@@ -278,8 +645,8 @@
   const close = () => {
     if (panel.hidden) return;
     const id = S.selected;
-    panel.hidden = true; S.selected = null; markSelected();
-    const back = lastFocus && lastFocus.isConnected ? lastFocus : labels.querySelector(`[data-open="${id}"]`);
+    panel.hidden = true; S.selected = null; S.openError = ""; S.opening = false; markSelected();
+    const back = lastFocus && lastFocus.isConnected ? lastFocus : findRowById(id);
     if (back) back.focus({ preventScroll: true });
   };
   const markSelected = () => root.querySelectorAll("[data-open],[data-body]").forEach((n) =>
@@ -287,7 +654,7 @@
 
   /* ── Map labels ─────────────────────────────────────────────────────── */
   const workerLabel = (w, extra = "") => `
-    <span class="l-name">${extra}<span class="slug">${w.id}</span> <i class="alias">${w.alias}</i></span>
+    <span class="l-name">${extra}<span class="slug">${w.id}</span>${w.alias ? ` <i class="alias">${w.alias}</i>` : ""}</span>
     <span class="l-state">${mark(w.state)}<span>${stateText(w)}</span>${w.steps && w.state !== "review" ? `<span class="num">${progress(w)}</span>` : ""}${time(w.minutes)}</span>
     ${attn(w) ? `<span class="l-reason">${w.reason}</span>` : ""}`;
 
@@ -336,7 +703,7 @@
     M.projects.push(project);
     if (ws.length === 1) project.side = Math.sign(spec.moons[ws[0].id].slot[0]);
     const data = (w) => ({ project: p.id, ...(w ? { body: w.id, open: w.id } : {}), ...(w ? attn(w) : hot) ? { attn: "" } : {} });
-    const models = {};
+    const models = Object.create(null);
     let orbits = "", reachX = 0;
     ws.forEach((w) => {
       const m = spec.moons[w.id]; if (!m) return;
@@ -370,7 +737,7 @@
     if (orbits) { const k = Math.ceil(reachX + 2); const n = sprite(el, orbits, k, "orbits", { project: p.id }); if (hot) n.dataset.attn = ""; }
     sprite(el, planetShape(p.planet, R, ang, page), Math.ceil(R * 1.1 + 2), `body planet ${ws.length ? "" : "quiet"}`, data());
     const meta = ws.length ? `${ws.length} ${ws.length === 1 ? "worker" : "workers"}` : p.ago;
-    place(`<span class="p-name">${p.id}</span><span class="p-meta"><i class="alias">${p.planet}</i><span>${meta}</span></span>`,
+    place(`<span class="p-name">${p.id}</span><span class="p-meta">${p.planet ? `<i class="alias">${p.planet}</i>` : ""}<span>${meta}</span></span>`,
       0, ws.length ? spec.name * u : R * (p.planet === "Urano" ? 1.6 : 1.15), 8, "b", { project: p.id, attn: hot, cls: `planet ${ws.length ? "" : "quiet"}`, into: lg });
   };
 
@@ -544,27 +911,49 @@
 
   /* ── Compact list ───────────────────────────────────────────────────── */
   const list = () => {
-    const sc = scene();
-    const rows = sorted().map((w) => `
-      <button class="row st-${w.state}" data-open="${w.id}" data-project="${w.project}"${attn(w) ? " data-attn" : ""}>
-        <svg class="row-body st-${w.state}" viewBox="-25 -25 50 50" width="44" height="44" aria-hidden="true">${shapeOf(w, w.kind === "verificador" ? 10 : 12, page)}</svg>
-        <span class="row-main"><span class="l-name"><span class="slug">${w.id}</span> <i class="alias">${w.alias}</i></span>
-          <span class="row-sub">${w.project}${w.parent ? `, de ${w.parent}` : ""}${w.reviews ? `, revisa ${w.reviews}` : ""}</span>
-          ${attn(w) ? `<span class="l-reason">${w.reason}</span>` : ""}</span>
-        <span class="row-side"><span class="l-state">${mark(w.state)}<span>${stateText(w)}</span></span><span>${w.steps ? `<span class="num">${progress(w)}</span>` : ""}${time(w.minutes)}</span></span>
-      </button>`).join("");
-    const quiet = sc.projects.filter((p) => p.hours > 0).map((p) => `<li data-project="${p.id}"><span class="slug">${p.id}</span> <i class="alias">${p.planet}</i><span class="ago">${p.ago}</span></li>`).join("");
-    labels.innerHTML = `<div class="list">
-      <section class="l-central"><svg width="28" height="28" viewBox="-14 -14 28 28" aria-hidden="true"><circle r="9" class="sun"/><circle r="13" class="corona"/></svg>
-        <div><p class="c-state"><b>Central</b> ${sc.central.state}</p><p class="c-order">“${sc.central.order}”</p></div></section>
-      ${rows ? `<section class="rows" aria-label="Workers">${rows}</section>` : '<p class="calm">Nadie trabajando. Todo en calma.</p>'}
-      <section class="sleep"><h2>Proyectos quietos</h2><ul>${quiet}</ul></section></div>`;
+    labels.innerHTML = renderListHtml(scene(), Date.now(), { isLive: IS_LIVE, page });
+  };
+
+  /* ── Focus & scroll preservation across live updates ────────────────── */
+  const captureFocus = () => {
+    const el = document.activeElement;
+    if (!el || !root || !root.contains(el)) return null;
+    if (panel.contains(el)) {
+      if (el.hasAttribute("data-close")) return { area: "panel", key: "close" };
+      if (el.hasAttribute("data-open-terminal")) return { area: "panel", key: "open-terminal" };
+      return { area: "panel", key: "title" };
+    }
+    if (el.matches("[data-open]")) return { area: "row", key: el.dataset.open };
+    if (el.matches("[data-filter]")) return { area: "filter", key: el.dataset.filter };
+    if (el.matches("select")) return { area: "select" };
+    if (el.matches("[data-jump]")) return { area: "jump", key: el.dataset.jump };
+    return null;
+  };
+
+  const restoreFocus = (saved) => {
+    if (!saved || !root) return;
+    let target = null;
+    if (saved.area === "panel" && !panel.hidden) {
+      if (saved.key === "close") target = panel.querySelector("[data-close]");
+      else if (saved.key === "open-terminal") target = panel.querySelector("[data-open-terminal]");
+      if (!target) target = panel.querySelector("#panel-title");
+    } else if (saved.area === "row") {
+      target = findRowById(saved.key);
+    } else if (saved.area === "filter") {
+      target = [...root.querySelectorAll("[data-filter]")].find((n) => n.dataset.filter === saved.key) || null;
+    } else if (saved.area === "select") {
+      target = root.querySelector("select");
+    } else if (saved.area === "jump") {
+      target = [...root.querySelectorAll("[data-jump]")].find((n) => n.dataset.jump === saved.key) || null;
+    }
+    if (target) target.focus({ preventScroll: true });
   };
 
   /* ── Layout choice ──────────────────────────────────────────────────── */
   // A half of the horizontal monitor (1280x1400) and a half of the vertical one (1440x1280) are both almost
   // square, so the window alone cannot tell them apart. In that range the monitor's own orientation decides.
   const pickMode = () => {
+    if (IS_LIVE) return "small";
     const forced = params.get("vista"); if (forced) return forced;
     const w = innerWidth, h = innerHeight, a = w / h;
     if (w < 640 || h < 460 || w * h < 480000) return "small";
@@ -609,7 +998,35 @@
     return hits;
   };
 
+  const renderLive = () => {
+    const prevList = labels.querySelector(".list");
+    const listScroll = prevList ? prevList.scrollTop : 0;
+    const panelScroll = panel ? panel.scrollTop : 0;
+    const focused = captureFocus();
+
+    updateNotice();
+    chrome();
+    draw("small", 0);
+
+    if (S.selected) {
+      if (byId(S.selected)) {
+        renderSelectedPanel();
+        panel.scrollTop = panelScroll;
+      } else {
+        close();
+      }
+    }
+
+    applyFilter();
+    markSelected();
+
+    const nextList = labels.querySelector(".list");
+    if (nextList) nextList.scrollTop = listScroll;
+    restoreFocus(focused);
+  };
+
   const render = () => {
+    if (IS_LIVE) { renderLive(); return; }
     chrome();
     const mode = pickMode();
     let hits = draw(mode, 0);
@@ -623,8 +1040,41 @@
     applyFilter(); markSelected(); if (!panel.hidden) dock(); motion();
   };
 
+  /* ── Live SSE connection ────────────────────────────────────────────── */
+  const connectEvents = () => {
+    const es = new EventSource("/events");
+    es.addEventListener("open", () => {
+      if (S.disconnected) {
+        S.disconnected = false;
+        renderLive();
+      }
+    });
+    es.addEventListener("state", (ev) => {
+      let raw;
+      try { raw = JSON.parse(ev.data); } catch (_) { return; }
+      S.disconnected = false;
+      S.liveScene = adaptLiveState(raw, Date.now());
+      renderLive();
+    });
+    es.addEventListener("source", (ev) => {
+      let info;
+      try { info = JSON.parse(ev.data); } catch (_) { return; }
+      const unavailable = info && info.available === false;
+      if (S.sourceUnavailable !== unavailable) {
+        S.sourceUnavailable = unavailable;
+        updateNotice();
+      }
+    });
+    es.addEventListener("error", () => {
+      if (!S.disconnected) {
+        S.disconnected = true;
+        renderLive();
+      }
+    });
+  };
+
   /* ── Motion: one loop, 30 fps at most, off when hidden or when reduced motion is on ── */
-  const calm = matchMedia("(prefers-reduced-motion: reduce)");
+  const calm = HAS_DOM && typeof matchMedia === "function" ? matchMedia("(prefers-reduced-motion: reduce)") : { matches: false, addEventListener() {} };
   let raf = 0, last = 0, sim = 0, pace = 1, pointer = null;
   // The sky holds still while the user is about to pick something.
   const holding = () => {
@@ -653,10 +1103,34 @@
     if (calm.matches) { seek(0, true); M.glows.forEach((n) => { n.style.opacity = 1; }); } else if (!document.hidden) raf = requestAnimationFrame(loop);
   };
 
+  const tickClocks = () => {
+    if (document.hidden || !root) return;
+    const nowMs = Date.now();
+    root.querySelectorAll("[data-min]").forEach((n) => { n.textContent = clock(+n.dataset.min); });
+    root.querySelectorAll("[data-since-ms]").forEach((n) => {
+      const ms = Number(n.dataset.sinceMs);
+      if (Number.isFinite(ms)) n.textContent = formatDuration(ms, nowMs);
+    });
+    root.querySelectorAll("[data-ago-ms]").forEach((n) => {
+      const ms = Number(n.dataset.agoMs);
+      if (Number.isFinite(ms)) n.textContent = formatAgo(ms, nowMs);
+    });
+    if (IS_LIVE && S.liveScene) {
+      const closedEl = root.querySelector(".closed-total b");
+      if (closedEl) closedEl.textContent = String(countClosedToday(S.liveScene.closed, nowMs));
+    }
+  };
+
   const mount = (p) => {
     page = p; build();
     root.addEventListener("pointermove", (e) => { pointer = { x: e.clientX, y: e.clientY }; });
     document.documentElement.addEventListener("pointerleave", () => { pointer = null; });
+    if (IS_LIVE) {
+      renderLive();
+      connectEvents();
+      setInterval(tickClocks, 15000);
+      return;
+    }
     let size = "", wait = 0;
     const onSize = () => {
       const now = `${innerWidth}x${innerHeight}x${screen.width}x${screen.height}x${devicePixelRatio}`;
@@ -668,12 +1142,21 @@
     document.fonts.ready.then(render);
     document.addEventListener("visibilitychange", motion);
     calm.addEventListener("change", motion);
-    setInterval(() => { if (!document.hidden) root.querySelectorAll("[data-min]").forEach((n) => { n.textContent = clock(+n.dataset.min); }); }, 15000);
+    setInterval(tickClocks, 15000);
   };
 
-  window.Galaxy = {
+  const api = {
     mount, cluster, place, glow, mark, stateText, sorted, attn, f, rad, shapeOf, planetShape, PLANETS, SHARED_DEFS,
-    get closed() { return DATA.closedToday; },
+    escapeHtml, adaptLiveState, formatDuration, formatAgo, isSameLocalDay, countClosedToday, liveTitle,
+    renderTotalsHtml, renderFilterButtonsHtml, renderFilterOptionsHtml, renderListHtml, renderPanelHtml,
+    STATE,
+    get closed() { return IS_LIVE ? (S.liveScene ? S.liveScene.closed : []) : (DATA ? DATA.closedToday : []); },
     check(t) { cancelAnimationFrame(raf); seek(t); return collisions(); }, // used by the screenshots script
   };
-})();
+
+  if (typeof module !== "undefined" && module.exports) {
+    module.exports = api;
+  } else if (global) {
+    global.Galaxy = api;
+  }
+})(typeof window !== "undefined" ? window : globalThis);

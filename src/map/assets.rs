@@ -1,0 +1,90 @@
+use std::borrow::Cow;
+
+pub const LIVE_PAGE_TITLE: &str = "Galaxia de agentes";
+
+const INDEX_HTML_RAW: &str = include_str!("../../web/map/index.html");
+const PAGE_JS: &str = include_str!("../../web/map/page.js");
+const TOKENS_CSS: &str = include_str!("../../web/map/shared/tokens.css");
+const PLANETS_CSS: &str = include_str!("../../web/map/shared/planets.css");
+const GALAXY_CSS: &str = include_str!("../../web/map/shared/galaxy.css");
+const GALAXY_JS: &str = include_str!("../../web/map/shared/galaxy.js");
+
+pub struct StaticAsset {
+    pub content_type: &'static str,
+    pub body: Cow<'static, str>,
+}
+
+pub fn live_index_html() -> String {
+    INDEX_HTML_RAW
+        .replacen(
+            "<html lang=\"es\">",
+            "<html lang=\"es\" data-live=\"1\">",
+            1,
+        )
+        .replacen(
+            "<title>Galaxia</title>",
+            &format!("<title>{LIVE_PAGE_TITLE}</title>"),
+            1,
+        )
+        .replacen("<script src=\"shared/data.js\"></script>\n", "", 1)
+        .replacen("<script src=\"shared/data.js\"></script>", "", 1)
+}
+
+pub fn asset_for_path(path: &str) -> Option<StaticAsset> {
+    match path {
+        "/" => Some(StaticAsset {
+            content_type: "text/html; charset=utf-8",
+            body: Cow::Owned(live_index_html()),
+        }),
+        "/page.js" => Some(StaticAsset {
+            content_type: "application/javascript; charset=utf-8",
+            body: Cow::Borrowed(PAGE_JS),
+        }),
+        "/shared/tokens.css" => Some(StaticAsset {
+            content_type: "text/css; charset=utf-8",
+            body: Cow::Borrowed(TOKENS_CSS),
+        }),
+        "/shared/planets.css" => Some(StaticAsset {
+            content_type: "text/css; charset=utf-8",
+            body: Cow::Borrowed(PLANETS_CSS),
+        }),
+        "/shared/galaxy.css" => Some(StaticAsset {
+            content_type: "text/css; charset=utf-8",
+            body: Cow::Borrowed(GALAXY_CSS),
+        }),
+        "/shared/galaxy.js" => Some(StaticAsset {
+            content_type: "application/javascript; charset=utf-8",
+            body: Cow::Borrowed(GALAXY_JS),
+        }),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_live_index_html_has_live_flag_title_and_no_inline_script_or_demo_data() {
+        let html = live_index_html();
+        assert!(html.contains("<html lang=\"es\" data-live=\"1\">"));
+        assert!(html.contains("<title>Galaxia de agentes</title>"));
+        assert!(!html.contains("shared/data.js"));
+        assert!(html.contains("<script src=\"shared/galaxy.js\"></script>"));
+        assert!(html.contains("<script src=\"page.js\"></script>"));
+        // Verify zero inline <script> tags so CSP `script-src 'self'` holds strictly.
+        for chunk in html.split("<script").skip(1) {
+            let tag = chunk.split('>').next().unwrap_or("");
+            assert!(
+                tag.contains("src=\""),
+                "unexpected inline script tag in live index.html: <script{tag}>"
+            );
+        }
+        assert!(asset_for_path("/shared/data.js").is_none());
+        assert!(asset_for_path("/page.js").is_some());
+        assert!(asset_for_path("/shared/galaxy.js").is_some());
+        assert!(asset_for_path("/shared/tokens.css").is_some());
+        assert!(asset_for_path("/shared/planets.css").is_some());
+        assert!(asset_for_path("/shared/galaxy.css").is_some());
+    }
+}

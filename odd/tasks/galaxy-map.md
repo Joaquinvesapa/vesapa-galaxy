@@ -61,9 +61,9 @@ fed by the real Central, projects and workers, updated live, with a click that t
 - Done when: the output matches `vesapa-galaxy ls` and `hc ls` on the real machine, and contains no prompt or `argv`.
 
 ### Phase 2: live window
-- [ ] Server, event stream, token, exit with the last window, open or focus the window.
-- [ ] Page reads live state instead of `data.js` and shows "disconnected" when the server is gone.
-- [ ] The existing list view with real workers, and "Abrir terminal" through `herdr-app do pane.focus`, or `terminal.peek` when it has no pane.
+- [x] Server, event stream, token, exit with the last window, open or focus the window.
+- [x] Page reads live state instead of `data.js` and shows "disconnected" when the server is gone.
+- [x] The existing list view with real workers, and "Abrir terminal" through `herdr-app do pane.focus`, or `terminal.peek` when it has no pane.
 - Done when: spawning, blocking and closing a real worker shows up without reloading, and the click lands on it. Security checks pass in an independent review.
 - **First useful version.**
 
