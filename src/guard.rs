@@ -79,7 +79,15 @@ impl RunLock {
     pub(crate) fn worktrees(paths: &Paths) -> Result<Self> {
         ensure_private_dir(&paths.locks_dir())?;
         // No slug starts with a dot
-        lock_file(&paths.locks_dir().join(".worktrees.lock")).map(|file| Self { _file: file })
+        let path = paths.locks_dir().join(".worktrees.lock");
+        let file = open_lock_file(&path)?;
+        if matches!(file.try_lock(), Err(TryLockError::WouldBlock)) {
+            eprintln!("waiting: another command is looking at or changing git worktrees");
+        }
+        // Harmless if it is already ours
+        file.lock()
+            .with_context(|| format!("failed to lock {}", path.display()))?;
+        Ok(Self { _file: file })
     }
 
     /// `None` when somebody else is spawning or closing this run.
