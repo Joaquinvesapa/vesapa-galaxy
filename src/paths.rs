@@ -86,6 +86,10 @@ impl Paths {
     pub fn map_server_file(&self) -> PathBuf {
         self.data_dir.join("map-server.json")
     }
+
+    pub fn map_server_lock_file(&self) -> PathBuf {
+        self.data_dir.join("map-server.lock")
+    }
 }
 
 fn default_xdg_dir(env_key: &str, fallback: &Path) -> PathBuf {

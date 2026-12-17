@@ -447,3 +447,67 @@ test("live page switches document.title on disconnect and restores it on reconne
   assert.equal(doc.title, "Galaxia de agentes");
   assert.equal(notice.hidden, true);
 });
+
+test("prototype property names in ask, state, role, or mark never render native code", () => {
+  const nowMs = Date.parse("2026-12-17T12:00:00Z");
+  const protoKeys = ["toString", "constructor", "__proto__", "valueOf", "hasOwnProperty"];
+
+  const workers = protoKeys.map((key, i) => ({
+    slug: `w-proto-${i}`,
+    project: key,
+    role: key,
+    state: "needs",
+    ask: key,
+    message: "ok",
+    live: true,
+    created_at: "2026-12-17T11:50:00Z",
+  }));
+  // Also test prototype names in `state` itself.
+  workers.push({
+    slug: "w-proto-state",
+    project: "constructor",
+    role: "toString",
+    state: "constructor",
+    ask: "toString",
+    message: "ignored",
+    live: false,
+    created_at: "2026-12-17T11:50:00Z",
+  });
+
+  const adapted = Galaxy.adaptLiveState(
+    {
+      generated_at: "2026-12-17T12:00:00Z",
+      centrals: [{ terminal: "t1", state: "toString", order: null }],
+      projects: [{ id: "constructor", last_activity: "2026-12-17T11:00:00Z" }],
+      workers,
+      closed: [],
+    },
+    nowMs
+  );
+
+  for (let i = 0; i < protoKeys.length; i++) {
+    const w = adapted.workers[i];
+    assert.equal(Galaxy.stateText(w), "te necesita");
+    assert.equal(w.kind, "worker");
+  }
+  const badStateWorker = adapted.workers.find((w) => w._rawId === "w-proto-state");
+  assert.equal(badStateWorker.state, "stopped");
+  assert.equal(Galaxy.stateText(badStateWorker), "se detuvo sin informe");
+
+  const listHtml = Galaxy.renderListHtml(adapted, nowMs, { isLive: true });
+  assert.equal(listHtml.includes("native code"), false);
+  assert.equal(listHtml.includes("function "), false);
+
+  for (const w of adapted.workers) {
+    const panelHtml = Galaxy.renderPanelHtml(w, adapted, nowMs, {
+      isLive: true,
+      disconnected: false,
+    });
+    assert.equal(panelHtml.includes("native code"), false);
+    assert.equal(panelHtml.includes("function "), false);
+  }
+
+  // `mark()` itself must not return inherited properties.
+  assert.equal(Galaxy.mark("toString").includes("native code"), false);
+  assert.equal(Galaxy.mark("constructor").includes("function"), false);
+});

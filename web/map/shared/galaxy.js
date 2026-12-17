@@ -6,6 +6,7 @@
   const DATA = HAS_DOM ? window.GALAXY_DATA : null;
   const params = HAS_DOM ? new URLSearchParams(location.search) : new URLSearchParams();
 
+  const hasOwn = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
   const STATE = {
     needs: { label: "te necesita", rank: 0 },
     error: { label: "con error", rank: 1 },
@@ -19,6 +20,14 @@
     auth: "necesita que inicies sesión",
   };
   const KIND = { lider: "Líder", worker: "Worker", verificador: "Verificador" };
+  const MARK_SVG = {
+    working: '<circle cx="6" cy="6" r="4" fill="currentColor"/>',
+    needs: '<path d="M6 0 12 6 6 12 0 6Z" fill="currentColor"/>',
+    stopped: '<path d="M6 1.5 10.5 6 6 10.5 1.5 6Z" fill="none" stroke="currentColor" stroke-width="1.8"/>',
+    review: '<circle cx="6" cy="6" r="4.5" fill="none" stroke="currentColor" stroke-width="2"/>',
+    error: '<path d="M1 1h10v10H1Z" fill="currentColor"/>',
+    closed: '<path d="M6 0 7.2 4.8 12 6 7.2 7.2 6 12 4.8 7.2 0 6 4.8 4.8Z" fill="currentColor"/>',
+  };
   const BANDS = ["ahora", "hoy", "esta semana", "más lejos"];
   const ICON = {
     terminal: "M128,128a8,8,0,0,1-3,6.25l-40,32a8,8,0,1,1-10-12.5L107.19,128,75,102.25a8,8,0,1,1,10-12.5l40,32A8,8,0,0,1,128,128Zm48,24H136a8,8,0,0,0,0,16h40a8,8,0,0,0,0-16Zm56-96V200a16,16,0,0,1-16,16H40a16,16,0,0,1-16-16V56A16,16,0,0,1,40,40H216A16,16,0,0,1,232,56ZM216,200V56H40V200H216Z",
@@ -116,9 +125,10 @@
       const rawProject = rw && rw.project != null ? String(rw.project) : "";
       const rawParent = rw && rw.parent != null ? String(rw.parent) : "";
       const rawReviews = rw && rw.reviews != null ? String(rw.reviews) : "";
-      const state = rw && Object.prototype.hasOwnProperty.call(STATE, rw.state) ? rw.state : "stopped";
+      const state = rw && hasOwn(STATE, rw.state) ? rw.state : "stopped";
       const kind = mapRoleToKind(rw && rw.role);
-      const ask = state === "needs" ? (ASK_LABEL[rw && rw.ask] || STATE.needs.label) : "";
+      const rawAsk = rw && rw.ask;
+      const ask = state === "needs" ? (hasOwn(ASK_LABEL, rawAsk) ? ASK_LABEL[rawAsk] : STATE.needs.label) : "";
       const reason = (state === "needs" || state === "error") && rw && rw.message ? escapeHtml(rw.message) : "";
       return {
         _rawId: rawSlug,
@@ -199,7 +209,8 @@
   };
 
   /* ── App state ──────────────────────────────────────────────────────── */
-  const defaultScenario = DATA && DATA.scenarios && DATA.scenarios[params.get("escenario")] ? params.get("escenario") : "trabajando";
+  const scenarioParam = params.get("escenario");
+  const defaultScenario = DATA && DATA.scenarios && hasOwn(DATA.scenarios, scenarioParam) ? scenarioParam : "trabajando";
   const S = {
     scenario: defaultScenario,
     filter: "",
@@ -236,14 +247,7 @@
 
   // Small state mark for text: disc, diamond, outlined diamond, ring, square. Never only a color.
   const mark = (state) => {
-    const d = {
-      working: '<circle cx="6" cy="6" r="4" fill="currentColor"/>',
-      needs: '<path d="M6 0 12 6 6 12 0 6Z" fill="currentColor"/>',
-      stopped: '<path d="M6 1.5 10.5 6 6 10.5 1.5 6Z" fill="none" stroke="currentColor" stroke-width="1.8"/>',
-      review: '<circle cx="6" cy="6" r="4.5" fill="none" stroke="currentColor" stroke-width="2"/>',
-      error: '<path d="M1 1h10v10H1Z" fill="currentColor"/>',
-      closed: '<path d="M6 0 7.2 4.8 12 6 7.2 7.2 6 12 4.8 7.2 0 6 4.8 4.8Z" fill="currentColor"/>',
-    }[state];
+    const d = hasOwn(MARK_SVG, state) ? MARK_SVG[state] : "";
     return `<svg class="mark st-${state}" width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">${d}</svg>`;
   };
 
@@ -407,7 +411,7 @@
 
     return `
       <button class="ghost close" data-close aria-label="Cerrar detalle">${icon("close")}</button>
-      <p class="p-kind">${KIND[w.kind]}${w.alias ? ` <i>${w.alias}</i>` : ""}</p>
+      <p class="p-kind">${hasOwn(KIND, w.kind) ? KIND[w.kind] : KIND.worker}${w.alias ? ` <i>${w.alias}</i>` : ""}</p>
       <h2 id="panel-title" tabindex="-1">${w.id}</h2>
       <p class="p-state st-${w.state}">${mark(w.state)} ${stateText(w)}</p>
       ${w.reason ? `<p class="p-reason">${w.reason}</p>` : ""}
@@ -699,7 +703,7 @@
     M.projects.push(project);
     if (ws.length === 1) project.side = Math.sign(spec.moons[ws[0].id].slot[0]);
     const data = (w) => ({ project: p.id, ...(w ? { body: w.id, open: w.id } : {}), ...(w ? attn(w) : hot) ? { attn: "" } : {} });
-    const models = {};
+    const models = Object.create(null);
     let orbits = "", reachX = 0;
     ws.forEach((w) => {
       const m = spec.moons[w.id]; if (!m) return;

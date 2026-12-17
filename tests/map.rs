@@ -1305,3 +1305,91 @@ fn test_map_hanging_hc_snapshot_times_out_and_server_still_exits() {
         }
     }
 }
+
+#[test]
+fn test_map_concurrent_launches_serialize_and_share_single_server() {
+    for use_ephemeral_port in [false, true] {
+        let tmp = TempDir::new().unwrap();
+        let hc = write_executable(
+            tmp.path(),
+            "stub-hc-concurrent",
+            "#!/usr/bin/env sh\nprintf '%s\\n' '{\"seq\":1,\"terminals\":[]}'\nexec sleep 60\n",
+        );
+
+        let port_arg = if use_ephemeral_port { 0 } else { free_port() };
+
+        // Hold read lock on STUB_EXEC_LOCK while spawning both processes simultaneously.
+        let mut cmd_a = map_cmd(tmp.path(), &hc);
+        cmd_a
+            .env("VESAPA_GALAXY_MAP_STARTUP_MS", "20000")
+            .arg("--port")
+            .arg(port_arg.to_string())
+            .arg("--no-open");
+        let mut cmd_b = map_cmd(tmp.path(), &hc);
+        cmd_b
+            .env("VESAPA_GALAXY_MAP_STARTUP_MS", "20000")
+            .arg("--port")
+            .arg(port_arg.to_string())
+            .arg("--no-open");
+
+        let (child_a, child_b) = {
+            let _read_guard = STUB_EXEC_LOCK.read().unwrap();
+            let a = cmd_a
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let b = cmd_b
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            (a, b)
+        };
+
+        let out_a = child_a.wait_with_output().unwrap();
+        let out_b = child_b.wait_with_output().unwrap();
+
+        assert!(
+            out_a.status.success(),
+            "first concurrent launch (ephemeral={use_ephemeral_port}) failed:\n{}",
+            String::from_utf8_lossy(&out_a.stderr)
+        );
+        assert!(
+            out_b.status.success(),
+            "second concurrent launch (ephemeral={use_ephemeral_port}) failed:\n{}",
+            String::from_utf8_lossy(&out_b.stderr)
+        );
+
+        let url_a = String::from_utf8_lossy(&out_a.stdout).trim().to_string();
+        let url_b = String::from_utf8_lossy(&out_b.stdout).trim().to_string();
+        assert_eq!(
+            url_a, url_b,
+            "both concurrent launches must reuse the same server URL (ephemeral={use_ephemeral_port})"
+        );
+
+        let rec = read_server_record(tmp.path());
+        let server_pid = rec["pid"].as_u64().unwrap() as u32;
+        let _guard = PidCleanupGuard { pid: server_pid };
+        let actual_port = rec["port"].as_u64().unwrap() as u16;
+        let token = rec["token"].as_str().unwrap();
+        assert_eq!(url_a, format!("http://127.0.0.1:{actual_port}/?k={token}"));
+        assert!(proc_alive(server_pid));
+
+        // Lock file must have mode 0600 and must NEVER be inherited by the detached server.
+        let lock_path = tmp.path().join("data/map-server.lock");
+        let lock_mode = fs::metadata(&lock_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(lock_mode, 0o600, "map-server.lock must be mode 0600");
+
+        let lock_canon = fs::canonicalize(&lock_path).unwrap();
+        let fd_dir = format!("/proc/{server_pid}/fd");
+        for entry in fs::read_dir(&fd_dir).unwrap().flatten() {
+            if let Ok(target) = fs::read_link(entry.path()) {
+                assert_ne!(
+                    target, lock_canon,
+                    "detached server {server_pid} must not inherit map-server.lock fd"
+                );
+            }
+        }
+    }
+}
