@@ -1401,7 +1401,7 @@ pub(crate) fn utc_now_rfc3339() -> String {
     format_unix_secs_rfc3339(secs)
 }
 
-fn format_unix_secs_rfc3339(unix_secs: u64) -> String {
+pub(crate) fn format_unix_secs_rfc3339(unix_secs: u64) -> String {
     let days = (unix_secs / 86_400) as i64;
     let secs_of_day = unix_secs % 86_400;
     let hour = secs_of_day / 3_600;

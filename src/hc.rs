@@ -1,8 +1,9 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 /// Thin, testable wrapper around the `herdr-core` (`hc`) CLI.
 #[derive(Debug, Clone)]
@@ -94,6 +95,76 @@ pub struct HcTerminalDetail {
 struct HcLsResponse {
     #[serde(default)]
     terminals: Vec<HcTerminalSummary>,
+}
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn deserialize_labels<'de, D>(
+    deserializer: D,
+) -> std::result::Result<BTreeMap<String, String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw: Option<BTreeMap<String, Option<String>>> = Option::deserialize(deserializer)?;
+    Ok(raw
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(k, v)| v.map(|val| (k, val)))
+        .collect())
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HcEventStatus {
+    #[serde(default)]
+    pub app: Option<String>,
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub msg: Option<String>,
+}
+
+/// Narrow projection of a terminal in an `hc events` snapshot.
+///
+/// Intentionally omits `argv` and `foreground` (which contain full prompts and environment paths)
+/// so they are never deserialized or echoed in output or error messages.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HcEventTerminal {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub address: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub parent: Option<String>,
+    #[serde(default)]
+    pub pid: Option<i64>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_labels")]
+    pub labels: BTreeMap<String, String>,
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub status: Option<HcEventStatus>,
+    #[serde(default)]
+    pub status_ms: Option<i64>,
+    #[serde(default)]
+    pub created_ms: Option<i64>,
+    #[serde(default)]
+    pub turn: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HcEventsSnapshot {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    terminals: Vec<HcEventTerminal>,
 }
 
 impl HcClient {
@@ -202,6 +273,75 @@ impl HcClient {
         Ok(())
     }
 
+    /// Reads only the first JSON line (full snapshot) from `hc events`, then kills and reaps
+    /// the streaming child process.
+    pub fn events_snapshot(&self) -> Result<Vec<HcEventTerminal>> {
+        let mut cmd = Command::new(&self.bin);
+        cmd.arg("events")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("failed to execute `{} events`", self.bin))?;
+
+        let stdout = child
+            .stdout
+            .take()
+            .with_context(|| format!("failed to capture stdout of `{} events`", self.bin))?;
+        let mut reader = BufReader::new(stdout);
+        let mut line = Vec::new();
+        let read_res = reader.read_until(b'\n', &mut line);
+        drop(reader);
+
+        if let Err(err) = read_res {
+            drop(child.stderr.take());
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err)
+                .with_context(|| format!("failed to read snapshot from `{} events`", self.bin));
+        }
+
+        if line.is_empty() {
+            let mut stderr_buf = Vec::new();
+            if let Some(mut stderr) = child.stderr.take() {
+                let _ = stderr.read_to_end(&mut stderr_buf);
+            }
+            let status = child
+                .wait()
+                .with_context(|| format!("failed to wait on `{} events`", self.bin))?;
+            if !status.success() {
+                let stderr = String::from_utf8_lossy(&stderr_buf).trim().to_string();
+                let detail = if stderr.is_empty() {
+                    format!("exit status {status}")
+                } else {
+                    stderr
+                };
+                bail!("`{} events` failed ({status}): {detail}", self.bin);
+            }
+            bail!("`{} events` exited without printing a snapshot", self.bin);
+        }
+
+        drop(child.stderr.take());
+        let _ = child.kill();
+        let _ = child.wait();
+
+        self.parse_events_snapshot(&line)
+    }
+
+    fn parse_events_snapshot(&self, line: &[u8]) -> Result<Vec<HcEventTerminal>> {
+        let snapshot: HcEventsSnapshot = serde_json::from_slice(line).map_err(|err| {
+            anyhow!(
+                "failed to parse `{} events` JSON snapshot (line {}, column {})",
+                self.bin,
+                err.line(),
+                err.column()
+            )
+        })?;
+        Ok(snapshot.terminals)
+    }
+
     fn exec(&self, mut cmd: Command, subcmd: &str) -> Result<Output> {
         let output = cmd
             .output()
@@ -260,6 +400,9 @@ case "$1" in
   get)
     echo '{{"address":"t10f","agent":"agy","cwd":"/tmp/wt","name":"demo","parent":"t74","state":"live","status":{{"app":"antigravity","msg":"Trust this folder?","state":"blocked"}},"turn":0,"labels":{{"galaxy":"1","slug":"demo"}}}}'
     ;;
+  events)
+    echo '{{"seq":1,"terminals":[{{"address":"t10f","name":"demo","state":"live","turn":1}}]}}'
+    ;;
   read)
     echo "line 1"
     echo "line 2"
@@ -309,6 +452,9 @@ esac
         assert!(screen.contains("line 2"));
         hc.kill("demo").unwrap();
         hc.rm("demo").unwrap();
+        let snap = hc.events_snapshot().unwrap();
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].address, "t10f");
 
         let calls = fs::read_to_string(&log_file).unwrap();
         assert!(calls.contains("keys demo enter"));
@@ -324,5 +470,36 @@ esac
         assert_eq!(hc.bin(), "hc");
         let err = hc.keys("demo", &[]).unwrap_err().to_string();
         assert!(err.contains("at least one key"));
+    }
+
+    #[test]
+    fn test_hc_events_snapshot_omits_argv_foreground_and_handles_nulls() {
+        let hc = HcClient::new("hc".to_string());
+        let raw = br#"{"seq":42,"terminals":[{"address":"t1","name":null,"parent":null,"pid":1234,"cwd":"/tmp/work","labels":{"galaxy":"1","repo":"demo"},"state":"live","status":{"app":"antigravity","state":"blocked","kind":"permission","msg":"Allow?"},"status_ms":1797483600000,"created_ms":1797480000000,"turn":1,"argv":["agy","-i","SECRET_PROMPT"],"foreground":{"cmd":"agy","args":["SECRET_FG"]}},{"address":"t2","status":null,"labels":null}]}"#;
+        let terminals = hc.parse_events_snapshot(raw).unwrap();
+        assert_eq!(terminals.len(), 2);
+        assert_eq!(terminals[0].address, "t1");
+        assert_eq!(terminals[0].name, None);
+        assert_eq!(terminals[0].pid, Some(1234));
+        assert_eq!(
+            terminals[0].status.as_ref().and_then(|s| s.kind.as_deref()),
+            Some("permission")
+        );
+        assert_eq!(terminals[0].status_ms, Some(1_797_483_600_000));
+        assert_eq!(terminals[0].created_ms, Some(1_797_480_000_000));
+        assert_eq!(terminals[1].address, "t2");
+        assert_eq!(terminals[1].status, None);
+        assert!(terminals[1].labels.is_empty());
+    }
+
+    #[test]
+    fn test_hc_events_snapshot_malformed_json_does_not_leak_secrets() {
+        let hc = HcClient::new("hc".to_string());
+        let raw = br#"{"seq":1,"terminals":[{"address":"t1","argv":["TOP_SECRET_ARGV"],"foreground":"TOP_SECRET_FG","turn":"not_a_number"}]}"#;
+        let err = hc.parse_events_snapshot(raw).unwrap_err().to_string();
+        assert!(err.contains("events"));
+        assert!(!err.contains("TOP_SECRET_ARGV"));
+        assert!(!err.contains("TOP_SECRET_FG"));
+        assert!(!err.contains("not_a_number"));
     }
 }
