@@ -172,7 +172,7 @@ button.label:hover .slug, .label.selected .slug { text-decoration: underline; te
 .c-ago { color: var(--subtle); } .c-sum { color: var(--text); text-wrap: balance; }
 .alert .central .c-order, .alert .central .c-name { color: var(--subtle); }
 
-.xl .c-order { font-size: var(--fs-h4); line-height: var(--lh-h4); } .xl .c-state, .xl .c-ago { font-size: var(--fs-body); }
+.xl .c-order { font-size: var(--fs-h4); line-height: var(--lh-h4); } .xl .c-state, .xl .c-sum, .xl .c-ago { font-size: var(--fs-body); }
 
 /* Detail */
 .panel { position: fixed; z-index: 5; width: 380px; max-height: calc(100% - 160px); overflow: auto; padding: var(--s-4); background: var(--surface); border-top: 2px solid var(--text); box-shadow: var(--shadow-level-2); }
