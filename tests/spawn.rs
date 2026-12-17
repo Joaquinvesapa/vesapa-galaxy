@@ -2456,7 +2456,10 @@ fn test_spawn_reviews_starts_from_target_branch_labels_meta_and_renders_verifier
         "expected commit range {expected_range} in prompt:\n{prompt}"
     );
     assert!(prompt.contains("Do not fix"), "{prompt}");
-    assert!(prompt.contains("PASS") && prompt.contains("FAIL"), "{prompt}");
+    assert!(
+        prompt.contains("PASS") && prompt.contains("FAIL"),
+        "{prompt}"
+    );
     assert!(prompt.contains("evidence"), "{prompt}");
     assert!(
         !prompt.contains(&impl_report),

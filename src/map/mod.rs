@@ -129,6 +129,7 @@ pub struct WorkerEntry {
     pub terminal: Option<String>,
     pub live: bool,
     pub parent: Option<String>,
+    pub reviews: Option<String>,
     pub central: Option<String>,
     pub state: WorkerState,
     pub ask: Option<String>,
@@ -358,6 +359,11 @@ pub fn build_map_state(input: &MapInput) -> MapState {
             .and_then(|addr| worker_slug_by_addr.get(addr).copied())
             .filter(|&p_slug| p_slug != slug.as_str())
             .map(str::to_string);
+        let reviews = meta
+            .and_then(|m| non_empty(m.reviews.as_deref()))
+            .or_else(|| term.and_then(|t| non_empty(t.labels.get("reviews").map(String::as_str))))
+            .filter(|&r_slug| r_slug != slug.as_str())
+            .map(str::to_string);
         let central = resolve_central(
             term.map(|t| t.address.as_str()),
             parent_addr,
@@ -393,6 +399,7 @@ pub fn build_map_state(input: &MapInput) -> MapState {
             terminal,
             live,
             parent,
+            reviews,
             central,
             state,
             ask,
@@ -1402,7 +1409,11 @@ mod tests {
             "3",
             "1.5/3",
         ] {
-            assert_eq!(parse_progress(bad), None, "bad progress must be None: {bad:?}");
+            assert_eq!(
+                parse_progress(bad),
+                None,
+                "bad progress must be None: {bad:?}"
+            );
         }
 
         let mut working_full = make_galaxy_terminal(
@@ -1445,5 +1456,52 @@ mod tests {
             "7/7 does not mean finished"
         );
         assert_eq!(by_slug["w-bad"].steps, None);
+    }
+
+    #[test]
+    fn test_reviews_field_from_meta_or_label_and_ignores_self() {
+        let mut from_label = make_galaxy_terminal(
+            "t1",
+            Some("ver-label"),
+            Some("live"),
+            status("working", None, None),
+            Some(1),
+        );
+        from_label
+            .labels
+            .insert("reviews".to_string(), "target-a".to_string());
+
+        let mut self_rev = make_galaxy_terminal(
+            "t2",
+            Some("ver-self"),
+            Some("live"),
+            status("working", None, None),
+            Some(1),
+        );
+        self_rev
+            .labels
+            .insert("reviews".to_string(), "ver-self".to_string());
+
+        let mut meta_ver = make_meta("ver-meta", "vesapa-galaxy", "2026-12-17T11:00:00Z", None);
+        meta_ver.reviews = Some("gone-run".to_string());
+
+        let map = build_map_state(&MapInput {
+            now_unix_secs: NOW_SECS,
+            brain_dir: PathBuf::from("/brain"),
+            brain_projects: vec![],
+            terminals: vec![from_label, self_rev],
+            disk_runs: vec![DiskRun {
+                slug: "ver-meta".to_string(),
+                meta: Some(meta_ver),
+                has_report: false,
+            }],
+            central_orders: BTreeMap::new(),
+        });
+
+        let by_slug: HashMap<&str, &WorkerEntry> =
+            map.workers.iter().map(|w| (w.slug.as_str(), w)).collect();
+        assert_eq!(by_slug["ver-label"].reviews.as_deref(), Some("target-a"));
+        assert_eq!(by_slug["ver-self"].reviews, None);
+        assert_eq!(by_slug["ver-meta"].reviews.as_deref(), Some("gone-run"));
     }
 }

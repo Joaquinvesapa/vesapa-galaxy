@@ -1944,9 +1944,13 @@ mod tests {
     #[test]
     fn test_leader_agy_permission_patterns_match_safe_and_reject_unsafe_commands() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let raw_settings =
-            agy_settings_for_child(tmp.path(), "my-lead", Some("t74"), RoleKind::SubOrchestrator)
-                .unwrap();
+        let raw_settings = agy_settings_for_child(
+            tmp.path(),
+            "my-lead",
+            Some("t74"),
+            RoleKind::SubOrchestrator,
+        )
+        .unwrap();
         let parsed: Value = serde_json::from_str(&raw_settings).unwrap();
         let rules: Vec<String> = parsed["permissions"]["allow"]
             .as_array()

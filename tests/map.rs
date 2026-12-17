@@ -1594,3 +1594,106 @@ done
     assert_eq!(v3["workers"][0]["steps"], serde_json::json!([7, 7]));
     assert_eq!(v3["workers"][0]["state"], "working");
 }
+
+#[test]
+fn test_map_verifiers_expose_reviews_and_receive_probe_aliases() {
+    let tmp = TempDir::new().unwrap();
+    let snap = serde_json::json!({
+        "seq": 1,
+        "terminals": [
+            {
+                "address": "t1",
+                "name": "feat-impl",
+                "labels": {
+                    "galaxy": "1",
+                    "repo": "vesapa-galaxy",
+                    "role": "worker",
+                    "runtime": "agy",
+                    "progress": "3/7"
+                },
+                "state": "live",
+                "status": {"app": "antigravity", "state": "working"},
+                "turn": 2
+            },
+            {
+                "address": "t2",
+                "name": "verify-feat",
+                "labels": {
+                    "galaxy": "1",
+                    "repo": "vesapa-galaxy",
+                    "role": "worker",
+                    "runtime": "agy",
+                    "reviews": "feat-impl",
+                    "progress": "2/4"
+                },
+                "state": "live",
+                "status": {"app": "antigravity", "state": "working"},
+                "turn": 1
+            }
+        ]
+    });
+    let snap_file = tmp.path().join("snapshot.json");
+    fs::write(&snap_file, format!("{snap}\n")).unwrap();
+    let hc = write_executable(
+        tmp.path(),
+        "stub-hc-verifiers",
+        &format!(
+            "#!/usr/bin/env sh\ncat \"{}\"\nexec sleep 60\n",
+            snap_file.display()
+        ),
+    );
+
+    let port = free_port();
+    let mut cmd = map_cmd(tmp.path(), &hc);
+    cmd.env("VESAPA_GALAXY_MAP_IDLE_MS", "400")
+        .arg("--port")
+        .arg(port.to_string())
+        .arg("--no-open");
+    assert!(run_output(cmd).status.success());
+
+    let rec = read_server_record(tmp.path());
+    let _guard = PidCleanupGuard {
+        pid: rec["pid"].as_u64().unwrap() as u32,
+    };
+    let (_resp, cookie) = exchange_token_for_cookie(port, rec["token"].as_str().unwrap());
+    let mut sse = connect_sse(port, &cookie);
+    let (ev, data) = read_sse_frame(&mut sse, Duration::from_secs(3)).expect("initial state");
+    assert_eq!(ev, "state");
+    let state: Value = serde_json::from_str(&data).unwrap();
+    let by_slug: std::collections::HashMap<&str, &Value> = state["workers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| (w["slug"].as_str().unwrap(), w))
+        .collect();
+
+    assert_eq!(state["projects"][0]["planet"], "Saturno");
+    assert_eq!(by_slug["feat-impl"]["alias"], "Titán");
+    assert_eq!(by_slug["feat-impl"]["steps"], serde_json::json!([3, 7]));
+    assert_eq!(by_slug["feat-impl"]["reviews"], Value::Null);
+    assert_eq!(by_slug["verify-feat"]["alias"], "Cassini");
+    assert_eq!(by_slug["verify-feat"]["reviews"], "feat-impl");
+    assert_eq!(by_slug["verify-feat"]["steps"], serde_json::json!([2, 4]));
+
+    // `map --json` also exposes `reviews`, `steps`, and the saved probe alias
+    let once_hc = write_executable(
+        tmp.path(),
+        "stub-hc-verifiers-once",
+        &format!("#!/usr/bin/env sh\ncat \"{}\"\n", snap_file.display()),
+    );
+    let out = run_map_json(tmp.path(), &once_hc);
+    assert!(out.status.success());
+    let json_state: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let json_by_slug: std::collections::HashMap<&str, &Value> = json_state["workers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| (w["slug"].as_str().unwrap(), w))
+        .collect();
+    assert_eq!(json_by_slug["verify-feat"]["reviews"], "feat-impl");
+    assert_eq!(json_by_slug["verify-feat"]["alias"], "Cassini");
+    assert_eq!(
+        json_by_slug["verify-feat"]["steps"],
+        serde_json::json!([2, 4])
+    );
+}

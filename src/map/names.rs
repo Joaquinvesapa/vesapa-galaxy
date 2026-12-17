@@ -1,6 +1,7 @@
-//! Planet of each project and moon of each worker: assigned once, then remembered in `map-names.json`.
+//! Planet of each project, moon of each worker, and probe/telescope of each verifier:
+//! assigned once, then remembered in `map-names.json`.
 
-use crate::map::{MapState, parse_rfc3339_unix_secs};
+use crate::map::{MapState, WorkerEntry, parse_rfc3339_unix_secs};
 use crate::paths::Paths;
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -12,8 +13,9 @@ use std::path::{Path, PathBuf};
 
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
 
-/// Planets in the order they are handed out, with their real moons.
-const PLANETS: [(&str, &[&str]); 8] = [
+/// Planets in the order they are handed out, with their real moons and the real probes or
+/// telescopes that visited or observed them.
+const PLANETS: [(&str, &[&str], &[&str]); 8] = [
     (
         "Saturno",
         &[
@@ -28,6 +30,7 @@ const PLANETS: [(&str, &[&str]); 8] = [
             "Febe",
             "Jano",
         ],
+        &["Cassini", "Huygens", "Pioneer 11", "Voyager 1"],
     ),
     (
         "Júpiter",
@@ -43,31 +46,72 @@ const PLANETS: [(&str, &[&str]); 8] = [
             "Adrastea",
             "Elara",
         ],
+        &["Juno", "Galileo", "Pioneer 10", "Juice", "Europa Clipper"],
     ),
     (
         "Neptuno",
         &[
             "Tritón", "Nereida", "Proteo", "Larisa", "Galatea", "Despina", "Talasa", "Náyade",
         ],
+        &["Voyager 2", "Hubble", "Webb", "Keck"],
     ),
     (
         "Urano",
         &[
             "Titania", "Oberón", "Miranda", "Ariel", "Umbriel", "Puck", "Porcia", "Julieta",
         ],
+        &["Herschel", "Kuiper", "Spitzer", "Palomar"],
     ),
-    ("Marte", &["Fobos", "Deimos"]),
-    ("Tierra", &["Luna"]),
-    ("Venus", &[]),
-    ("Mercurio", &[]),
+    (
+        "Marte",
+        &["Fobos", "Deimos"],
+        &[
+            "Perseverance",
+            "Curiosity",
+            "Opportunity",
+            "Viking 1",
+            "InSight",
+            "Mariner 9",
+        ],
+    ),
+    (
+        "Tierra",
+        &["Luna"],
+        &["Landsat", "Sentinel", "Terra", "Aqua", "Sputnik"],
+    ),
+    (
+        "Venus",
+        &[],
+        &[
+            "Venera 9",
+            "Akatsuki",
+            "Magellan",
+            "Venus Express",
+            "Mariner 2",
+        ],
+    ),
+    ("Mercurio", &[], &["Messenger", "BepiColombo", "Mariner 10"]),
 ];
 
 fn moons_of(planet: &str) -> &'static [&'static str] {
     PLANETS
         .iter()
-        .find(|(name, _)| *name == planet)
-        .map_or(&[], |(_, moons)| moons)
+        .find(|(name, _, _)| *name == planet)
+        .map_or(&[], |(_, moons, _)| moons)
 }
+
+fn probes_of(planet: &str) -> &'static [&'static str] {
+    PLANETS
+        .iter()
+        .find(|(name, _, _)| *name == planet)
+        .map_or(&[], |(_, _, probes)| probes)
+}
+
+fn is_verifier(w: &WorkerEntry) -> bool {
+    w.reviews.is_some() || matches!(w.role.as_deref(), Some("verifier" | "verificador"))
+}
+
+type ProjectWorkers<'a> = BTreeMap<&'a str, Vec<(&'a Option<String>, &'a str, bool)>>;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 struct ProjectNames {
@@ -75,6 +119,9 @@ struct ProjectNames {
     /// Worker slug -> moon.
     #[serde(default)]
     moons: BTreeMap<String, String>,
+    /// Verifier slug -> probe or telescope.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    probes: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -84,31 +131,37 @@ struct Names {
 }
 
 impl Names {
-    /// Drops whatever a hand-edited or damaged file could bring: unknown or repeated planets and moons.
+    /// Drops whatever a hand-edited or damaged file could bring: unknown or repeated planets,
+    /// moons, and probes.
     fn sanitized(mut self) -> Self {
         let mut planets = HashSet::new();
         self.projects.retain(|_, p| {
-            let known = PLANETS.iter().any(|(name, _)| *name == p.planet);
+            let known = PLANETS.iter().any(|(name, _, _)| *name == p.planet);
             if !known || !planets.insert(p.planet.clone()) {
                 return false;
             }
             let moons = moons_of(&p.planet);
-            let mut seen = HashSet::new();
+            let mut seen_moons = HashSet::new();
             p.moons
-                .retain(|_, m| moons.contains(&m.as_str()) && seen.insert(m.clone()));
+                .retain(|_, m| moons.contains(&m.as_str()) && seen_moons.insert(m.clone()));
+            let probes = probes_of(&p.planet);
+            let mut seen_probes = HashSet::new();
+            p.probes
+                .retain(|_, pr| probes.contains(&pr.as_str()) && seen_probes.insert(pr.clone()));
             true
         });
         self
     }
 
     fn assign(&mut self, state: &MapState) {
-        let mut workers: BTreeMap<&str, Vec<(&Option<String>, &str)>> = BTreeMap::new();
+        let mut workers: ProjectWorkers<'_> = BTreeMap::new();
         for w in &state.workers {
             if let Some(project) = w.project.as_deref() {
-                workers
-                    .entry(project)
-                    .or_default()
-                    .push((&w.created_at, w.slug.as_str()));
+                workers.entry(project).or_default().push((
+                    &w.created_at,
+                    w.slug.as_str(),
+                    is_verifier(w),
+                ));
             }
         }
         // Project -> last activity; a project that is not listed any more has none.
@@ -121,13 +174,30 @@ impl Names {
             })
             .collect();
 
-        // Moons of closed runs are free again.
+        // Moons and probes of closed runs (or changed kind) are free again.
         for (project, names) in &mut self.projects {
-            let alive: BTreeSet<&str> = workers
+            let (alive_moons, alive_probes): (BTreeSet<&str>, BTreeSet<&str>) = workers
                 .get(project.as_str())
-                .map(|ws| ws.iter().map(|(_, slug)| *slug).collect())
+                .map(|ws| {
+                    let moons = ws
+                        .iter()
+                        .filter(|(_, _, ver)| !*ver)
+                        .map(|(_, slug, _)| *slug)
+                        .collect();
+                    let probes = ws
+                        .iter()
+                        .filter(|(_, _, ver)| *ver)
+                        .map(|(_, slug, _)| *slug)
+                        .collect();
+                    (moons, probes)
+                })
                 .unwrap_or_default();
-            names.moons.retain(|slug, _| alive.contains(slug.as_str()));
+            names
+                .moons
+                .retain(|slug, _| alive_moons.contains(slug.as_str()));
+            names
+                .probes
+                .retain(|slug, _| alive_probes.contains(slug.as_str()));
         }
 
         // Projects with workers choose first, then the most recent ones.
@@ -158,6 +228,7 @@ impl Names {
                     ProjectNames {
                         planet,
                         moons: BTreeMap::new(),
+                        probes: BTreeMap::new(),
                     },
                 );
             }
@@ -168,15 +239,27 @@ impl Names {
                 continue;
             };
             list.sort();
-            for (_, slug) in list {
-                if names.moons.contains_key(slug) {
-                    continue;
-                }
-                let free = moons_of(&names.planet)
-                    .iter()
-                    .find(|m| !names.moons.values().any(|used| used == *m));
-                if let Some(moon) = free {
-                    names.moons.insert(slug.to_string(), (*moon).to_string());
+            for (_, slug, verifier) in list {
+                if verifier {
+                    if names.probes.contains_key(slug) {
+                        continue;
+                    }
+                    let free = probes_of(&names.planet)
+                        .iter()
+                        .find(|pr| !names.probes.values().any(|used| used == *pr));
+                    if let Some(probe) = free {
+                        names.probes.insert(slug.to_string(), (*probe).to_string());
+                    }
+                } else {
+                    if names.moons.contains_key(slug) {
+                        continue;
+                    }
+                    let free = moons_of(&names.planet)
+                        .iter()
+                        .find(|m| !names.moons.values().any(|used| used == *m));
+                    if let Some(moon) = free {
+                        names.moons.insert(slug.to_string(), (*moon).to_string());
+                    }
                 }
             }
         }
@@ -185,7 +268,7 @@ impl Names {
     fn free_planet(&self) -> Option<String> {
         PLANETS
             .iter()
-            .map(|(name, _)| *name)
+            .map(|(name, _, _)| *name)
             .find(|name| !self.projects.values().any(|p| p.planet == *name))
             .map(str::to_string)
     }
@@ -193,7 +276,7 @@ impl Names {
     /// Frees the planet of the project without workers that has been quiet the longest.
     fn take_quietest(
         &mut self,
-        workers: &BTreeMap<&str, Vec<(&Option<String>, &str)>>,
+        workers: &ProjectWorkers<'_>,
         activity: &HashMap<&str, i64>,
     ) -> Option<String> {
         let id = self
@@ -214,7 +297,13 @@ impl Names {
                 .project
                 .as_ref()
                 .and_then(|p| self.projects.get(p))
-                .and_then(|n| n.moons.get(&w.slug))
+                .and_then(|n| {
+                    if is_verifier(w) {
+                        n.probes.get(&w.slug)
+                    } else {
+                        n.moons.get(&w.slug)
+                    }
+                })
                 .cloned();
         }
     }
@@ -331,6 +420,7 @@ mod tests {
                     terminal: None,
                     live: true,
                     parent: None,
+                    reviews: None,
                     central: None,
                     state: WorkerState::Working,
                     ask: None,
@@ -457,7 +547,7 @@ mod tests {
             let mut s = state(&[("x", 1)], &[("w", "x")]);
             book(&tmp).apply(&mut s);
             let name = planet(&s, "x").unwrap();
-            assert!(PLANETS.iter().any(|(p, _)| *p == name), "{junk}: {name}");
+            assert!(PLANETS.iter().any(|(p, _, _)| *p == name), "{junk}: {name}");
         }
 
         // A directory in its place cannot be replaced: names still work, and stay, in memory.
@@ -484,5 +574,95 @@ mod tests {
         book(&tmp).fill(&mut s);
         assert_eq!(planet(&s, "x"), None);
         assert!(!tmp.path().join("map-names.json").exists());
+    }
+
+    #[test]
+    fn test_verifiers_get_probes_not_moons_including_planets_without_moons() {
+        let tmp = TempDir::new().unwrap();
+        // Verify catalog invariants: every planet has at least 3 probes, distinct across planets
+        // and distinct from moons.
+        let mut all_probes = HashSet::new();
+        for (planet_name, moons, probes) in PLANETS {
+            assert!(
+                probes.len() >= 3,
+                "{planet_name} should have at least 3 probes"
+            );
+            for probe in probes {
+                assert!(
+                    !moons.contains(probe),
+                    "{planet_name}: probe {probe} collides with moon"
+                );
+                assert!(
+                    all_probes.insert(*probe),
+                    "duplicate probe name across planets: {probe}"
+                );
+            }
+        }
+
+        // Saturno + Júpiter: workers get moons, verifiers get real probes for that planet.
+        let mut s = state(
+            &[("sat-proj", 2), ("jup-proj", 1)],
+            &[
+                ("w1", "sat-proj"),
+                ("v1", "sat-proj"),
+                ("v2", "sat-proj"),
+                ("jw1", "jup-proj"),
+                ("jv1", "jup-proj"),
+            ],
+        );
+        for w in &mut s.workers {
+            if w.slug.starts_with('v') || w.slug.starts_with("jv") {
+                w.reviews = Some("w1".to_string());
+            }
+        }
+        book(&tmp).apply(&mut s);
+        assert_eq!(planet(&s, "sat-proj"), Some("Saturno"));
+        assert_eq!(planet(&s, "jup-proj"), Some("Júpiter"));
+        assert_eq!(alias(&s, "w1"), Some("Titán"));
+        assert_eq!(alias(&s, "v1"), Some("Cassini"));
+        assert_eq!(alias(&s, "v2"), Some("Huygens"));
+        assert_eq!(alias(&s, "jw1"), Some("Europa"));
+        assert_eq!(alias(&s, "jv1"), Some("Juno"));
+
+        // Planet without moons (Venus & Mercurio) still assigns probes to verifiers, while regular
+        // workers get None.
+        let tmp2 = TempDir::new().unwrap();
+        fs::write(
+            tmp2.path().join("map-names.json"),
+            r#"{"projects":{"v":{"planet":"Venus"},"m":{"planet":"Mercurio"}}}"#,
+        )
+        .unwrap();
+        let mut s2 = state(
+            &[("v", 1), ("m", 1)],
+            &[("vw", "v"), ("vv", "v"), ("mw", "m"), ("mv", "m")],
+        );
+        for w in &mut s2.workers {
+            if w.slug == "vv" || w.slug == "mv" {
+                w.reviews = Some("other".to_string());
+            }
+        }
+        book(&tmp2).apply(&mut s2);
+        assert_eq!(alias(&s2, "vw"), None);
+        assert_eq!(alias(&s2, "vv"), Some("Venera 9"));
+        assert_eq!(alias(&s2, "mw"), None);
+        assert_eq!(alias(&s2, "mv"), Some("Messenger"));
+
+        // Probe names survive restart and are freed when a verifier closes.
+        let mut s3 = state(&[("v", 1), ("m", 1)], &[("vv2", "v"), ("mv", "m")]);
+        for w in &mut s3.workers {
+            w.reviews = Some("other".to_string());
+        }
+        book(&tmp2).apply(&mut s3);
+        assert_eq!(alias(&s3, "vv2"), Some("Venera 9"));
+        assert_eq!(alias(&s3, "mv"), Some("Messenger"));
+
+        // Damaged probe names in map-names.json are dropped by sanitization.
+        fs::write(
+            tmp2.path().join("map-names.json"),
+            r#"{"projects":{"v":{"planet":"Venus","probes":{"vv2":"<b>fake</b>"}}}}"#,
+        )
+        .unwrap();
+        book(&tmp2).apply(&mut s3);
+        assert_eq!(alias(&s3, "vv2"), Some("Venera 9"));
     }
 }

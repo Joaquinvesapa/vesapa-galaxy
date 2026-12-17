@@ -32,7 +32,7 @@
   const order = "Arreglá el cierre de los líderes y verificalo aparte";
 
   /* Any other case from the address, so a person can look at it too:
-   * ?proyectos=8&workers=5 [&reparto=uno|todos] [&lider=1] [&alerta=1] [&central=0] [&pasos=1]
+   * ?proyectos=8&workers=5 [&reparto=uno|todos] [&lider=1] [&verificador=1] [&alerta=1] [&central=0] [&pasos=1]
    * [&estados=working,review,needs] [&orden=texto]
    * reparto: every worker on the first project, or dealt among all (default). alerta: some of them need the user. */
   const custom = () => {
@@ -40,6 +40,7 @@
     if (!q.has("proyectos")) return null;
     const count = Math.min(40, Math.max(0, Number(q.get("proyectos")) || 0)), n = count ? Math.min(60, Math.max(0, Number(q.get("workers")) || 0)) : 0;
     const planets = ["Saturno", "Júpiter", "Neptuno", "Urano", "Marte", "Tierra", "Venus", "Mercurio"], moons = ["Titán", "Rea", "Encélado", "Jápeto", "Dione", "Tetis"];
+    const probes = ["Cassini", "Juno", "Voyager 2", "Herschel", "Perseverance", "Landsat", "Venera 9", "Messenger"];
     const names = ["vesapa-galaxy", "vesapa-dots", "agos-25", "revista-bio-online", "vesapa-pi", "arca-judith", "herdr-core", "cortex", "notas", "portafolio-2026", "api-turnos", "lab"];
     const tasks = ["cierre-lideres", "aviso-al-padre", "repro-worktree", "cierre-anidado", "importar-fotos", "tema-ghostty", "mapa-orbitas", "tests"];
     const ages = [[2, "hace 2 horas"], [120, "hace 5 días"], [504, "hace 3 semanas"], [5, "hace 5 horas"]];
@@ -55,6 +56,17 @@
       if (q.get("alerta") && i % 4 === 2) Object.assign(w, { state: "error", reason: "Falló el enlace: ya existe otro archivo de tema", waiting: 6 });
       return w;
     });
+    if (q.get("verificador") && list.length) {
+      const v = list.length > 1 ? list[list.length - 1] : list[0];
+      const host = list.find((x) => x !== v && x.project === v.project && x.kind !== "lider" && !x.parent)
+        || list.find((x) => x !== v && x.project === v.project && x.kind !== "lider");
+      const pIdx = names.indexOf(v.project);
+      v.kind = "verificador";
+      v.parent = "";
+      v.reviews = host ? host.id : "cerrada";
+      v.alias = probes[pIdx >= 0 ? pIdx % probes.length : 0] || "";
+      if (q.get("pasos")) v.steps = [4, 6];
+    }
     const busy = new Set(list.map((w) => w.project));
     return {
       label: "A medida", central: q.get("central") === "0" ? { open: false, state: "no está abierta", order: "" } : { state: n ? "escuchando" : "en reposo", order: (q.get("orden") || order).replace(/[<>&"]/g, ""), ago: "hace 48 min" },
