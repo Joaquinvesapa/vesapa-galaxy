@@ -126,15 +126,15 @@
     let air = [];
     const tidy = (now) => {
       come.forEach((e, id) => { if (now >= e.at + COMING) come.delete(id); });
-      go.forEach((e, id) => { if (now >= e.at + (e.trip ? TAKEN : e.star ? SOAR : SINK)) go.delete(id); });
+      go.forEach((e, id) => { if (now >= e.at + (e.trip ? TAKEN : e.star ? SOAR + 0.15 : SINK)) go.delete(id); });
       rise.forEach((e, id) => { if (now >= e.at + 1.1) rise.delete(id); });
       air = air.filter((t) => now < t.t + t.end + LINGER);
     };
     const clear = () => { come.clear(); go.clear(); rise.clear(); air = []; };
     /* was, is: Map id -> { attn } of the moons drawn before and now. stars: ids of the stars that were not there before.
      * fly(errand, parked) plans a trip ({ end, enter, leave, drop: Map, pick: Map }) or returns nothing; parked says that the
-     * planets wait where they are. Returns until when they do. */
-    const change = (now, { was, is, errands = [], stars = new Set(), fly }) => {
+     * planets wait where they are. settled: they are not on their way to another place. Returns until when they wait. */
+    const change = (now, { was, is, errands = [], stars = new Set(), settled = true, fly }) => {
       tidy(now);
       const unseen = (id) => come.has(id) && come.get(id).at > now;
       const left = [...was.keys()].filter((id) => !is.has(id) && !unseen(id) && !go.has(id)), back = new Set([...is.keys()].filter((id) => go.has(id)));
@@ -142,14 +142,15 @@
       come.forEach((e, id) => { if (!is.has(id) || is.get(id).attn) come.delete(id); });
       back.forEach((id) => go.delete(id)); is.forEach((_, id) => rise.delete(id));
       // The map opens or closes ranks once the ship has the moons it came for, unless somebody arrives meanwhile.
-      const parked = !fresh.length && !alarm && !back.size;
+      const parked = settled && !fresh.length && !alarm && !back.size && air.every((t) => t.parked || now >= t.t + t.leave);
+      air.forEach((t) => { t.parked &&= parked; });
       errands.forEach((e) => {
         const job = { ...e, drop: e.drop.filter((id) => fresh.includes(id)), pick: e.pick.filter((id) => left.includes(id)) };
         if (!job.drop.length && !job.pick.length && !job.order.length && !job.report.length) return;
         if (air.filter((t) => now < t.t + t.end).length >= IN_AIR || air.some((t) => t.project === e.project && now < t.t + t.leave)) return;
         const trip = fly(job, parked);
         if (!trip) return;
-        Object.assign(trip, { t: now, project: e.project, review: e.review, reports: e.review ? job.report.length : 0 }); air.push(trip);
+        Object.assign(trip, { t: now, parked, project: e.project, review: e.review, reports: e.review ? job.report.length : 0 }); air.push(trip);
         trip.drop.forEach((t, id) => come.set(id, { at: now + t, trip }));
         trip.pick.forEach((t, id) => go.set(id, { at: now + t, trip }));
       });

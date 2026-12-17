@@ -464,6 +464,7 @@ test("live page switches document.title on disconnect and restores it on reconne
   sandbox.window = sandbox;
   sandbox.globalThis = sandbox;
 
+  vm.runInNewContext(fs.readFileSync(path.join(path.dirname(GALAXY_JS_PATH), "motion.js"), "utf8"), sandbox);
   const src = fs.readFileSync(GALAXY_JS_PATH, "utf8");
   vm.runInNewContext(src, sandbox, { filename: GALAXY_JS_PATH });
   sandbox.Galaxy.mount({ id: "01", render() { return {}; } });

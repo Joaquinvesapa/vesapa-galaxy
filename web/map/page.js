@@ -34,25 +34,25 @@
   const FIT = [1, 0.9, 0.8], GROWTH = { 1: [2, 1.8, 1.6, 1.4, 1.2, ...FIT], 2: [1.6, 1.4, 1.2, ...FIT] };
   const remembered = (view) => { if (!seats.has(view)) seats.set(view, { angles: new Map(), moons: new Map() }); return seats.get(view); };
 
-  // The fleet, seen from above and flying to the right. Each trip takes the next one.
+  // The fleet, seen from above and flying to the right. Each trip takes the next one. engines: where the fire comes out, and its width.
   const both = (d) => `<g>${d}</g><g transform="scale(1 -1)">${d}</g>`;
   const SHIPS = [
     { // the house rocket
-      trail: '<path d="M-8 -2.4L-44 0L-8 2.4Z"/>',
+      engines: [[-8, 0, 1]],
       craft: '<path class="fin" d="M-3 -3.4L-10 -8L-8 -2ZM-3 3.4L-10 8L-8 2Z"/><path class="hull" d="M11 0C7 -4 -1 -4.8 -8 -3.4V3.4C-1 4.8 7 4 11 0Z"/><circle class="glass" cx="3.4" r="1.7"/>',
     },
     { // tall steel ship: ogive nose, four flaps, dark heat shield on one side
-      trail: '<path d="M-15 -3L-54 0L-15 3Z"/>',
+      engines: [[-15, 0, 1.3]],
       craft: both('<path class="fin" d="M-5 -3.4L-11 -8.6H-15.4V-3.4ZM11 -2.6L7.4 -6.6H4.6V-3.4Z"/>') +
         '<path class="hull" d="M18 0C15 -2.7 11 -3.9 6 -3.9H-15V3.9H6C11 3.9 15 2.7 18 0Z"/><path class="shade" d="M18 0C15 2.7 11 3.9 6 3.9H-15V0.6H6C11 0.6 15 0.4 18 0Z"/><path class="seam" d="M-9 -3.9V0.6M-3 -3.9V0.6M3 -3.9V0.6"/>',
     },
     { // round freighter: two prongs ahead, cockpit on one side, wide engine behind
-      trail: '<path d="M-9.4 -5.6L-40 0L-9.4 5.6Z"/>',
+      engines: [[-9.6, 0, 1.9]],
       craft: '<path class="fin" d="M1 7L7.6 9.6V12.6L-1.5 10Z"/><circle class="hull" cx="8.6" cy="11.2" r="2.5"/><path class="glass" d="M9 9.7A1.6 1.6 0 0 1 9 12.7Z"/>' +
         both('<path class="hull" d="M3 -9.4L17 -4.6V-1.7H6Z"/>') + '<circle class="hull" r="10.4"/><path class="seam" d="M0 -10.4V-3.4M0 3.4V10.4M-7.4 -7.4L-2.4 -2.4M-7.4 7.4L-2.4 2.4M3.4 0H10"/><circle class="shade" r="3.4"/><circle class="seam" r="6.8"/><circle class="shade" cx="4.6" cy="-5.6" r="2.3"/><path class="burn" d="M-9.2 -4.9A10.4 10.4 0 0 0 -9.2 4.9"/>',
     },
     { // fighter: long nose, crossed wings with a gun on each tip, four engines
-      trail: both('<path d="M-11 -5.6L-36 -4.2L-11 -2.8Z"/>'),
+      engines: [[-11, -4.2, 0.6], [-11, 4.2, 0.6]],
       craft: both('<path class="fin" d="M-1 -3L-5 -12.4H-9.6V-3Z"/><path class="hull" d="M1.4 -3L-1.6 -14H-6.4V-3Z"/><path class="stripe" d="M-1.1 -10.4L-0.4 -8H-6.4V-10.4Z"/><path class="gun" d="M-8 -14H8"/><rect class="shade" x="-11" y="-5.8" width="9.4" height="3.1" rx="1"/>') +
         '<path class="hull" d="M20 -0.9L3 -2.7H-9.4V2.7H3L20 0.9Z"/><path class="glass" d="M4.6 -1.3L0 -1.7V1.7L4.6 1.3Z"/><circle class="stripe" cx="-2.4" r="1.2"/>',
     },
@@ -83,7 +83,7 @@
       const body = !lit ? [layer(`<circle class="ember" r="${f(r)}"/>`, 0)] : [layer(`<path class="flame" d="${flames(34, r * 1.02, r * 1.5, 1.7)}"/>`, 0.9), layer(`<path class="flame" d="${flames(23, r * 1.02, r * 1.7, 2.9)}"/>`, -0.6),
         layer(`<circle r="${f(r)}" fill="url(#sun-ball)"/>${grains}`, 1.6)];
       const top = r * 1.5 + 10;
-      place(centralLabel(c.central, c.workers), sun.x, sun.y, top, "b", { cls: `central-label central ${lit ? "" : "central-off"}` });
+      place(centralLabel(c.central, c.workers), sun.x, sun.y, top, "b", { key: "central", cls: `central-label central ${lit ? "" : "central-off"}` });
 
       // Every text is measured before anything is placed, so the layout knows how much room each one takes.
       const asks = [{ html: centralLabel(c.central, c.workers), cls: "central-label central side-b" }];
@@ -140,13 +140,12 @@
         }
         if (plan.trouble >= closed.trouble) { plan = closed; rings = v.rings; }
       }
-      plans.forEach(({ p, ws }) => { const s = plan.out.get(p._rawId); cluster(ws.length ? { ...c, u: c.u * grown, big: grown >= 1.3 } : c, p, (d) => on(p.band, s.angle, d), s.form.spec, sun); });
+      plans.forEach(({ p, ws }) => { const s = plan.out.get(p._rawId); cluster(ws.length ? { ...c, u: c.u * grown, big: grown >= 1.3 } : c, p, (d) => on(p.band, s.angle, d), s.form.spec); });
       if (rocks.length) belt(c, on(3, plan.out.get(BELT).angle), rocks.length);
       const svg = rings.map((_, i) => `<ellipse class="orbit ${i ? "far" : ""}" cx="${f(sun.x)}" cy="${f(sun.y)}" rx="${f(rx(i))}" ry="${f(ry(i))}"/>`).join("");
-      const port = (P) => { const d = Math.hypot(P.x - sun.x, P.y - sun.y); return { x: sun.x + ((P.x - sun.x) / d) * r * 1.5, y: sun.y + ((P.y - sun.y) / d) * r * 1.5 }; };
       const near = [...Array(120).keys()].map((k) => v.bandAt + (k % 2 ? -1 : 1) * Math.ceil(k / 2) * 3);
       // Only a drawing that is kept is remembered; a failed attempt must not move anybody later.
-      return { svg, keep: () => Layout.remember(memory.angles, plan), tight: plan.trouble > 0, sun: body, port, dock, bands: rings.map((_, i) => near.map((a) => on(i, a))) };
+      return { svg, keep: () => Layout.remember(memory.angles, plan), tight: plan.trouble > 0, sun: body, star: { ...sun, r }, dock, bands: rings.map((_, i) => near.map((a) => on(i, a))) };
     },
   });
 })();

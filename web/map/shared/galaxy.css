@@ -38,7 +38,7 @@ button.total:hover { color: var(--text); }
 .mock-tag { color: var(--muted); }
 .mock-group { display: flex; }
 .mock button, .mock a { padding: 5px var(--s-2); color: var(--subtle); text-decoration: none; white-space: nowrap; }
-.mock button:hover, .mock a:hover { color: var(--text); }
+.mock button:hover, .mock a:hover { color: var(--text); } .mock button:disabled { color: var(--muted); opacity: .5; cursor: default; }
 .mock [aria-pressed="true"], .mock [aria-current] { color: var(--text); text-decoration: underline; text-underline-offset: 4px; }
 
 /* Sky */
@@ -48,7 +48,9 @@ button.total:hover { color: var(--text); }
 .halos { z-index: 0; } .sky { z-index: 1; } .world { z-index: 2; } .labels { z-index: 3; }
 .halos, .world, .labels { pointer-events: none; }
 .cl, .lg { position: absolute; left: 0; top: 0; width: 0; height: 0; will-change: transform; }
-.world svg { position: absolute; overflow: visible; will-change: transform; }
+.world svg, .world .planet { position: absolute; overflow: visible; will-change: transform; } .world canvas { position: absolute; }
+.flights { position: absolute; inset: 0; width: 100%; height: 100%; z-index: 1; pointer-events: none; transition: opacity .6s; } /* light of the ships, behind moons and planets */
+.leaving { pointer-events: none !important; } .leaving * { pointer-events: none !important; }
 .world .planet { z-index: 20; } .world .orbits { z-index: 1; } .world .ship { z-index: -1; } /* behind moons and planets, like anything that flies past them */ .sunlayer { z-index: 0; }
 .world .moon { pointer-events: auto; }
 .halos > svg { position: absolute; inset: 0; width: 100%; height: 100%; } .breath { will-change: opacity; }
@@ -58,7 +60,7 @@ button.total:hover { color: var(--text); }
 .orbit { fill: none; stroke: var(--selection); stroke-width: 1; }
 .orbit.far { stroke-dasharray: 2 7; }
 .orbit.local { stroke: var(--muted); stroke-opacity: .7; }
-.tie { position: absolute; left: 0; top: 0; width: 1px; height: 1px; transform-origin: 0 50%; background: currentColor; opacity: calc(.45 * var(--far, 1)); z-index: 2; will-change: transform; } .tie[data-attn] { opacity: .8; }
+.tie { position: absolute; left: 0; top: 0; width: 1px; height: 1px; transform-origin: 0 50%; background: currentColor; z-index: 2; will-change: transform; }
 .moon { cursor: pointer; }
 .dark { fill: var(--base); } .rim { fill: none; stroke: currentColor; stroke-width: 1.25; }
 .lit { fill: currentColor; }
@@ -69,15 +71,10 @@ button.total:hover { color: var(--text); }
 .bus { fill: var(--base); stroke: currentColor; stroke-width: 1.5; }
 .truss { fill: none; stroke: currentColor; stroke-width: 1.5; }
 .cell { fill: var(--base); stroke: currentColor; stroke-width: 1; } .cell.on { fill: currentColor; stroke: var(--base); }
-.edge { fill: none; stroke: var(--p1); stroke-width: 1; stroke-opacity: .55; }
-.belt, .ring { fill: none; } .belt { opacity: .75; } .spot { opacity: .8; }
-.t1 { --ink: var(--p1); } .t2 { --ink: var(--p2); } .t3 { --ink: var(--p3); } .t4 { --ink: var(--p4, var(--p3)); }
-.belt, .ring { stroke: var(--ink); } .spot { fill: var(--ink); }
 .body.planet.quiet { opacity: .72; }
-.ship { color: var(--subtle); } .ship[data-look="out"] { color: var(--rose); } .ship .hull { fill: var(--text); } .ship .fin { fill: var(--subtle); }
+.ship .hull { fill: var(--text); } .ship .fin { fill: var(--subtle); }
 .ship .shade { fill: var(--muted); } .ship .glass { fill: var(--base); } .ship .stripe { fill: var(--rose); }
 .ship .seam { fill: none; stroke: var(--base); stroke-width: .6; stroke-opacity: .55; } .ship .gun { fill: none; stroke: var(--subtle); stroke-width: 1.1; } .ship .burn { fill: none; stroke: var(--foam); stroke-width: 1.6; }
-.trail { fill: currentColor; opacity: .5; } .ship[data-look="rest"] .trail { display: none; }
 .sun-a { stop-color: color-mix(in srgb, var(--rose) 70%, var(--text)); } .sun-b { stop-color: var(--rose); } .sun-c { stop-color: color-mix(in srgb, var(--rose) 78%, var(--love)); }
 .closed { pointer-events: auto; } .closed path { fill: var(--text); }
 .ember { fill: var(--overlay); stroke: var(--muted); stroke-width: 1.25; } .central-off .c-name, .central-off .c-state { color: var(--subtle); }
@@ -116,15 +113,10 @@ button.label:hover .slug, .label.selected .slug { text-decoration: underline; te
 .row:is(.st-review, .st-stopped) .l-name { color: var(--subtle); font-weight: 400; } .row:is(.st-review, .st-stopped) .l-state > span { color: var(--subtle); }
 .label.worker:is(.st-review, .st-stopped) .mark { opacity: .85; }
 
-/* Coming and going: a new moon appears softly, a closed one becomes a star */
-@keyframes arrive { from { opacity: 0; } }
-@keyframes born { from { transform: translate(var(--fx), var(--fy)); opacity: 0; } 30% { opacity: 1; } }
-.arrive { animation: arrive 1.6s ease-out; } .born { animation: born 2.4s ease-in-out; }
-
 /* Someone needs the user: everything else steps back, and stays readable */
-.alert .body.moon:not([data-attn], .st-working), .alert .dock-ring { opacity: .45; } .alert .ship { opacity: .5; }
+.alert .body.moon:not([data-attn], .st-working), .alert .dock-ring { opacity: .45; } .alert :is(.ship, .flights) { opacity: .5; }
 .alert .body.planet { opacity: .4; } .alert .body.planet[data-attn] { opacity: .7; } .alert .body.planet.quiet { opacity: .3; }
-.alert .orbits, .alert .closed-sky { opacity: .5; } .alert .tie:not([data-attn]) { opacity: calc(.2 * var(--far, 1)); } .alert .sunlayer { opacity: .55; }
+.alert .orbits, .alert .closed-sky { opacity: .5; } .alert .sunlayer { opacity: .55; }
 .alert .label:not([data-attn]) .l-name, .alert .label:not([data-attn]) .p-name { color: var(--subtle); font-weight: 400; }
 .alert .label:not([data-attn]) .l-state, .alert .label:not([data-attn]) .alias, .alert .label:not([data-attn]) .p-meta { color: var(--muted); }
 .alert .label:not([data-attn]) .mark { opacity: .6; }
@@ -199,7 +191,7 @@ button.label:hover .slug, .label.selected .slug { text-decoration: underline; te
 [data-mode="tall"] .panel dl { display: grid; grid-template-columns: 1fr 1fr; column-gap: var(--s-4); }
 
 /* Small windows: a list */
-[data-mode="small"] :is(.sky, .halos, .world) { display: none; } [data-mode="small"] .labels { pointer-events: auto; }
+[data-mode="small"] :is(.sky, .halos, .flights, .world) { display: none; } [data-mode="small"] .labels { pointer-events: auto; }
 [data-mode="small"] .bar { padding: var(--s-1) var(--s-3); gap: 0 var(--s-3); }
 [data-mode="small"] .brand, [data-mode="small"] .filter, [data-mode="small"] .closed-total { display: none; }
 [data-mode="small"] .filter-select { display: block; margin-left: auto; }
