@@ -1,4 +1,16 @@
 use std::io::{self, Read, Write};
+use std::net::TcpStream;
+use std::time::{Duration, Instant};
+
+pub trait DeadlineRead: Read {
+    fn set_remaining_timeout(&mut self, remaining: Duration) -> io::Result<()>;
+}
+
+impl DeadlineRead for TcpStream {
+    fn set_remaining_timeout(&mut self, remaining: Duration) -> io::Result<()> {
+        self.set_read_timeout(Some(remaining))
+    }
+}
 
 pub const COOKIE_NAME: &str = "vesapa_galaxy_map";
 pub const MAX_HEADER_BYTES: usize = 8192;
@@ -48,6 +60,27 @@ impl HttpRequest {
 
 /// Reads and strictly validates a single HTTP/1.x request from `reader` within size caps.
 pub fn read_request<R: Read>(reader: &mut R) -> Result<HttpRequest, ParseError> {
+    read_request_inner(reader, None, |_, _| {})
+}
+
+/// Reads and strictly validates a single HTTP/1.x request enforcing a TOTAL deadline across
+/// the entire request (headers and body combined) so a byte-at-a-time slow client cannot hold
+/// a connection open indefinitely.
+pub fn read_request_with_timeout<R: DeadlineRead>(
+    reader: &mut R,
+    total_timeout: Duration,
+) -> Result<HttpRequest, ParseError> {
+    let deadline = Instant::now() + total_timeout;
+    read_request_inner(reader, Some(deadline), |r, rem| {
+        let _ = r.set_remaining_timeout(rem);
+    })
+}
+
+fn read_request_inner<R: Read>(
+    reader: &mut R,
+    deadline: Option<Instant>,
+    mut set_timeout: impl FnMut(&mut R, Duration),
+) -> Result<HttpRequest, ParseError> {
     let mut buf: Vec<u8> = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
 
@@ -57,6 +90,15 @@ pub fn read_request<R: Read>(reader: &mut R) -> Result<HttpRequest, ParseError> 
         }
         if buf.len() >= MAX_HEADER_BYTES {
             return Err(ParseError::HeadersTooLarge);
+        }
+        if let Some(dl) = deadline {
+            let Some(remaining) = dl.checked_duration_since(Instant::now()) else {
+                return Err(ParseError::Timeout);
+            };
+            if remaining.is_zero() {
+                return Err(ParseError::Timeout);
+            }
+            set_timeout(reader, remaining);
         }
         let max_read = (MAX_HEADER_BYTES - buf.len() + 4).min(chunk.len());
         match reader.read(&mut chunk[..max_read]) {
@@ -207,6 +249,15 @@ pub fn read_request<R: Read>(reader: &mut R) -> Result<HttpRequest, ParseError> 
         let take = already_read.len().min(expected_body);
         body.extend_from_slice(&already_read[..take]);
         while body.len() < expected_body {
+            if let Some(dl) = deadline {
+                let Some(remaining) = dl.checked_duration_since(Instant::now()) else {
+                    return Err(ParseError::Timeout);
+                };
+                if remaining.is_zero() {
+                    return Err(ParseError::Timeout);
+                }
+                set_timeout(reader, remaining);
+            }
             let need = (expected_body - body.len()).min(chunk.len());
             match reader.read(&mut chunk[..need]) {
                 Ok(0) => {
@@ -541,5 +592,49 @@ mod tests {
         assert!(!constant_time_eq(b"abcdef", b"abcde"));
         assert!(!constant_time_eq(b"", b"a"));
         assert!(constant_time_eq(b"", b""));
+    }
+
+    #[test]
+    fn test_read_request_total_deadline_stops_slow_byte_trickle() {
+        struct TrickleReader {
+            data: Vec<u8>,
+            pos: usize,
+            per_byte_delay: Duration,
+            last_timeout: Option<Duration>,
+        }
+        impl Read for TrickleReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.pos >= self.data.len() {
+                    return Ok(0);
+                }
+                std::thread::sleep(self.per_byte_delay);
+                buf[0] = self.data[self.pos];
+                self.pos += 1;
+                Ok(1)
+            }
+        }
+        impl DeadlineRead for TrickleReader {
+            fn set_remaining_timeout(&mut self, remaining: Duration) -> io::Result<()> {
+                self.last_timeout = Some(remaining);
+                Ok(())
+            }
+        }
+
+        // 1 byte every 25ms across a ~60-byte request would take ~1.5s, well past a 120ms total deadline,
+        // even though each individual read takes only 25ms.
+        let raw =
+            b"POST /open HTTP/1.1\r\nHost: 127.0.0.1:4747\r\nContent-Length: 10\r\n\r\n{\"slug\":1}"
+                .to_vec();
+        let mut reader = TrickleReader {
+            data: raw,
+            pos: 0,
+            per_byte_delay: Duration::from_millis(25),
+            last_timeout: None,
+        };
+        let start = Instant::now();
+        let err = read_request_with_timeout(&mut reader, Duration::from_millis(120)).unwrap_err();
+        assert_eq!(err, ParseError::Timeout);
+        assert!(start.elapsed() < Duration::from_millis(500));
+        assert!(reader.last_timeout.is_some());
     }
 }

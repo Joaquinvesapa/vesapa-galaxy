@@ -2,11 +2,11 @@ use crate::hc::HcClient;
 use crate::map::assets::asset_for_path;
 use crate::map::http::{
     COOKIE_NAME, HttpRequest, ParseError, constant_time_eq, has_valid_cookie, is_json_content_type,
-    query_token, read_request, validate_host, validate_origin, write_json, write_plain_error,
-    write_response, write_sse_headers,
+    query_token, read_request_with_timeout, validate_host, validate_origin, write_json,
+    write_plain_error, write_response, write_sse_headers,
 };
 use crate::map::open::{open_map_window, open_worker_terminal};
-use crate::map::{MapArgs, MapState, collect_map_state};
+use crate::map::{MapArgs, MapState, collect_map_state_with_timeout};
 use crate::paths::Paths;
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -26,7 +26,6 @@ use std::time::{Duration, Instant};
 
 const MAX_CONNECTIONS: usize = 32;
 const MAX_SSE_CONNECTIONS: usize = 16;
-const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const RESPONSE_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const REJECT_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
 const STARTUP_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -89,6 +88,8 @@ struct ServerTimings {
     poll_interval: Duration,
     heartbeat_interval: Duration,
     hc_retry_initial: Duration,
+    request_timeout: Duration,
+    hc_snapshot_timeout: Duration,
 }
 
 impl ServerTimings {
@@ -100,6 +101,8 @@ impl ServerTimings {
             poll_interval: env_duration_ms("VESAPA_GALAXY_MAP_POLL_MS", 5_000),
             heartbeat_interval: env_duration_ms("VESAPA_GALAXY_MAP_HEARTBEAT_MS", 10_000),
             hc_retry_initial: env_duration_ms("VESAPA_GALAXY_MAP_RETRY_MS", 500),
+            request_timeout: env_duration_ms("VESAPA_GALAXY_MAP_REQ_TIMEOUT_MS", 5_000),
+            hc_snapshot_timeout: env_duration_ms("VESAPA_GALAXY_MAP_SNAPSHOT_TIMEOUT_MS", 5_000),
         }
     }
 }
@@ -144,6 +147,7 @@ struct ServerContext {
     token: String,
     herdr_app_bin: String,
     hyprctl_bin: String,
+    request_timeout: Duration,
     heartbeat_interval: Duration,
     shared: Mutex<SharedState>,
     shared_cv: Condvar,
@@ -340,7 +344,7 @@ pub fn serve_map(paths: &Paths, args: &MapArgs) -> Result<()> {
 
     let hc = HcClient::new(args.hc_bin.clone());
     let (initial_state, initial_json, initial_version, initial_available) =
-        match collect_map_state(paths, &hc) {
+        match collect_map_state_with_timeout(paths, &hc, timings.hc_snapshot_timeout) {
             Ok(state) => match serde_json::to_string(&state) {
                 Ok(json) => (Some(state), Some(json), 1, true),
                 Err(_) => (None, None, 0, false),
@@ -353,6 +357,7 @@ pub fn serve_map(paths: &Paths, args: &MapArgs) -> Result<()> {
         token: token.clone(),
         herdr_app_bin: args.herdr_app_bin.clone(),
         hyprctl_bin: args.hyprctl_bin.clone(),
+        request_timeout: timings.request_timeout,
         heartbeat_interval: timings.heartbeat_interval,
         shared: Mutex::new(SharedState {
             state: initial_state,
@@ -415,6 +420,7 @@ pub fn serve_map(paths: &Paths, args: &MapArgs) -> Result<()> {
     let ref_hc = hc.clone();
     let ref_debounce = timings.debounce;
     let ref_poll = timings.poll_interval;
+    let ref_snapshot_timeout = timings.hc_snapshot_timeout;
     let refresher_handle = thread::spawn(move || {
         run_state_refresher(
             ref_ctx,
@@ -423,6 +429,7 @@ pub fn serve_map(paths: &Paths, args: &MapArgs) -> Result<()> {
             &ref_hc,
             ref_debounce,
             ref_poll,
+            ref_snapshot_timeout,
         );
     });
 
@@ -685,6 +692,7 @@ fn run_state_refresher(
     hc: &HcClient,
     debounce: Duration,
     poll_interval: Duration,
+    snapshot_timeout: Duration,
 ) {
     let (ref lock, ref cv) = *refresh_pair;
 
@@ -723,7 +731,7 @@ fn run_state_refresher(
             break;
         }
 
-        match collect_map_state(paths, hc) {
+        match collect_map_state_with_timeout(paths, hc, snapshot_timeout) {
             Ok(new_state) => {
                 let Ok(new_json) = serde_json::to_string(&new_state) else {
                     continue;
@@ -774,10 +782,9 @@ fn reject_connection_limit(mut stream: TcpStream) {
 
 fn handle_connection(mut stream: TcpStream, ctx: &Arc<ServerContext>) {
     let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(REQUEST_READ_TIMEOUT));
     let _ = stream.set_write_timeout(Some(RESPONSE_WRITE_TIMEOUT));
 
-    let req = match read_request(&mut stream) {
+    let req = match read_request_with_timeout(&mut stream, ctx.request_timeout) {
         Ok(r) => r,
         Err(ParseError::Empty | ParseError::Io(_)) => return,
         Err(ParseError::Timeout) => {
@@ -1100,7 +1107,7 @@ fn handle_open(stream: &mut TcpStream, req: &HttpRequest, ctx: &Arc<ServerContex
                     _ => Err((
                         409,
                         "Conflict",
-                        r#"{"ok":false,"error":"El terminal ya no está abierto."}"#,
+                        r#"{"ok":false,"error":"La terminal ya no está abierta."}"#,
                     )),
                 },
             },
@@ -1122,7 +1129,7 @@ fn handle_open(stream: &mut TcpStream, req: &HttpRequest, ctx: &Arc<ServerContex
         Err(err_msg) => {
             let body = serde_json::to_string(&json!({ "ok": false, "error": err_msg }))
                 .unwrap_or_else(|_| {
-                    r#"{"ok":false,"error":"No se pudo abrir el terminal."}"#.to_string()
+                    r#"{"ok":false,"error":"No se pudo abrir la terminal."}"#.to_string()
                 });
             let _ = write_json(stream, 502, "Bad Gateway", &body);
         }

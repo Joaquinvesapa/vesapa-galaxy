@@ -158,7 +158,7 @@ fn extract_herdr_json_error(stdout: &str) -> Option<String> {
         }
     }
     if obj.get("ok") == Some(&Value::Bool(false)) {
-        return Some("herdr-app no pudo enfocar el terminal.".to_string());
+        return Some("herdr-app no pudo enfocar la terminal.".to_string());
     }
     None
 }

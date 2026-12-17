@@ -82,13 +82,17 @@
     return "worker";
   };
 
+  const LIVE_TITLE = "Galaxia de agentes";
+  const DISCONNECTED_TITLE = "Galaxia sin conexión";
+  const liveTitle = (disconnected) => (disconnected ? DISCONNECTED_TITLE : LIVE_TITLE);
+
   const mapCentralState = (rawState, hasWorkers) => {
     const s = typeof rawState === "string" ? rawState.trim() : "";
     if (s === "working") return "trabajando";
     if (s === "idle" || s === "done") return hasWorkers ? "escuchando" : "en reposo";
     if (s === "blocked") return "te necesita";
     if (s === "error") return "con error";
-    if (!s || s === "unknown") return "activo";
+    if (!s || s === "unknown") return "activa";
     return escapeHtml(s);
   };
 
@@ -171,7 +175,7 @@
 
     let central;
     if (rawCentrals.length === 0) {
-      central = { open: false, state: "no está abierto", order: "", orderAtMs: null, ago: "" };
+      central = { open: false, state: "no está abierta", order: "", orderAtMs: null, ago: "" };
     } else {
       const c0 = rawCentrals[0] || {};
       const orderText = c0.order && c0.order.text ? escapeHtml(c0.order.text) : "";
@@ -207,7 +211,7 @@
     opening: false,
   };
   const emptyLiveScene = () => ({
-    central: { open: false, state: "no está abierto", order: "", orderAtMs: null, ago: "" },
+    central: { open: false, state: "no está abierta", order: "", orderAtMs: null, ago: "" },
     projects: [],
     workers: [],
     closed: [],
@@ -397,7 +401,7 @@
       } else {
         actionHtml =
           `<button class="primary" type="button" disabled>${icon("terminal", 20)} Abrir terminal</button>` +
-          `<p class="p-note">Sin terminal abierto.</p>`;
+          `<p class="p-note">Sin terminal abierta.</p>`;
       }
     }
 
@@ -451,7 +455,7 @@
     const centralOpen = !liveMode || sc.central.open;
     const centralBody = centralOpen
       ? `<p class="c-state"><b>Central</b> ${sc.central.state}</p>${sc.central.order ? `<p class="c-order">“${sc.central.order}”${liveMode && sc.central.orderAtMs != null ? `<span class="c-ago" data-ago-ms="${sc.central.orderAtMs}">${formatAgo(sc.central.orderAtMs, nowMs)}</span>` : ""}</p>` : ""}`
-      : `<p class="c-state c-off"><b>Central</b> no está abierto</p>`;
+      : `<p class="c-state c-off"><b>Central</b> no está abierta</p>`;
 
     return `<div class="list">
       <section class="l-central"><svg width="28" height="28" viewBox="-14 -14 28 28" aria-hidden="true"><circle r="9" class="sun"/><circle r="13" class="corona"/></svg>
@@ -468,6 +472,7 @@
   const findRowById = (id) => [...labels.querySelectorAll("[data-open]")].find((n) => n.dataset.open === id) || null;
 
   const updateNotice = () => {
+    if (IS_LIVE) document.title = liveTitle(S.disconnected);
     if (!notice) return;
     if (S.disconnected) {
       notice.className = "notice notice-err";
@@ -484,7 +489,7 @@
   };
 
   const build = () => {
-    if (IS_LIVE) document.title = "Galaxia de agentes";
+    if (IS_LIVE) document.title = liveTitle(S.disconnected);
     root = document.createElement("div");
     root.className = `app page-${page.id}${IS_LIVE ? " live" : ""}`;
     const mockFooter = IS_LIVE
@@ -601,7 +606,7 @@
       let body = null;
       try { body = await res.json(); } catch (_) { body = null; }
       if (!res.ok || !body || !body.ok) {
-        S.openError = (body && typeof body.error === "string" && body.error) || "No se pudo abrir el terminal.";
+        S.openError = (body && typeof body.error === "string" && body.error) || "No se pudo abrir la terminal.";
       }
     } catch (_) {
       S.openError = "No se pudo conectar con el servidor.";
@@ -678,6 +683,11 @@
   const FLAT = 0.6; // moon orbits are seen at an angle, so a moon passes in front of its planet and then behind
   const TURN = { lider: 260, worker: 200, child: 130, verificador: 100 }; // seconds for a full turn
 
+  /* Draws a project. Its moons turn around it; their labels do not: each one keeps a fixed place beside the
+     planet, tied to its moon by a hairline. That is what keeps every label readable and apart at any moment.
+     at(s) = point of the project when it drifted s pixels along its orbit.
+     spec.moons[id] = { r: orbit radius, a: resting angle, slot: [x, y], side } in units of c.u, or
+     { at: [x, y] } for a moon that rests outside the sweep of the others. */
   const cluster = (c, p, at, spec, sun) => {
     const ws = c.workers.filter((w) => w.project === p.id), u = c.u, P = at(0);
     const R = f(u * (ws.length ? 24 + 5.5 * Math.min(ws.length, 5) : 15));
@@ -728,6 +738,7 @@
   };
 
   /* ── Ships ──────────────────────────────────────────────────────────── */
+  // One per active project, and only one in the air at a time. Out is an order, back is a report.
   const LEG = 9, REST = 6, SLOT = 2 * LEG + REST + 8;
   const ships = (c, port, dock) => {
     const flyers = M.projects.filter((p) => p.active && !p.hot && !c.workers.some((w) => w.project === p.id && w.state === "review"));
@@ -745,17 +756,19 @@
     });
   };
   const ease = (x) => x * x * (3 - 2 * x);
+  // Pages bring one drawing (ship) or a fleet (ships). It only changes between trips, never in the air.
   const dress = (s, i) => {
     const fleet = page.ships || [{ trail: "", craft: page.ship }], m = i % fleet.length;
     if (m === s.model) return;
     s.model = m; s.el.dataset.model = m;
     s.el.firstElementChild.innerHTML = `<g class="trail">${fleet[m].trail}</g><g class="craft">${fleet[m].craft}</g>`;
   };
+  // Both ends of a trip: the port at the star (or the dock) and the parking spot at the planet.
   const ends = (s) => {
     const P = s.p.now, A = s.port(P), len = Math.hypot(P.x - A.x, P.y - A.y) || 1;
     const stop = s.p.R * (s.p.id === "vesapa-galaxy" ? 1.2 : 1) + (s.job === "held" ? 26 : 28) * s.u;
     const B = { x: P.x + ((A.x - P.x) / len) * stop, y: P.y + ((A.y - P.y) / len) * stop };
-    if (s.job === "held") {
+    if (s.job === "held") { // parked under its planet, or across from its stopped moon when the name is right below
       if (s.mini && s.p.side) { B.x = P.x - s.p.side * stop; B.y = P.y; } else { B.x = P.x; B.y = P.y + stop; }
     }
     return { home: s.job === "docked" ? s.dock() : A, B };
@@ -767,9 +780,11 @@
       tx: 2 * (1 - q) * (mx - home.x) + 2 * q * (B.x - mx), ty: 2 * (1 - q) * (my - home.y) + 2 * q * (B.y - my),
     };
   };
+  // Ships go behind the text, so each trip takes the gentlest curve that keeps clear of every label.
   const chart = (texts) => M.ships.forEach((s) => {
     const { home, B } = ends(s), bends = Array.from({ length: 47 }, (_, i) => f(-0.92 + i * 0.04));
     const inside = (p, pad) => texts.some((r) => p.x > r.x - pad && p.x < r.r + pad && p.y > r.y - pad && p.y < r.b + pad);
+    // Touching a label costs far more than passing near it, and a wide detour costs a little.
     const cost = (bend, want) => {
       let n = Math.abs(bend - want);
       for (let q = 0.02; q < 0.99; q += 0.02) { const p = curve(home, B, bend, q); n += inside(p, 27 * s.u) ? 20 : inside(p, 36 * s.u) ? 1 : 0; }
@@ -780,7 +795,8 @@
   });
   const moveShip = (s, t, still) => {
     const { home, B } = ends(s);
-    let q = 0, dir = 0;
+    let q = 0, dir = 0; // dir: 1 out, -1 back, 0 resting
+    // Trips are counted over the whole sky, with one extra step per lap so a planet does not always get the same ship.
     const trip = s.turn + s.n * Math.max(0, Math.floor((t - s.turn * SLOT) / (s.n * SLOT)));
     dress(s, s.job === "flying" ? trip + 1 + Math.floor(trip / 4) : s.order);
     if (s.job === "held") q = 1;
@@ -798,6 +814,7 @@
       s.look = look; s.el.dataset.look = look;
       if (s.job === "docked") [s.p.dockRing, s.p.dockLabel].forEach((n) => n.classList.toggle("waiting", look !== "rest"));
     }
+    // A resting flyer is inside its port: it only shows while it travels or waits at the planet.
     const seen = dir || q === 1 || s.job === "docked" ? 1 : 0;
     if (seen !== s.seen) { s.seen = seen; s.el.style.visibility = seen ? "" : "hidden"; }
   };
@@ -823,6 +840,7 @@
       m.el.style.transform = `translate(${f(m.x)}px,${f(m.y)}px)`;
       const dx = m.x - m.slot.x, dy = m.y - m.slot.y, d = Math.hypot(dx, dy);
       m.tie.style.transform = `translate(${f(m.slot.x)}px,${f(m.slot.y)}px) rotate(${f((Math.atan2(dy, dx) * 180) / Math.PI)}deg) scaleX(${f(Math.max(0, d - m.edge))})`;
+      // Far from its label the hairline steps back instead of crossing the whole system.
       if (!attn(m.w)) m.tie.style.setProperty("--far", f(Math.max(0.2, Math.min(1, 1.5 - d / (260 * m.u)))));
     });
     M.ships.forEach((s) => moveShip(s, t, still));
@@ -835,6 +853,7 @@
     const o = stage.getBoundingClientRect();
     return { text: [...labels.querySelectorAll(".label, .band")].map((n) => rect(n, o)), bodies: [...world.querySelectorAll(".body, .dock-ring")].map((n) => rect(n, o)) };
   };
+  // Looks for trouble at one moment: text over text, text over a body, two projects touching, or text cut by the window.
   const collisions = ({ text, bodies } = rectsOf()) => {
     const W = stage.clientWidth, H = stage.clientHeight, out = [];
     const name = (r) => r.n.dataset.open || r.n.dataset.project || r.n.textContent.trim().slice(0, 24);
@@ -846,6 +865,7 @@
     bodies.forEach((a, i) => bodies.slice(i + 1).forEach((b) => a.n.dataset.project !== b.n.dataset.project && overlaps(a, b) && out.push(`choque: ${name(a)} × ${name(b)}`)));
     return out;
   };
+  // The layout has to hold during the whole dance, not only at the start.
   let occupied = [];
   const rehearse = () => {
     const found = new Set(), o = stage.getBoundingClientRect(); occupied = [];
@@ -858,6 +878,7 @@
     occupied.push(...M.projects.filter((p) => p.active).map((p) => rect(p.el.querySelector(".orbits"), o, p.sweep)));
     return [...found];
   };
+  // Orbit names are secondary: each one takes the first free point of its orbit, or stays out.
   const bandLabel = (text, points) => {
     const n = document.createElement("span");
     n.className = "band keep-out"; n.textContent = text; labels.append(n);
@@ -869,6 +890,7 @@
     n.style.left = `${p.x}px`; n.style.top = `${p.y}px`;
     occupied.push(rect(n, stage.getBoundingClientRect()));
   };
+  // Closed tasks go to free sky, always in the same spots for the same window.
   const scatter = (c, box = { x: 0, y: 0, w: c.W, h: c.H }) => {
     const busy = occupied.map((r) => ({ x: r.x - 26, y: r.y - 22, r: r.r + 26, b: r.b + 22 }));
     const halton = (i, b) => { let v = 0, k = 1; while (i) { k /= b; v += k * (i % b); i = Math.floor(i / b); } return v; };
@@ -924,6 +946,8 @@
   };
 
   /* ── Layout choice ──────────────────────────────────────────────────── */
+  // A half of the horizontal monitor (1280x1400) and a half of the vertical one (1440x1280) are both almost
+  // square, so the window alone cannot tell them apart. In that range the monitor's own orientation decides.
   const pickMode = () => {
     if (IS_LIVE) return "small";
     const forced = params.get("vista"); if (forced) return forced;
@@ -935,6 +959,7 @@
     return known && screen.height > screen.width ? "tall" : "wide";
   };
 
+  // level: 0 everything, 1 without nicknames, 2 compact (only for pages that bring a compact layout).
   const draw = (mode, level) => {
     root.dataset.mode = mode;
     root.dataset.level = level;
@@ -952,7 +977,7 @@
       W, H, mode, mini: level > 1, u: level > 1 ? Math.max(0.55, Math.min(0.85, Math.sqrt(W * H) / 1500)) : Math.max(0.78, Math.min(1.2, Math.sqrt(W * H) / 1600)), wideSky: W / H > 1.3,
       workers: scene().workers, projects: scene().projects.map((p) => ({ ...p, band: band(p) })), central: scene().central, alert: scene().workers.some(attn),
     };
-    c.su = Math.max(c.u, 0.72);
+    c.su = Math.max(c.u, 0.72); // ships keep a size that can be told apart
     const back = page.render(c);
     svg.innerHTML = `<defs>${back.defs || ""}</defs>${back.svg}`;
     if (back.under) halos.insertAdjacentHTML("afterbegin", back.under);
@@ -964,6 +989,7 @@
     const spots = scatter(c, back.starBox);
     svg.insertAdjacentHTML("beforeend", `<g class="closed-sky">${spots.map((s, i) => closedStar(s.x, s.y, 7 + (i % 3), DATA.closedToday[i])).join("")}</g>`);
     M.glows = [...halos.querySelectorAll(".glow, .breath")];
+    // Labels of the same project travel together, so their boxes are kept relative to it.
     M.boxes = M.projects.flatMap((p) => [...p.lg.children].map((n) => { const b = rect(n, stage.getBoundingClientRect()); return { p, x: b.x - p.now.x, y: b.y - p.now.y, r: b.r - p.now.x, b: b.b - p.now.y }; }));
     return hits;
   };
@@ -1001,6 +1027,7 @@
     const mode = pickMode();
     let hits = draw(mode, 0);
     root.dataset.first = hits.join(" | ");
+    // Crowded: nicknames go first, then the compact map. Still crowded: the list always reads well.
     if (hits.length) hits = draw(mode, 1);
     if (hits.length && page.mini) hits = draw(mode, 2);
     if (hits.length) draw("small", 0);
@@ -1045,6 +1072,7 @@
   /* ── Motion: one loop, 30 fps at most, off when hidden or when reduced motion is on ── */
   const calm = HAS_DOM && typeof matchMedia === "function" ? matchMedia("(prefers-reduced-motion: reduce)") : { matches: false, addEventListener() {} };
   let raf = 0, last = 0, sim = 0, pace = 1, pointer = null;
+  // The sky holds still while the user is about to pick something.
   const holding = () => {
     if (!panel.hidden) return true;
     const focus = document.activeElement;
@@ -1115,7 +1143,7 @@
 
   const api = {
     mount, cluster, place, glow, mark, stateText, sorted, attn, f, rad, shapeOf, planetShape, PLANETS, SHARED_DEFS,
-    escapeHtml, adaptLiveState, formatDuration, formatAgo, isSameLocalDay, countClosedToday,
+    escapeHtml, adaptLiveState, formatDuration, formatAgo, isSameLocalDay, countClosedToday, liveTitle,
     renderTotalsHtml, renderFilterButtonsHtml, renderFilterOptionsHtml, renderListHtml, renderPanelHtml,
     STATE,
     get closed() { return IS_LIVE ? (S.liveScene ? S.liveScene.closed : []) : (DATA ? DATA.closedToday : []); },

@@ -4,7 +4,7 @@ pub mod open;
 pub mod order;
 pub mod server;
 
-use crate::hc::{HcClient, HcEventTerminal};
+use crate::hc::{DEFAULT_EVENTS_SNAPSHOT_TIMEOUT, HcClient, HcEventTerminal};
 use crate::paths::{Paths, validate_slug};
 use crate::spawn::{RunMeta, format_unix_secs_rfc3339};
 use anyhow::Result;
@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const CLOSED_WINDOW_SECS: i64 = 48 * 3600;
 const MAX_MESSAGE_CHARS: usize = 200;
@@ -161,7 +161,16 @@ pub struct MapInput {
 /// Collects live inputs from `hc events`, the Markdown brain, on-disk run metadata, and
 /// best-effort Claude transcripts, then constructs the [`MapState`].
 pub fn collect_map_state(paths: &Paths, hc: &HcClient) -> Result<MapState> {
-    let terminals = hc.events_snapshot()?;
+    collect_map_state_with_timeout(paths, hc, DEFAULT_EVENTS_SNAPSHOT_TIMEOUT)
+}
+
+/// Same as [`collect_map_state`], bounding how long `hc events` may take to emit its snapshot.
+pub fn collect_map_state_with_timeout(
+    paths: &Paths,
+    hc: &HcClient,
+    snapshot_timeout: Duration,
+) -> Result<MapState> {
+    let terminals = hc.events_snapshot_with_timeout(snapshot_timeout)?;
     let brain_dir =
         fs::canonicalize(&paths.config_dir).unwrap_or_else(|_| paths.config_dir.clone());
     let brain_projects = scan_brain_projects(&paths.projects_dir());

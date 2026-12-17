@@ -69,6 +69,8 @@ fn map_cmd(tmp: &Path, hc_bin: &Path) -> Command {
         .env_remove("VESAPA_GALAXY_MAP_POLL_MS")
         .env_remove("VESAPA_GALAXY_MAP_HEARTBEAT_MS")
         .env_remove("VESAPA_GALAXY_MAP_RETRY_MS")
+        .env_remove("VESAPA_GALAXY_MAP_REQ_TIMEOUT_MS")
+        .env_remove("VESAPA_GALAXY_MAP_SNAPSHOT_TIMEOUT_MS")
         .env("HOME", &home)
         .env("CLAUDE_CONFIG_DIR", &claude)
         .arg("--config-dir")
@@ -1179,4 +1181,127 @@ printf '%s\n' '{{"ok":true}}'
             .as_bytes(),
     );
     assert!(still_ok.starts_with("HTTP/1.1 200 "));
+}
+
+#[test]
+fn test_map_slow_trickle_client_hits_total_request_deadline() {
+    let tmp = TempDir::new().unwrap();
+    let hc = write_executable(
+        tmp.path(),
+        "stub-hc-slow",
+        "#!/usr/bin/env sh\nprintf '%s\\n' '{\"seq\":1,\"terminals\":[]}'\nexec sleep 60\n",
+    );
+
+    let port = free_port();
+    let mut cmd = map_cmd(tmp.path(), &hc);
+    cmd.env("VESAPA_GALAXY_MAP_REQ_TIMEOUT_MS", "350")
+        .env("VESAPA_GALAXY_MAP_STARTUP_MS", "15000")
+        .arg("--port")
+        .arg(port.to_string())
+        .arg("--no-open");
+    let out = run_output(cmd);
+    assert!(out.status.success());
+
+    let rec = read_server_record(tmp.path());
+    let server_pid = rec["pid"].as_u64().unwrap() as u32;
+    let _guard = PidCleanupGuard { pid: server_pid };
+
+    // Trickle 1 byte every 60ms (much faster than the 350ms per-read timeout,
+    // but slower than the 350ms total deadline across headers + body).
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+
+    let payload = format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Slow: ");
+    let start = Instant::now();
+    for b in payload.as_bytes() {
+        if stream.write_all(&[*b]).is_err() {
+            break;
+        }
+        let _ = stream.flush();
+        thread::sleep(Duration::from_millis(60));
+        if start.elapsed() > Duration::from_millis(900) {
+            break;
+        }
+    }
+
+    let mut resp_buf = Vec::new();
+    let _ = stream.read_to_end(&mut resp_buf);
+    let elapsed = start.elapsed();
+    let resp = String::from_utf8_lossy(&resp_buf);
+    assert!(
+        resp.starts_with("HTTP/1.1 408 "),
+        "expected 408 Request Timeout for slow trickle client, got:\n{resp}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "slow trickle client held connection too long: {elapsed:?}"
+    );
+}
+
+#[test]
+fn test_map_hanging_hc_snapshot_times_out_and_server_still_exits() {
+    let tmp = TempDir::new().unwrap();
+    let hc_pids_log = tmp.path().join("hang-hc.pids");
+    // Stub `hc events` that never prints its first line and never exits on its own.
+    let hc = write_executable(
+        tmp.path(),
+        "stub-hc-hang",
+        &format!(
+            "#!/usr/bin/env sh\necho $$ >> \"{}\"\nexec sleep 60\n",
+            hc_pids_log.display()
+        ),
+    );
+
+    let port = free_port();
+    let mut cmd = map_cmd(tmp.path(), &hc);
+    cmd.env("VESAPA_GALAXY_MAP_SNAPSHOT_TIMEOUT_MS", "250")
+        .env("VESAPA_GALAXY_MAP_STARTUP_MS", "600")
+        .env("VESAPA_GALAXY_MAP_POLL_MS", "200")
+        .arg("--port")
+        .arg(port.to_string())
+        .arg("--no-open");
+
+    let start = Instant::now();
+    let out = run_output(cmd);
+    assert!(
+        out.status.success(),
+        "server should still start cleanly even when hc events hangs:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(4),
+        "startup hung waiting for hc events: {:?}",
+        start.elapsed()
+    );
+
+    let rec = read_server_record(tmp.path());
+    let server_pid = rec["pid"].as_u64().unwrap() as u32;
+    let _guard = PidCleanupGuard { pid: server_pid };
+
+    // Server must still exit promptly on startup timeout (never stuck in refresher join).
+    assert!(
+        wait_until(Duration::from_secs(4), || !proc_alive(server_pid)),
+        "server {server_pid} failed to exit when hc events hangs"
+    );
+    assert!(
+        wait_until(Duration::from_secs(2), || !tmp
+            .path()
+            .join("data/map-server.json")
+            .exists()),
+        "map-server.json was not removed on exit"
+    );
+
+    for line in fs::read_to_string(&hc_pids_log).unwrap_or_default().lines() {
+        if let Ok(hc_pid) = line.trim().parse::<u32>() {
+            assert!(
+                wait_until(Duration::from_secs(2), || !proc_alive(hc_pid)),
+                "hanging hc events process {hc_pid} was left behind"
+            );
+        }
+    }
 }

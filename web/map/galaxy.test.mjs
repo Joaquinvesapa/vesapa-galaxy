@@ -1,9 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import vm from "node:vm";
+import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
 const Galaxy = require("./shared/galaxy.js");
+const GALAXY_JS_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), "shared/galaxy.js");
 
 function stripKnownSafeSvg(html) {
   // Remove only our own static icon/mark/body/sun SVGs so we can assert no untrusted tags remain.
@@ -273,7 +278,7 @@ test("state ranking, ask labels, reason filtering, nicknames, central, and local
 
   // Absent Central + no nickname tags in live list
   const listHtml = Galaxy.renderListHtml(state, nowMs, { isLive: true });
-  assert.ok(listHtml.includes("no está abierto"));
+  assert.ok(listHtml.includes("no está abierta"));
   assert.equal(listHtml.includes('class="alias"'), false);
 
   // Stopped worker with live=false has disabled button with short reason
@@ -282,7 +287,7 @@ test("state ranking, ask labels, reason filtering, nicknames, central, and local
     disconnected: false,
   });
   assert.ok(panelStopped.includes("disabled"));
-  assert.ok(panelStopped.includes("Sin terminal abierto."));
+  assert.ok(panelStopped.includes("Sin terminal abierta."));
   assert.equal(panelStopped.includes("<i>"), false);
 
   // Disconnected panel has NO action buttons
@@ -292,4 +297,153 @@ test("state ranking, ask labels, reason filtering, nicknames, central, and local
   });
   assert.equal(panelDisconnected.includes("Abrir terminal"), false);
   assert.equal(panelDisconnected.includes("data-open-terminal"), false);
+});
+
+test("live page switches document.title on disconnect and restores it on reconnect", () => {
+  assert.equal(Galaxy.liveTitle(false), "Galaxia de agentes");
+  assert.equal(Galaxy.liveTitle(true), "Galaxia sin conexión");
+
+  // Minimal DOM + EventSource harness to exercise connectEvents -> updateNotice -> document.title.
+  const makeNode = (cls = "") => {
+    const classes = new Set(cls.split(/\s+/).filter(Boolean));
+    const node = {
+      className: cls,
+      dataset: {},
+      style: {},
+      hidden: false,
+      innerHTML: "",
+      textContent: "",
+      value: "",
+      scrollTop: 0,
+      children: [],
+      classList: {
+        toggle(name, force) {
+          if (force === undefined) {
+            if (classes.has(name)) classes.delete(name);
+            else classes.add(name);
+          } else if (force) classes.add(name);
+          else classes.delete(name);
+        },
+        contains(name) { return classes.has(name); },
+      },
+      addEventListener() {},
+      setAttribute() {},
+      hasAttribute() { return false; },
+      matches() { return false; },
+      contains() { return false; },
+      append(...xs) { this.children.push(...xs); },
+      querySelector(sel) { return node._bySelector?.get(sel) || null; },
+      querySelectorAll() { return []; },
+    };
+    return node;
+  };
+
+  let esInstance = null;
+  class FakeEventSource {
+    constructor(url) {
+      this.url = url;
+      this.listeners = new Map();
+      esInstance = this;
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+    emit(type, ev = {}) {
+      for (const fn of this.listeners.get(type) || []) fn(ev);
+    }
+  }
+
+  const notice = makeNode("notice");
+  const totals = makeNode("totals");
+  const filter = makeNode("filter");
+  const select = makeNode("select");
+  const stage = makeNode("stage");
+  const sky = makeNode("sky");
+  const halos = makeNode("halos");
+  const world = makeNode("world");
+  const labels = makeNode("labels");
+  const panel = makeNode("panel");
+  panel.hidden = true;
+
+  const root = makeNode("app");
+  root._bySelector = new Map([
+    [".notice", notice],
+    [".totals", totals],
+    [".filter", filter],
+    ["select", select],
+    [".stage", stage],
+    [".sky", sky],
+    [".halos", halos],
+    [".world", world],
+    [".labels", labels],
+    [".panel", panel],
+  ]);
+
+  const doc = {
+    title: "Galaxia de agentes",
+    hidden: false,
+    activeElement: null,
+    documentElement: { dataset: { live: "1" }, addEventListener() {} },
+    body: { append() {} },
+    createElement() { return root; },
+    addEventListener() {},
+  };
+
+  const sandbox = {
+    document: doc,
+    location: { search: "" },
+    URLSearchParams,
+    EventSource: FakeEventSource,
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    addEventListener() {},
+    setInterval: () => 1,
+    cancelAnimationFrame() {},
+    requestAnimationFrame: () => 1,
+    Date,
+    Math,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Object,
+    Set,
+    Map,
+    JSON,
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+
+  const src = fs.readFileSync(GALAXY_JS_PATH, "utf8");
+  vm.runInNewContext(src, sandbox, { filename: GALAXY_JS_PATH });
+  sandbox.Galaxy.mount({ id: "01", render() { return {}; } });
+
+  assert.equal(doc.title, "Galaxia de agentes");
+  assert.equal(esInstance.url, "/events");
+
+  // Server disconnects -> title changes so a new `vesapa-galaxy map` will not focus the dead window.
+  esInstance.emit("error");
+  assert.equal(doc.title, "Galaxia sin conexión");
+  assert.equal(notice.hidden, false);
+  assert.ok(notice.innerHTML.includes("Sin conexión. Volvé a abrirla con"));
+
+  // Reconnect via `open` -> title restored to live title.
+  esInstance.emit("open");
+  assert.equal(doc.title, "Galaxia de agentes");
+  assert.equal(notice.hidden, true);
+
+  // Disconnect again and reconnect via `state` event -> title restored too.
+  esInstance.emit("error");
+  assert.equal(doc.title, "Galaxia sin conexión");
+  esInstance.emit("state", {
+    data: JSON.stringify({
+      generated_at: "2026-12-17T12:00:00Z",
+      centrals: [],
+      projects: [],
+      workers: [],
+      closed: [],
+    }),
+  });
+  assert.equal(doc.title, "Galaxia de agentes");
+  assert.equal(notice.hidden, true);
 });

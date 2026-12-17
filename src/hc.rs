@@ -4,6 +4,11 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
+
+pub const DEFAULT_EVENTS_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Thin, testable wrapper around the `herdr-core` (`hc`) CLI.
 #[derive(Debug, Clone)]
@@ -273,9 +278,15 @@ impl HcClient {
         Ok(())
     }
 
-    /// Reads only the first JSON line (full snapshot) from `hc events`, then kills and reaps
-    /// the streaming child process.
+    /// Reads only the first JSON line (full snapshot) from `hc events` within the default 5 s
+    /// deadline, then kills and reaps the streaming child process.
     pub fn events_snapshot(&self) -> Result<Vec<HcEventTerminal>> {
+        self.events_snapshot_with_timeout(DEFAULT_EVENTS_SNAPSHOT_TIMEOUT)
+    }
+
+    /// Reads only the first JSON line (full snapshot) from `hc events` within `timeout`,
+    /// killing and reaping the child process on every exit path (including timeout).
+    pub fn events_snapshot_with_timeout(&self, timeout: Duration) -> Result<Vec<HcEventTerminal>> {
         let mut cmd = Command::new(&self.bin);
         cmd.arg("events")
             .stdin(Stdio::null())
@@ -290,18 +301,43 @@ impl HcClient {
             .stdout
             .take()
             .with_context(|| format!("failed to capture stdout of `{} events`", self.bin))?;
-        let mut reader = BufReader::new(stdout);
-        let mut line = Vec::new();
-        let read_res = reader.read_until(b'\n', &mut line);
-        drop(reader);
 
-        if let Err(err) = read_res {
-            drop(child.stderr.take());
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(err)
-                .with_context(|| format!("failed to read snapshot from `{} events`", self.bin));
-        }
+        let (tx, rx) = mpsc::channel();
+        let reader_handle = thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut line = Vec::new();
+            let res = reader.read_until(b'\n', &mut line).map(|_| line);
+            let _ = tx.send(res);
+        });
+
+        let read_res = match rx.recv_timeout(timeout) {
+            Ok(res) => res,
+            Err(_) => {
+                drop(child.stderr.take());
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader_handle.join();
+                bail!(
+                    "`{} events` timed out after {} ms waiting for snapshot",
+                    self.bin,
+                    timeout.as_millis()
+                );
+            }
+        };
+
+        let _ = reader_handle.join();
+
+        let line = match read_res {
+            Ok(line) => line,
+            Err(err) => {
+                drop(child.stderr.take());
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err).with_context(|| {
+                    format!("failed to read snapshot from `{} events`", self.bin)
+                });
+            }
+        };
 
         if line.is_empty() {
             let mut stderr_buf = Vec::new();
@@ -501,5 +537,42 @@ esac
         assert!(!err.contains("TOP_SECRET_ARGV"));
         assert!(!err.contains("TOP_SECRET_FG"));
         assert!(!err.contains("not_a_number"));
+    }
+
+    #[test]
+    fn test_hc_events_snapshot_times_out_and_kills_and_reaps_hanging_process() {
+        let tmp = TempDir::new().unwrap();
+        let pid_file = tmp.path().join("hang.pid");
+        let script = format!(
+            "#!/usr/bin/env sh\necho $$ > \"{}\"\nexec sleep 60\n",
+            pid_file.display()
+        );
+        let hc = make_stub_hc(tmp.path(), &script);
+
+        let start = std::time::Instant::now();
+        let err = hc
+            .events_snapshot_with_timeout(Duration::from_millis(250))
+            .unwrap_err()
+            .to_string();
+        let elapsed = start.elapsed();
+
+        assert!(
+            err.contains("timed out") && err.contains("events"),
+            "expected timeout error, got: {err}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "events_snapshot did not enforce timeout promptly: {elapsed:?}"
+        );
+
+        let pid: u32 = fs::read_to_string(&pid_file)
+            .expect("hanging stub should have written its pid")
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            "hanging hc events process {pid} was left behind after timeout"
+        );
     }
 }
