@@ -284,9 +284,9 @@ fn test_map_end_to_end_combines_brain_runs_and_hc_snapshot() {
     fs::write(
         claude.join("projects/brain/sess-e2e.jsonl"),
         concat!(
-            r#"{"type":"user","uuid":"u-e2e","timestamp":"2026-12-17T11:45:00Z"}"#,
+            r#"{"type":"user","origin":{"kind":"human"},"timestamp":"2026-12-17T11:45:00Z","message":{"role":"user","content":"Implement phase 1"}}"#,
             "\n",
-            r#"{"type":"last-prompt","lastPrompt":"Implement phase 1","leafUuid":"u-e2e"}"#,
+            r#"{"type":"last-prompt","lastPrompt":"Implement phase 1"}"#,
             "\n"
         ),
     )

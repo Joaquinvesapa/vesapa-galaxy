@@ -26,14 +26,47 @@ struct LastPromptLine {
     entry_type: Option<String>,
     #[serde(rename = "lastPrompt")]
     last_prompt: Option<String>,
-    #[serde(rename = "leafUuid")]
-    leaf_uuid: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
-struct UuidTimestampLine {
-    uuid: Option<String>,
+struct UserEntryLine {
+    #[serde(rename = "type")]
+    entry_type: Option<String>,
+    origin: Option<UserOrigin>,
     timestamp: Option<String>,
+    message: Option<UserMessage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct UserOrigin {
+    kind: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct UserMessage {
+    content: Option<MessageContent>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum MessageContent {
+    Text(String),
+    Blocks(Vec<ContentBlock>),
+}
+
+#[derive(Debug, Deserialize)]
+struct TextBlock {
+    #[serde(rename = "type")]
+    block_type: Option<String>,
+    text: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum ContentBlock {
+    Object(TextBlock),
+    #[allow(dead_code)]
+    Other(serde::de::IgnoredAny),
 }
 
 /// Resolves `<claude_dir>` as `$CLAUDE_CONFIG_DIR` (if non-empty) or `<real_home>/.claude`.
@@ -206,16 +239,12 @@ pub(crate) fn parse_last_order_from_tail(raw: &[u8], truncated: bool) -> Option<
             continue;
         }
 
-        let Some(text) = normalize_order_text(prompt) else {
+        let Some(normalized_prompt) = normalize_whitespace(prompt) else {
             continue;
         };
 
-        let at = parsed
-            .leaf_uuid
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .and_then(|leaf_uuid| find_uuid_timestamp(&lines, leaf_uuid));
+        let at = find_matching_human_user_timestamp(&lines, &normalized_prompt);
+        let text = truncate_chars(&normalized_prompt, MAX_ORDER_CHARS);
 
         return Some(CentralOrder { text, at });
     }
@@ -223,16 +252,24 @@ pub(crate) fn parse_last_order_from_tail(raw: &[u8], truncated: bool) -> Option<
     None
 }
 
-fn find_uuid_timestamp(lines: &[&[u8]], leaf_uuid: &str) -> Option<String> {
-    let needle = leaf_uuid.as_bytes();
+fn find_matching_human_user_timestamp(lines: &[&[u8]], normalized_prompt: &str) -> Option<String> {
     for &line in lines.iter().rev() {
-        if !bytes_contain(line, needle) {
+        if !bytes_contain(line, b"human") || !bytes_contain(line, b"user") {
             continue;
         }
-        let Ok(parsed) = serde_json::from_slice::<UuidTimestampLine>(line) else {
+        let Ok(parsed) = serde_json::from_slice::<UserEntryLine>(line) else {
             continue;
         };
-        if parsed.uuid.as_deref() == Some(leaf_uuid) {
+        if parsed.entry_type.as_deref() != Some("user") {
+            continue;
+        }
+        if parsed.origin.as_ref().and_then(|o| o.kind.as_deref()) != Some("human") {
+            continue;
+        }
+        let Some(entry_text) = extract_message_text(parsed.message.as_ref()) else {
+            continue;
+        };
+        if entry_text == normalized_prompt || entry_text.starts_with(normalized_prompt) {
             return parsed
                 .timestamp
                 .as_deref()
@@ -244,16 +281,38 @@ fn find_uuid_timestamp(lines: &[&[u8]], leaf_uuid: &str) -> Option<String> {
     None
 }
 
-fn normalize_order_text(raw: &str) -> Option<String> {
+fn extract_message_text(message: Option<&UserMessage>) -> Option<String> {
+    match message?.content.as_ref()? {
+        MessageContent::Text(s) => normalize_whitespace(s),
+        MessageContent::Blocks(blocks) => {
+            let mut joined = String::new();
+            for block in blocks {
+                if let ContentBlock::Object(tb) = block
+                    && tb.block_type.as_deref() == Some("text")
+                    && let Some(text) = tb.text.as_deref()
+                {
+                    if !joined.is_empty() {
+                        joined.push(' ');
+                    }
+                    joined.push_str(text);
+                }
+            }
+            normalize_whitespace(&joined)
+        }
+    }
+}
+
+fn normalize_whitespace(raw: &str) -> Option<String> {
     let cleaned: String = raw
         .chars()
         .filter(|c| !c.is_control() || c.is_whitespace())
         .collect();
     let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.is_empty() {
-        return None;
+        None
+    } else {
+        Some(collapsed)
     }
-    Some(truncate_chars(&collapsed, MAX_ORDER_CHARS))
 }
 
 pub(crate) fn truncate_chars(s: &str, max_chars: usize) -> String {
@@ -298,7 +357,7 @@ mod tests {
     fn test_last_order_normal_and_descendant_depth_limit() {
         let tmp = TempDir::new().unwrap();
         let transcript = concat!(
-            r#"{"type":"user","uuid":"u1","timestamp":"2026-12-17T11:20:00Z"}"#,
+            r#"{"type":"user","origin":{"kind":"human"},"timestamp":"2026-12-17T11:20:00Z","message":{"role":"user","content":"Build the galaxy map"}}"#,
             "\n",
             r#"{"type":"last-prompt","lastPrompt":"  Build   the   galaxy\n\tmap  ","leafUuid":"u1"}"#,
             "\n"
@@ -331,14 +390,18 @@ mod tests {
     }
 
     #[test]
-    fn test_last_order_skips_hc_worker_messages_and_handles_missing_leaf_uuid() {
+    fn test_last_order_skips_hc_worker_messages_and_later_leaf_uuid_does_not_move_time() {
         let tmp = TempDir::new().unwrap();
         let transcript = concat!(
-            r#"{"type":"user","uuid":"u1","timestamp":"2026-12-17T10:00:00Z"}"#,
+            r#"{"type":"user","uuid":"u1","origin":{"kind":"human"},"timestamp":"2026-12-17T10:00:00Z","message":{"role":"user","content":"Deploy phase 1"}}"#,
             "\n",
             r#"{"type":"last-prompt","lastPrompt":"Deploy phase 1","leafUuid":"u1"}"#,
             "\n",
-            r#"{"type":"user","uuid":"u2","timestamp":"2026-12-17T10:05:00Z"}"#,
+            r#"{"type":"assistant","uuid":"a2","timestamp":"2026-12-17T10:30:00Z","message":{"role":"assistant","content":"Working..."}}"#,
+            "\n",
+            r#"{"type":"last-prompt","lastPrompt":"Deploy phase 1","leafUuid":"a2"}"#,
+            "\n",
+            r#"{"type":"user","uuid":"u2","origin":{"kind":"human"},"timestamp":"2026-12-17T10:35:00Z","message":{"role":"user","content":"<hc from=\"t5\">done</hc>"}}"#,
             "\n",
             r#"{"type":"last-prompt","lastPrompt":"<hc from=\"t5\">done</hc>","leafUuid":"u2"}"#,
             "\n"
@@ -347,13 +410,100 @@ mod tests {
 
         let order = resolve_central_order_with(tmp.path(), 200, |_| Vec::new()).unwrap();
         assert_eq!(order.text, "Deploy phase 1");
+        // Must stay at the human order time, not move to later leafUuid a2
+        assert_eq!(order.at.as_deref(), Some("2026-12-17T10:00:00Z"));
+    }
+
+    #[test]
+    fn test_last_order_repeated_identical_order_uses_latest_human_entry() {
+        let tail = concat!(
+            r#"{"type":"user","origin":{"kind":"human"},"timestamp":"2026-12-17T09:00:00Z","message":{"role":"user","content":"Run tests"}}"#,
+            "\n",
+            r#"{"type":"assistant","timestamp":"2026-12-17T09:05:00Z","message":{"role":"assistant","content":"Done"}}"#,
+            "\n",
+            r#"{"type":"user","origin":{"kind":"human"},"timestamp":"2026-12-17T11:15:00Z","message":{"role":"user","content":"Run tests"}}"#,
+            "\n",
+            r#"{"type":"last-prompt","lastPrompt":"Run tests"}"#,
+            "\n"
+        );
+        let order = parse_last_order_from_tail(tail.as_bytes(), false).unwrap();
+        assert_eq!(order.text, "Run tests");
+        assert_eq!(order.at.as_deref(), Some("2026-12-17T11:15:00Z"));
+    }
+
+    #[test]
+    fn test_last_order_matches_content_string_and_array_and_shortened_prompt() {
+        // Array content with non-text block and extra whitespace
+        let tail_array = concat!(
+            r#"{"type":"user","origin":{"kind":"human"},"timestamp":"2026-12-17T11:00:00Z","message":{"role":"user","content":[{"type":"text","text":"  First\npart"},{"type":"image","source":{"type":"base64"}},{"type":"text","text":"second\tpart  and extra details"}]}}"#,
+            "\n",
+            r#"{"type":"last-prompt","lastPrompt":"First part second part"}"#,
+            "\n"
+        );
+        let order_arr = parse_last_order_from_tail(tail_array.as_bytes(), false).unwrap();
+        assert_eq!(order_arr.text, "First part second part");
+        assert_eq!(order_arr.at.as_deref(), Some("2026-12-17T11:00:00Z"));
+
+        // Full prompt > 240 chars compared before cutting to 240 chars
+        let long_prefix = "word ".repeat(60); // 300 chars
+        let long_full = format!("{long_prefix}tail");
+        let tail_long = format!(
+            "{}\n{}\n",
+            serde_json::json!({
+                "type": "user",
+                "origin": { "kind": "human" },
+                "timestamp": "2026-12-17T11:30:00Z",
+                "message": { "role": "user", "content": long_full }
+            }),
+            serde_json::json!({
+                "type": "last-prompt",
+                "lastPrompt": long_prefix.trim()
+            })
+        );
+        let order_long = parse_last_order_from_tail(tail_long.as_bytes(), false).unwrap();
+        assert_eq!(order_long.text.chars().count(), 240);
+        assert_eq!(order_long.at.as_deref(), Some("2026-12-17T11:30:00Z"));
+    }
+
+    #[test]
+    fn test_last_order_ignores_task_notification_origin_and_malformed_lines() {
+        // task-notification after human entry must not override human timestamp
+        let tail = concat!(
+            r#"{"type":"user","origin":{"kind":"human"},"timestamp":"2026-12-17T10:00:00Z","message":{"role":"user","content":"Check status"}}"#,
+            "\n",
+            "{not valid json at all\n",
+            r#"{"type":"user","origin":{"kind":"task-notification"},"timestamp":"2026-12-17T10:15:00Z","message":{"role":"user","content":"Check status"}}"#,
+            "\n",
+            r#"{"type":"last-prompt","lastPrompt":"Check status"}"#,
+            "\n"
+        );
+        let order = parse_last_order_from_tail(tail.as_bytes(), false).unwrap();
+        assert_eq!(order.text, "Check status");
         assert_eq!(order.at.as_deref(), Some("2026-12-17T10:00:00Z"));
 
-        // When leafUuid is not in the read tail, `at` is null but text is still returned
-        let tail = br#"{"type":"last-prompt","lastPrompt":"Still valid","leafUuid":"missing"}"#;
-        let order_no_ts = parse_last_order_from_tail(tail, false).unwrap();
-        assert_eq!(order_no_ts.text, "Still valid");
-        assert_eq!(order_no_ts.at, None);
+        // Only a task-notification entry (no human entry) -> at is None
+        let notif_only = concat!(
+            r#"{"type":"user","origin":{"kind":"task-notification"},"timestamp":"2026-12-17T10:15:00Z","message":{"role":"user","content":"Background done"}}"#,
+            "\n",
+            r#"{"type":"last-prompt","lastPrompt":"Background done"}"#,
+            "\n"
+        );
+        let order_notif = parse_last_order_from_tail(notif_only.as_bytes(), false).unwrap();
+        assert_eq!(order_notif.text, "Background done");
+        assert_eq!(order_notif.at, None);
+    }
+
+    #[test]
+    fn test_last_order_no_match_gives_null_timestamp() {
+        let tail = concat!(
+            r#"{"type":"user","origin":{"kind":"human"},"timestamp":"2026-12-17T10:00:00Z","message":{"role":"user","content":"Something else"}}"#,
+            "\n",
+            r#"{"type":"last-prompt","lastPrompt":"Unmatched order"}"#,
+            "\n"
+        );
+        let order = parse_last_order_from_tail(tail.as_bytes(), false).unwrap();
+        assert_eq!(order.text, "Unmatched order");
+        assert_eq!(order.at, None);
     }
 
     #[test]
@@ -393,10 +543,7 @@ mod tests {
     #[test]
     fn test_last_order_multibyte_cut_at_240_chars() {
         let prompt = "áéíóú🚀".repeat(50); // 300 chars, multibyte UTF-8
-        let line = format!(
-            r#"{{"type":"last-prompt","lastPrompt":"{}","leafUuid":"x"}}"#,
-            prompt
-        );
+        let line = format!(r#"{{"type":"last-prompt","lastPrompt":"{}"}}"#, prompt);
         let order = parse_last_order_from_tail(line.as_bytes(), false).unwrap();
         assert_eq!(order.text.chars().count(), 240);
         assert!(order.text.starts_with("áéíóú🚀"));
@@ -407,8 +554,10 @@ mod tests {
     fn test_last_order_reads_only_last_1_mib_of_large_transcript() {
         let tmp = TempDir::new().unwrap();
         let mut content = String::new();
-        // Put an old entry at the start (> 1 MiB before the end)
-        content.push_str(r#"{"type":"user","uuid":"old-uuid","timestamp":"2026-12-17T01:00:00Z"}"#);
+        // Put an old matching user entry at the start (> 1 MiB before the end)
+        content.push_str(
+            r#"{"type":"user","origin":{"kind":"human"},"timestamp":"2026-12-17T01:00:00Z","message":{"role":"user","content":"Recent order"}}"#,
+        );
         content.push('\n');
         // Pad with > 1.1 MiB of filler lines
         let filler = format!(r#"{{"type":"assistant","pad":"{}"}}"#, "x".repeat(1000));
@@ -416,16 +565,14 @@ mod tests {
             content.push_str(&filler);
             content.push('\n');
         }
-        // Add a recent last-prompt referencing old-uuid (outside the 1 MiB tail)
-        content.push_str(
-            r#"{"type":"last-prompt","lastPrompt":"Recent order","leafUuid":"old-uuid"}"#,
-        );
+        // Add a recent last-prompt whose matching user entry fell before the 1 MiB tail
+        content.push_str(r#"{"type":"last-prompt","lastPrompt":"Recent order"}"#);
         content.push('\n');
 
         write_session_and_transcript(tmp.path(), 555, "sess-big", &content);
         let order = resolve_central_order_with(tmp.path(), 555, |_| Vec::new()).unwrap();
         assert_eq!(order.text, "Recent order");
-        // old-uuid was before the 1 MiB tail, so `at` must be None
+        // Matching user entry was before the 1 MiB tail, so `at` must be None
         assert_eq!(order.at, None);
     }
 }
