@@ -483,6 +483,9 @@ fn test_map_end_to_end_combines_brain_runs_and_hc_snapshot() {
     assert_eq!(projects.len(), 2);
     assert_eq!(projects[0]["id"], "alpha");
     assert_eq!(projects[0]["last_activity"], Value::Null);
+    // `--json` only reads the names: nothing assigned yet, and no file left behind.
+    assert_eq!(projects[0]["planet"], Value::Null);
+    assert!(!tmp.path().join("data/map-names.json").exists());
     assert_eq!(projects[1]["id"], "beta");
     assert_eq!(projects[1]["last_activity"], "2026-12-17T08:00:00Z");
 
@@ -830,6 +833,24 @@ done
     let parsed1: Value = serde_json::from_str(&data1).unwrap();
     assert_eq!(parsed1["workers"][0]["slug"], "worker-a");
     assert_eq!(parsed1["workers"][0]["state"], "working");
+
+    // The server assigns and remembers the names; `--json` then shows them.
+    assert_eq!(parsed1["projects"][0]["id"], "demo");
+    assert_eq!(parsed1["projects"][0]["planet"], "Saturno");
+    assert_eq!(parsed1["workers"][0]["alias"], "Titán");
+    let names_file = tmp.path().join("data/map-names.json");
+    let names = fs::read_to_string(&names_file).unwrap();
+    let json_out = run_map_json(
+        tmp.path(),
+        &write_executable(
+            tmp.path(),
+            "stub-hc-b2-once",
+            &format!("#!/usr/bin/env sh\ncat \"{}\"\n", snap_file.display()),
+        ),
+    );
+    let json_state: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(json_state["workers"][0]["alias"], "Titán");
+    assert_eq!(fs::read_to_string(&names_file).unwrap(), names);
 
     // 2. Trigger a change line WITHOUT changing snapshot -> must NOT push a duplicate `state`.
     fs::write(&change_trigger, "noop-1").unwrap();

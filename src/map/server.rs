@@ -5,6 +5,7 @@ use crate::map::http::{
     query_token, read_request_with_timeout, validate_host, validate_origin, write_json,
     write_plain_error, write_response, write_sse_headers,
 };
+use crate::map::names::NameBook;
 use crate::map::open::{open_map_window, open_worker_terminal};
 use crate::map::{MapArgs, MapState, collect_map_state_with_timeout};
 use crate::paths::Paths;
@@ -345,12 +346,16 @@ pub fn serve_map(paths: &Paths, args: &MapArgs) -> Result<()> {
     };
 
     let hc = HcClient::new(args.hc_bin.clone());
+    let mut names = NameBook::load(paths);
     let (initial_state, initial_json, initial_version, initial_available) =
         match collect_map_state_with_timeout(paths, &hc, timings.hc_snapshot_timeout) {
-            Ok(state) => match serde_json::to_string(&state) {
-                Ok(json) => (Some(state), Some(json), 1, true),
-                Err(_) => (None, None, 0, false),
-            },
+            Ok(mut state) => {
+                names.apply(&mut state);
+                match serde_json::to_string(&state) {
+                    Ok(json) => (Some(state), Some(json), 1, true),
+                    Err(_) => (None, None, 0, false),
+                }
+            }
             Err(_) => (None, None, 0, false),
         };
 
@@ -420,19 +425,9 @@ pub fn serve_map(paths: &Paths, args: &MapArgs) -> Result<()> {
     let ref_pair = Arc::clone(&refresh_pair);
     let ref_paths = paths.clone();
     let ref_hc = hc.clone();
-    let ref_debounce = timings.debounce;
-    let ref_poll = timings.poll_interval;
-    let ref_snapshot_timeout = timings.hc_snapshot_timeout;
+    let ref_timings = timings.clone();
     let refresher_handle = thread::spawn(move || {
-        run_state_refresher(
-            ref_ctx,
-            ref_pair,
-            &ref_paths,
-            &ref_hc,
-            ref_debounce,
-            ref_poll,
-            ref_snapshot_timeout,
-        );
+        run_state_refresher(ref_ctx, ref_pair, &ref_paths, &ref_hc, names, &ref_timings);
     });
 
     // Main accept & lifecycle loop.
@@ -692,9 +687,8 @@ fn run_state_refresher(
     refresh_pair: Arc<(Mutex<RefreshSignal>, Condvar)>,
     paths: &Paths,
     hc: &HcClient,
-    debounce: Duration,
-    poll_interval: Duration,
-    snapshot_timeout: Duration,
+    mut names: NameBook,
+    timings: &ServerTimings,
 ) {
     let (ref lock, ref cv) = *refresh_pair;
 
@@ -705,7 +699,7 @@ fn run_state_refresher(
                 break;
             }
             let (mut sig, _) = cv
-                .wait_timeout_while(sig, poll_interval, |s| !s.shutdown && !s.dirty)
+                .wait_timeout_while(sig, timings.poll_interval, |s| !s.shutdown && !s.dirty)
                 .unwrap_or_else(|e| e.into_inner());
             if sig.shutdown {
                 break;
@@ -720,7 +714,7 @@ fn run_state_refresher(
             // Wait ~250ms to coalesce rapid bursts of `hc events` change lines.
             let sig = lock.lock().unwrap_or_else(|e| e.into_inner());
             let (mut sig, _) = cv
-                .wait_timeout_while(sig, debounce, |s| !s.shutdown && !s.immediate)
+                .wait_timeout_while(sig, timings.debounce, |s| !s.shutdown && !s.immediate)
                 .unwrap_or_else(|e| e.into_inner());
             if sig.shutdown {
                 break;
@@ -733,8 +727,9 @@ fn run_state_refresher(
             break;
         }
 
-        match collect_map_state_with_timeout(paths, hc, snapshot_timeout) {
-            Ok(new_state) => {
+        match collect_map_state_with_timeout(paths, hc, timings.hc_snapshot_timeout) {
+            Ok(mut new_state) => {
+                names.apply(&mut new_state);
                 let Ok(new_json) = serde_json::to_string(&new_state) else {
                     continue;
                 };
