@@ -83,7 +83,8 @@ nothing blocked.
 | `.worktrees.lock` | `spawn` and `close`, while they look at or change worktrees | Git failing because a worktree disappeared while it was looking |
 
 If `close` arrives while a leader is starting a worker, it waits, and then sees the worker and refuses. If `spawn` arrives while
-its leader is being closed, it waits, and then sees that the leader is closed and refuses. Both say that they are waiting.
+its leader is being closed, it waits, and then sees that the leader is closed and refuses. Two `spawn` with the same name do not wait:
+the second one is refused.
 
 `.worktrees.lock` is not held while a terminal is being ended, which can take a moment.
 

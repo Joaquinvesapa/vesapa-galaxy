@@ -259,7 +259,7 @@ sequenceDiagram
 branch and the report are still there, and running `close` again goes on from that point.
 
 **The agent dies, or the computer restarts.** The worktree, the branch and the folder of the run are still there. `ls` does not show the run any more, but
-`ls --all` does, with the state `gone`. You can read its report, look at its branch and close it.
+`ls --all` does, with the state `finished`, or `gone` if `hc` forgot the terminal. You can read its report, look at its branch and close it.
 
 **`hc` does not answer.** `ls`, `status` and the rest report the error. Questions that `hc` should answer at once have a limit of ten seconds.
 `close` and `spawn` refuse, because without `hc` they cannot know what is alive.
