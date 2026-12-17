@@ -1151,3 +1151,668 @@ fn test_spawn_agy_allows_only_the_parent_notification() {
         None
     );
 }
+
+#[test]
+fn test_spawn_claude_rejects_untrusted_repo_before_mutating() {
+    let env = SpawnTestEnv::new();
+    let repo_str = env.repo_dir.to_string_lossy().into_owned();
+    let canonical_repo = fs::canonicalize(&env.repo_dir).unwrap();
+    let claude_json = env.real_home.join(".claude.json");
+
+    // 1. Repo absent from `projects` is rejected without mutating anything or leaking private data
+    let raw_other = serde_json::json!({
+        "oauthAccount": {"emailAddress": "private-secret@example.com"},
+        "projects": {
+            "/some/other/repo": {"hasTrustDialogAccepted": true}
+        }
+    })
+    .to_string();
+    fs::write(&claude_json, &raw_other).unwrap();
+    let before = fs::read(&claude_json).unwrap();
+
+    let out = env.run(&[
+        "spawn",
+        "--name",
+        "untrusted-repo",
+        "--repo",
+        &repo_str,
+        "--runtime",
+        "claude",
+        "--task",
+        "Should be refused",
+    ]);
+    assert!(
+        !out.status.success(),
+        "untrusted repo must be rejected; stdout={}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stderr.contains(&canonical_repo.to_string_lossy().into_owned()),
+        "error should name the repository path: {stderr}"
+    );
+    assert!(
+        stderr.contains("claude") && stderr.contains("Yes, I trust this folder"),
+        "error should explain how to trust the folder: {stderr}"
+    );
+    assert!(
+        !stderr.contains("private-secret@example.com")
+            && !stderr.contains("oauthAccount")
+            && !stdout.contains("private-secret@example.com"),
+        "must not leak private fields from .claude.json: stderr={stderr}"
+    );
+    assert!(!env.repo_dir.join(".orq/untrusted-repo").exists());
+    assert!(!env.repo_dir.join(".orq").exists());
+    assert!(!git_branch_exists(&env.repo_dir, "orq/untrusted-repo"));
+    assert!(!env.data_dir.join("runs/untrusted-repo").exists());
+    assert!(!env.hc_state_dir.join("run-args").exists());
+    assert_eq!(
+        fs::read(&claude_json).unwrap(),
+        before,
+        ".claude.json must be unchanged byte for byte"
+    );
+
+    // 2. Explicit `hasTrustDialogAccepted: false` is rejected before mutating
+    let raw_false = serde_json::json!({
+        "projects": {
+            canonical_repo.to_string_lossy(): {"hasTrustDialogAccepted": false}
+        }
+    })
+    .to_string();
+    fs::write(&claude_json, &raw_false).unwrap();
+    let before_false = fs::read(&claude_json).unwrap();
+
+    let out_false = env.run(&[
+        "spawn",
+        "--name",
+        "explicit-false",
+        "--repo",
+        &repo_str,
+        "--runtime",
+        "claude",
+        "--task",
+        "Should also be refused",
+    ]);
+    assert!(
+        !out_false.status.success(),
+        "hasTrustDialogAccepted: false must be rejected"
+    );
+    let stderr_false = String::from_utf8_lossy(&out_false.stderr);
+    assert!(
+        stderr_false.contains(&canonical_repo.to_string_lossy().into_owned()),
+        "error should name the repository path: {stderr_false}"
+    );
+    assert!(!env.repo_dir.join(".orq/explicit-false").exists());
+    assert!(!git_branch_exists(&env.repo_dir, "orq/explicit-false"));
+    assert!(!env.data_dir.join("runs/explicit-false").exists());
+    assert!(!env.hc_state_dir.join("run-args").exists());
+    assert_eq!(fs::read(&claude_json).unwrap(), before_false);
+
+    // 3. Effective runtime from `[defaults]` in config.toml also enforces trust
+    let out_default = spawn_with_config(
+        &env,
+        "from-defaults",
+        Some("[defaults]\nruntime = \"claude\"\n"),
+        &[],
+    );
+    assert!(
+        !out_default.status.success(),
+        "untrusted repo must be rejected when runtime comes from [defaults]"
+    );
+    assert!(!env.repo_dir.join(".orq/from-defaults").exists());
+    assert!(!git_branch_exists(&env.repo_dir, "orq/from-defaults"));
+    assert!(!env.data_dir.join("runs/from-defaults").exists());
+    assert_eq!(fs::read(&claude_json).unwrap(), before_false);
+
+    // 4. Trusted parent directory or root directory does NOT cover a nested git repository
+    let parent = canonical_repo.parent().unwrap();
+    for (slug, trusted_dir) in [
+        ("trusted-parent", parent.to_string_lossy().into_owned()),
+        ("trusted-root", "/".to_string()),
+    ] {
+        let raw_ancestor = serde_json::json!({
+            "projects": {
+                trusted_dir: {"hasTrustDialogAccepted": true}
+            }
+        })
+        .to_string();
+        fs::write(&claude_json, &raw_ancestor).unwrap();
+        let before_ancestor = fs::read(&claude_json).unwrap();
+
+        let out_ancestor = env.run(&[
+            "spawn",
+            "--name",
+            slug,
+            "--repo",
+            &repo_str,
+            "--runtime",
+            "claude",
+            "--task",
+            "Parent trust must not apply to nested git repo",
+        ]);
+        assert!(
+            !out_ancestor.status.success(),
+            "ancestor trust ({slug}) must not accept an untrusted repository"
+        );
+        let stderr_ancestor = String::from_utf8_lossy(&out_ancestor.stderr);
+        assert!(
+            stderr_ancestor.contains(&canonical_repo.to_string_lossy().into_owned()),
+            "error should name the repository path: {stderr_ancestor}"
+        );
+        assert!(!env.repo_dir.join(".orq").join(slug).exists());
+        assert!(!git_branch_exists(&env.repo_dir, &format!("orq/{slug}")));
+        assert!(!env.data_dir.join("runs").join(slug).exists());
+        assert!(!env.hc_state_dir.join("run-args").exists());
+        assert_eq!(fs::read(&claude_json).unwrap(), before_ancestor);
+    }
+}
+
+#[test]
+fn test_spawn_claude_accepts_trusted_repo_and_linked_worktree() {
+    let env = SpawnTestEnv::new();
+    let repo_str = env.repo_dir.to_string_lossy().into_owned();
+    let canonical_repo = fs::canonicalize(&env.repo_dir).unwrap();
+    let claude_json = env.real_home.join(".claude.json");
+
+    // 1. Exact trusted repo accepted
+    let raw_repo = serde_json::json!({
+        "projects": {
+            canonical_repo.to_string_lossy(): {"hasTrustDialogAccepted": true}
+        }
+    })
+    .to_string();
+    fs::write(&claude_json, &raw_repo).unwrap();
+    let before_repo = fs::read(&claude_json).unwrap();
+
+    let out_repo = env.run(&[
+        "spawn",
+        "--name",
+        "trusted-exact",
+        "--repo",
+        &repo_str,
+        "--runtime",
+        "claude",
+        "--task",
+        "Trusted repo task",
+        "--json",
+    ]);
+    assert_eq!(spawn_json(&out_repo)["slug"], "trusted-exact");
+    assert_eq!(fs::read(&claude_json).unwrap(), before_repo);
+
+    // 2. Exact trusted repo key written with a trailing slash accepted
+    let trailing_slash_key = format!("{}/", canonical_repo.to_string_lossy());
+    let raw_trailing = serde_json::json!({
+        "projects": {
+            trailing_slash_key: {"hasTrustDialogAccepted": true}
+        }
+    })
+    .to_string();
+    fs::write(&claude_json, &raw_trailing).unwrap();
+    let before_trailing = fs::read(&claude_json).unwrap();
+
+    let out_trailing = env.run(&[
+        "spawn",
+        "--name",
+        "trusted-slash",
+        "--repo",
+        &repo_str,
+        "--runtime",
+        "claude",
+        "--task",
+        "Trusted repo key with trailing slash",
+        "--json",
+    ]);
+    assert_eq!(spawn_json(&out_trailing)["slug"], "trusted-slash");
+    assert_eq!(fs::read(&claude_json).unwrap(), before_trailing);
+
+    // 3. `--repo` pointing at a linked worktree of a trusted main checkout is accepted
+    let external_wt = env._root.path().join("external-wt");
+    let external_wt_str = external_wt.to_string_lossy().into_owned();
+    git_stdout(
+        &env.repo_dir,
+        &env.real_home,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "ext-base",
+            &external_wt_str,
+            "HEAD",
+        ],
+    );
+    fs::write(&claude_json, &raw_repo).unwrap();
+    let before_wt = fs::read(&claude_json).unwrap();
+
+    let out_wt = env.run(&[
+        "spawn",
+        "--name",
+        "from-worktree",
+        "--repo",
+        &external_wt_str,
+        "--runtime",
+        "claude",
+        "--task",
+        "Spawn from linked worktree",
+        "--json",
+    ]);
+    assert_eq!(spawn_json(&out_wt)["slug"], "from-worktree");
+    assert_eq!(fs::read(&claude_json).unwrap(), before_wt);
+
+    // 4. Trusting only the linked worktree path (not the main checkout) is still rejected
+    let canonical_wt = fs::canonicalize(&external_wt).unwrap();
+    let raw_wt_only = serde_json::json!({
+        "projects": {
+            canonical_wt.to_string_lossy(): {"hasTrustDialogAccepted": true}
+        }
+    })
+    .to_string();
+    fs::write(&claude_json, &raw_wt_only).unwrap();
+    let before_wt_only = fs::read(&claude_json).unwrap();
+
+    let out_wt_untrusted = env.run(&[
+        "spawn",
+        "--name",
+        "wt-untrusted",
+        "--repo",
+        &external_wt_str,
+        "--runtime",
+        "claude",
+        "--task",
+        "Main checkout is not trusted",
+    ]);
+    assert!(
+        !out_wt_untrusted.status.success(),
+        "worktree whose main checkout is untrusted must be rejected"
+    );
+    let stderr_wt = String::from_utf8_lossy(&out_wt_untrusted.stderr);
+    assert!(
+        stderr_wt.contains(&canonical_repo.to_string_lossy().into_owned()),
+        "error should name the main checkout root: {stderr_wt}"
+    );
+    assert!(!git_branch_exists(&env.repo_dir, "orq/wt-untrusted"));
+    assert!(!env.data_dir.join("runs/wt-untrusted").exists());
+    assert_eq!(fs::read(&claude_json).unwrap(), before_wt_only);
+}
+
+#[test]
+fn test_spawn_claude_continues_when_trust_file_missing_invalid_or_without_projects() {
+    let env = SpawnTestEnv::new();
+    let repo_str = env.repo_dir.to_string_lossy().into_owned();
+    let claude_json = env.real_home.join(".claude.json");
+
+    // 1. Missing .claude.json
+    assert!(!claude_json.exists());
+    let out_missing = env.run(&[
+        "spawn",
+        "--name",
+        "trust-missing",
+        "--repo",
+        &repo_str,
+        "--runtime",
+        "claude",
+        "--task",
+        "Missing file should continue",
+        "--json",
+    ]);
+    assert_eq!(spawn_json(&out_missing)["slug"], "trust-missing");
+    assert!(!claude_json.exists());
+
+    // 2. Invalid JSON
+    let invalid = "{not valid json";
+    fs::write(&claude_json, invalid).unwrap();
+    let out_invalid = env.run(&[
+        "spawn",
+        "--name",
+        "trust-invalid",
+        "--repo",
+        &repo_str,
+        "--runtime",
+        "claude",
+        "--task",
+        "Invalid JSON should continue",
+        "--json",
+    ]);
+    assert_eq!(spawn_json(&out_invalid)["slug"], "trust-invalid");
+    assert_eq!(fs::read(&claude_json).unwrap(), invalid.as_bytes());
+
+    // 3. Valid JSON without `projects` object
+    let no_projects = r#"{"oauthAccount":{"emailAddress":"secret@example.com"}}"#;
+    fs::write(&claude_json, no_projects).unwrap();
+    let out_no_projects = env.run(&[
+        "spawn",
+        "--name",
+        "trust-no-proj",
+        "--repo",
+        &repo_str,
+        "--runtime",
+        "claude",
+        "--task",
+        "Missing projects key should continue",
+        "--json",
+    ]);
+    assert_eq!(spawn_json(&out_no_projects)["slug"], "trust-no-proj");
+    assert_eq!(fs::read(&claude_json).unwrap(), no_projects.as_bytes());
+
+    // 4. `projects` is not an object
+    let bad_projects = r#"{"projects":[]}"#;
+    fs::write(&claude_json, bad_projects).unwrap();
+    let out_bad_projects = env.run(&[
+        "spawn",
+        "--name",
+        "trust-bad-proj",
+        "--repo",
+        &repo_str,
+        "--runtime",
+        "claude",
+        "--task",
+        "Non-object projects should continue",
+        "--json",
+    ]);
+    assert_eq!(spawn_json(&out_bad_projects)["slug"], "trust-bad-proj");
+    assert_eq!(fs::read(&claude_json).unwrap(), bad_projects.as_bytes());
+
+    // 5. Unreadable `.claude.json` (directory in place of file)
+    fs::remove_file(&claude_json).unwrap();
+    fs::create_dir(&claude_json).unwrap();
+    let out_unreadable = env.run(&[
+        "spawn",
+        "--name",
+        "trust-unread",
+        "--repo",
+        &repo_str,
+        "--runtime",
+        "claude",
+        "--task",
+        "Unreadable .claude.json should continue",
+        "--json",
+    ]);
+    assert_eq!(spawn_json(&out_unreadable)["slug"], "trust-unread");
+}
+
+#[test]
+fn test_spawn_claude_trust_check_skips_agy_and_remote_on() {
+    let env = SpawnTestEnv::new();
+    let repo_str = env.repo_dir.to_string_lossy().into_owned();
+    let claude_json = env.real_home.join(".claude.json");
+
+    let raw = r#"{"projects":{}}"#;
+    fs::write(&claude_json, raw).unwrap();
+    let before = fs::read(&claude_json).unwrap();
+
+    // `agy` child is unaffected
+    let out_agy = env.run(&[
+        "spawn",
+        "--name",
+        "agy-untrusted",
+        "--repo",
+        &repo_str,
+        "--runtime",
+        "agy",
+        "--account",
+        "default",
+        "--no-auto-trust",
+        "--task",
+        "agy does not check claude trust",
+        "--json",
+    ]);
+    assert_eq!(spawn_json(&out_agy)["slug"], "agy-untrusted");
+
+    // Remote `--on` claude child is unaffected
+    let out_remote = env.run(&[
+        "spawn",
+        "--name",
+        "remote-claude",
+        "--repo",
+        &repo_str,
+        "--runtime",
+        "claude",
+        "--on",
+        "gpu-box",
+        "--task",
+        "remote machine has its own trust store",
+        "--json",
+    ]);
+    assert_eq!(spawn_json(&out_remote)["slug"], "remote-claude");
+
+    assert_eq!(
+        fs::read(&claude_json).unwrap(),
+        before,
+        ".claude.json must be unchanged byte for byte"
+    );
+}
+
+#[test]
+fn test_spawn_claude_ignores_odd_unrelated_entries_and_handles_odd_target_types() {
+    let env = SpawnTestEnv::new();
+    let repo_str = env.repo_dir.to_string_lossy().into_owned();
+    let canonical_repo = fs::canonicalize(&env.repo_dir).unwrap();
+    let claude_json = env.real_home.join(".claude.json");
+
+    // 1. Odd unrelated entries must not disable refusal when this repo is explicitly false
+    let raw_odd_unrelated = serde_json::json!({
+        "projects": {
+            "/other": 123,
+            "/another": {"hasTrustDialogAccepted": "yes"},
+            canonical_repo.to_string_lossy(): {"hasTrustDialogAccepted": false}
+        }
+    })
+    .to_string();
+    fs::write(&claude_json, &raw_odd_unrelated).unwrap();
+    let before = fs::read(&claude_json).unwrap();
+
+    let out_refused = env.run(&[
+        "spawn",
+        "--name",
+        "odd-unrelated",
+        "--repo",
+        &repo_str,
+        "--runtime",
+        "claude",
+        "--task",
+        "Must still refuse despite odd unrelated entries",
+    ]);
+    assert!(
+        !out_refused.status.success(),
+        "explicit false must still be refused when unrelated entries have odd types"
+    );
+    assert!(!env.repo_dir.join(".orq/odd-unrelated").exists());
+    assert!(!git_branch_exists(&env.repo_dir, "orq/odd-unrelated"));
+    assert!(!env.data_dir.join("runs/odd-unrelated").exists());
+    assert!(!env.hc_state_dir.join("run-args").exists());
+    assert_eq!(fs::read(&claude_json).unwrap(), before);
+
+    // 2. Null target entry is treated as untrusted
+    let raw_null_entry = serde_json::json!({
+        "projects": {
+            canonical_repo.to_string_lossy(): null
+        }
+    })
+    .to_string();
+    fs::write(&claude_json, &raw_null_entry).unwrap();
+    let out_null = env.run(&[
+        "spawn",
+        "--name",
+        "null-entry",
+        "--repo",
+        &repo_str,
+        "--runtime",
+        "claude",
+        "--task",
+        "Null target entry must be refused",
+    ]);
+    assert!(
+        !out_null.status.success(),
+        "null target entry must be rejected"
+    );
+    assert!(!git_branch_exists(&env.repo_dir, "orq/null-entry"));
+
+    // 3. Non-boolean flag or non-object/non-null target entry is unknown and continues
+    for (slug, target_val) in [
+        (
+            "odd-flag",
+            serde_json::json!({"hasTrustDialogAccepted": "yes"}),
+        ),
+        ("odd-entry", serde_json::json!(123)),
+    ] {
+        let raw_odd_target = serde_json::json!({
+            "projects": {
+                canonical_repo.to_string_lossy(): target_val
+            }
+        })
+        .to_string();
+        fs::write(&claude_json, &raw_odd_target).unwrap();
+        let before_target = fs::read(&claude_json).unwrap();
+
+        let out_cont = env.run(&[
+            "spawn",
+            "--name",
+            slug,
+            "--repo",
+            &repo_str,
+            "--runtime",
+            "claude",
+            "--task",
+            "Unknown target type should continue",
+            "--json",
+        ]);
+        assert_eq!(spawn_json(&out_cont)["slug"], slug);
+        assert_eq!(fs::read(&claude_json).unwrap(), before_target);
+    }
+}
+
+#[test]
+fn test_spawn_claude_trust_handles_bare_dotgit_and_submodule_layouts() {
+    let env = SpawnTestEnv::new();
+    let claude_json = env.real_home.join(".claude.json");
+    let empty_projects = r#"{"projects":{}}"#;
+    fs::write(&claude_json, empty_projects).unwrap();
+
+    // 1. Bare repository stored in a directory named `.git` with a linked worktree beside it:
+    //    no main checkout exists, so trust is unknown and spawn continues.
+    let bare_wrap = env._root.path().join("bare-wrap");
+    let bare_dotgit = bare_wrap.join(".git");
+    fs::create_dir_all(&bare_dotgit).unwrap();
+    git_stdout(
+        &bare_dotgit,
+        &env.real_home,
+        &["init", "--bare", "-b", "main"],
+    );
+    git_stdout(
+        &env.repo_dir,
+        &env.real_home,
+        &["push", &bare_dotgit.to_string_lossy(), "main:main"],
+    );
+    let bare_wt = bare_wrap.join("main-wt");
+    let bare_wt_str = bare_wt.to_string_lossy().into_owned();
+    git_stdout(
+        &bare_dotgit,
+        &env.real_home,
+        &["worktree", "add", &bare_wt_str, "main"],
+    );
+
+    let out_bare = env.run(&[
+        "spawn",
+        "--name",
+        "bare-dotgit-wt",
+        "--repo",
+        &bare_wt_str,
+        "--runtime",
+        "claude",
+        "--task",
+        "Bare .git layout should treat trust as unknown",
+        "--json",
+    ]);
+    assert_eq!(spawn_json(&out_bare)["slug"], "bare-dotgit-wt");
+    assert_eq!(fs::read(&claude_json).unwrap(), empty_projects.as_bytes());
+
+    // 2. Direct submodule: main checkout IS the submodule checkout, so the trust check stays active.
+    let super_repo = env._root.path().join("super-repo");
+    fs::create_dir_all(&super_repo).unwrap();
+    init_git_repo(&super_repo, &env.real_home);
+    git_stdout(
+        &super_repo,
+        &env.real_home,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            &env.repo_dir.to_string_lossy(),
+            "sub",
+        ],
+    );
+    git_stdout(&super_repo, &env.real_home, &["commit", "-m", "add sub"]);
+
+    let sub_dir = super_repo.join("sub");
+    let sub_dir_str = sub_dir.to_string_lossy().into_owned();
+    let canonical_sub = fs::canonicalize(&sub_dir).unwrap();
+
+    let out_sub_refused = env.run(&[
+        "spawn",
+        "--name",
+        "direct-sub-no",
+        "--repo",
+        &sub_dir_str,
+        "--runtime",
+        "claude",
+        "--task",
+        "Untrusted direct submodule must be refused",
+    ]);
+    assert!(
+        !out_sub_refused.status.success(),
+        "untrusted direct submodule must still be rejected"
+    );
+    assert!(
+        String::from_utf8_lossy(&out_sub_refused.stderr)
+            .contains(&canonical_sub.to_string_lossy().into_owned())
+    );
+    assert!(!git_branch_exists(&sub_dir, "orq/direct-sub-no"));
+
+    let raw_sub_trusted = serde_json::json!({
+        "projects": {
+            canonical_sub.to_string_lossy(): {"hasTrustDialogAccepted": true}
+        }
+    })
+    .to_string();
+    fs::write(&claude_json, &raw_sub_trusted).unwrap();
+    let out_sub_ok = env.run(&[
+        "spawn",
+        "--name",
+        "direct-sub-ok",
+        "--repo",
+        &sub_dir_str,
+        "--runtime",
+        "claude",
+        "--task",
+        "Trusted direct submodule should succeed",
+        "--json",
+    ]);
+    assert_eq!(spawn_json(&out_sub_ok)["slug"], "direct-sub-ok");
+
+    // 3. Linked worktree created from a submodule: main checkout cannot be determined with
+    //    certainty, so trust is unknown and spawn continues even with empty `projects`.
+    let sub_wt = env._root.path().join("sub-linked-wt");
+    let sub_wt_str = sub_wt.to_string_lossy().into_owned();
+    git_stdout(
+        &sub_dir,
+        &env.real_home,
+        &["worktree", "add", "-b", "sub-wt-base", &sub_wt_str, "HEAD"],
+    );
+    fs::write(&claude_json, empty_projects).unwrap();
+
+    let out_sub_wt = env.run(&[
+        "spawn",
+        "--name",
+        "sub-linked-wt",
+        "--repo",
+        &sub_wt_str,
+        "--runtime",
+        "claude",
+        "--task",
+        "Linked worktree of submodule should treat trust as unknown",
+        "--json",
+    ]);
+    assert_eq!(spawn_json(&out_sub_wt)["slug"], "sub-linked-wt");
+    assert_eq!(fs::read(&claude_json).unwrap(), empty_projects.as_bytes());
+}

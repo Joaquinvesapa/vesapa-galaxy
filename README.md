@@ -143,6 +143,9 @@ stored under `~/.local/share/vesapa-galaxy/runs/<slug>/` (`0700` dirs, `0600` fi
 For `agy` spawns, `spawn` briefly watches `hc get <slug>` and auto-accepts the
 initial `"Trust this folder?"` prompt once (skip with `--no-auto-trust` or tune
 wait via `VESAPA_GALAXY_TRUST_WAIT_MS`).
+For local `claude` spawns (without `--on`), `spawn` checks `~/.claude.json` and refuses before
+creating anything if Claude Code does not trust the repository's main checkout yet. Run
+`claude` in that repository once, accept folder trust, exit, and spawn again.
 
 Override binary paths with `--hc-bin`/`VESAPA_GALAXY_HC_BIN`,
 `--agy-bin`/`VESAPA_GALAXY_AGY_BIN`, and `--claude-bin`/`VESAPA_GALAXY_CLAUDE_BIN`.
