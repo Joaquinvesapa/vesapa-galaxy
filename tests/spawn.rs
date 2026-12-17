@@ -1264,10 +1264,52 @@ fn test_spawn_claude_rejects_untrusted_repo_before_mutating() {
     assert!(!git_branch_exists(&env.repo_dir, "orq/from-defaults"));
     assert!(!env.data_dir.join("runs/from-defaults").exists());
     assert_eq!(fs::read(&claude_json).unwrap(), before_false);
+
+    // 4. Trusted parent directory or root directory does NOT cover a nested git repository
+    let parent = canonical_repo.parent().unwrap();
+    for (slug, trusted_dir) in [
+        ("trusted-parent", parent.to_string_lossy().into_owned()),
+        ("trusted-root", "/".to_string()),
+    ] {
+        let raw_ancestor = serde_json::json!({
+            "projects": {
+                trusted_dir: {"hasTrustDialogAccepted": true}
+            }
+        })
+        .to_string();
+        fs::write(&claude_json, &raw_ancestor).unwrap();
+        let before_ancestor = fs::read(&claude_json).unwrap();
+
+        let out_ancestor = env.run(&[
+            "spawn",
+            "--name",
+            slug,
+            "--repo",
+            &repo_str,
+            "--runtime",
+            "claude",
+            "--task",
+            "Parent trust must not apply to nested git repo",
+        ]);
+        assert!(
+            !out_ancestor.status.success(),
+            "ancestor trust ({slug}) must not accept an untrusted repository"
+        );
+        let stderr_ancestor = String::from_utf8_lossy(&out_ancestor.stderr);
+        assert!(
+            stderr_ancestor.contains(&canonical_repo.to_string_lossy().into_owned()),
+            "error should name the repository path: {stderr_ancestor}"
+        );
+        assert!(!env.repo_dir.join(".orq").join(slug).exists());
+        assert!(!git_branch_exists(&env.repo_dir, &format!("orq/{slug}")));
+        assert!(!env.data_dir.join("runs").join(slug).exists());
+        assert!(!env.hc_state_dir.join("run-args").exists());
+        assert_eq!(fs::read(&claude_json).unwrap(), before_ancestor);
+    }
 }
 
 #[test]
-fn test_spawn_claude_accepts_trusted_repo_ancestor_and_linked_worktree() {
+fn test_spawn_claude_accepts_trusted_repo_and_linked_worktree() {
     let env = SpawnTestEnv::new();
     let repo_str = env.repo_dir.to_string_lossy().into_owned();
     let canonical_repo = fs::canonicalize(&env.repo_dir).unwrap();
@@ -1298,31 +1340,31 @@ fn test_spawn_claude_accepts_trusted_repo_ancestor_and_linked_worktree() {
     assert_eq!(spawn_json(&out_repo)["slug"], "trusted-exact");
     assert_eq!(fs::read(&claude_json).unwrap(), before_repo);
 
-    // 2. Trusted ancestor directory accepted
-    let ancestor = canonical_repo.parent().unwrap();
-    let raw_ancestor = serde_json::json!({
+    // 2. Exact trusted repo key written with a trailing slash accepted
+    let trailing_slash_key = format!("{}/", canonical_repo.to_string_lossy());
+    let raw_trailing = serde_json::json!({
         "projects": {
-            ancestor.to_string_lossy(): {"hasTrustDialogAccepted": true}
+            trailing_slash_key: {"hasTrustDialogAccepted": true}
         }
     })
     .to_string();
-    fs::write(&claude_json, &raw_ancestor).unwrap();
-    let before_ancestor = fs::read(&claude_json).unwrap();
+    fs::write(&claude_json, &raw_trailing).unwrap();
+    let before_trailing = fs::read(&claude_json).unwrap();
 
-    let out_ancestor = env.run(&[
+    let out_trailing = env.run(&[
         "spawn",
         "--name",
-        "trusted-ancestor",
+        "trusted-slash",
         "--repo",
         &repo_str,
         "--runtime",
         "claude",
         "--task",
-        "Trusted ancestor task",
+        "Trusted repo key with trailing slash",
         "--json",
     ]);
-    assert_eq!(spawn_json(&out_ancestor)["slug"], "trusted-ancestor");
-    assert_eq!(fs::read(&claude_json).unwrap(), before_ancestor);
+    assert_eq!(spawn_json(&out_trailing)["slug"], "trusted-slash");
+    assert_eq!(fs::read(&claude_json).unwrap(), before_trailing);
 
     // 3. `--repo` pointing at a linked worktree of a trusted main checkout is accepted
     let external_wt = env._root.path().join("external-wt");

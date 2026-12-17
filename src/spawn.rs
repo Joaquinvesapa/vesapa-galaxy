@@ -666,11 +666,12 @@ fn main_checkout_root(repo_ctx: &RepoContext) -> PathBuf {
     repo_ctx.repo_root.clone()
 }
 
-/// Checks whether Claude Code has accepted folder trust for `repo_root` (or an ancestor)
+/// Checks whether Claude Code has accepted folder trust for `repo_root` itself
 /// in `<real_home>/.claude.json`.
 ///
-/// Returns `None` when the file is missing, unreadable, invalid JSON, or has no `projects`
-/// object, so a format change in Claude Code never disables `spawn`.
+/// Claude Code keys trust on the git repository root and does not inherit trust from parent
+/// folders. Returns `None` when the file is missing, unreadable, invalid JSON, or has no
+/// `projects` object, so a format change in Claude Code never disables `spawn`.
 fn claude_repo_trust(real_home: &Path, repo_root: &Path) -> Option<bool> {
     let raw = fs::read(real_home.join(".claude.json")).ok()?;
     let cfg: ClaudeConfig = serde_json::from_slice(&raw).ok()?;
@@ -679,8 +680,7 @@ fn claude_repo_trust(real_home: &Path, repo_root: &Path) -> Option<bool> {
         entry
             .as_ref()
             .is_some_and(|p| p.has_trust_dialog_accepted == Some(true))
-            && Path::new(path).is_absolute()
-            && repo_root.starts_with(Path::new(path))
+            && Path::new(path) == repo_root
     });
     Some(trusted)
 }
@@ -1527,28 +1527,29 @@ mod tests {
             assert_eq!(claude_repo_trust(home, repo), None, "content: {raw}");
         }
 
-        // Trusted cases: exact, ancestor, ancestor with trailing slash, root
+        // Trusted cases: exact match, with or without a trailing slash
         for raw in [
             r#"{"projects":{"/work/team/demo-repo":{"hasTrustDialogAccepted":true}}}"#,
-            r#"{"projects":{"/work/team":{"hasTrustDialogAccepted":true}}}"#,
-            r#"{"projects":{"/work/team/":{"hasTrustDialogAccepted":true}}}"#,
-            r#"{"projects":{"/":{"hasTrustDialogAccepted":true}}}"#,
+            r#"{"projects":{"/work/team/demo-repo/":{"hasTrustDialogAccepted":true}}}"#,
         ] {
             fs::write(&file, raw).unwrap();
             assert_eq!(claude_repo_trust(home, repo), Some(true), "content: {raw}");
         }
 
-        // Untrusted cases: empty projects, false, null, missing flag, sibling prefix, child dir,
-        // empty or relative key
+        // Untrusted cases: empty projects, false, null, missing flag, parent/root directories,
+        // sibling prefix, child dir, empty or relative key
         for raw in [
             r#"{"projects":{}}"#,
             r#"{"projects":{"/work/team/demo-repo":{"hasTrustDialogAccepted":false}}}"#,
             r#"{"projects":{"/work/team/demo-repo":{"hasTrustDialogAccepted":null}}}"#,
             r#"{"projects":{"/work/team/demo-repo":{}}}"#,
+            r#"{"projects":{"/work/team":{"hasTrustDialogAccepted":true}}}"#,
+            r#"{"projects":{"/work/team/":{"hasTrustDialogAccepted":true}}}"#,
+            r#"{"projects":{"/":{"hasTrustDialogAccepted":true}}}"#,
             r#"{"projects":{"/work/team/demo":{"hasTrustDialogAccepted":true}}}"#,
             r#"{"projects":{"/work/team/demo-repo/sub":{"hasTrustDialogAccepted":true}}}"#,
             r#"{"projects":{"":{"hasTrustDialogAccepted":true}}}"#,
-            r#"{"projects":{"work/team":{"hasTrustDialogAccepted":true}}}"#,
+            r#"{"projects":{"work/team/demo-repo":{"hasTrustDialogAccepted":true}}}"#,
         ] {
             fs::write(&file, raw).unwrap();
             assert_eq!(claude_repo_trust(home, repo), Some(false), "content: {raw}");
