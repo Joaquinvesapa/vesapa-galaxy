@@ -1,0 +1,679 @@
+/* Engine of the map: state, drawing pieces, header, panel, list and slow motion.
+ * The page provides its own sky: Galaxy.mount({ id, render(c) }). Plain script, works over file://. */
+(function () {
+  const DATA = window.GALAXY_DATA;
+  const params = new URLSearchParams(location.search);
+  const STATE = {
+    working: { label: "trabajando", rank: 3 },
+    needs: { label: "te necesita", rank: 0 },
+    error: { label: "con error", rank: 1 },
+    review: { label: "para revisar", rank: 2 },
+  };
+  const KIND = { lider: "Líder", worker: "Worker", verificador: "Verificador" };
+  const BANDS = ["ahora", "hoy", "esta semana", "más lejos"];
+  const ICON = {
+    terminal: "M128,128a8,8,0,0,1-3,6.25l-40,32a8,8,0,1,1-10-12.5L107.19,128,75,102.25a8,8,0,1,1,10-12.5l40,32A8,8,0,0,1,128,128Zm48,24H136a8,8,0,0,0,0,16h40a8,8,0,0,0,0-16Zm56-96V200a16,16,0,0,1-16,16H40a16,16,0,0,1-16-16V56A16,16,0,0,1,40,40H216A16,16,0,0,1,232,56ZM216,200V56H40V200H216Z",
+    close: "M205.66,194.34a8,8,0,0,1-11.32,11.32L128,139.31,61.66,205.66a8,8,0,0,1-11.32-11.32L116.69,128,50.34,61.66A8,8,0,0,1,61.66,50.34L128,116.69l66.34-66.35a8,8,0,0,1,11.32,11.32L139.31,128Z",
+  };
+  const icon = (n, s = 16) => `<svg class="icon" width="${s}" height="${s}" viewBox="0 0 256 256" fill="currentColor" aria-hidden="true"><path d="${ICON[n]}"/></svg>`;
+  const rad = (d) => (d * Math.PI) / 180;
+  const f = (n) => Math.round(n * 100) / 100;
+
+  const S = {
+    scenario: DATA.scenarios[params.get("escenario")] ? params.get("escenario") : "trabajando",
+    filter: "", selected: null,
+  };
+  const scene = () => DATA.scenarios[S.scenario];
+  const attn = (w) => w.state === "needs" || w.state === "error";
+  const byId = (id) => scene().workers.find((w) => w.id === id);
+  const stateText = (w) => (w.state === "needs" && w.ask) || STATE[w.state].label;
+  const band = (p) => (p.hours === 0 ? 0 : p.hours < 24 ? 1 : p.hours < 168 ? 2 : 3);
+  const sorted = () => [...scene().workers].sort((a, b) => STATE[a.state].rank - STATE[b.state].rank);
+  const bornAt = Date.now();
+  const clock = (min) => {
+    const m = Math.floor(min + (Date.now() - bornAt) / 60000);
+    return m < 60 ? `${m} min` : `${Math.floor(m / 60)} h ${String(m % 60).padStart(2, "0")}`;
+  };
+  const time = (min) => `<span class="num" data-min="${min}">${clock(min)}</span>`;
+
+  /* ── Pieces ─────────────────────────────────────────────────────────── */
+
+  // Small state mark for text: disc, diamond, ring, square. Never only a color.
+  const mark = (state) => {
+    const d = {
+      working: '<circle cx="6" cy="6" r="4" fill="currentColor"/>',
+      needs: '<path d="M6 0 12 6 6 12 0 6Z" fill="currentColor"/>',
+      review: '<circle cx="6" cy="6" r="4.5" fill="none" stroke="currentColor" stroke-width="2"/>',
+      error: '<path d="M1 1h10v10H1Z" fill="currentColor"/>',
+      closed: '<path d="M6 0 7.2 4.8 12 6 7.2 7.2 6 12 4.8 7.2 0 6 4.8 4.8Z" fill="currentColor"/>',
+    }[state];
+    return `<svg class="mark st-${state}" width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">${d}</svg>`;
+  };
+
+  // Lit part of a disc. Fills from the left: that is how the moon grows in the southern hemisphere,
+  // and it also reads like a progress bar.
+  const phasePath = (r, p) => {
+    if (p <= 0) return "";
+    const a = f(Math.abs(r * (1 - 2 * p)));
+    return `M0 ${-r}A${r} ${r} 0 0 0 0 ${r}A${a} ${r} 0 0 ${p < 0.5 ? 1 : 0} 0 ${-r}Z`;
+  };
+
+  // Frame around the body. It makes the state readable from its outline alone.
+  const frame = (state, r) => {
+    if (state === "needs") { const k = f(r * 1.45 + 6); return `<path class="frame" d="M0 ${-k}L${k} 0L0 ${k}L${-k} 0Z"/>`; }
+    if (state === "error") { const k = f(r + 6); return `<rect class="frame" x="${-k}" y="${-k}" width="${2 * k}" height="${2 * k}"/>`; }
+    if (state === "review") return `<circle class="frame" r="${f(r + 6)}"/>`;
+    return "";
+  };
+  const reach = (w, r) => (w.state === "needs" ? r * 1.45 + 6 : w.state === "working" ? r : r + 6);
+
+  const moonShape = (w, r, opt = {}) => {
+    const dark = opt.hatch ? `<circle r="${r}" class="hatch"/>` : "";
+    let body;
+    if (w.steps) {
+      body = `<circle r="${r}" class="dark"/>${dark}<path class="lit" d="${phasePath(r, w.steps[0] / w.steps[1])}"/><circle r="${r}" class="rim"/>`;
+    } else {
+      // Covered by clouds: the phase exists, but nobody can see it. It cannot be taken for a new moon.
+      const rows = [-0.55, -0.18, 0.2, 0.56].map((k, i) => {
+        const y = f(k * r), x = f(Math.sqrt(1 - k * k) * r), cut = f(x * [0.2, -0.35, 0.3, -0.15][i]);
+        return `M${-x} ${y}H${f(cut - r * 0.14)}M${f(cut + r * 0.14)} ${y}H${x}`;
+      }).join("");
+      body = `<circle r="${r}" class="cloud"/><path class="haze" d="${rows}" stroke-width="${f(Math.max(1.5, r * 0.15))}"/>`;
+    }
+    return body + frame(w.state, r);
+  };
+
+  // Verifier: a probe. Its solar cells light up one by one, so it never borrows the moon's phase.
+  const probeShape = (w, r) => {
+    const [done, total] = w.steps || [0, 6];
+    const half = Math.ceil(total / 2), cw = f(r * 0.5), ch = f(r * 0.95), bw = f(r * 0.42);
+    let cells = "";
+    for (let i = 0; i < total; i++) {
+      const left = i < half, k = left ? half - 1 - i : i - half;
+      const x = left ? -bw - 3 - (k + 1) * cw : bw + 3 + k * cw;
+      cells += `<rect class="${i < done ? "cell on" : "cell"}" x="${f(x)}" y="${f(-ch / 2)}" width="${cw}" height="${ch}"/>`;
+    }
+    const arm = f(bw + 3);
+    return `<g transform="rotate(-24)"><path class="truss" d="M${-arm} 0H${arm}M0 ${f(-r * 0.6)}V${f(-r * 1.05)}"/>${cells}` +
+      `<rect class="bus" x="${-bw}" y="${f(-r * 0.6)}" width="${2 * bw}" height="${f(r * 1.2)}"/>` +
+      `<path class="truss" d="M${f(-r * 0.4)} ${f(-r * 1.3)}Q0 ${f(-r * 0.8)} ${f(r * 0.4)} ${f(-r * 1.3)}"/></g>${frame(w.state, r * 1.5)}`;
+  };
+  const shapeOf = (w, r, opt) => (w.kind === "verificador" ? probeShape(w, r) : moonShape(w, r, opt));
+
+  // Planets recall the real one. Their palettes (--p1 light, --p2 body, --p3 dark) live in planets.css.
+  const PLANETS = ["Mercurio", "Venus", "Tierra", "Marte", "Júpiter", "Saturno", "Urano", "Neptuno"];
+  const palette = (planet) => `pl-${planet.normalize("NFD").replace(/[^\x00-\x7f]/g, "").toLowerCase()}`;
+  let clipId = 0;
+  const planetShape = (planet, r, sunAngle, opt = {}) => {
+    const id = `pc${clipId++}`, pal = palette(planet);
+    const chord = (k, bow = 0.1) => { const y = k * r, x = Math.sqrt(1 - k * k) * r; return `M${f(-x)} ${f(y)}Q0 ${f(y + bow * r)} ${f(x)} ${f(y)}`; };
+    const belt = (k, w, tone, bow) => `<path class="belt ${tone}" d="${chord(k, bow)}" stroke-width="${f(w * r)}"/>`;
+    const spot = (x, y, rx, ry, tone) => `<ellipse class="spot ${tone}" cx="${f(x * r)}" cy="${f(y * r)}" rx="${f(rx * r)}" ry="${f(ry * r)}"/>`;
+    let back = "", skin = "", front = "";
+    if (planet === "Saturno") {
+      const ring = (k, w, half, tone) => `<path class="ring ${tone}" stroke-width="${f(w * r)}" d="M${f(-r * k)} 0A${f(r * k)} ${f(r * k * 0.27)} 0 0 ${half} ${f(r * k)} 0"/>`;
+      const rings = (half) => `<g transform="rotate(-16)">${ring(1.42, 0.09, half, "t3")}${ring(1.62, 0.2, half, "t1")}${ring(1.88, 0.11, half, "t2")}</g>`;
+      back = rings(1); front = rings(0);
+      skin = `<g transform="rotate(-16)">${belt(-0.55, 0.16, "t3")}${belt(-0.12, 0.12, "t1")}${belt(0.45, 0.2, "t3")}</g>`;
+    } else if (planet === "Júpiter") {
+      skin = belt(-0.72, 0.2, "t3") + belt(-0.36, 0.22, "t4") + belt(-0.04, 0.16, "t1") + belt(0.26, 0.24, "t4") + belt(0.62, 0.14, "t3") + spot(0.3, 0.4, 0.2, 0.12, "t4");
+    } else if (planet === "Neptuno") {
+      skin = belt(-0.5, 0.14, "t1", 0.2) + belt(0.45, 0.24, "t3", 0.2) + spot(-0.2, 0.05, 0.22, 0.11, "t3") + spot(-0.12, 0.2, 0.14, 0.025, "t1");
+    } else if (planet === "Urano") {
+      const ring = (h) => `<g transform="rotate(12)"><path class="ring t1" stroke-width="${f(0.07 * r)}" d="M0 ${f(-r * 1.6)}A${f(r * 0.36)} ${f(r * 1.6)} 0 0 ${h} 0 ${f(r * 1.6)}"/></g>`;
+      back = ring(1); front = ring(0); skin = `<g transform="rotate(100)">${belt(-0.3, 0.3, "t1")}</g>`;
+    } else if (planet === "Mercurio") {
+      skin = [[-0.35, -0.25, 0.2], [0.35, 0.1, 0.15], [-0.1, 0.45, 0.17], [0.2, -0.55, 0.11], [-0.6, 0.2, 0.1]].map(([x, y, k]) => spot(x, y, k, k, "t3")).join("");
+    } else if (planet === "Venus") {
+      const swirl = (k, w, tone) => `<path class="belt ${tone}" stroke-width="${f(w * r)}" d="M${-r} ${f(k * r)}Q${f(-r * 0.3)} ${f((k - 0.35) * r)} ${f(r * 0.1)} ${f(k * r)}T${r} ${f((k + 0.1) * r)}"/>`;
+      skin = swirl(-0.45, 0.18, "t1") + swirl(0, 0.14, "t3") + swirl(0.45, 0.2, "t1");
+    } else if (planet === "Marte") {
+      skin = spot(0.15, 0.1, 0.5, 0.16, "t3") + spot(-0.35, 0.4, 0.26, 0.12, "t3") + spot(0, -0.92, 0.36, 0.16, "t1");
+    } else if (planet === "Tierra") {
+      skin = spot(-0.3, -0.3, 0.34, 0.26, "t4") + spot(-0.1, 0.35, 0.2, 0.34, "t4") + spot(0.55, 0.05, 0.22, 0.36, "t4") + belt(-0.05, 0.07, "t1") + spot(0, -0.95, 0.4, 0.14, "t1");
+    }
+    const turn = `transform="rotate(${f(sunAngle)})"`;
+    const ball = opt.hatch
+      ? `<circle class="paper" r="${r}"/><g clip-path="url(#${id})"><circle class="wash" r="${r}" cx="${f(r * 0.07)}" cy="${f(r * 0.06)}"/>${skin}<g ${turn}><path class="hatch" d="M0 ${-r}A${r} ${r} 0 0 1 0 ${r}A${f(r * 0.45)} ${r} 0 0 0 0 ${-r}Z"/></g></g>`
+      : `<g clip-path="url(#${id})"><g ${turn}><circle r="${r}" fill="url(#${pal}-ball)"/></g>${skin}<g ${turn}><circle r="${r}" fill="url(#terminator)"/></g></g>`;
+    return `<g class="${pal}"><clipPath id="${id}"><circle r="${r}"/></clipPath>${back}${ball}<circle class="edge" r="${r}"/>${front}</g>`;
+  };
+  const closedStar = (x, y, r, t) =>
+    `<g class="closed" transform="translate(${f(x)} ${f(y)})"><title>${t.name}, cerrada ${t.at}</title><path d="M0 ${-r}L${f(r * 0.17)} ${f(-r * 0.17)}L${r} 0L${f(r * 0.17)} ${f(r * 0.17)}L0 ${r}L${f(-r * 0.17)} ${f(r * 0.17)}L${-r} 0L${f(-r * 0.17)} ${f(-r * 0.17)}Z"/></g>`;
+
+  // Every glow comes from --glow-alpha (see .glow in galaxy.css). Each one is a layer of its own, so its slow
+  // breath costs a compositor step and not a repaint.
+  const glow = (x, y, r, c) => {
+    const n = document.createElement("div");
+    n.className = `glow glow-${c}`; n.style.cssText = `left:${f(x - r)}px;top:${f(y - r)}px;width:${f(2 * r)}px;height:${f(2 * r)}px`;
+    halos.append(n);
+  };
+  const SHARED_DEFS = PLANETS.map((p) => `<radialGradient id="${palette(p)}-ball" class="${palette(p)}" cx=".25" cy=".5" r=".85"><stop offset="0" stop-color="var(--p1)"/><stop offset=".45" stop-color="var(--p2)"/><stop offset="1" stop-color="var(--p3)"/></radialGradient>`).join("") +
+    `<linearGradient id="terminator"><stop offset=".42" stop-color="var(--base)" stop-opacity="0"/><stop offset="1" stop-color="var(--base)" stop-opacity=".82"/></linearGradient>
+    <radialGradient id="sun-ball"><stop offset="0" class="sun-a"/><stop offset=".62" class="sun-b"/><stop offset="1" class="sun-c"/></radialGradient>
+    <pattern id="hatch" width="4" height="4" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><path d="M0 0V4" stroke="var(--subtle)" stroke-width="1"/></pattern>`;
+
+  /* ── Page skeleton ──────────────────────────────────────────────────── */
+  let page, root, stage, svg, halos, world, labels, panel, lastFocus = null;
+  // What moves: projects drift, moons turn, ships travel, the star spins.
+  let M = { projects: [], moons: [], ships: [], spins: [], glows: [] };
+
+  const build = () => {
+    root = document.createElement("div");
+    root.className = `app page-${page.id}`;
+    root.innerHTML = `
+      <header class="bar">
+        <h1 class="brand">Galaxia</h1>
+        <div class="totals" aria-live="polite"></div>
+        <nav class="filter" aria-label="Filtrar por proyecto"></nav>
+        <label class="filter-select"><span class="sr">Proyecto</span><select></select></label>
+      </header>
+      <svg class="defs" width="0" height="0" aria-hidden="true"><defs>${SHARED_DEFS}</defs></svg>
+      <main class="stage"><div class="halos" aria-hidden="true"></div><svg class="sky" aria-hidden="true"></svg><div class="world" aria-hidden="true"></div><div class="labels"></div></main>
+      <aside class="panel" role="dialog" aria-labelledby="panel-title" hidden></aside>
+      <footer class="mock" aria-label="Controles de la maqueta">
+        <span class="mock-tag">maqueta</span>
+        <span class="mock-group">${Object.entries(DATA.scenarios).map(([k, v]) => `<button data-scenario="${k}">${v.label}</button>`).join("")}</span>
+      </footer>`;
+    document.body.append(root);
+    stage = root.querySelector(".stage"); svg = root.querySelector(".sky"); halos = root.querySelector(".halos");
+    labels = root.querySelector(".labels"); world = root.querySelector(".world"); panel = root.querySelector(".panel");
+
+    root.addEventListener("click", (e) => {
+      const t = e.target.closest("[data-scenario],[data-open],[data-filter],[data-jump],[data-close]");
+      if (!t) return;
+      if (t.dataset.scenario) { S.scenario = t.dataset.scenario; S.filter = ""; close(); render(); }
+      else if (t.dataset.open) open(t.dataset.open);
+      else if (t.dataset.jump) {
+        const list = scene().workers.filter((w) => w.state === t.dataset.jump);
+        if (list.length) open(list[(list.findIndex((w) => w.id === S.selected) + 1) % list.length].id);
+      } else if ("filter" in t.dataset) { S.filter = t.dataset.filter; applyFilter(); }
+      else close();
+    });
+    // Pointing at a label or at its moon lights up both and the line between them.
+    const pair = (e) => {
+      const n = e.type === "pointerout" ? null : e.target.closest?.("[data-open]"), id = n && n.dataset.open;
+      M.moons.forEach((m) => [m.el, m.tie, m.label].forEach((x) => x.classList.toggle("paired", m.w.id === id)));
+    };
+    ["pointerover", "pointerout", "focusin"].forEach((k) => stage.addEventListener(k, pair));
+    root.querySelector("select").addEventListener("change", (e) => { S.filter = e.target.value; applyFilter(); });
+    addEventListener("keydown", (e) => { if (e.key === "Escape") close(); });
+  };
+
+  const chrome = () => {
+    const ws = scene().workers, n = (s) => ws.filter((w) => w.state === s).length;
+    const total = (s, one, many, jump = true) => {
+      const k = n(s); if (!k) return "";
+      const inner = `${mark(s)}<b>${k}</b> ${k === 1 ? one : many}`;
+      return jump ? `<button class="total st-${s}" data-jump="${s}">${inner}</button>` : `<span class="total st-${s}">${inner}</span>`;
+    };
+    root.querySelector(".totals").innerHTML =
+      total("needs", "te necesita", "te necesitan") + total("error", "con error", "con error") +
+      total("review", "para revisar", "para revisar") + total("working", "trabajando", "trabajando", false) +
+      (ws.length ? "" : '<span class="total">Nadie trabajando</span>') +
+      `<span class="total closed-total">${mark("closed")}<b>${DATA.closedToday.length}</b> cerradas hoy</span>`;
+    const ps = scene().projects;
+    root.querySelector(".filter").innerHTML = [["", "Todos"], ...ps.map((p) => [p.id, p.id])].map(([id, l]) => `<button data-filter="${id}">${l}</button>`).join("");
+    root.querySelector("select").innerHTML = [["", "Todos los proyectos"], ...ps.map((p) => [p.id, p.id])].map(([id, l]) => `<option value="${id}">${l}</option>`).join("");
+    root.querySelectorAll("[data-scenario]").forEach((b) => b.setAttribute("aria-pressed", b.dataset.scenario === S.scenario));
+    const q = `?escenario=${S.scenario}`;
+    try { history.replaceState(null, "", q + (params.get("vista") ? `&vista=${params.get("vista")}` : "")); } catch (_) { /* file:// may refuse it */ }
+  };
+
+  // A filter makes other projects recede, but it never hides someone who needs the user.
+  const applyFilter = () => {
+    root.querySelectorAll("[data-filter]").forEach((b) => b.setAttribute("aria-pressed", b.dataset.filter === S.filter));
+    root.querySelector("select").value = S.filter;
+    root.querySelectorAll("[data-project]").forEach((n) =>
+      n.classList.toggle("off", !!S.filter && n.dataset.project !== S.filter && !n.hasAttribute("data-attn")));
+  };
+
+  /* ── Worker detail ──────────────────────────────────────────────────── */
+  const progress = (w) => (w.steps ? `${w.steps[0]}/${w.steps[1]}` : "");
+  const open = (id) => {
+    const w = byId(id); if (!w) return;
+    if (panel.hidden) lastFocus = document.activeElement;
+    S.selected = id;
+    const p = scene().projects.find((x) => x.id === w.project);
+    const kids = scene().workers.filter((x) => x.parent === id);
+    const row = (k, v, cls = "") => (v ? `<div><dt>${k}</dt><dd class="${cls}">${v}</dd></div>` : "");
+    panel.innerHTML = `
+      <button class="ghost close" data-close aria-label="Cerrar detalle">${icon("close")}</button>
+      <p class="p-kind">${KIND[w.kind]} <i>${w.alias}</i></p>
+      <h2 id="panel-title" tabindex="-1">${w.id}</h2>
+      <p class="p-state st-${w.state}">${mark(w.state)} ${stateText(w)}</p>
+      ${w.reason ? `<p class="p-reason">${w.reason}</p>` : ""}
+      <dl>
+        ${row("Proyecto", `${w.project} <i>${p.planet}</i>`)}
+        ${row("Avance", w.steps ? `${progress(w)} pasos` : "No informa pasos")}
+        ${row("En marcha", time(w.minutes))}
+        ${row("Te espera", w.waiting ? `hace ${time(w.waiting)}` : "")}
+        ${row("Depende de", w.parent, "mono")}
+        ${row("Revisa a", w.reviews, "mono")}
+        ${row("Dirige a", kids.map((x) => x.id).join(", "), "mono")}
+        ${row("Rama", w.branch, "mono")}
+      </dl>
+      <button class="primary" type="button">${icon("terminal", 20)} Abrir terminal</button>`;
+    panel.hidden = false;
+    dock();
+    if (root.dataset.mode === "small") labels.querySelector(`[data-open="${id}"]`).scrollIntoView({ block: "start" });
+    markSelected();
+    panel.querySelector("h2").focus({ preventScroll: true });
+  };
+  // The detail takes the corner that covers the least: never the selected worker, nor another one that needs the user.
+  const dock = () => {
+    if (root.dataset.mode !== "wide") { delete panel.dataset.corner; return; }
+    const cost = (corner) => {
+      panel.dataset.corner = corner;
+      const b = panel.getBoundingClientRect();
+      return [...stage.querySelectorAll(".label, .body, .margin .note")].reduce((sum, n) => {
+        const r = n.getBoundingClientRect();
+        if (r.left > b.right || r.right < b.left || r.top > b.bottom || r.bottom < b.top) return sum;
+        return sum + ((n.dataset.open || n.dataset.body) === S.selected ? 100 : n.hasAttribute("data-attn") ? 20 : n.classList.contains("quiet") ? 1 : 3);
+      }, 0);
+    };
+    const best = ["top right", "top left", "bottom right", "bottom left"].map((k) => [cost(k), k]).sort((a, b) => a[0] - b[0])[0];
+    panel.dataset.corner = best[1];
+  };
+  const close = () => {
+    if (panel.hidden) return;
+    const id = S.selected;
+    panel.hidden = true; S.selected = null; markSelected();
+    const back = lastFocus && lastFocus.isConnected ? lastFocus : labels.querySelector(`[data-open="${id}"]`);
+    if (back) back.focus({ preventScroll: true });
+  };
+  const markSelected = () => root.querySelectorAll("[data-open],[data-body]").forEach((n) =>
+    n.classList.toggle("selected", !!S.selected && (n.dataset.open || n.dataset.body) === S.selected));
+
+  /* ── Map labels ─────────────────────────────────────────────────────── */
+  const workerLabel = (w, extra = "") => `
+    <span class="l-name">${extra}<span class="slug">${w.id}</span> <i class="alias">${w.alias}</i></span>
+    <span class="l-state">${mark(w.state)}<span>${stateText(w)}</span>${w.steps && w.state !== "review" ? `<span class="num">${progress(w)}</span>` : ""}${time(w.minutes)}</span>
+    ${attn(w) ? `<span class="l-reason">${w.reason}</span>` : ""}`;
+
+  /* side: l, r = beside the point, growing down; b = centered below. Positions are relative to `into`. */
+  const place = (html, x, y, gap, side, o = {}) => {
+    const n = document.createElement(o.open || o.jump ? "button" : "div");
+    n.className = `label ${o.cls || ""} side-${side}`;
+    n.innerHTML = html;
+    if (o.open) n.dataset.open = o.open;
+    if (o.jump) n.dataset.jump = o.jump;
+    if (o.project) n.dataset.project = o.project;
+    if (o.attn) n.dataset.attn = "";
+    const px = (v) => `${Math.round(v)}px`, st = n.style;
+    if (side === "r") st.left = px(x + gap);
+    if (side === "l") st.right = px(-x + gap);
+    if (side === "b") { st.left = px(x); st.transform = "translateX(-50%)"; }
+    st.top = px(side === "b" ? y + gap : y - 24);
+    (o.into || labels).append(n);
+    return n;
+  };
+  const group = (parent, cls) => { const n = document.createElement("div"); n.className = cls; parent.append(n); return n; };
+  // A drawing centered on its own origin, so moving it is only a transform.
+  const sprite = (parent, html, k, cls, data = {}) => {
+    parent.insertAdjacentHTML("beforeend", `<svg class="${cls}" width="${f(2 * k)}" height="${f(2 * k)}" viewBox="${-k} ${-k} ${2 * k} ${2 * k}" style="left:${-k}px;top:${-k}px">${html}</svg>`);
+    Object.assign(parent.lastElementChild.dataset, data);
+    return parent.lastElementChild;
+  };
+
+  /* ── Projects ───────────────────────────────────────────────────────── */
+  const FLAT = 0.6; // moon orbits are seen at an angle, so a moon passes in front of its planet and then behind
+  const TURN = { lider: 260, worker: 200, child: 130, verificador: 100 }; // seconds for a full turn
+
+  /* Draws a project. Its moons turn around it; their labels do not: each one keeps a fixed place beside the
+     planet, tied to its moon by a hairline. That is what keeps every label readable and apart at any moment.
+     at(s) = point of the project when it drifted s pixels along its orbit.
+     spec.moons[id] = { r: orbit radius, a: resting angle, slot: [x, y], side } in units of c.u, or
+     { at: [x, y] } for a moon that rests outside the sweep of the others. */
+  const cluster = (c, p, at, spec, sun) => {
+    const ws = c.workers.filter((w) => w.project === p.id), u = c.u, P = at(0);
+    const R = f(u * (ws.length ? 24 + 5.5 * Math.min(ws.length, 5) : 15));
+    const hot = ws.some(attn);
+    const ang = (Math.atan2(sun.y - P.y, sun.x - P.x) * 180) / Math.PI + 180;
+    const sweep = ws.some((w) => w.parent) ? 100 * u : 20 * u; // how far the moons reach beyond the orbit
+    const el = group(world, "cl"), lg = group(labels, "lg");
+    const project = { id: p.id, sweep, at, P, R, el, lg, hot, active: ws.length > 0, amp: ws.length && !hot ? 13 * u : 0, phase: M.projects.length * 2.1 };
+    M.projects.push(project);
+    if (ws.length === 1) project.side = Math.sign(spec.moons[ws[0].id].slot[0]);
+    const data = (w) => ({ project: p.id, ...(w ? { body: w.id, open: w.id } : {}), ...(w ? attn(w) : hot) ? { attn: "" } : {} });
+    const models = {};
+    let orbits = "", reachX = 0;
+    ws.forEach((w) => {
+      const m = spec.moons[w.id]; if (!m) return;
+      const host = models[w.parent || w.reviews];
+      const r = f(u * (w.kind === "verificador" ? 14 : w.parent ? 13 : w.kind === "lider" ? 22 : 18));
+      const rest = w.state !== "working" || ws.some((k) => k.parent === w.id && attn(k)); // a leader waits with its blocked worker
+      const rx = (m.r || 0) * u, kind = w.parent ? "child" : w.kind;
+      const a = rad(m.a || 0);
+      const mo = { w, host, project, u, r, rx, ry: rx * FLAT, a, speed: rest ? 0 : (2 * Math.PI) / TURN[kind], fixed: m.at && { x: m.at[0] * u, y: m.at[1] * u } };
+      if (attn(w)) { // it stays where its glow is
+        const h = host ? { x: Math.cos(host.a) * host.rx, y: Math.sin(host.a) * host.ry } : { x: 0, y: 0 };
+        glow(P.x + h.x + Math.cos(a) * mo.rx, P.y + h.y + Math.sin(a) * mo.ry, r * 5.5, w.state === "error" ? "love" : "gold");
+      }
+      if (!host && rx) orbits += `<ellipse class="orbit local" rx="${f(rx)}" ry="${f(rx * FLAT)}"/>`;
+      if (!host && rx) reachX = Math.max(reachX, rx);
+      if (mo.fixed) { // only the stretch of its wide orbit where it rests
+        const ox = Math.hypot(mo.fixed.x, mo.fixed.y / FLAT), up = mo.fixed.y < 0 ? 0 : 1, at0 = (d) => `${f(ox * Math.cos(rad(d)))} ${f(ox * FLAT * Math.sin(rad(d)))}`;
+        const fade = `fade${clipId++}`, from = ox * Math.cos(rad(98));
+        orbits += `<linearGradient id="${fade}" gradientUnits="userSpaceOnUse" x1="${f(from)}" y1="0" x2="${f(mo.fixed.x)}" y2="0"><stop offset="0" stop-color="var(--muted)" stop-opacity="0"/><stop offset="1" stop-color="var(--muted)"/></linearGradient>` +
+          `<path class="orbit local" style="stroke:url(#${fade})" d="M${at0(up ? 98 : -98)}A${f(ox)} ${f(ox * FLAT)} 0 0 ${1 - up} ${at0(up ? 60 : -60)}"/>`;
+      }
+      if (host) { host.el.insertAdjacentHTML("afterbegin", `<ellipse class="orbit local" rx="${f(rx)}" ry="${f(rx * FLAT)}"/>`); }
+      const k = Math.ceil(reach(w, w.kind === "verificador" ? r * 1.5 : r) + 4);
+      mo.el = sprite(el, shapeOf(w, r, page), k, `body moon st-${w.state}`, data(w));
+      const side = m.side, sx = m.slot[0] * u, sy = m.slot[1] * u;
+      mo.label = place(workerLabel(w, page.prefix ? page.prefix(w, c) : ""), sx, sy, 8, side, { open: w.id, project: p.id, attn: attn(w), cls: `worker st-${w.state}`, into: lg });
+      mo.tie = group(el, `tie st-${w.state}`); mo.tie.dataset.project = p.id; if (attn(w)) mo.tie.dataset.attn = "";
+      mo.slot = { x: sx, y: sy - 12 }; mo.edge = reach(w, w.kind === "verificador" ? r * 1.2 : r) + 2;
+      models[w.id] = mo; M.moons.push(mo);
+    });
+    if (orbits) { const k = Math.ceil(reachX + 2); const n = sprite(el, orbits, k, "orbits", { project: p.id }); if (hot) n.dataset.attn = ""; }
+    sprite(el, planetShape(p.planet, R, ang, page), Math.ceil(R * 1.1 + 2), `body planet ${ws.length ? "" : "quiet"}`, data());
+    const meta = ws.length ? `${ws.length} ${ws.length === 1 ? "worker" : "workers"}` : p.ago;
+    place(`<span class="p-name">${p.id}</span><span class="p-meta"><i class="alias">${p.planet}</i><span>${meta}</span></span>`,
+      0, ws.length ? spec.name * u : R * (p.planet === "Urano" ? 1.6 : 1.15), 8, "b", { project: p.id, attn: hot, cls: `planet ${ws.length ? "" : "quiet"}`, into: lg });
+  };
+
+  /* ── Ships ──────────────────────────────────────────────────────────── */
+  // One per active project, and only one in the air at a time. Out is an order, back is a report.
+  const LEG = 9, REST = 6, SLOT = 2 * LEG + REST + 8;
+  const ships = (c, port, dock) => {
+    const flyers = M.projects.filter((p) => p.active && !p.hot && !c.workers.some((w) => w.project === p.id && w.state === "review"));
+    M.projects.filter((p) => p.active).forEach((p) => {
+      const review = c.workers.find((w) => w.project === p.id && w.state === "review");
+      const job = p.hot ? "held" : review ? "docked" : "flying";
+      const k = Math.ceil(64 * c.su);
+      const el = sprite(world, `<g transform="scale(${f(1.35 * c.su)})"></g>`, k, `ship ${job}`, { project: p.id });
+      M.ships.push({ p, el, job, order: M.ships.length, port, dock, turn: flyers.indexOf(p), n: flyers.length, u: c.su, mini: c.mini });
+      if (job === "docked") {
+        const d = dock(); p.dockLabel = place("para revisar", d.x, d.y + 12, 31 * c.su, d.side || "l", { jump: "review", cls: "dock-label", project: p.id });
+        p.dockRing = sprite(world, `<circle class="frame" r="${f(26 * c.su)}"/>`, Math.ceil(29 * c.su), "dock-ring st-review", { project: p.id });
+        p.dockRing.style.transform = `translate(${f(d.x)}px,${f(d.y)}px)`;
+      }
+    });
+  };
+  const ease = (x) => x * x * (3 - 2 * x);
+  // Pages bring one drawing (ship) or a fleet (ships). It only changes between trips, never in the air.
+  const dress = (s, i) => {
+    const fleet = page.ships || [{ trail: "", craft: page.ship }], m = i % fleet.length;
+    if (m === s.model) return;
+    s.model = m; s.el.dataset.model = m;
+    s.el.firstElementChild.innerHTML = `<g class="trail">${fleet[m].trail}</g><g class="craft">${fleet[m].craft}</g>`;
+  };
+  // Both ends of a trip: the port at the star (or the dock) and the parking spot at the planet.
+  const ends = (s) => {
+    const P = s.p.now, A = s.port(P), len = Math.hypot(P.x - A.x, P.y - A.y) || 1;
+    const stop = s.p.R * (s.p.id === "vesapa-galaxy" ? 1.2 : 1) + (s.job === "held" ? 26 : 28) * s.u;
+    const B = { x: P.x + ((A.x - P.x) / len) * stop, y: P.y + ((A.y - P.y) / len) * stop };
+    if (s.job === "held") { // parked under its planet, or across from its stopped moon when the name is right below
+      if (s.mini && s.p.side) { B.x = P.x - s.p.side * stop; B.y = P.y; } else { B.x = P.x; B.y = P.y + stop; }
+    }
+    return { home: s.job === "docked" ? s.dock() : A, B };
+  };
+  const curve = (home, B, bend, q) => {
+    const mx = (home.x + B.x) / 2 - (B.y - home.y) * bend, my = (home.y + B.y) / 2 + (B.x - home.x) * bend;
+    return {
+      x: (1 - q) ** 2 * home.x + 2 * q * (1 - q) * mx + q * q * B.x, y: (1 - q) ** 2 * home.y + 2 * q * (1 - q) * my + q * q * B.y,
+      tx: 2 * (1 - q) * (mx - home.x) + 2 * q * (B.x - mx), ty: 2 * (1 - q) * (my - home.y) + 2 * q * (B.y - my),
+    };
+  };
+  // Ships go behind the text, so each trip takes the gentlest curve that keeps clear of every label.
+  const chart = (texts) => M.ships.forEach((s) => {
+    const { home, B } = ends(s), bends = Array.from({ length: 47 }, (_, i) => f(-0.92 + i * 0.04));
+    const inside = (p, pad) => texts.some((r) => p.x > r.x - pad && p.x < r.r + pad && p.y > r.y - pad && p.y < r.b + pad);
+    // Touching a label costs far more than passing near it, and a wide detour costs a little.
+    const cost = (bend, want) => {
+      let n = Math.abs(bend - want);
+      for (let q = 0.02; q < 0.99; q += 0.02) { const p = curve(home, B, bend, q); n += inside(p, 27 * s.u) ? 20 : inside(p, 36 * s.u) ? 1 : 0; }
+      return n;
+    };
+    const pick = (want) => bends.map((bend) => [cost(bend, want), bend]).sort((x, y) => x[0] - y[0])[0][1];
+    s.out = pick(0.2); s.back = pick(-0.2);
+  });
+  const moveShip = (s, t, still) => {
+    const { home, B } = ends(s);
+    let q = 0, dir = 0; // dir: 1 out, -1 back, 0 resting
+    // Trips are counted over the whole sky, with one extra step per lap so a planet does not always get the same ship.
+    const trip = s.turn + s.n * Math.max(0, Math.floor((t - s.turn * SLOT) / (s.n * SLOT)));
+    dress(s, s.job === "flying" ? trip + 1 + Math.floor(trip / 4) : s.order);
+    if (s.job === "held") q = 1;
+    else if (s.job === "docked") { if (!still && t < LEG) { dir = -1; q = 1 - ease(t / LEG); } }
+    else {
+      const k = still ? LEG * 0.55 : (((t - s.turn * SLOT) % (s.n * SLOT)) + s.n * SLOT) % (s.n * SLOT);
+      if (k < LEG) { dir = 1; q = ease(k / LEG); } else if (k < LEG + REST) q = 1; else if (k < 2 * LEG + REST) { dir = -1; q = 1 - ease((k - LEG - REST) / LEG); }
+    }
+    const { x, y, tx, ty } = curve(home, B, dir < 0 || s.job === "docked" ? s.back ?? -0.2 : s.out ?? 0.2, q);
+    let a = (Math.atan2(ty, tx) * 180) / Math.PI + (dir < 0 ? 180 : 0);
+    if (s.job !== "flying" && !dir) a = -90;
+    s.el.style.transform = `translate(${f(x)}px,${f(y)}px) rotate(${f(a)}deg)`;
+    const look = dir > 0 ? "out" : dir < 0 ? "back" : "rest";
+    if (look !== s.look) {
+      s.look = look; s.el.dataset.look = look;
+      if (s.job === "docked") [s.p.dockRing, s.p.dockLabel].forEach((n) => n.classList.toggle("waiting", look !== "rest"));
+    }
+    // A resting flyer is inside its port: it only shows while it travels or waits at the planet.
+    const seen = dir || q === 1 || s.job === "docked" ? 1 : 0;
+    if (seen !== s.seen) { s.seen = seen; s.el.style.visibility = seen ? "" : "hidden"; }
+  };
+
+  /* ── Position of everything at simulated second t ───────────────────── */
+  const seek = (t, still = false) => {
+    M.projects.forEach((p) => {
+      p.now = p.amp ? p.at(p.amp * Math.sin((t * 2 * Math.PI) / 170 + p.phase) - p.amp * Math.sin(p.phase)) : p.P;
+      if (p.amp || !p.set) {
+        p.set = true;
+        p.el.style.transform = `translate(${f(p.now.x)}px,${f(p.now.y)}px)`;
+        p.lg.style.transform = `translate(${f(p.now.x)}px,${f(p.now.y)}px)`;
+      }
+    });
+    M.moons.forEach((m) => {
+      const a = m.a - m.speed * t, h = m.host;
+      const ox = m.fixed ? m.fixed.x : Math.cos(a) * m.rx, oy = m.fixed ? m.fixed.y : Math.sin(a) * m.ry;
+      m.x = (h ? h.x : 0) + ox; m.y = (h ? h.y : 0) + oy;
+      if (m.done && !m.speed && !(h && h.speed)) return;
+      m.done = true;
+      const z = (h ? h.z : 20) + (oy < 0 ? -1 : 1) * (h ? 1 : 8);
+      if (z !== m.z) { m.z = z; m.el.style.zIndex = z; }
+      m.el.style.transform = `translate(${f(m.x)}px,${f(m.y)}px)`;
+      const dx = m.x - m.slot.x, dy = m.y - m.slot.y, d = Math.hypot(dx, dy);
+      m.tie.style.transform = `translate(${f(m.slot.x)}px,${f(m.slot.y)}px) rotate(${f((Math.atan2(dy, dx) * 180) / Math.PI)}deg) scaleX(${f(Math.max(0, d - m.edge))})`;
+      // Far from its label the hairline steps back instead of crossing the whole system.
+      if (!attn(m.w)) m.tie.style.setProperty("--far", f(Math.max(0.2, Math.min(1, 1.5 - d / (260 * m.u)))));
+    });
+    M.ships.forEach((s) => moveShip(s, t, still));
+    M.spins.forEach((n) => { n.el.style.transform = `translate(${n.x}px,${n.y}px) ${n.sway ? `rotate(${(n.sway * Math.sin(t / 24)).toFixed(3)}deg)` : `rotate(${f(n.spin * t)}deg)`}`; });
+  };
+
+  const overlaps = (a, b) => a.x < b.r && b.x < a.r && a.y < b.b && b.y < a.b;
+  const rect = (n, o, pad = 0) => { const b = n.getBoundingClientRect(); return { n, x: b.left - o.left - pad, y: b.top - o.top - pad, r: b.right - o.left + pad, b: b.bottom - o.top + pad }; };
+  const rectsOf = () => {
+    const o = stage.getBoundingClientRect();
+    return { text: [...labels.querySelectorAll(".label, .band")].map((n) => rect(n, o)), bodies: [...world.querySelectorAll(".body, .dock-ring")].map((n) => rect(n, o)) };
+  };
+  // Looks for trouble at one moment: text over text, text over a body, two projects touching, or text cut by the window.
+  const collisions = ({ text, bodies } = rectsOf()) => {
+    const W = stage.clientWidth, H = stage.clientHeight, out = [];
+    const name = (r) => r.n.dataset.open || r.n.dataset.project || r.n.textContent.trim().slice(0, 24);
+    text.forEach((a, i) => {
+      if (a.x < 4 || a.y < 2 || a.r > W - 4 || a.b > H - 2) out.push(`fuera: ${name(a)}`);
+      text.slice(i + 1).forEach((b) => overlaps(a, b) && out.push(`texto: ${name(a)} × ${name(b)}`));
+      bodies.forEach((b) => overlaps(a, b) && out.push(`cuerpo: ${name(a)} × ${name(b)}`));
+    });
+    bodies.forEach((a, i) => bodies.slice(i + 1).forEach((b) => a.n.dataset.project !== b.n.dataset.project && overlaps(a, b) && out.push(`choque: ${name(a)} × ${name(b)}`)));
+    return out;
+  };
+  // The layout has to hold during the whole dance, not only at the start.
+  let occupied = [];
+  const rehearse = () => {
+    const found = new Set(), o = stage.getBoundingClientRect(); occupied = [];
+    for (let i = 0; i < 14; i++) {
+      seek(i * 23.7);
+      const now = rectsOf(); occupied.push(...now.text, ...now.bodies);
+      collisions(now).forEach((h) => found.add(h));
+    }
+    seek(0, true);
+    occupied.push(...M.projects.filter((p) => p.active).map((p) => rect(p.el.querySelector(".orbits"), o, p.sweep)));
+    return [...found];
+  };
+  // Orbit names are secondary: each one takes the first free point of its orbit, or stays out.
+  const bandLabel = (text, points) => {
+    const n = document.createElement("span");
+    n.className = "band keep-out"; n.textContent = text; labels.append(n);
+    const busy = occupied;
+    const w = n.offsetWidth / 2 + 6, h = n.offsetHeight / 2 + 4;
+    const p = points.find(({ x, y }) => x > w + 8 && x < stage.clientWidth - w - 8 && y > h && y < stage.clientHeight - h &&
+      !busy.some((r) => overlaps(r, { x: x - w, r: x + w, y: y - h, b: y + h })));
+    if (!p) { n.remove(); return; }
+    n.style.left = `${p.x}px`; n.style.top = `${p.y}px`;
+    occupied.push(rect(n, stage.getBoundingClientRect()));
+  };
+  // Closed tasks go to free sky, always in the same spots for the same window.
+  const scatter = (c, box = { x: 0, y: 0, w: c.W, h: c.H }) => {
+    const busy = occupied.map((r) => ({ x: r.x - 26, y: r.y - 22, r: r.r + 26, b: r.b + 22 }));
+    const halton = (i, b) => { let v = 0, k = 1; while (i) { k /= b; v += k * (i % b); i = Math.floor(i / b); } return v; };
+    const spots = [], min = Math.sqrt((box.w * box.h) / 9) * 0.55;
+    for (let i = 7; i < 900 && spots.length < DATA.closedToday.length; i++) {
+      const x = box.x + 24 + halton(i, 2) * (box.w - 48), y = box.y + 24 + halton(i, 3) * (box.h - 48);
+      if (busy.some((r) => x > r.x && x < r.r && y > r.y && y < r.b)) continue;
+      if (c.blocked && c.blocked(x, y)) continue;
+      if (spots.some((s) => Math.hypot(s.x - x, s.y - y) < min * (1 - i / 1200))) continue;
+      spots.push({ x, y });
+    }
+    return spots;
+  };
+
+  /* ── Compact list ───────────────────────────────────────────────────── */
+  const list = () => {
+    const sc = scene();
+    const rows = sorted().map((w) => `
+      <button class="row st-${w.state}" data-open="${w.id}" data-project="${w.project}"${attn(w) ? " data-attn" : ""}>
+        <svg class="row-body st-${w.state}" viewBox="-25 -25 50 50" width="44" height="44" aria-hidden="true">${shapeOf(w, w.kind === "verificador" ? 10 : 12, page)}</svg>
+        <span class="row-main"><span class="l-name"><span class="slug">${w.id}</span> <i class="alias">${w.alias}</i></span>
+          <span class="row-sub">${w.project}${w.parent ? `, de ${w.parent}` : ""}${w.reviews ? `, revisa ${w.reviews}` : ""}</span>
+          ${attn(w) ? `<span class="l-reason">${w.reason}</span>` : ""}</span>
+        <span class="row-side"><span class="l-state">${mark(w.state)}<span>${stateText(w)}</span></span><span>${w.steps ? `<span class="num">${progress(w)}</span>` : ""}${time(w.minutes)}</span></span>
+      </button>`).join("");
+    const quiet = sc.projects.filter((p) => p.hours > 0).map((p) => `<li data-project="${p.id}"><span class="slug">${p.id}</span> <i class="alias">${p.planet}</i><span class="ago">${p.ago}</span></li>`).join("");
+    labels.innerHTML = `<div class="list">
+      <section class="l-central"><svg width="28" height="28" viewBox="-14 -14 28 28" aria-hidden="true"><circle r="9" class="sun"/><circle r="13" class="corona"/></svg>
+        <div><p class="c-state"><b>Central</b> ${sc.central.state}</p><p class="c-order">“${sc.central.order}”</p></div></section>
+      ${rows ? `<section class="rows" aria-label="Workers">${rows}</section>` : '<p class="calm">Nadie trabajando. Todo en calma.</p>'}
+      <section class="sleep"><h2>Proyectos quietos</h2><ul>${quiet}</ul></section></div>`;
+  };
+
+  /* ── Layout choice ──────────────────────────────────────────────────── */
+  // A half of the horizontal monitor (1280x1400) and a half of the vertical one (1440x1280) are both almost
+  // square, so the window alone cannot tell them apart. In that range the monitor's own orientation decides.
+  const pickMode = () => {
+    const forced = params.get("vista"); if (forced) return forced;
+    const w = innerWidth, h = innerHeight, a = w / h;
+    if (w < 640 || h < 460 || w * h < 480000) return "small";
+    if (a > 1.3) return "wide";
+    if (a < 0.75) return "tall";
+    const known = screen.width > w + 40 || screen.height > h + 40;
+    return known && screen.height > screen.width ? "tall" : "wide";
+  };
+
+  // level: 0 everything, 1 without nicknames, 2 compact (only for pages that bring a compact layout).
+  const draw = (mode, level) => {
+    root.dataset.mode = mode;
+    root.dataset.level = level;
+    root.classList.toggle("tight", level > 0);
+    root.classList.toggle("mini", level > 1);
+    root.classList.toggle("alert", scene().workers.some(attn));
+    M = { projects: [], moons: [], ships: [], spins: [], glows: [] };
+    [labels, svg, halos, world].forEach((n) => { n.innerHTML = ""; });
+    stage.querySelectorAll(".extra").forEach((n) => n.remove());
+    if (mode === "small") { list(); return []; }
+    const W = stage.clientWidth, H = stage.clientHeight;
+    root.classList.toggle("xl", W * H > 2.6e6);
+    svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+    const c = {
+      W, H, mode, mini: level > 1, u: level > 1 ? Math.max(0.55, Math.min(0.85, Math.sqrt(W * H) / 1500)) : Math.max(0.78, Math.min(1.2, Math.sqrt(W * H) / 1600)), wideSky: W / H > 1.3,
+      workers: scene().workers, projects: scene().projects.map((p) => ({ ...p, band: band(p) })), central: scene().central, alert: scene().workers.some(attn),
+    };
+    c.su = Math.max(c.u, 0.72); // ships keep a size that can be told apart
+    const back = page.render(c);
+    svg.innerHTML = `<defs>${back.defs || ""}</defs>${back.svg}`;
+    if (back.under) halos.insertAdjacentHTML("afterbegin", back.under);
+    (back.sun || []).forEach((l) => { const el = sprite(world, l.html, l.k, `sunlayer ${l.cls || ""}`); M.spins.push({ el, x: f(l.x), y: f(l.y), spin: l.spin || 0, sway: l.sway }); });
+    ships(c, back.port, back.dock);
+    const hits = rehearse();
+    chart(rectsOf().text.filter((r) => !r.n.classList.contains("dock-label")));
+    (back.bands || []).forEach((points, i) => bandLabel(BANDS[i], points));
+    const spots = scatter(c, back.starBox);
+    svg.insertAdjacentHTML("beforeend", `<g class="closed-sky">${spots.map((s, i) => closedStar(s.x, s.y, 7 + (i % 3), DATA.closedToday[i])).join("")}</g>`);
+    M.glows = [...halos.querySelectorAll(".glow, .breath")];
+    // Labels of the same project travel together, so their boxes are kept relative to it.
+    M.boxes = M.projects.flatMap((p) => [...p.lg.children].map((n) => { const b = rect(n, stage.getBoundingClientRect()); return { p, x: b.x - p.now.x, y: b.y - p.now.y, r: b.r - p.now.x, b: b.b - p.now.y }; }));
+    return hits;
+  };
+
+  const render = () => {
+    chrome();
+    const mode = pickMode();
+    let hits = draw(mode, 0);
+    root.dataset.first = hits.join(" | ");
+    // Crowded: nicknames go first, then the compact map. Still crowded: the list always reads well.
+    if (hits.length) hits = draw(mode, 1);
+    if (hits.length && page.mini) hits = draw(mode, 2);
+    if (hits.length) draw("small", 0);
+    root.dataset.hits = hits.join(" | ");
+    sim = 0;
+    applyFilter(); markSelected(); if (!panel.hidden) dock(); motion();
+  };
+
+  /* ── Motion: one loop, 30 fps at most, off when hidden or when reduced motion is on ── */
+  const calm = matchMedia("(prefers-reduced-motion: reduce)");
+  let raf = 0, last = 0, sim = 0, pace = 1, pointer = null;
+  // The sky holds still while the user is about to pick something.
+  const holding = () => {
+    if (!panel.hidden) return true;
+    const focus = document.activeElement;
+    if (focus && labels.contains(focus) && focus.matches(":focus-visible")) return true;
+    if (!pointer) return false;
+    const o = stage.getBoundingClientRect(), x = pointer.x - o.left, y = pointer.y - o.top;
+    return M.moons.some((m) => Math.hypot(m.project.now.x + m.x - x, m.project.now.y + m.y - y) < m.r + 60) ||
+      (M.boxes || []).some((b) => x > b.p.now.x + b.x - 28 && x < b.p.now.x + b.r + 28 && y > b.p.now.y + b.y - 28 && y < b.p.now.y + b.b + 28);
+  };
+  const loop = (t) => {
+    raf = requestAnimationFrame(loop);
+    if (t - last < 1000 / 30 - 1) return;
+    const dt = Math.min(0.1, (t - last) / 1000); last = t;
+    const goal = holding() ? 0 : root.classList.contains("alert") ? 0.5 : scene().workers.length ? 1 : 0.35;
+    pace += (goal - pace) * Math.min(1, dt * 3.5);
+    if (goal === 0 && pace < 0.01) pace = 0;
+    if (pace) { sim += dt * pace; seek(sim); }
+    const b = f(0.82 + 0.18 * Math.cos(t / 1100));
+    M.glows.forEach((n) => { n.style.opacity = b; });
+  };
+  const motion = () => {
+    cancelAnimationFrame(raf); raf = 0;
+    if (root.dataset.mode === "small") return;
+    if (calm.matches) { seek(0, true); M.glows.forEach((n) => { n.style.opacity = 1; }); } else if (!document.hidden) raf = requestAnimationFrame(loop);
+  };
+
+  const mount = (p) => {
+    page = p; build();
+    root.addEventListener("pointermove", (e) => { pointer = { x: e.clientX, y: e.clientY }; });
+    document.documentElement.addEventListener("pointerleave", () => { pointer = null; });
+    let size = "", wait = 0;
+    const onSize = () => {
+      const now = `${innerWidth}x${innerHeight}x${screen.width}x${screen.height}x${devicePixelRatio}`;
+      if (now === size) return; size = now; cancelAnimationFrame(wait); wait = requestAnimationFrame(render);
+    };
+    addEventListener("resize", onSize);
+    size = `${innerWidth}x${innerHeight}x${screen.width}x${screen.height}x${devicePixelRatio}`;
+    render();
+    document.fonts.ready.then(render);
+    document.addEventListener("visibilitychange", motion);
+    calm.addEventListener("change", motion);
+    setInterval(() => { if (!document.hidden) root.querySelectorAll("[data-min]").forEach((n) => { n.textContent = clock(+n.dataset.min); }); }, 15000);
+  };
+
+  window.Galaxy = {
+    mount, cluster, place, glow, mark, stateText, sorted, attn, f, rad, shapeOf, planetShape, PLANETS, SHARED_DEFS,
+    get closed() { return DATA.closedToday; },
+    check(t) { cancelAnimationFrame(raf); seek(t); return collisions(); }, // used by the screenshots script
+  };
+})();
