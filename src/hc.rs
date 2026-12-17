@@ -59,6 +59,8 @@ pub struct HcTerminalSummary {
     #[serde(default)]
     pub status: Option<String>,
     #[serde(default)]
+    pub created_ms: Option<i64>,
+    #[serde(default)]
     pub turn: Option<u64>,
 }
 
@@ -88,6 +90,8 @@ pub struct HcTerminalDetail {
     pub state: Option<String>,
     #[serde(default)]
     pub status: Option<HcTerminalStatus>,
+    #[serde(default)]
+    pub created_ms: Option<i64>,
     #[serde(default)]
     pub turn: Option<u64>,
     #[serde(default)]

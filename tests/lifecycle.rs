@@ -1,8 +1,9 @@
 use serde_json::Value;
 use std::fs;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::io::Write;
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use tempfile::TempDir;
 
 struct LifecycleTestEnv {
@@ -59,6 +60,10 @@ impl LifecycleTestEnv {
     }
 
     fn run(&self, args: &[&str]) -> Output {
+        self.run_with_env(args, &[])
+    }
+
+    fn run_with_env(&self, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_vesapa-galaxy"));
         cmd.env("HOME", &self.real_home)
             .env("VESAPA_GALAXY_HC_BIN", &self.fake_hc)
@@ -66,6 +71,7 @@ impl LifecycleTestEnv {
             .env("VESAPA_GALAXY_CLAUDE_BIN", &self.fake_claude)
             .env("FAKE_HC_STATE_DIR", &self.hc_state_dir)
             .env("VESAPA_GALAXY_TRUST_WAIT_MS", "0")
+            .env_remove("VESAPA_GALAXY_REAL_HOME")
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("XDG_DATA_HOME")
             .env_remove("XDG_CACHE_HOME")
@@ -79,6 +85,10 @@ impl LifecycleTestEnv {
             .arg("--data-dir")
             .arg(&self.data_dir)
             .args(args);
+
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
 
         cmd.output().expect("run vesapa-galaxy")
     }
@@ -119,6 +129,10 @@ impl LifecycleTestEnv {
         fs::write(self.hc_state_dir.join("ls.json"), json).unwrap();
     }
 
+    fn set_hc_ls_all(&self, json: &str) {
+        fs::write(self.hc_state_dir.join("ls-all.json"), json).unwrap();
+    }
+
     fn read_log(&self, filename: &str) -> String {
         fs::read_to_string(self.hc_state_dir.join(filename)).unwrap_or_default()
     }
@@ -157,10 +171,16 @@ impl LifecycleTestEnv {
 }
 
 fn write_executable(path: &Path, content: &str) -> PathBuf {
-    fs::write(path, content).unwrap();
-    let mut perms = fs::metadata(path).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(path, perms).unwrap();
+    let mut writer = Command::new("sh")
+        .args(["-c", r#"cat > "$0" && chmod 755 "$0""#])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("spawn stub writer");
+    let mut stdin = writer.stdin.take().unwrap();
+    stdin.write_all(content.as_bytes()).unwrap();
+    drop(stdin);
+    assert!(writer.wait().unwrap().success());
     path.to_path_buf()
 }
 
@@ -899,4 +919,420 @@ fn test_close_tmp_pruning_never_follows_symlinks() {
     );
     assert_eq!(fs::metadata(&outside_dir_file).unwrap().len(), 128 * 1024);
     assert_eq!(fs::metadata(&outside_single).unwrap().len(), 128 * 1024);
+}
+
+#[test]
+fn test_close_refuses_nested_git_worktree_with_uncommitted_files_even_with_force() {
+    let env = LifecycleTestEnv::new();
+    let leader = env.spawn_claude("lead-nested", "sub-orchestrator", "Leader task");
+    let leader_wt = PathBuf::from(leader["worktree"].as_str().unwrap());
+    let leader_run_dir = env.data_dir.join("runs/lead-nested");
+    let leader_learnings = leader_run_dir.join("learnings.md");
+    fs::write(&leader_learnings, "- leader learning\n").unwrap();
+
+    // Create a nested child worktree inside <leader_wt>/.orq/kid with real uncommitted work.
+    // Because `.orq/` is ignored in `.git/info/exclude`, git status on the leader sees nothing.
+    let nested_wt = leader_wt.join(".orq/kid");
+    fs::create_dir_all(leader_wt.join(".orq")).unwrap();
+    env.git(
+        &leader_wt,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "orq/kid",
+            &nested_wt.to_string_lossy(),
+            "HEAD",
+        ],
+    );
+    let kid_file = nested_wt.join("uncommitted-work.txt");
+    fs::write(&kid_file, "precious child edits\n").unwrap();
+
+    // Confirm the bug precondition: leader's own git status is clean.
+    assert!(
+        env.git(&leader_wt, &["status", "--porcelain"])
+            .trim()
+            .is_empty(),
+        "leader worktree looks clean to git because .orq/ is excluded"
+    );
+
+    // 1. Plain `close` refuses and names the nested worktree & .orq/, preserving all files.
+    let out = env.run(&["close", "lead-nested"]);
+    assert!(!out.status.success(), "close MUST refuse nested worktree");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(&nested_wt.to_string_lossy().into_owned()),
+        "error should name nested worktree: {stderr}"
+    );
+    assert!(
+        stderr.contains("git worktree remove"),
+        "error should explain what to do: {stderr}"
+    );
+    assert!(
+        stderr.contains("--force"),
+        "error should clarify --force scope: {stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(&kid_file).unwrap(),
+        "precious child edits\n",
+        "child's uncommitted file MUST survive refusal"
+    );
+    assert!(leader_learnings.exists(), "no mutations before refusal");
+    assert!(!env.hc_state_dir.join("killed-lead-nested").exists());
+
+    // 2. `--force` MUST NOT skip the nested worktree check.
+    let out_force = env.run(&["close", "lead-nested", "--force"]);
+    assert!(
+        !out_force.status.success(),
+        "close --force MUST NOT delete nested child worktree"
+    );
+    assert_eq!(
+        fs::read_to_string(&kid_file).unwrap(),
+        "precious child edits\n",
+        "child's uncommitted file MUST survive --force refusal"
+    );
+    assert!(!env.hc_state_dir.join("killed-lead-nested").exists());
+
+    // 3. Even a CLEAN nested registered worktree (inside or outside `.orq/`) still blocks.
+    env.git(&nested_wt, &["add", "uncommitted-work.txt"]);
+    env.git(&nested_wt, &["commit", "-m", "commit kid work"]);
+    let out_clean_nested = env.run(&["close", "lead-nested", "--force"]);
+    assert!(
+        !out_clean_nested.status.success(),
+        "clean nested registered git worktree MUST still block close --force"
+    );
+    assert!(kid_file.exists());
+
+    // 4. Remove the nested worktree -> leader closes cleanly (even with empty `.orq/` remaining).
+    env.git(
+        &env.repo_dir,
+        &["worktree", "remove", &nested_wt.to_string_lossy()],
+    );
+    assert!(leader_wt.join(".orq").is_dir());
+    let out_ok = env.run(&["close", "lead-nested", "--json"]);
+    assert!(
+        out_ok.status.success(),
+        "leader should close once nested worktree is removed: stderr={}",
+        String::from_utf8_lossy(&out_ok.stderr)
+    );
+    assert!(!leader_wt.exists());
+}
+
+#[test]
+fn test_close_refuses_clean_nested_worktree_outside_orq_and_non_empty_orq_and_keep_worktree_skips_only_worktree()
+ {
+    let env = LifecycleTestEnv::new();
+    let leader = env.spawn_claude("lead-misc", "sub-orchestrator", "Leader misc");
+    let leader_wt = PathBuf::from(leader["worktree"].as_str().unwrap());
+
+    // 1. Clean registered git worktree outside `.orq/`
+    let outside_orq_wt = leader_wt.join("sub-worktree");
+    env.git(
+        &leader_wt,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "orq/sub-wt",
+            &outside_orq_wt.to_string_lossy(),
+            "HEAD",
+        ],
+    );
+    let out = env.run(&["close", "lead-misc", "--force"]);
+    assert!(
+        !out.status.success(),
+        "nested worktree outside .orq/ MUST block close even with --force"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(&outside_orq_wt.to_string_lossy().into_owned()),
+        "stderr={stderr}"
+    );
+    assert!(outside_orq_wt.is_dir());
+
+    // Remove the outside_orq_wt and instead leave a non-empty unregistered `.orq/` directory.
+    env.git(
+        &env.repo_dir,
+        &["worktree", "remove", &outside_orq_wt.to_string_lossy()],
+    );
+    let orphan_dir = leader_wt.join(".orq/leftover-kid");
+    fs::create_dir_all(&orphan_dir).unwrap();
+    let orphan_file = orphan_dir.join("draft.rs");
+    fs::write(&orphan_file, "fn draft() {}\n").unwrap();
+
+    let out_orq = env.run(&["close", "lead-misc", "--force"]);
+    assert!(
+        !out_orq.status.success(),
+        "non-empty .orq/ directory MUST block close even with --force"
+    );
+    let stderr_orq = String::from_utf8_lossy(&out_orq.stderr);
+    assert!(stderr_orq.contains("leftover-kid"), "stderr={stderr_orq}");
+    assert_eq!(fs::read_to_string(&orphan_file).unwrap(), "fn draft() {}\n");
+
+    // `--keep-worktree` skips the worktree/.orq/ part (when no open child runs exist) and keeps the files intact.
+    let out_keep = env.run(&["close", "lead-misc", "--keep-worktree", "--json"]);
+    assert!(
+        out_keep.status.success(),
+        "close --keep-worktree should succeed when only worktree/.orq/ is present: stderr={}",
+        String::from_utf8_lossy(&out_keep.stderr)
+    );
+    assert_eq!(fs::read_to_string(&orphan_file).unwrap(), "fn draft() {}\n");
+    assert!(leader_wt.is_dir());
+}
+
+#[test]
+fn test_close_refuses_open_child_runs_live_chain_and_unclosed_meta_even_with_force_or_keep_worktree()
+ {
+    let env = LifecycleTestEnv::new();
+    let leader = env.spawn_claude("lead-live", "sub-orchestrator", "Leader with live kids");
+    let leader_addr = leader["hc_address"].as_str().unwrap().to_string();
+    let leader_wt = PathBuf::from(leader["worktree"].as_str().unwrap());
+
+    // 1. Live `galaxy=1` grandchild reachable via an intermediate non-galaxy terminal.
+    env.set_hc_ls(
+        r#"{"terminals":[
+            {"address":"t_grandkid","agent":"agy","cwd":"/tmp/gk","name":"grandkid","parent":"t_mid","state":"live","status":"working","turn":1}
+        ]}"#,
+    );
+    env.set_hc_ls_all(&format!(
+        r#"{{"terminals":[
+            {{"address":"{leader_addr}","agent":"claude","cwd":"{}","name":"lead-live","parent":"t0","state":"live","turn":1}},
+            {{"address":"t_mid","agent":"sh","cwd":"/tmp/mid","name":"helper-shell","parent":"{leader_addr}","state":"live","turn":0}},
+            {{"address":"t_grandkid","agent":"agy","cwd":"/tmp/gk","name":"grandkid","parent":"t_mid","state":"live","status":"working","turn":1}}
+        ]}}"#,
+        leader_wt.display()
+    ));
+
+    for extra in [&[][..], &["--force"][..], &["--keep-worktree"][..]] {
+        let mut args = vec!["close", "lead-live"];
+        args.extend_from_slice(extra);
+        let out = env.run(&args);
+        assert!(
+            !out.status.success(),
+            "close with {extra:?} MUST refuse while live descendant exists"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("grandkid"), "stderr={stderr}");
+        assert!(
+            stderr.contains("vesapa-galaxy close grandkid"),
+            "stderr={stderr}"
+        );
+        assert!(stderr.contains("--force"), "stderr={stderr}");
+        assert!(!env.hc_state_dir.join("killed-lead-live").exists());
+    }
+
+    // Clear live terminals so only an unclosed child run on disk (no `closed_at`) remains.
+    env.set_hc_ls(r#"{"terminals":[]}"#);
+    env.set_hc_ls_all(r#"{"terminals":[]}"#);
+
+    // Spawn a real child run with parent_terminal = leader_addr, and put an uncommitted file in its worktree.
+    let kid_out = env.run_with_env(
+        &[
+            "spawn",
+            "--name",
+            "kid-run",
+            "--repo",
+            &env.repo_dir.to_string_lossy(),
+            "--runtime",
+            "claude",
+            "--role",
+            "worker",
+            "--task",
+            "Child task",
+            "--json",
+        ],
+        &[("HC_TERMINAL_ID", &leader_addr)],
+    );
+    assert!(
+        kid_out.status.success(),
+        "spawn kid-run failed: {}",
+        String::from_utf8_lossy(&kid_out.stderr)
+    );
+    let kid_json: Value = serde_json::from_slice(&kid_out.stdout).unwrap();
+    let kid_wt = PathBuf::from(kid_json["worktree"].as_str().unwrap());
+    let kid_meta_path = env.data_dir.join("runs/kid-run/meta.json");
+    // Ensure kid's meta.json records parent_terminal == leader_addr (FAKE_HC_SCRIPT returns "t0" on run).
+    let mut kid_meta: Value =
+        serde_json::from_str(&fs::read_to_string(&kid_meta_path).unwrap()).unwrap();
+    kid_meta["parent_terminal"] = Value::String(leader_addr.clone());
+    fs::write(
+        &kid_meta_path,
+        serde_json::to_vec_pretty(&kid_meta).unwrap(),
+    )
+    .unwrap();
+    let kid_file = kid_wt.join("child-changes.txt");
+    fs::write(&kid_file, "uncommitted child work\n").unwrap();
+
+    // Remove kid from hc so only its unclosed meta.json exists.
+    env.remove_hc_get("kid-run");
+
+    for extra in [&[][..], &["--force"][..], &["--keep-worktree"][..]] {
+        let mut args = vec!["close", "lead-live"];
+        args.extend_from_slice(extra);
+        let out = env.run(&args);
+        assert!(
+            !out.status.success(),
+            "close with {extra:?} MUST refuse while unclosed child metadata exists"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("kid-run"), "stderr={stderr}");
+        assert!(
+            stderr.contains("vesapa-galaxy close kid-run"),
+            "stderr={stderr}"
+        );
+        assert_eq!(
+            fs::read_to_string(&kid_file).unwrap(),
+            "uncommitted child work\n"
+        );
+    }
+
+    // Commit kid's work, close kid normally, then leader closes normally!
+    env.git(&kid_wt, &["add", "child-changes.txt"]);
+    env.git(&kid_wt, &["commit", "-m", "kid commit"]);
+    let close_kid = env.run(&["close", "kid-run", "--json"]);
+    assert!(
+        close_kid.status.success(),
+        "closing kid should succeed: {}",
+        String::from_utf8_lossy(&close_kid.stderr)
+    );
+
+    let close_lead = env.run(&["close", "lead-live", "--json"]);
+    assert!(
+        close_lead.status.success(),
+        "closing leader after closing its child should succeed: {}",
+        String::from_utf8_lossy(&close_lead.stderr)
+    );
+    assert!(!leader_wt.exists());
+}
+
+#[test]
+fn test_close_avoids_false_match_with_older_run_from_reused_terminal_address() {
+    let env = LifecycleTestEnv::new();
+    let leader = env.spawn_claude("lead-new", "sub-orchestrator", "New leader");
+    let leader_addr = leader["hc_address"].as_str().unwrap().to_string();
+
+    // Create an older unclosed run on disk whose parent_terminal happens to equal leader_addr,
+    // with created_at strictly older than leader's created_at (simulating terminal address reuse).
+    let old_run_dir = env.data_dir.join("runs/old-orphan");
+    fs::create_dir_all(old_run_dir.join("tmp")).unwrap();
+    let old_meta = serde_json::json!({
+        "slug": "old-orphan",
+        "repo_name": "demo-repo",
+        "repo_root": env.repo_dir,
+        "worktree": env.root.path().join("gone-old-wt"),
+        "branch": "orq/old-orphan",
+        "runtime": "agy",
+        "role": "worker",
+        "account": "default",
+        "model": null,
+        "effort": null,
+        "mode": null,
+        "hc_address": "t_old",
+        "hc_name": "old-orphan",
+        "machine": null,
+        "parent_terminal": leader_addr,
+        "created_at": "2020-01-01T00:00:00Z",
+        "closed_at": null,
+        "prompt_file": old_run_dir.join("prompt.md"),
+        "report_file": old_run_dir.join("report.md"),
+        "learnings_file": old_run_dir.join("learnings.md"),
+        "tmp_dir": old_run_dir.join("tmp")
+    });
+    fs::write(
+        old_run_dir.join("meta.json"),
+        serde_json::to_vec_pretty(&old_meta).unwrap(),
+    )
+    .unwrap();
+
+    // Closing `lead-new` MUST succeed because `old-orphan` predates `lead-new`.
+    let out = env.run(&["close", "lead-new", "--json"]);
+    assert!(
+        out.status.success(),
+        "older run from reused terminal address must not block close: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Also test idempotent retry of closing `lead-new` after its address was reused in `hc` by a
+    // newer terminal that spawned its own live child: must NOT falsely block `lead-new`.
+    env.set_hc_ls(&format!(
+        r#"{{"terminals":[
+            {{"address":"t_fresh_kid","agent":"agy","cwd":"/tmp/fk","name":"fresh-kid","parent":"{leader_addr}","state":"live","status":"working","turn":1}}
+        ]}}"#
+    ));
+    env.set_hc_ls_all(&format!(
+        r#"{{"terminals":[
+            {{"address":"{leader_addr}","agent":"claude","cwd":"/tmp/other","name":"brand-new-leader","parent":"t0","state":"live","turn":1}},
+            {{"address":"t_fresh_kid","agent":"agy","cwd":"/tmp/fk","name":"fresh-kid","parent":"{leader_addr}","state":"live","status":"working","turn":1}}
+        ]}}"#
+    ));
+    let retry = env.run(&["close", "lead-new", "--json"]);
+    assert!(
+        retry.status.success(),
+        "reused terminal address owned by another leader must not block close: stderr={}",
+        String::from_utf8_lossy(&retry.stderr)
+    );
+}
+
+#[test]
+fn test_close_fails_closed_when_hc_is_unreachable() {
+    let env = LifecycleTestEnv::new();
+    let leader = env.spawn_claude("lead-down", "sub-orchestrator", "HC down test");
+    let leader_wt = PathBuf::from(leader["worktree"].as_str().unwrap());
+    let leader_file = leader_wt.join("keep-me.txt");
+    fs::write(&leader_file, "important\n").unwrap();
+
+    // Stub hc that fails with a connection error on `ls` (even if `get` says not found or fails).
+    let broken_hc = write_executable(
+        &env.root.path().join("broken-hc"),
+        "#!/usr/bin/env sh\necho 'connection refused: hc daemon not running' >&2\nexit 1\n",
+    );
+    let broken_hc_str = broken_hc.to_string_lossy().into_owned();
+
+    let out = env.run_with_env(
+        &["close", "lead-down", "--force"],
+        &[("VESAPA_GALAXY_HC_BIN", &broken_hc_str)],
+    );
+    assert!(
+        !out.status.success(),
+        "close MUST refuse when hc is unreachable, even with --force"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("cannot reach") || stderr.contains("connection refused"),
+        "stderr={stderr}"
+    );
+    assert!(
+        leader_wt.is_dir(),
+        "worktree MUST remain intact when hc is unreachable"
+    );
+    assert_eq!(fs::read_to_string(&leader_file).unwrap(), "important\n");
+
+    // Also test when `hc get` returns not-found, but `hc ls` is unreachable: must still refuse!
+    let ls_broken_hc = write_executable(
+        &env.root.path().join("ls-broken-hc"),
+        "#!/usr/bin/env sh\nif [ \"$1\" = \"get\" ]; then echo \"terminal '$3' not found\" >&2; exit 1; fi\necho 'daemon socket error' >&2\nexit 1\n",
+    );
+    let ls_broken_str = ls_broken_hc.to_string_lossy().into_owned();
+    let out_ls = env.run_with_env(
+        &["close", "lead-down", "--force"],
+        &[("VESAPA_GALAXY_HC_BIN", &ls_broken_str)],
+    );
+    assert!(
+        !out_ls.status.success(),
+        "close MUST refuse when hc ls fails even if hc get said not found"
+    );
+    assert!(leader_wt.is_dir());
+    assert_eq!(fs::read_to_string(&leader_file).unwrap(), "important\n");
+}
+
+#[test]
+fn test_close_help_explains_force_does_not_override_children_or_nested_worktrees() {
+    let env = LifecycleTestEnv::new();
+    let out = env.run(&["close", "--help"]);
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("open child") && stdout.contains("nested worktree"),
+        "close --help should explain --force scope:\n{stdout}"
+    );
 }
