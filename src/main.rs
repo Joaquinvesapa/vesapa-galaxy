@@ -56,8 +56,8 @@ enum Commands {
     Send(SendArgs),
     /// Capture learnings, prune tmp, stop hc terminal, and clean up worktree
     Close(CloseArgs),
-    /// Show the live orchestration map (currently `--json` only)
-    Map(MapArgs),
+    /// Open the live orchestration map window (or print state with `--json`)
+    Map(Box<MapArgs>),
 }
 
 #[derive(Debug, Subcommand)]
@@ -160,7 +160,7 @@ fn run() -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Commands::Map(args) => {
-            handle_map(&paths, args)?;
+            handle_map(&paths, *args)?;
             Ok(ExitCode::SUCCESS)
         }
     }
@@ -265,8 +265,15 @@ fn handle_close(paths: &Paths, args: CloseArgs) -> Result<()> {
 }
 
 fn handle_map(paths: &Paths, args: MapArgs) -> Result<()> {
-    let state = map::run_map_command(paths, &args)?;
-    println!("{}", serde_json::to_string_pretty(&state)?);
+    match map::run_map_command(paths, &args)? {
+        map::MapCommandOutput::Json(state) => {
+            println!("{}", serde_json::to_string_pretty(&state)?);
+        }
+        map::MapCommandOutput::Launched(url) => {
+            println!("{url}");
+        }
+        map::MapCommandOutput::Served => {}
+    }
     Ok(())
 }
 

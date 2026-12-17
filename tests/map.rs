@@ -1,9 +1,12 @@
 use serde_json::Value;
 use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::RwLock;
+use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
@@ -54,8 +57,18 @@ fn map_cmd(tmp: &Path, hc_bin: &Path) -> Command {
 
     let mut cmd = Command::new(galaxy_bin());
     cmd.env_remove("VESAPA_GALAXY_HC_BIN")
+        .env_remove("VESAPA_GALAXY_HERDR_APP_BIN")
+        .env_remove("VESAPA_GALAXY_HYPRCTL_BIN")
+        .env_remove("VESAPA_GALAXY_WEBAPP_BIN")
+        .env_remove("VESAPA_GALAXY_XDG_OPEN_BIN")
         .env_remove("VESAPA_GALAXY_CONFIG_DIR")
         .env_remove("VESAPA_GALAXY_DATA_DIR")
+        .env_remove("VESAPA_GALAXY_MAP_IDLE_MS")
+        .env_remove("VESAPA_GALAXY_MAP_STARTUP_MS")
+        .env_remove("VESAPA_GALAXY_MAP_DEBOUNCE_MS")
+        .env_remove("VESAPA_GALAXY_MAP_POLL_MS")
+        .env_remove("VESAPA_GALAXY_MAP_HEARTBEAT_MS")
+        .env_remove("VESAPA_GALAXY_MAP_RETRY_MS")
         .env("HOME", &home)
         .env("CLAUDE_CONFIG_DIR", &claude)
         .arg("--config-dir")
@@ -68,22 +81,150 @@ fn map_cmd(tmp: &Path, hc_bin: &Path) -> Command {
     cmd
 }
 
-#[test]
-fn test_map_without_json_fails_with_clear_message() {
-    let tmp = TempDir::new().unwrap();
-    let hc = write_executable(
-        tmp.path(),
-        "should-not-run-hc",
-        "#!/usr/bin/env sh\nexit 99\n",
-    );
+struct PidCleanupGuard {
+    pid: u32,
+}
 
-    let output = run_output(map_cmd(tmp.path(), &hc));
-    assert!(!output.status.success(), "map without --json must fail");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.to_ascii_lowercase().contains("window") && stderr.contains("--json"),
-        "expected clear message mentioning window and --json, got:\n{stderr}"
+impl Drop for PidCleanupGuard {
+    fn drop(&mut self) {
+        if self.pid > 0 && proc_alive(self.pid) {
+            let _ = Command::new("kill")
+                .args(["-TERM", &self.pid.to_string()])
+                .status();
+            let _ = wait_until(Duration::from_secs(2), || !proc_alive(self.pid));
+        }
+    }
+}
+
+fn proc_alive(pid: u32) -> bool {
+    let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    if let Some(rparen) = stat.rfind(')') {
+        let state = stat[rparen + 1..].trim_start().chars().next();
+        return !matches!(state, Some('Z') | Some('X'));
+    }
+    true
+}
+
+fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if cond() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    cond()
+}
+
+fn free_port() -> u16 {
+    let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    l.local_addr().unwrap().port()
+}
+
+fn read_server_record(tmp: &Path) -> Value {
+    let raw = fs::read_to_string(tmp.join("data/map-server.json")).unwrap();
+    serde_json::from_str(&raw).unwrap()
+}
+
+fn send_raw_http(port: u16, raw: &[u8]) -> String {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    stream.write_all(raw).unwrap();
+    stream.flush().unwrap();
+    let mut resp = Vec::new();
+    let _ = stream.read_to_end(&mut resp);
+    String::from_utf8_lossy(&resp).into_owned()
+}
+
+fn exchange_token_for_cookie(port: u16, token: &str) -> (String, String) {
+    let req =
+        format!("GET /?k={token} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    let resp = send_raw_http(port, req.as_bytes());
+    let cookie = resp
+        .lines()
+        .find_map(|line| {
+            let lower = line.to_ascii_lowercase();
+            if lower.starts_with("set-cookie:") {
+                let val = line.split_once(':')?.1.trim();
+                Some(val.split(';').next()?.trim().to_string())
+            } else {
+                None
+            }
+        })
+        .unwrap_or_default();
+    (resp, cookie)
+}
+
+fn connect_sse(port: u16, cookie: &str) -> BufReader<TcpStream> {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let req = format!(
+        "GET /events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nAccept: text/event-stream\r\n\r\n"
     );
+    stream.write_all(req.as_bytes()).unwrap();
+    stream.flush().unwrap();
+
+    let mut reader = BufReader::new(stream);
+    let mut status = String::new();
+    reader.read_line(&mut status).unwrap();
+    assert!(
+        status.starts_with("HTTP/1.1 200 "),
+        "expected 200 on /events, got: {status}"
+    );
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        if line == "\r\n" || line == "\n" || line.is_empty() {
+            break;
+        }
+    }
+    reader
+}
+
+/// Reads the next SSE message (`(event_name, data)` or `(":comment", "")`) before `timeout`.
+fn read_sse_frame(
+    reader: &mut BufReader<TcpStream>,
+    timeout: Duration,
+) -> Option<(String, String)> {
+    reader.get_ref().set_read_timeout(Some(timeout)).unwrap();
+    let mut event_name = String::new();
+    let mut data_lines = Vec::new();
+    loop {
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) => return None,
+            Ok(_) => {
+                let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+                if trimmed.is_empty() {
+                    if !event_name.is_empty() || !data_lines.is_empty() {
+                        return Some((event_name, data_lines.join("\n")));
+                    }
+                    continue;
+                }
+                if trimmed.starts_with(':') {
+                    // Heartbeat comment ends on the next blank line; read blank line if present.
+                    let mut blank = String::new();
+                    let _ = reader.read_line(&mut blank);
+                    return Some((trimmed.to_string(), String::new()));
+                }
+                if let Some(ev) = trimmed.strip_prefix("event:") {
+                    event_name = ev.trim().to_string();
+                } else if let Some(d) = trimmed.strip_prefix("data:") {
+                    data_lines.push(d.trim().to_string());
+                }
+            }
+            Err(_) => return None,
+        }
+    }
 }
 
 #[test]
@@ -347,6 +488,7 @@ fn test_map_end_to_end_combines_brain_runs_and_hc_snapshot() {
     assert_eq!(workers.len(), 2);
     assert_eq!(workers[0]["slug"], "corrupt-task");
     assert_eq!(workers[0]["state"], "needs");
+    assert_eq!(workers[0]["live"], true);
     assert_eq!(workers[0]["central"], "t10");
     assert_eq!(workers[0]["ask"], "approval");
     assert_eq!(workers[0]["message"], "Run tests?");
@@ -354,5 +496,687 @@ fn test_map_end_to_end_combines_brain_runs_and_hc_snapshot() {
 
     assert_eq!(workers[1]["slug"], "orphan-task");
     assert_eq!(workers[1]["state"], "review");
+    assert_eq!(workers[1]["live"], false);
     assert_eq!(workers[1]["terminal"], Value::Null);
+}
+
+#[test]
+fn test_map_b1_lifecycle_reuse_stale_port_taken_idle_exit_and_sigterm() {
+    let tmp = TempDir::new().unwrap();
+    let hc_pids_log = tmp.path().join("hc-stream.pids");
+    let opener_log = tmp.path().join("opener.log");
+    let hc_script = format!(
+        r#"#!/usr/bin/env sh
+set -eu
+echo $$ >> "{pids}"
+printf '%s\n' '{{"seq":1,"terminals":[]}}'
+exec sleep 60
+"#,
+        pids = hc_pids_log.display()
+    );
+    let hc = write_executable(tmp.path(), "stub-hc-b1", &hc_script);
+    let opener = write_executable(
+        tmp.path(),
+        "stub-webapp-b1",
+        &format!(
+            "#!/usr/bin/env sh\nprintf '%s|%s\\n' \"$1\" \"$2\" >> \"{}\"\n",
+            opener_log.display()
+        ),
+    );
+
+    // 1. Stale runtime file with dead PID must not block a start.
+    fs::create_dir_all(tmp.path().join("data")).unwrap();
+    let runtime_file = tmp.path().join("data/map-server.json");
+    fs::write(
+        &runtime_file,
+        r#"{"pid":99999999,"port":49999,"token":"stale-token"}"#,
+    )
+    .unwrap();
+
+    // 2. Port taken by another listener fails with a clear error naming the port.
+    let blocker = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let blocked_port = blocker.local_addr().unwrap().port();
+    let mut blocked_cmd = map_cmd(tmp.path(), &hc);
+    blocked_cmd
+        .arg("--port")
+        .arg(blocked_port.to_string())
+        .arg("--webapp-bin")
+        .arg(&opener);
+    let blocked_out = run_output(blocked_cmd);
+    assert!(!blocked_out.status.success(), "taken port must fail");
+    let blocked_err = String::from_utf8_lossy(&blocked_out.stderr);
+    assert!(
+        blocked_err.contains(&blocked_port.to_string()) && blocked_err.contains("already in use"),
+        "expected clear taken-port error, got:\n{blocked_err}"
+    );
+    drop(blocker);
+
+    // 3. First run starts detached server, opens window, prints address WITHOUT token.
+    let port = free_port();
+    let mut cmd1 = map_cmd(tmp.path(), &hc);
+    cmd1.env("VESAPA_GALAXY_MAP_IDLE_MS", "350")
+        .env("VESAPA_GALAXY_MAP_STARTUP_MS", "15000")
+        .env("VESAPA_GALAXY_MAP_HEARTBEAT_MS", "200")
+        .arg("--port")
+        .arg(port.to_string())
+        .arg("--webapp-bin")
+        .arg(&opener);
+    let out1 = run_output(cmd1);
+    assert!(
+        out1.status.success(),
+        "first map launch failed:\n{}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+
+    let rec1 = read_server_record(tmp.path());
+    let server_pid = rec1["pid"].as_u64().unwrap() as u32;
+    let _guard = PidCleanupGuard { pid: server_pid };
+    let token = rec1["token"].as_str().unwrap().to_string();
+    assert!(token.len() >= 32, "token must be at least 128 bits hex");
+    assert_eq!(rec1["port"].as_u64().unwrap() as u16, port);
+
+    // Runtime file permissions must be 0600.
+    let mode = fs::metadata(&runtime_file).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "map-server.json must be mode 0600");
+
+    // Stdout must contain address WITHOUT token.
+    let stdout1 = String::from_utf8_lossy(&out1.stdout);
+    assert_eq!(stdout1.trim(), format!("http://127.0.0.1:{port}"));
+    assert!(
+        !stdout1.contains(&token),
+        "default run must never print token"
+    );
+
+    // Opener received window title and URL with token.
+    let opener_calls1 = fs::read_to_string(&opener_log).unwrap();
+    assert_eq!(
+        opener_calls1.trim(),
+        format!("Galaxia de agentes|http://127.0.0.1:{port}/?k={token}")
+    );
+
+    // 4. Second run reuses the exact same running server (same PID and token).
+    let mut cmd2 = map_cmd(tmp.path(), &hc);
+    cmd2.arg("--port")
+        .arg(port.to_string())
+        .arg("--webapp-bin")
+        .arg(&opener);
+    let out2 = run_output(cmd2);
+    assert!(out2.status.success());
+    let rec2 = read_server_record(tmp.path());
+    assert_eq!(rec2["pid"].as_u64().unwrap() as u32, server_pid);
+    assert_eq!(rec2["token"].as_str().unwrap(), token);
+    assert_eq!(
+        fs::read_to_string(&opener_log).unwrap().lines().count(),
+        2,
+        "second run should invoke opener/focus again"
+    );
+
+    // 5. `--no-open` prints full URL WITH token and does not invoke opener.
+    let mut cmd3 = map_cmd(tmp.path(), &hc);
+    cmd3.arg("--no-open").arg("--webapp-bin").arg(&opener);
+    let out3 = run_output(cmd3);
+    assert!(out3.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out3.stdout).trim(),
+        format!("http://127.0.0.1:{port}/?k={token}")
+    );
+    assert_eq!(
+        fs::read_to_string(&opener_log).unwrap().lines().count(),
+        2,
+        "--no-open must not call opener"
+    );
+
+    // 6. Connect an SSE client, then disconnect -> server exits after idle timeout and cleans up.
+    let (_resp, cookie) = exchange_token_for_cookie(port, &token);
+    let mut sse = connect_sse(port, &cookie);
+    let (ev, _data) = read_sse_frame(&mut sse, Duration::from_secs(3)).expect("initial SSE state");
+    assert_eq!(ev, "state");
+    drop(sse);
+
+    assert!(
+        wait_until(Duration::from_secs(5), || !proc_alive(server_pid)),
+        "server {server_pid} did not exit after last client left"
+    );
+    assert!(
+        wait_until(Duration::from_secs(2), || !runtime_file.exists()),
+        "map-server.json was not removed on exit"
+    );
+
+    // Every stub `hc events` spawned by the server must be gone too.
+    let pids_text = fs::read_to_string(&hc_pids_log).unwrap_or_default();
+    for line in pids_text.lines() {
+        if let Ok(hc_pid) = line.trim().parse::<u32>() {
+            assert!(
+                wait_until(Duration::from_secs(2), || !proc_alive(hc_pid)),
+                "hc events process {hc_pid} was left behind after idle exit"
+            );
+        }
+    }
+
+    // 7. SIGTERM also cleans up runtime file and `hc events` with nothing left behind.
+    let port2 = free_port();
+    let hc_pids_log2 = tmp.path().join("hc-sigterm.pids");
+    let hc2 = write_executable(
+        tmp.path(),
+        "stub-hc-sigterm",
+        &format!(
+            "#!/usr/bin/env sh\necho $$ >> \"{}\"\nprintf '%s\\n' '{{\"seq\":1,\"terminals\":[]}}'\nexec sleep 60\n",
+            hc_pids_log2.display()
+        ),
+    );
+    let mut cmd_term = map_cmd(tmp.path(), &hc2);
+    cmd_term
+        .env("VESAPA_GALAXY_MAP_STARTUP_MS", "30000")
+        .arg("--port")
+        .arg(port2.to_string())
+        .arg("--no-open");
+    let out_term = run_output(cmd_term);
+    assert!(out_term.status.success());
+    let rec_term = read_server_record(tmp.path());
+    let term_pid = rec_term["pid"].as_u64().unwrap() as u32;
+    let _guard2 = PidCleanupGuard { pid: term_pid };
+
+    // Wait until long-lived hc events process has recorded its PID.
+    assert!(wait_until(Duration::from_secs(3), || {
+        fs::read_to_string(&hc_pids_log2)
+            .map(|s| s.lines().count() >= 2)
+            .unwrap_or(false)
+    }));
+
+    let kill_status = Command::new("kill")
+        .args(["-TERM", &term_pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(kill_status.success());
+
+    assert!(
+        wait_until(Duration::from_secs(4), || !proc_alive(term_pid)),
+        "server {term_pid} did not exit on SIGTERM"
+    );
+    assert!(
+        wait_until(Duration::from_secs(2), || !runtime_file.exists()),
+        "map-server.json was not removed on SIGTERM"
+    );
+    for line in fs::read_to_string(&hc_pids_log2).unwrap().lines() {
+        if let Ok(hc_pid) = line.trim().parse::<u32>() {
+            assert!(
+                wait_until(Duration::from_secs(2), || !proc_alive(hc_pid)),
+                "hc events process {hc_pid} was left behind after SIGTERM"
+            );
+        }
+    }
+
+    // 8. Startup timeout: if no page ever connects, server exits on its own and leaves no hc behind.
+    let port3 = free_port();
+    let hc_pids_log3 = tmp.path().join("hc-startup-timeout.pids");
+    let hc3 = write_executable(
+        tmp.path(),
+        "stub-hc-startup-timeout",
+        &format!(
+            "#!/usr/bin/env sh\necho $$ >> \"{}\"\nprintf '%s\\n' '{{\"seq\":1,\"terminals\":[]}}'\nexec sleep 60\n",
+            hc_pids_log3.display()
+        ),
+    );
+    let mut cmd_startup = map_cmd(tmp.path(), &hc3);
+    cmd_startup
+        .env("VESAPA_GALAXY_MAP_STARTUP_MS", "450")
+        .arg("--port")
+        .arg(port3.to_string())
+        .arg("--no-open");
+    let out_startup = run_output(cmd_startup);
+    assert!(out_startup.status.success());
+    let rec_startup = read_server_record(tmp.path());
+    let startup_pid = rec_startup["pid"].as_u64().unwrap() as u32;
+    let _guard3 = PidCleanupGuard { pid: startup_pid };
+
+    assert!(
+        wait_until(Duration::from_secs(4), || !proc_alive(startup_pid)),
+        "server {startup_pid} did not exit after startup timeout with no clients"
+    );
+    assert!(
+        wait_until(Duration::from_secs(2), || !runtime_file.exists()),
+        "map-server.json was not removed after startup timeout"
+    );
+    for line in fs::read_to_string(&hc_pids_log3)
+        .unwrap_or_default()
+        .lines()
+    {
+        if let Ok(hc_pid) = line.trim().parse::<u32>() {
+            assert!(
+                wait_until(Duration::from_secs(2), || !proc_alive(hc_pid)),
+                "hc events process {hc_pid} was left behind after startup timeout"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_map_b2_sse_pushes_changes_dedupes_unchanged_and_reports_source_loss() {
+    let tmp = TempDir::new().unwrap();
+    let snap_file = tmp.path().join("snapshot.json");
+    let change_trigger = tmp.path().join("trigger.txt");
+    let kill_stream_flag = tmp.path().join("kill_stream");
+
+    let secret_prompt = "SUPER_SECRET_RAW_HC_PROMPT_XYZ";
+    let snap_v1 = serde_json::json!({
+        "seq": 1,
+        "terminals": [{
+            "address": "t1",
+            "name": "worker-a",
+            "labels": {"galaxy": "1", "repo": "demo", "role": "worker", "runtime": "agy"},
+            "state": "live",
+            "status": {"app": "antigravity", "state": "working"},
+            "turn": 1,
+            "argv": ["agy", "-i", secret_prompt]
+        }]
+    });
+    fs::write(&snap_file, format!("{snap_v1}\n")).unwrap();
+
+    // Stub `hc events`: prints current snapshot line, then polls `trigger.txt` to emit change lines
+    // (or exits when `kill_stream` appears so we can test source-unavailable reporting).
+    let hc_script = format!(
+        r#"#!/usr/bin/env sh
+set -eu
+cat "{snap}"
+last=""
+while true; do
+  if [ -f "{kill_flag}" ]; then
+    exit 1
+  fi
+  if [ -f "{trig}" ]; then
+    cur=$(cat "{trig}")
+    if [ "$cur" != "$last" ]; then
+      last="$cur"
+      printf '{{"seq":2,"event":"status","argv":["{secret}"]}}\n'
+    fi
+  fi
+  sleep 0.05
+done
+"#,
+        snap = snap_file.display(),
+        trig = change_trigger.display(),
+        kill_flag = kill_stream_flag.display(),
+        secret = secret_prompt,
+    );
+    let hc = write_executable(tmp.path(), "stub-hc-b2", &hc_script);
+
+    let port = free_port();
+    let mut cmd = map_cmd(tmp.path(), &hc);
+    cmd.env("VESAPA_GALAXY_MAP_DEBOUNCE_MS", "80")
+        .env("VESAPA_GALAXY_MAP_POLL_MS", "60000")
+        .env("VESAPA_GALAXY_MAP_HEARTBEAT_MS", "250")
+        .env("VESAPA_GALAXY_MAP_IDLE_MS", "400")
+        .env("VESAPA_GALAXY_MAP_RETRY_MS", "150")
+        .arg("--port")
+        .arg(port.to_string())
+        .arg("--no-open");
+    let out = run_output(cmd);
+    assert!(out.status.success());
+
+    let rec = read_server_record(tmp.path());
+    let server_pid = rec["pid"].as_u64().unwrap() as u32;
+    let _guard = PidCleanupGuard { pid: server_pid };
+    let token = rec["token"].as_str().unwrap();
+
+    let (_resp, cookie) = exchange_token_for_cookie(port, token);
+    let mut sse = connect_sse(port, &cookie);
+
+    // 1. Initial full state arrives on connect and never leaks raw prompts.
+    let (ev1, data1) = read_sse_frame(&mut sse, Duration::from_secs(3)).expect("initial state");
+    assert_eq!(ev1, "state");
+    assert!(!data1.contains(secret_prompt));
+    let parsed1: Value = serde_json::from_str(&data1).unwrap();
+    assert_eq!(parsed1["workers"][0]["slug"], "worker-a");
+    assert_eq!(parsed1["workers"][0]["state"], "working");
+
+    // 2. Trigger a change line WITHOUT changing snapshot -> must NOT push a duplicate `state`.
+    fs::write(&change_trigger, "noop-1").unwrap();
+    let mut got_heartbeat = false;
+    let deadline = Instant::now() + Duration::from_millis(700);
+    while Instant::now() < deadline {
+        if let Some((ev, data)) = read_sse_frame(&mut sse, Duration::from_millis(350)) {
+            assert_ne!(
+                ev, "state",
+                "unchanged state (only generated_at differs) must not be pushed again: {data}"
+            );
+            if ev.starts_with(':') {
+                got_heartbeat = true;
+            }
+        }
+    }
+    assert!(got_heartbeat, "expected SSE heartbeat comment");
+
+    // 3. Update snapshot AND trigger change line -> new state arrives over SSE.
+    let snap_v2 = serde_json::json!({
+        "seq": 2,
+        "terminals": [{
+            "address": "t1",
+            "name": "worker-a",
+            "labels": {"galaxy": "1", "repo": "demo", "role": "worker", "runtime": "agy"},
+            "state": "live",
+            "status": {"app": "antigravity", "state": "blocked", "kind": "permission", "msg": "Run cargo test?"},
+            "turn": 2,
+            "argv": ["agy", "-i", secret_prompt]
+        }]
+    });
+    fs::write(&snap_file, format!("{snap_v2}\n")).unwrap();
+    fs::write(&change_trigger, "changed-2").unwrap();
+
+    let mut received_v2 = None;
+    let deadline2 = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline2 {
+        if let Some((ev, data)) = read_sse_frame(&mut sse, Duration::from_secs(1)) {
+            assert!(!data.contains(secret_prompt));
+            if ev == "state" {
+                received_v2 = Some(data);
+                break;
+            }
+        }
+    }
+    let v2_str = received_v2.expect("expected updated SSE state event");
+    let parsed2: Value = serde_json::from_str(&v2_str).unwrap();
+    assert_eq!(parsed2["workers"][0]["state"], "needs");
+    assert_eq!(parsed2["workers"][0]["ask"], "permission");
+    assert_eq!(parsed2["workers"][0]["message"], "Run cargo test?");
+
+    // 4. `hc events` exits -> client gets `source` event with available=false, then recovers.
+    fs::write(&kill_stream_flag, "1").unwrap();
+    let mut saw_unavailable = false;
+    let deadline3 = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline3 {
+        if let Some((ev, data)) = read_sse_frame(&mut sse, Duration::from_secs(1))
+            && ev == "source"
+        {
+            let v: Value = serde_json::from_str(&data).unwrap();
+            if v["available"] == false {
+                saw_unavailable = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_unavailable,
+        "expected source available=false event when hc events ends"
+    );
+
+    fs::remove_file(&kill_stream_flag).unwrap();
+    let mut saw_recovered = false;
+    let deadline4 = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline4 {
+        if let Some((ev, data)) = read_sse_frame(&mut sse, Duration::from_secs(1))
+            && ev == "source"
+        {
+            let v: Value = serde_json::from_str(&data).unwrap();
+            if v["available"] == true {
+                saw_recovered = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_recovered,
+        "expected source available=true event after hc events recovers"
+    );
+
+    drop(sse);
+    assert!(wait_until(Duration::from_secs(4), || !proc_alive(
+        server_pid
+    )));
+}
+
+#[test]
+fn test_map_b3_security_headers_auth_host_origin_limits_connections_and_open() {
+    let tmp = TempDir::new().unwrap();
+    let herdr_log = tmp.path().join("herdr.log");
+    let hypr_log = tmp.path().join("hypr.log");
+
+    let snap = serde_json::json!({
+        "seq": 1,
+        "terminals": [
+            {
+                "address": "t10",
+                "name": "live-worker",
+                "labels": {"galaxy": "1", "repo": "demo", "role": "worker", "runtime": "agy"},
+                "state": "live",
+                "status": {"app": "antigravity", "state": "working"},
+                "turn": 1
+            },
+            {
+                "address": "t11",
+                "name": "dead-worker",
+                "labels": {"galaxy": "1", "repo": "demo", "role": "worker", "runtime": "agy"},
+                "state": "finished",
+                "turn": 1
+            }
+        ]
+    });
+    let hc = write_executable(
+        tmp.path(),
+        "stub-hc-b3",
+        &format!(
+            "#!/usr/bin/env sh\nprintf '%s\\n' '{}'\nexec sleep 60\n",
+            snap
+        ),
+    );
+    let herdr = write_executable(
+        tmp.path(),
+        "stub-herdr-b3",
+        &format!(
+            r#"#!/usr/bin/env sh
+printf '%s|%s|%s\n' "$1" "$2" "$3" >> "{log}"
+if [ "$2" = "pane.focus" ]; then
+  printf '%s\n' '{{"error":"no pane"}}'
+  exit 0
+fi
+printf '%s\n' '{{"ok":true}}'
+"#,
+            log = herdr_log.display()
+        ),
+    );
+    let hypr = write_executable(
+        tmp.path(),
+        "stub-hypr-b3",
+        &format!(
+            "#!/usr/bin/env sh\nprintf '%s\\n' \"$*\" >> \"{}\"\necho ok\n",
+            hypr_log.display()
+        ),
+    );
+
+    let port = free_port();
+    let mut cmd = map_cmd(tmp.path(), &hc);
+    cmd.env("VESAPA_GALAXY_MAP_STARTUP_MS", "30000")
+        .env("VESAPA_GALAXY_MAP_IDLE_MS", "15000")
+        .arg("--port")
+        .arg(port.to_string())
+        .arg("--no-open")
+        .arg("--herdr-app-bin")
+        .arg(&herdr)
+        .arg("--hyprctl-bin")
+        .arg(&hypr);
+    let out = run_output(cmd);
+    assert!(out.status.success());
+
+    let rec = read_server_record(tmp.path());
+    let server_pid = rec["pid"].as_u64().unwrap() as u32;
+    let _guard = PidCleanupGuard { pid: server_pid };
+    let token = rec["token"].as_str().unwrap();
+
+    // 1. Missing or wrong token rejected on `/`, assets, `/events`, `/open`.
+    for raw in [
+        format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
+        format!(
+            "GET /?k=wrongtoken HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        ),
+        format!(
+            "GET /shared/galaxy.js HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        ),
+        format!(
+            "GET /shared/galaxy.js?k={token} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        ),
+        format!(
+            "GET /events?k={token} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        ),
+        format!(
+            "POST /open HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: 22\r\nConnection: close\r\n\r\n{{\"slug\":\"live-worker\"}}"
+        ),
+    ] {
+        let resp = send_raw_http(port, raw.as_bytes());
+        assert!(
+            resp.starts_with("HTTP/1.1 403 "),
+            "expected 403 for unauthenticated request:\n{raw}\ngot:\n{resp}"
+        );
+    }
+
+    // 2. Bad Host rejected even with valid token or cookie.
+    let bad_host = send_raw_http(
+        port,
+        format!("GET /?k={token} HTTP/1.1\r\nHost: evil.com:{port}\r\nConnection: close\r\n\r\n")
+            .as_bytes(),
+    );
+    assert!(bad_host.starts_with("HTTP/1.1 403 "));
+
+    // 3. Valid `?k=<token>` sets HttpOnly SameSite=Strict cookie, redirects to `/`, and includes security headers.
+    let (auth_resp, cookie) = exchange_token_for_cookie(port, token);
+    assert!(auth_resp.starts_with("HTTP/1.1 302 "));
+    assert!(auth_resp.contains("Location: /"));
+    assert!(auth_resp.contains("HttpOnly"));
+    assert!(auth_resp.contains("SameSite=Strict"));
+    assert!(auth_resp.contains("Content-Security-Policy: default-src 'none'; script-src 'self'"));
+    assert!(auth_resp.contains("X-Content-Type-Options: nosniff"));
+    assert!(auth_resp.contains("Referrer-Policy: no-referrer"));
+    assert!(auth_resp.contains("Cache-Control: no-store"));
+    assert!(!cookie.is_empty());
+
+    // 4. Cookie grants access to `/` and assets; unknown routes are 404, wrong methods are 405.
+    let page_resp = send_raw_http(
+        port,
+        format!("GET / HTTP/1.1\r\nHost: localhost:{port}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n")
+            .as_bytes(),
+    );
+    assert!(page_resp.starts_with("HTTP/1.1 200 "));
+    assert!(page_resp.contains("<title>Galaxia de agentes</title>"));
+    assert!(page_resp.contains("data-live=\"1\""));
+    assert!(!page_resp.contains("shared/data.js"));
+
+    let not_found = send_raw_http(
+        port,
+        format!("GET /nope HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n")
+            .as_bytes(),
+    );
+    assert!(not_found.starts_with("HTTP/1.1 404 "));
+
+    let method_not_allowed = send_raw_http(
+        port,
+        format!("GET /open HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n")
+            .as_bytes(),
+    );
+    assert!(method_not_allowed.starts_with("HTTP/1.1 405 "));
+
+    // 5. POST /open checks Origin, Content-Type, unknown slug, non-live slug, and valid live slug.
+    let bad_origin = send_raw_http(
+        port,
+        format!("POST /open HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nOrigin: http://evil.com\r\nContent-Type: application/json\r\nContent-Length: 22\r\nConnection: close\r\n\r\n{{\"slug\":\"live-worker\"}}")
+            .as_bytes(),
+    );
+    assert!(bad_origin.starts_with("HTTP/1.1 403 "));
+
+    let missing_origin = send_raw_http(
+        port,
+        format!("POST /open HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nContent-Type: application/json\r\nContent-Length: 22\r\nConnection: close\r\n\r\n{{\"slug\":\"live-worker\"}}")
+            .as_bytes(),
+    );
+    assert!(missing_origin.starts_with("HTTP/1.1 403 "));
+
+    let bad_ct = send_raw_http(
+        port,
+        format!("POST /open HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Type: text/plain\r\nContent-Length: 22\r\nConnection: close\r\n\r\n{{\"slug\":\"live-worker\"}}")
+            .as_bytes(),
+    );
+    assert!(bad_ct.starts_with("HTTP/1.1 415 "));
+
+    let unknown_slug = send_raw_http(
+        port,
+        format!("POST /open HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: 18\r\nConnection: close\r\n\r\n{{\"slug\":\"unknown\"}}")
+            .as_bytes(),
+    );
+    assert!(unknown_slug.starts_with("HTTP/1.1 404 "));
+
+    let dead_slug = send_raw_http(
+        port,
+        format!("POST /open HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: 22\r\nConnection: close\r\n\r\n{{\"slug\":\"dead-worker\"}}")
+            .as_bytes(),
+    );
+    assert!(dead_slug.starts_with("HTTP/1.1 409 "));
+    assert!(
+        !herdr_log.exists(),
+        "herdr-app must not be called for non-live slug"
+    );
+
+    let ok_open = send_raw_http(
+        port,
+        format!("POST /open HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: 22\r\nConnection: close\r\n\r\n{{\"slug\":\"live-worker\"}}")
+            .as_bytes(),
+    );
+    assert!(ok_open.starts_with("HTTP/1.1 200 "), "got:\n{ok_open}");
+    assert!(ok_open.contains(r#"{"ok":true}"#));
+    let h_log = fs::read_to_string(&herdr_log).unwrap();
+    assert!(h_log.contains(r#"do|pane.focus|{"terminal":"t10"}"#));
+    assert!(h_log.contains(r#"do|terminal.peek|{"terminal":"t10"}"#));
+    let hypr_calls = fs::read_to_string(&hypr_log).unwrap();
+    assert!(hypr_calls.contains(r#"dispatch hl.dsp.focus({ window = "class:herdr-app" })"#));
+
+    // 6. Oversized headers (> 8 KiB), oversized body (> 4 KiB), and malformed request.
+    let huge_hdr = format!(
+        "GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nX-Big: {}\r\n\r\n",
+        "x".repeat(9000)
+    );
+    let huge_hdr_resp = send_raw_http(port, huge_hdr.as_bytes());
+    assert!(
+        huge_hdr_resp.starts_with("HTTP/1.1 431 "),
+        "got:\n{huge_hdr_resp}"
+    );
+
+    let huge_body_hdr = format!(
+        "POST /open HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: 5000\r\nConnection: close\r\n\r\n"
+    );
+    let huge_body_resp = send_raw_http(port, huge_body_hdr.as_bytes());
+    assert!(
+        huge_body_resp.starts_with("HTTP/1.1 413 "),
+        "got:\n{huge_body_resp}"
+    );
+
+    let malformed_resp = send_raw_http(port, b"NOT A VALID REQUEST\r\n\r\n");
+    assert!(
+        malformed_resp.starts_with("HTTP/1.1 400 "),
+        "got:\n{malformed_resp}"
+    );
+
+    // 7. Connection cap: hold > 32 idle TCP sockets open, verify excess gets 503 without blocking,
+    //    then drop them and verify server stays healthy.
+    let mut held = Vec::new();
+    for _ in 0..32 {
+        let s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        held.push(s);
+    }
+    // Give the accept loop a moment to accept all 32 sockets.
+    thread::sleep(Duration::from_millis(120));
+    let overflow_resp = send_raw_http(
+        port,
+        format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n")
+            .as_bytes(),
+    );
+    assert!(
+        overflow_resp.starts_with("HTTP/1.1 503 "),
+        "expected 503 when connection cap reached, got:\n{overflow_resp}"
+    );
+    drop(held);
+    thread::sleep(Duration::from_millis(100));
+
+    // Server must still respond normally after all hostile/overflow traffic.
+    let still_ok = send_raw_http(
+        port,
+        format!("GET /page.js HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n")
+            .as_bytes(),
+    );
+    assert!(still_ok.starts_with("HTTP/1.1 200 "));
 }
