@@ -135,6 +135,11 @@ flowchart LR
     page -- "open this worker" --> open["herdr-app<br/>in open.rs"]
 ```
 
+A line of `hc events` does not refresh at once: the server waits until `hc` has been quiet for 250 ms (2 seconds at most), so a
+burst of changes gives one refresh. A refresh reads only what changed since the one before: each `meta.json`, whether each
+report has text and Central's last order are kept with the date and size of their file. The report of a closed run is never
+read, and a report is read only up to its first character that is not blank.
+
 The page always receives a **complete state**, never a difference. It compares it with the one before. So a lost message does not matter: the next one
 has everything.
 
@@ -190,20 +195,23 @@ given, they do not change, also after restarting. They are kept in `map-names.js
 in the background and waits until it answers. A lock prevents two starts at the same time. If the running one belongs to another build of the
 program, it is asked to stop and replaced, so an update never shows the old page.
 
-**It ends by itself** 30 seconds after the last window closes, or after 60 seconds if no window ever connects.
+**It ends by itself** 30 seconds after the last window closes, or after 60 seconds if no window ever connects. It notices at
+once that a window closed, without waiting for the next write to fail. Each time a window is on its way (the link with the
+token is opened, or `vesapa-galaxy map` finds the server and reuses it), the clock starts again, so the new window always has
+the whole time to connect.
 
 **It has few routes:**
 
 | Route | What it does |
 |---|---|
-| `GET /?k=<token>` | Checks the token, leaves it in a cookie and redirects to `/` |
+| `GET /?k=<token>` | Checks the token, leaves it in a cookie named after the port (`vesapa_galaxy_map_4747`) and redirects to `/` |
 | `GET /` and its files | The page, which is inside the binary |
 | `GET /events` | The stream of events: `state` with the whole state, and `source` when `hc` stops or comes back |
 | `POST /open` | Opens the terminal of a worker. The body is `{"slug":"login-flow"}` and nothing else |
 
 **It is protected**, although it only listens on `127.0.0.1`, because any page in your browser can try to reach a local port:
 
-- A random token of 256 bits for each start, in a file that only you can read. Everything except the first request needs the cookie, which is `HttpOnly` and `SameSite=Strict`.
+- A random token of 256 bits for each start, in a file that only you can read. Everything except the first request needs the cookie, which is `HttpOnly` and `SameSite=Strict`. Its name carries the port, so two servers on two ports never overwrite each other's.
 - The `Host` header must be `127.0.0.1` or `localhost` with the right port. This stops pages that point their own domain to your computer.
 - Opening a terminal also needs the right `Origin` and JSON content.
 - The content policy of the page allows only its own scripts and connections.
@@ -211,7 +219,9 @@ program, it is asked to stop and replaced, so an update never shows the old page
 - The page sends a name and the server looks for the terminal in its own state. It never accepts an address from the page.
 
 **It survives `hc` failing.** If `hc events` ends, it tries again, waiting a bit longer each time, up to 15 seconds. The page says *Sin datos de hc por ahora* (no data from
-`hc` for now). If the server itself goes away, the page says *Sin conexión* (no connection).
+`hc` for now). If the server itself goes away, the page says *Sin conexión* (no connection) and keeps trying. If the server refuses the page,
+as a new one that replaced it after an update does, the browser stops trying and the page says *Esta ventana perdió la conexión
+para siempre*: run `vesapa-galaxy map` again.
 
 ### Opening windows
 
@@ -221,7 +231,9 @@ program, it is asked to stop and replaced, so an update never shows the old page
 - **The terminal of a worker**, with `herdr-app do pane.focus`. If it has no pane, with `terminal.peek`. Then it asks Hyprland to
   focus the window, if `hyprctl` exists.
 
-Each of those programs has a time limit. Error messages never include the address with the token.
+Each of those programs has a time limit. `herdr-app` runs in its own process group: when it takes too long the whole group is
+killed, and a process it left behind holding its output is not waited for. The page gives up on its request after 20 seconds.
+Error messages never include the address with the token.
 
 ## The page
 
