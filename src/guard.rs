@@ -637,10 +637,10 @@ pub(crate) struct CallerRun {
 pub(crate) enum Caller {
     /// Central, the user's own shells, or outside `hc`: full access.
     User {
-        /// The terminal was itself started from another one, maybe by a run.
+        /// The terminal was itself started from another one (none of them a run).
         has_parent: bool,
     },
-    /// A terminal labeled `galaxy=1`.
+    /// A terminal labeled `galaxy=1`, or one that such a terminal started.
     Run(CallerRun),
 }
 
@@ -668,19 +668,41 @@ pub(crate) fn is_agent_terminal(hc: &HcClient, id: &str) -> bool {
     hc.get(id).is_ok_and(|detail| runs_agent(&detail))
 }
 
-/// Tells who is calling from `HC_TERMINAL_ID`. If `hc` cannot say, nobody gets the benefit of the
-/// doubt.
+/// Tells who is calling from `HC_TERMINAL_ID`. A terminal that a run started (with `hc run`, at
+/// any depth) acts as the nearest run up its chain of parents. If `hc` cannot say, nobody gets the
+/// benefit of the doubt.
 pub(crate) fn resolve_caller(hc: &HcClient) -> Result<Caller> {
     let Some(id) = caller_terminal_id() else {
         return Ok(Caller::User { has_parent: false });
     };
-    let detail = hc.get(&id).with_context(|| {
-        format!("refusing to continue: cannot tell who is calling from terminal {id}")
-    })?;
-    if !is_galaxy(&detail) {
-        return Ok(Caller::User {
-            has_parent: detail.parent.is_some_and(|p| !p.is_empty()),
-        });
+    let cannot_tell =
+        || format!("refusing to continue: cannot tell who is calling from terminal {id}");
+    let mut detail = hc.get(&id).with_context(cannot_tell)?;
+    let has_parent = detail.parent.as_deref().is_some_and(|p| !p.is_empty());
+    let mut seen = HashSet::from([detail.address.clone()]);
+    while !is_galaxy(&detail) {
+        let Some(parent) = detail.parent.clone().filter(|p| !p.is_empty()) else {
+            return Ok(Caller::User { has_parent });
+        };
+        if !seen.insert(parent.clone()) {
+            bail!("{}: its chain of parent terminals loops", cannot_tell());
+        }
+        detail = hc.get(&parent).with_context(|| {
+            format!(
+                "{}: `{}` cannot say what its parent terminal {parent} is",
+                cannot_tell(),
+                hc.bin()
+            )
+        })?;
+        // `hc get` also finds terminals by name
+        if detail.address != parent {
+            bail!(
+                "{}: `{}` answered for {} when asked for its parent terminal {parent}",
+                cannot_tell(),
+                hc.bin(),
+                detail.address
+            );
+        }
     }
     let slug = detail
         .labels

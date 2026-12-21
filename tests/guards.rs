@@ -91,12 +91,15 @@ if (sub === 'run') {
   const terminals = all()
     .filter((t) => args.includes('--all') || t.state === 'live')
     .filter((t) => want.every(([k, v]) => (t.labels || {})[k] === v))
-    .map(({ labels, name, status, ...t }) => ({
-      ...t, ...(name && { name }), ...(status && { status: status.state }) }));
+    .map(({ labels, name, parent, status, ...t }) => ({
+      ...t, ...(name && { name }), ...(parent && { parent }), ...(status && { status: status.state }) }));
   console.log(JSON.stringify({ hidden_finished: 0, machines: [], terminals }));
 } else if (sub === 'get') {
   const { pos } = parseArgs(args, ['--json']);
-  console.log(JSON.stringify(find(pos[0])));
+  // Like the real `hc get`, empty fields are null
+  const t = find(pos[0]);
+  console.log(JSON.stringify({ ...t, name: t.name || null, parent: t.parent || null,
+    status: t.status || null }));
 } else if (sub === 'kill') {
   const { pos } = parseArgs(args);
   save({ ...find(pos[0]), state: 'finished' });
@@ -561,6 +564,66 @@ fn test_c1_access_is_checked_again_once_the_run_is_locked() {
     assert!(err.contains("this terminal is the run 'lead'"), "{err}");
     assert!(env.is_live(&kid.address) && kid.worktree.is_dir());
     assert!(!env.is_closed("kid"));
+}
+
+/// A terminal that a run started with `hc run`, or that one of those started, acts as that run.
+#[test]
+fn test_c1_a_terminal_started_by_a_run_is_that_run() {
+    let env = Env::new();
+    let central = "t5";
+    env.add_terminal(shell_terminal(central));
+    let other = env.spawn(Some(central), "other", &[]);
+    let kid = env.spawn(Some(central), "kid", &[]);
+    let lead = env.lead("lead");
+    let mut helper = shell_terminal("t40");
+    helper["parent"] = json!(kid.address);
+    env.add_terminal(helper);
+    let mut deeper = shell_terminal("t41");
+    deeper["parent"] = json!("t40");
+    env.add_terminal(deeper);
+
+    for caller in ["t40", "t41"] {
+        for args in [
+            vec!["close", "other"],
+            vec!["send", "other", "hi"],
+            vec!["status", "other"],
+            vec!["read", "other", "--screen"],
+            vec!["close", "kid", "--keep-worktree"],
+            vec!["spawn", "--name", "x", "--repo", ".", "--task", "x"],
+        ] {
+            let err = env.refused_as(caller, &args);
+            assert!(err.contains("the run 'kid'"), "{caller} {args:?}: {err}");
+        }
+        success(env.run_as(Some(caller), &["status", "kid"]), caller);
+    }
+    assert!(env.is_live(&other.address) && other.worktree.is_dir());
+    assert!(env.is_live(&kid.address) && !env.is_closed("kid"));
+
+    // A leader's helper spawns for the leader
+    let mut helper = shell_terminal("t42");
+    helper["parent"] = json!(lead.address);
+    env.add_terminal(helper);
+    success(
+        env.spawn_as(Some("t42"), "grandkid", &env.repo, &[]),
+        "grandkid",
+    );
+    assert_eq!(env.meta("grandkid")["parent_run"], "lead");
+
+    // Central, and a shell of the user whose chain reaches no run, keep full access
+    let mut shell = shell_terminal("t43");
+    shell["parent"] = json!(central);
+    env.add_terminal(shell);
+    for caller in [central, "t43"] {
+        success(env.run_as(Some(caller), &["status", "other"]), caller);
+    }
+    success(env.run_as(Some("t43"), &["close", "other"]), "t43");
+
+    // A parent that hc cannot tell about is not taken for the user
+    let mut orphan = shell_terminal("t44");
+    orphan["parent"] = json!("t-gone");
+    env.add_terminal(orphan);
+    let err = env.refused_as("t44", &["status", "kid"]);
+    assert!(err.contains("cannot tell who is calling"), "{err}");
 }
 
 #[test]

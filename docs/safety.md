@@ -31,8 +31,10 @@ Each command finds out who is calling. `hc` gives every program in its terminals
 `hc` about it:
 
 - If the terminal has the label `galaxy=1`, **a run is calling**, and the rules below apply.
-- If it does not, or there is no such variable, **you or Central are calling**, with full access.
-- If `hc` cannot answer, **the command is refused**. Nobody gets the benefit of the doubt.
+- If it does not, but it was started from the terminal of a run (with `hc run`, at any depth), **that run is calling**: the nearest one
+  up the chain of parents in `hc`. A shell that an agent opens does not give it more access than the agent has.
+- If neither, or there is no such variable, **you or Central are calling**, with full access.
+- If `hc` cannot answer, about the terminal or about one of its parents, **the command is refused**. Nobody gets the benefit of the doubt.
 
 | Command | You or Central | A run |
 |---|---|---|
