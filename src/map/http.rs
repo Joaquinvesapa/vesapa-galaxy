@@ -12,7 +12,11 @@ impl DeadlineRead for TcpStream {
     }
 }
 
-pub const COOKIE_NAME: &str = "vesapa_galaxy_map";
+/// The name of the auth cookie of the server on `port`. Cookies are not kept apart by port, so a
+/// fixed name would let a second server (another `--port`, or a restart) overwrite the first one's.
+pub fn cookie_name(port: u16) -> String {
+    format!("vesapa_galaxy_map_{port}")
+}
 pub const MAX_HEADER_BYTES: usize = 8192;
 pub const MAX_HEADERS: usize = 64;
 pub const MAX_TARGET_BYTES: usize = 2048;
@@ -321,12 +325,12 @@ pub fn query_token(req: &HttpRequest) -> Option<&str> {
     Some(val)
 }
 
-pub fn has_valid_cookie(req: &HttpRequest, expected_token: &str) -> bool {
+pub fn has_valid_cookie(req: &HttpRequest, cookie_name: &str, expected_token: &str) -> bool {
     for raw_header in req.header_values("cookie") {
         for pair in raw_header.split(';') {
             let pair = pair.trim();
             if let Some((name, val)) = pair.split_once('=')
-                && name.trim() == COOKIE_NAME
+                && name.trim() == cookie_name
                 && constant_time_eq(val.trim().as_bytes(), expected_token.as_bytes())
             {
                 return true;
@@ -462,14 +466,16 @@ mod tests {
 
     #[test]
     fn test_read_request_valid_get_and_post() {
-        let raw = b"GET /?k=abc123 HTTP/1.1\r\nHost: 127.0.0.1:4747\r\nCookie: a=1; vesapa_galaxy_map=abc123\r\n\r\n";
+        let raw = b"GET /?k=abc123 HTTP/1.1\r\nHost: 127.0.0.1:4747\r\nCookie: a=1; vesapa_galaxy_map=old; vesapa_galaxy_map_4747=abc123\r\n\r\n";
         let req = read_request(&mut Cursor::new(&raw[..])).unwrap();
         assert_eq!(req.method, "GET");
         assert_eq!(req.path, "/");
         assert_eq!(query_token(&req), Some("abc123"));
         assert!(validate_host(&req, 4747));
-        assert!(has_valid_cookie(&req, "abc123"));
-        assert!(!has_valid_cookie(&req, "wrong"));
+        assert!(has_valid_cookie(&req, &cookie_name(4747), "abc123"));
+        assert!(!has_valid_cookie(&req, &cookie_name(4747), "wrong"));
+        assert!(!has_valid_cookie(&req, &cookie_name(4748), "abc123"));
+        assert!(!has_valid_cookie(&req, "vesapa_galaxy_map", "abc123"));
 
         let post = b"POST /open HTTP/1.1\r\nHost: localhost:4747\r\nOrigin: http://localhost:4747\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: 15\r\n\r\n{\"slug\":\"demo\"}";
         let req2 = read_request(&mut Cursor::new(&post[..])).unwrap();

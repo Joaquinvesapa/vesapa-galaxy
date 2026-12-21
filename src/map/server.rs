@@ -1,7 +1,7 @@
 use crate::hc::HcClient;
 use crate::map::assets::asset_for_path;
 use crate::map::http::{
-    COOKIE_NAME, HttpRequest, ParseError, constant_time_eq, has_valid_cookie, is_json_content_type,
+    HttpRequest, ParseError, constant_time_eq, cookie_name, has_valid_cookie, is_json_content_type,
     query_token, read_request_with_timeout, validate_host, validate_origin, write_json,
     write_plain_error, write_response, write_sse_headers,
 };
@@ -870,7 +870,8 @@ fn handle_connection(mut stream: TcpStream, ctx: &Arc<ServerContext>) {
                 }
             }
             let cookie = format!(
-                "{COOKIE_NAME}={}; Path=/; HttpOnly; SameSite=Strict",
+                "{}={}; Path=/; HttpOnly; SameSite=Strict",
+                cookie_name(ctx.port),
                 ctx.token
             );
             let _ = write_response(
@@ -888,7 +889,7 @@ fn handle_connection(mut stream: TcpStream, ctx: &Arc<ServerContext>) {
     }
 
     // Every other route (including `/`, assets, `/events`, `/open`) requires the auth cookie.
-    if !has_valid_cookie(&req, &ctx.token) {
+    if !has_valid_cookie(&req, &cookie_name(ctx.port), &ctx.token) {
         let _ = write_plain_error(&mut stream, 403, "Forbidden", &[], "forbidden\n");
         return;
     }
@@ -1418,6 +1419,6 @@ fn probe_server(port: u16, token: &str) -> bool {
     };
     let head = String::from_utf8_lossy(&buf[..n]);
     head.starts_with("HTTP/1.1 302 ")
-        && head.contains(&format!("Set-Cookie: {COOKIE_NAME}="))
+        && head.contains(&format!("Set-Cookie: {}=", cookie_name(port)))
         && head.contains("Location: /")
 }

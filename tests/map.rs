@@ -1809,3 +1809,30 @@ fn test_map_server_notices_a_closed_stream_at_once() {
         closed.elapsed()
     );
 }
+
+#[test]
+fn test_map_cookie_name_carries_the_port() {
+    let tmp = TempDir::new().unwrap();
+    let hc = quiet_hc(tmp.path());
+    let (port, pid, token) = start_server(
+        tmp.path(),
+        &hc,
+        &[("VESAPA_GALAXY_MAP_STARTUP_MS", "15000")],
+    );
+    let _guard = PidCleanupGuard { pid };
+    let (_resp, cookie) = exchange_token_for_cookie(port, &token);
+    assert_eq!(cookie, format!("vesapa_galaxy_map_{port}={token}"));
+
+    // The cookie of a server on another port, even with the right token, is not ours.
+    let other = format!(
+        "GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: vesapa_galaxy_map_{}={token}\r\nConnection: close\r\n\r\n",
+        port.wrapping_add(1)
+    );
+    let resp = send_raw_http(port, other.as_bytes());
+    assert!(resp.starts_with("HTTP/1.1 403 "), "{resp}");
+    let ours = format!(
+        "GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"
+    );
+    let resp = send_raw_http(port, ours.as_bytes());
+    assert!(resp.starts_with("HTTP/1.1 200 "), "{resp}");
+}
