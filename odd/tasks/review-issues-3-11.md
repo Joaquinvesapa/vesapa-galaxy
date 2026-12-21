@@ -1,6 +1,6 @@
 # Fixes for the outside review (issues #3 to #11)
 
-Status: **approved** (2026-12-21) with the proposals of D1 to D5, and `test/native-stub-hc` left for later. Phase 1 done; phase 2 next.
+Status: **approved** (2026-12-21) with the proposals of D1 to D5, and `test/native-stub-hc` left for later. Phase 1 done; phase 2: T4 and T5 done, T6 next; phase 3 running.
 
 ## Goal
 
@@ -68,10 +68,10 @@ Worker `repo-tooling` (`agy`):
 After merging phase 1. One worker at a time, because all of them touch `close`, `spawn` and `tests/guards.rs`.
 
 Worker `safe-close` (`claude`), then a verifier with `--reviews safe-close`:
-- [ ] **T4** (S3, #3): after the terminal is gone, take the worktrees lock, read the git state again and repeat the same
+- [x] **T4** (S3, #3): after the terminal is gone, take the worktrees lock, read the git state again and repeat the same
   checks as before. If something changed, stop before deleting and without `closed_at`; a second `close` must be able to go on.
   Repeat `check_access` once the run's lock is taken, and keep the first one, which refuses without waiting.
-- [ ] **T5** (S4, #4): the rollback takes the worktrees lock and uses `worktree::remove`, never `git worktree prune`. If
+- [x] **T5** (S4, #4): the rollback takes the worktrees lock and uses `worktree::remove`, never `git worktree prune`. If
   `run_bg` fails, look for the terminal by its `slug` and `galaxy` labels and kill it before removing the folder. If it
   cannot be killed, keep the folder and say so.
 - Files: `src/lifecycle.rs`, `src/spawn.rs`, `tests/{guards,lifecycle,spawn}.rs`.
@@ -151,3 +151,15 @@ Central reads the diff and the reports, and merges one branch at a time. Pushing
   - **T3 (`ade8daf`)**: a wrong `effort`, in `config.toml` or on the command line, fails before launching anything; `effort = ""`
     is documented.
   - Checks on `main` after both merges: `fmt`, `clippy`, 208 Rust tests and 15 map tests pass.
+- **L5** (2026-12-21, T4 and T5 done):
+  - Commits `d7afcae` (caller checked again under the run's lock), `7c23950` (second look after the terminal stops),
+    `7be38bc` (rollback forgets only its own worktree, under `.worktrees.lock`), `8820b26` (a terminal started before a
+    failed answer is ended). Each new test failed on the old code first.
+  - Real tries with the real `hc`: an agent that commits while it is killed makes `close` refuse, and the commit is saved
+    and closed by a second `close`; an unreadable answer of `hc run` leaves no agent alive.
+  - Independent verifier (`--reviews safe-close`): 7 of 8 criteria passed. Found: a run without `meta.json` refused by the
+    second look could never be closed again (its terminal was its only trace); the refusal claimed that nothing was removed;
+    the rollback went on without `.worktrees.lock` if it could not take it. Fixed in `ce8a412`, `1863f0b` and `05d9867`,
+    test first; the commands in the new message were run as written against the real `hc`.
+  - Accepted by design: `close --force` still discards a commit made during the kill, as it did before.
+  - Checks on `main` after the merge: `fmt`, `clippy`, 214 Rust tests and 15 map tests pass. Installed.
