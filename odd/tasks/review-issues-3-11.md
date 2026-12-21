@@ -1,6 +1,6 @@
 # Fixes for the outside review (issues #3 to #11)
 
-Status: **approved** (2026-12-21) with the proposals of D1 to D5, and `test/native-stub-hc` left for later. Phase 1 done; phase 2: T4 and T5 done, T6 running; phase 3 done.
+Status: **approved** (2026-12-21) with the proposals of D1 to D5, and `test/native-stub-hc` left for later. Phase 1 done; phase 2: phases 2 and 3 done; phase 4 next.
 
 ## Goal
 
@@ -79,7 +79,7 @@ Worker `safe-close` (`claude`), then a verifier with `--reviews safe-close`:
   survives a failed `spawn`; an unreadable answer of `hc run` leaves no terminal alive.
 
 Worker `guard-edges` (`claude`), after merging `safe-close`, then a verifier with `--reviews guard-edges`:
-- [ ] **T6** (S5, #8): a terminal opened by a run counts as that run; without `meta.json`, `close` only deletes a branch
+- [x] **T6** (S5, #8): a terminal opened by a run counts as that run; without `meta.json`, `close` only deletes a branch
   `orq/<slug>` and a worktree under `<repo>/.orq/<slug>`, and `spawn` adds the `worktree` label; `refs/worktree/*` counts
   as commits to save; lock and learnings files are opened without following links, with no new dependency.
 - Check that Central and a plain terminal of the user keep full access, with the new binary in read-only commands against
@@ -177,3 +177,18 @@ Central reads the diff and the reports, and merges one branch at a time. Pushing
   - Central reviewed the process-group kill and the stream watcher, and added `memo.rs` to `docs/modules.md`. Checks on `main`:
     `fmt`, `clippy`, 224 Rust tests, 17 map tests, and the layout sweep for `workers=5&reparto=todos`. Installed.
   - Not done, from the issue's minor notes: the accept loop still polls every 25 ms.
+- **L7** (2026-12-21, T6 done): `8eff19d` (`refs/worktree` counts as unsaved), `711fe5a` (no link followed between check and
+  open, without `libc`: `create_new`, then device and inode compared), `6a3b13a` (a terminal started by a run is that run),
+  `3bd2e3b` (without `meta.json`, only the run's own branch and worktree). Each test failed on the old code first.
+  - Verifier, round 1: failed B1. Without `meta.json` the repository came from the `worktree` label itself, so a relabeled
+    worktree could name another repository's `.orq/<slug>`. Also: a link to a FIFO hung `close`, old `--worktree-dir` runs
+    could not be closed, and reused parent addresses were trusted.
+  - Round 2 (`7e1f890`, `9b4008e`, `a280b9e`, `435b52d`): worktree and repository come only from the `cwd` that `hc` keeps
+    (a worker cannot change it; checked against the real `hc`), the label only warns; `learnings.md` opened read and write;
+    a parent created after its child counts as unknown. Verifier, round 2: pass; nothing refused before the range is
+    accepted now (old test suite and an attack matrix on three versions).
+  - Round 3 (`425cff9`): a read-only `learnings.md` is read again instead of blocking `close`, a regression of round 2.
+  - Out of scope, kept as an open item: a terminal that a worker forges with the labels of another run can make `close`
+    remove a third run's clean worktree. Same before this work (the "hostile agent" class in `docs/safety.md`).
+  - Checks on `main`: `fmt`, `clippy`, 236 Rust tests, 17 map tests. The new binary was tried read-only from Central before
+    installing (full access kept), and closed both runs.
