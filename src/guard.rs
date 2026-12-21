@@ -62,7 +62,8 @@ pub(crate) fn before_open(_path: &Path) {}
 /// between platforms, and this crate takes no `libc`), so: a missing file is created with
 /// `create_new` (`O_EXCL`, which fails on any link, even a dangling one), and an existing one is
 /// opened and must be the very file (device and inode) seen just before. `options` must not ask
-/// to create or truncate. `None` when the file does not exist and `create` is false; a created file
+/// to create or truncate, and should ask to write: opening a FIFO that a link put in place only to
+/// read would wait for a writer before the comparison could refuse it. `None` when the file does not exist and `create` is false; a created file
 /// gets mode `0600`.
 pub(crate) fn open_no_follow(
     path: &Path,

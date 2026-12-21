@@ -1895,9 +1895,10 @@ fn capture_learnings(
     }
 
     let mut content = String::new();
+    // Also for writing, though nothing is written: opening a FIFO only to read waits for a writer
     let Some(mut source) = open_no_follow(
         learnings_file,
-        OpenOptions::new().read(true),
+        OpenOptions::new().read(true).write(true),
         false,
         "learnings file",
     )?
@@ -2291,6 +2292,52 @@ mod tests {
             let _ = fs::remove_file(path);
             symlink(&target, path).unwrap();
         });
+    }
+
+    /// Opening a FIFO to read waits for a writer: `close` would hang while it holds the run lock.
+    #[test]
+    fn test_learnings_link_to_a_fifo_is_refused_without_waiting() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, mpsc};
+        use std::time::Duration;
+
+        let tmp = TempDir::new().unwrap();
+        let paths = Paths {
+            real_home: tmp.path().join("home"),
+            config_dir: tmp.path().join("config"),
+            data_dir: tmp.path().join("data"),
+        };
+        let run_dir = tmp.path().join("run");
+        fs::create_dir_all(&run_dir).unwrap();
+        let learnings = run_dir.join("learnings.md");
+        fs::write(&learnings, "- a lesson\n").unwrap();
+        let fifo = tmp.path().join("fifo");
+        let made = Command::new("mkfifo").arg(&fifo).status().unwrap();
+        assert!(made.success());
+        link_before_open(&learnings, &fifo);
+
+        // The seam is per thread: the capture runs here, a watchdog unblocks it from another one
+        let (done, wait) = mpsc::channel::<()>();
+        let hung = Arc::new(AtomicBool::new(false));
+        let watchdog = {
+            let (hung, fifo) = (hung.clone(), fifo.clone());
+            std::thread::spawn(move || {
+                if wait.recv_timeout(Duration::from_secs(3)).is_err() {
+                    hung.store(true, Ordering::SeqCst);
+                    let _ = OpenOptions::new().write(true).open(&fifo);
+                }
+            })
+        };
+        let result = capture_learnings(&paths, &learnings, "atlas-api", "kid", "claude", "worker");
+        let _ = done.send(());
+        watchdog.join().unwrap();
+        assert!(
+            !hung.load(Ordering::SeqCst),
+            "opening the link to a FIFO waited"
+        );
+        let err = format!("{:#}", result.unwrap_err());
+        assert!(err.contains("symlink"), "{err}");
+        assert!(!paths.projects_dir().exists(), "nothing was captured");
     }
 
     #[test]
