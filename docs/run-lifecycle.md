@@ -246,7 +246,11 @@ still there until the new agent writes over it. A new name avoids the confusion.
 **`spawn` fails while creating.** It undoes what it did, in the opposite order: it ends the terminal it started (by its address, so it cannot end
 another one), removes the worktree and the branch, and deletes the folder of the run if it created it. It holds `.worktrees.lock` meanwhile,
 and if Git cannot remove the worktree, it deletes the folder and makes Git forget that worktree alone: never `git worktree prune`, which
-would also forget any other worktree whose folder is away at that moment. The folder `.orq/` and the line in
+would also forget any other worktree whose folder is away at that moment.
+
+`hc run` can fail after starting the terminal, for example when its answer cannot be read. Then `spawn` has no address, so before removing
+anything it ends every terminal with the labels `galaxy=1` and `slug=login-flow`. That is safe: it holds the lock of the name, and it already
+saw that no other terminal had it. If one cannot be ended, it keeps the worktree, the branch and the folder of the run, and the error says so. The folder `.orq/` and the line in
 `.git/info/exclude` stay. They do no harm.
 
 ```mermaid

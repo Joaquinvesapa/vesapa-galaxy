@@ -14,8 +14,8 @@ use tempfile::TempDir;
 const LIMIT: Duration = Duration::from_secs(40);
 
 /// Files in `$STUB_DIR` change its behavior: `hang-<sub>`, `delay-<sub>` (ms), `exec-<sub>` (a shell
-/// line it runs and waits for first), `out-<sub>` and `err-<sub>` (raw answers). Terminals are
-/// `terms/<address>.json`.
+/// line it runs and waits for first), `out-<sub>` and `err-<sub>` (raw answers), and `garble-run`
+/// (start the terminal, then answer what is not JSON). Terminals are `terms/<address>.json`.
 const STUB_HC: &str = r#"#!/usr/bin/env node
 const fs = require('fs');
 const dir = process.env.STUB_DIR;
@@ -85,7 +85,7 @@ if (sub === 'run') {
     parent: process.env.HC_TERMINAL_ID || null, labels: labels(own), turn: 0 };
   save(t);
   if (has('block-meta')) fs.mkdirSync(text('block-meta'));
-  console.log(JSON.stringify(t));
+  console.log(has('garble-run') ? 'started, but this is not JSON' : JSON.stringify(t));
 } else if (sub === 'ls') {
   const want = Object.entries(labels(args));
   const terminals = all()
@@ -1768,6 +1768,25 @@ fn test_rollback_forgets_only_its_own_worktree() {
     // The moved worktree can still be put back
     fs::rename(&away, &other).unwrap();
     env.git(&other, &["status", "--short"]);
+}
+
+/// `hc run` may start the terminal and still fail to say so.
+#[test]
+fn test_rollback_ends_a_terminal_whose_launch_was_not_confirmed() {
+    let env = Env::new();
+    env.behave("garble-run", "");
+    let err = refused(env.spawn_as(None, "kid", &env.repo, &[]), "garbled answer");
+    assert!(err.contains("JSON"), "{err}");
+    assert_eq!((env.calls("kill"), env.calls("rm")), (1, 1));
+    assert_eq!(fs::read_dir(env.stub.join("terms")).unwrap().count(), 0);
+    assert!(!env.repo.join(".orq/kid").exists());
+
+    // If it cannot be ended, its folder stays
+    env.behave("err-kill", "kill failed\n");
+    let err = refused(env.spawn_as(None, "kid", &env.repo, &[]), "unkillable");
+    assert!(err.contains("kept its worktree"), "{err}");
+    assert!(env.repo.join(".orq/kid").is_dir());
+    assert_eq!(fs::read_dir(env.stub.join("terms")).unwrap().count(), 1);
 }
 
 /// Git fails if a worktree disappears while it looks at them all, so this tool takes turns.

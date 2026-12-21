@@ -1,6 +1,6 @@
 use crate::accounts;
 use crate::guard::{self, Caller, RunLock, RunTree, Tie};
-use crate::hc::{HcClient, HcRunSpec};
+use crate::hc::{HcClient, HcRunSpec, is_not_found};
 use crate::paths::{Paths, validate_slug};
 use crate::worktree::{self, dirty_count, main_checkout, resolve_commit, rev_parse_path};
 use anyhow::{Context, Result, bail};
@@ -260,6 +260,43 @@ struct RollbackGuard<'a> {
 impl<'a> RollbackGuard<'a> {
     fn disarm(&mut self) {
         self.armed = false;
+    }
+
+    /// `hc run` failed, but it may have started the terminal before failing. Ends every terminal
+    /// with this run's labels: the slug lock is held, and `check_slug_is_free` saw none before.
+    /// If one may still be running, keeps what it works in, and says so.
+    fn end_unconfirmed_launch(&mut self, slug: &str, err: anyhow::Error) -> anyhow::Error {
+        let ended = self
+            .hc
+            .ls(true, &[("galaxy", "1"), ("slug", slug)])
+            .and_then(|found| {
+                for terminal in found {
+                    if terminal.state.as_deref() != Some("finished") {
+                        match self.hc.kill(&terminal.address) {
+                            Ok(()) => {}
+                            Err(err) if is_not_found(&err) => continue,
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    // Ended is what matters: a finished terminal left in the list does no harm
+                    let _ = self.hc.rm(&terminal.address);
+                }
+                Ok(())
+            });
+        match ended {
+            Ok(()) => err,
+            Err(why) => {
+                self.created_worktree = false;
+                self.created_run_dir = false;
+                err.context(format!(
+                    "kept its worktree {}, branch '{}' and run folder {}, since a terminal of '{slug}' may still be running there ({why:#}); check `{} ls --all --label slug={slug}`, end it, then remove them",
+                    self.worktree.display(),
+                    self.branch,
+                    self.run_dir.display(),
+                    self.hc.bin()
+                ))
+            }
+        }
     }
 
     fn rollback(&mut self) {
@@ -583,7 +620,8 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
             no_notify: args.no_notify,
             argv: child_argv,
         })
-        .with_context(|| format!("failed to launch child '{slug}' via `{}`", hc.bin()))?;
+        .with_context(|| format!("failed to launch child '{slug}' via `{}`", hc.bin()))
+        .map_err(|err| rollback.end_unconfirmed_launch(&slug, err))?;
 
     rollback.launched = Some(hc_result.address.clone());
 
