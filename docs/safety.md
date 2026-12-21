@@ -36,6 +36,8 @@ Each command finds out who is calling. `hc` gives every program in its terminals
   up the chain of parents in `hc`. A shell that an agent opens with a plain `hc run` does not give it more access than the agent has (`--no-parent` is out of scope, see above).
 - If neither, or there is no such variable, **you or Central are calling**, with full access.
 - If `hc` cannot answer, about the terminal or about one of its parents, **the command is refused**. Nobody gets the benefit of the doubt.
+  A parent that `hc` opened after its child counts as unknown too: `hc` gives the address of a removed terminal to a new one, so that
+  parent is somebody else now.
 
 | Command | You or Central | A run |
 |---|---|---|

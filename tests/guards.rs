@@ -82,7 +82,7 @@ if (sub === 'run') {
     }
   }
   const t = { address: `t${n}`, name: option('--name'), cwd: option('--cwd'), state: 'live',
-    parent: process.env.HC_TERMINAL_ID || null, labels: labels(own), turn: 0 };
+    parent: process.env.HC_TERMINAL_ID || null, labels: labels(own), turn: 0, created_ms: Date.now() };
   save(t);
   if (has('block-meta')) fs.mkdirSync(text('block-meta'));
   console.log(has('garble-run') ? 'started, but this is not JSON' : JSON.stringify(t));
@@ -415,9 +415,23 @@ fn advice(message: &str, part: &str) -> String {
         .to_string()
 }
 
-/// Like the real `hc`, where a terminal nobody named has a null name.
+/// Like the real `hc`, where a terminal nobody named has a null name. Opened long ago.
 fn shell_terminal(address: &str) -> Value {
-    json!({"address": address, "name": null, "state": "live", "parent": null, "labels": {}})
+    json!({"address": address, "name": null, "state": "live", "parent": null, "labels": {},
+        "created_ms": 1})
+}
+
+/// A terminal opened now, as the stub stamps `hc run`.
+fn new_terminal(address: &str, parent: &str) -> Value {
+    let mut term = shell_terminal(address);
+    term["parent"] = json!(parent);
+    term["created_ms"] = json!(now_ms());
+    term
+}
+
+fn now_ms() -> u64 {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    now.unwrap().as_millis() as u64
 }
 
 // The harness itself ----------------------------------------------------------------------------
@@ -575,12 +589,8 @@ fn test_c1_a_terminal_started_by_a_run_is_that_run() {
     let other = env.spawn(Some(central), "other", &[]);
     let kid = env.spawn(Some(central), "kid", &[]);
     let lead = env.lead("lead");
-    let mut helper = shell_terminal("t40");
-    helper["parent"] = json!(kid.address);
-    env.add_terminal(helper);
-    let mut deeper = shell_terminal("t41");
-    deeper["parent"] = json!("t40");
-    env.add_terminal(deeper);
+    env.add_terminal(new_terminal("t40", &kid.address));
+    env.add_terminal(new_terminal("t41", "t40"));
 
     for caller in ["t40", "t41"] {
         for args in [
@@ -600,9 +610,7 @@ fn test_c1_a_terminal_started_by_a_run_is_that_run() {
     assert!(env.is_live(&kid.address) && !env.is_closed("kid"));
 
     // A leader's helper spawns for the leader
-    let mut helper = shell_terminal("t42");
-    helper["parent"] = json!(lead.address);
-    env.add_terminal(helper);
+    env.add_terminal(new_terminal("t42", &lead.address));
     success(
         env.spawn_as(Some("t42"), "grandkid", &env.repo, &[]),
         "grandkid",
@@ -610,19 +618,44 @@ fn test_c1_a_terminal_started_by_a_run_is_that_run() {
     assert_eq!(env.meta("grandkid")["parent_run"], "lead");
 
     // Central, and a shell of the user whose chain reaches no run, keep full access
-    let mut shell = shell_terminal("t43");
-    shell["parent"] = json!(central);
-    env.add_terminal(shell);
+    env.add_terminal(new_terminal("t43", central));
     for caller in [central, "t43"] {
         success(env.run_as(Some(caller), &["status", "other"]), caller);
     }
     success(env.run_as(Some("t43"), &["close", "other"]), "t43");
 
     // A parent that hc cannot tell about is not taken for the user
-    let mut orphan = shell_terminal("t44");
-    orphan["parent"] = json!("t-gone");
-    env.add_terminal(orphan);
+    env.add_terminal(new_terminal("t44", "t-gone"));
     let err = env.refused_as("t44", &["status", "kid"]);
+    assert!(err.contains("cannot tell who is calling"), "{err}");
+}
+
+/// `hc` gives the address of a removed terminal to a new one, so a parent opened after its child is
+/// somebody else now: the chain is unknown, as when the parent is missing.
+#[test]
+fn test_c1_a_parent_younger_than_its_child_is_not_trusted() {
+    let env = Env::new();
+    let central = "t5";
+    env.add_terminal(shell_terminal(central));
+    let other = env.spawn(Some(central), "other", &[]);
+    let kid = env.spawn(Some(central), "kid", &[]);
+
+    // A run's helper, kept after its run was removed, whose parent's address a user shell took
+    let mut shell = new_terminal("t50", central);
+    shell["created_ms"] = json!(now_ms() + 60_000);
+    env.add_terminal(shell);
+    let mut helper = new_terminal("t51", "t50");
+    helper["created_ms"] = json!(now_ms() - 60_000);
+    env.add_terminal(helper);
+    let err = env.refused_as("t51", &["close", "other"]);
+    assert!(err.contains("cannot tell who is calling"), "{err}");
+    assert!(env.is_live(&other.address) && other.worktree.is_dir());
+
+    // A user shell whose parent's address a run took
+    let mut shell = new_terminal("t52", &kid.address);
+    shell["created_ms"] = json!(1000);
+    env.add_terminal(shell);
+    let err = env.refused_as("t52", &["status", "other"]);
     assert!(err.contains("cannot tell who is calling"), "{err}");
 }
 

@@ -688,6 +688,7 @@ pub(crate) fn resolve_caller(hc: &HcClient) -> Result<Caller> {
         if !seen.insert(parent.clone()) {
             bail!("{}: its chain of parent terminals loops", cannot_tell());
         }
+        let child = detail;
         detail = hc.get(&parent).with_context(|| {
             format!(
                 "{}: `{}` cannot say what its parent terminal {parent} is",
@@ -703,6 +704,22 @@ pub(crate) fn resolve_caller(hc: &HcClient) -> Result<Caller> {
                 hc.bin(),
                 detail.address
             );
+        }
+        // `hc` gives the address of a removed terminal to a new one: a parent opened after its
+        // child is somebody else now
+        match (detail.created_ms, child.created_ms) {
+            (Some(parent_ms), Some(child_ms)) if parent_ms <= child_ms => {}
+            (None, _) | (_, None) => bail!(
+                "{}: `{}` does not say when {parent} or {} was opened",
+                cannot_tell(),
+                hc.bin(),
+                child.address
+            ),
+            _ => bail!(
+                "{}: its parent terminal {parent} was opened after {}, so it is not the one that started it (hc gives the address of a removed terminal to a new one)",
+                cannot_tell(),
+                child.address
+            ),
         }
     }
     let slug = detail
