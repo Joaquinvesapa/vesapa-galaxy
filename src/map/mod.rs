@@ -1505,4 +1505,118 @@ mod tests {
         assert_eq!(by_slug["ver-self"].reviews, None);
         assert_eq!(by_slug["ver-meta"].reviews.as_deref(), Some("gone-run"));
     }
+
+    /// Builds a data folder with `runs` invented runs (4 open, 4 closed today, the rest closed
+    /// long ago, each with a 16 KiB report), a 1.5 MiB Central transcript and a stub `hc`.
+    fn refresh_bench_fixture(root: &Path, runs: usize) -> (Paths, HcClient) {
+        let cfg = root.join("config");
+        let data = root.join("data");
+        let claude = root.join("home/.claude");
+        fs::create_dir_all(cfg.join("projects")).unwrap();
+        fs::create_dir_all(claude.join("sessions")).unwrap();
+        fs::create_dir_all(claude.join("projects/brain")).unwrap();
+        fs::write(cfg.join("projects/atlas-api.md"), "# atlas-api").unwrap();
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let report = format!("# Report\n{}\n", "All done. ".repeat(1600));
+        for i in 0..runs {
+            let slug = format!("task-{i:04}");
+            let dir = data.join("runs").join(&slug);
+            fs::create_dir_all(&dir).unwrap();
+            let closed = match i {
+                0..4 => None,
+                4..8 => Some(format_unix_secs_rfc3339(now - 3600)),
+                _ => Some(format_unix_secs_rfc3339(now - 30 * 24 * 3600)),
+            };
+            let mut meta = make_meta(&slug, "atlas-api", "2026-11-01T10:00:00Z", None);
+            meta.closed_at = closed;
+            meta.report_file = dir.join("report.md");
+            fs::write(dir.join("report.md"), &report).unwrap();
+            fs::write(dir.join("meta.json"), serde_json::to_vec(&meta).unwrap()).unwrap();
+        }
+
+        let pid = std::process::id();
+        fs::write(
+            claude.join(format!("sessions/{pid}.json")),
+            r#"{"sessionId":"sess-bench"}"#,
+        )
+        .unwrap();
+        let mut transcript = String::new();
+        let filler = format!(
+            r#"{{"type":"assistant","message":{{"content":"{}"}}}}"#,
+            "x".repeat(500)
+        );
+        while transcript.len() < 1536 * 1024 {
+            transcript.push_str(&filler);
+            transcript.push('\n');
+        }
+        transcript.push_str(r#"{"type":"user","origin":{"kind":"human"},"timestamp":"2026-12-17T11:45:00Z","message":{"role":"user","content":"Ship login-flow"}}"#);
+        transcript.push('\n');
+        transcript.push_str(r#"{"type":"last-prompt","lastPrompt":"Ship login-flow"}"#);
+        transcript.push('\n');
+        fs::write(claude.join("projects/brain/sess-bench.jsonl"), transcript).unwrap();
+
+        let snapshot = serde_json::json!({
+            "seq": 1,
+            "terminals": [{
+                "address": "t1",
+                "name": "Central",
+                "pid": pid,
+                "cwd": cfg.to_string_lossy(),
+                "labels": {},
+                "state": "live",
+                "status": { "app": "claude-code", "state": "working" }
+            }]
+        });
+        let hc_path = root.join("stub-hc");
+        fs::write(
+            &hc_path,
+            format!("#!/bin/sh\nprintf '%s\\n' '{snapshot}'\n"),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&hc_path).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+        fs::set_permissions(&hc_path, perms).unwrap();
+
+        let paths = Paths {
+            real_home: root.join("home"),
+            config_dir: cfg,
+            data_dir: data,
+        };
+        (paths, HcClient::new(hc_path.to_string_lossy().into_owned()))
+    }
+
+    /// Measures one refresh with 30 and with 500 runs. Run it alone, without `CLAUDE_CONFIG_DIR`:
+    /// `env -u CLAUDE_CONFIG_DIR cargo test --release refresh_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn test_measure_refresh_cost() {
+        assert!(std::env::var_os("CLAUDE_CONFIG_DIR").is_none());
+        for runs in [30usize, 500] {
+            let tmp = TempDir::new().unwrap();
+            let (paths, hc) = refresh_bench_fixture(tmp.path(), runs);
+            let first = collect_map_state(&paths, &hc).unwrap();
+            assert_eq!(first.workers.len(), 4);
+            assert_eq!(
+                first.centrals[0].order.as_ref().map(|o| o.text.as_str()),
+                Some("Ship login-flow")
+            );
+            let mut times = Vec::new();
+            for _ in 0..30 {
+                let start = std::time::Instant::now();
+                collect_map_state(&paths, &hc).unwrap();
+                times.push(start.elapsed());
+            }
+            times.sort();
+            println!(
+                "refresh runs={runs}: median {:?}, min {:?}, max {:?}",
+                times[times.len() / 2],
+                times[0],
+                times[times.len() - 1]
+            );
+        }
+    }
 }
