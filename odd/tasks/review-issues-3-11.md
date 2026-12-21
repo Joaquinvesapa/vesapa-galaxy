@@ -206,3 +206,9 @@ Central reads the diff and the reports, and merges one branch at a time. Pushing
   Rust 1.89, which confirms `rust-version`. Each issue got an answer with its commits; 3 to 9 and 11 are closed. Issue 10 stays
   open for its minor points: the accept loop still wakes every 25 ms, and the 503 of the connection cap is written on the
   accept thread.
+- **L11** (2026-12-21, late verification of T7): a verifier, spawned after the merge with the range written by hand, passed all
+  ten criteria (reuse at 0.9 of the idle time, exit 30.04 s after the last window against 47.03 s before, two servers, `/open`
+  with leftover processes, security unchanged, no thread or fd left, no stale cache, debounce, measurements, checks).
+  Three minor problems, kept as an open item: the cache stamp has no `ctime`, so a same-length rewrite that restores the old
+  mtime stays stale; `/open` reader threads live as long as a process that `herdr-app` left behind; and, already there before,
+  `map` right after the idle time can fail with "port already in use" while the old server joins its refresher.
