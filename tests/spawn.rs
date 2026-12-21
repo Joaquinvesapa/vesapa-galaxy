@@ -1,9 +1,11 @@
 use serde_json::Value;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 struct SpawnTestEnv {
@@ -2642,4 +2644,137 @@ fn test_spawn_reviews_rejects_unknown_foreign_self_and_sub_orchestrator_before_m
         &["--reviews", "local-run"],
         "--reviews is only valid for --role worker",
     );
+}
+
+fn run_spawn_bounded(
+    env: &SpawnTestEnv,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+    limit: Duration,
+) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_vesapa-galaxy"));
+    cmd.env("HOME", &env.real_home)
+        .env("VESAPA_GALAXY_HC_BIN", &env.fake_hc)
+        .env("VESAPA_GALAXY_AGY_BIN", &env.fake_agy)
+        .env("VESAPA_GALAXY_CLAUDE_BIN", &env.fake_claude)
+        .env("FAKE_HC_STATE_DIR", &env.hc_state_dir)
+        .env("VESAPA_GALAXY_TRUST_WAIT_MS", "0")
+        .env_remove("VESAPA_GALAXY_REAL_HOME")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("XDG_CACHE_HOME")
+        .env_remove("XDG_STATE_HOME")
+        .env_remove("CARGO_HOME")
+        .env_remove("RUSTUP_HOME")
+        .env_remove("GIT_CONFIG_GLOBAL")
+        .env_remove("HC_TERMINAL_ID")
+        .arg("--config-dir")
+        .arg(&env.config_dir)
+        .arg("--data-dir")
+        .arg(&env.data_dir)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+
+    let mut child = cmd.spawn().expect("spawn vesapa-galaxy");
+    let pgid = child.id();
+    let deadline = Instant::now() + limit;
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            let _ = Command::new("sh")
+                .args(["-c", r#"kill -s KILL -- "-$0" 2>/dev/null"#])
+                .arg(pgid.to_string())
+                .status();
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("command did not finish within {limit:?}");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    child.stdout.take().unwrap().read_to_end(&mut stdout).unwrap();
+    child.stderr.take().unwrap().read_to_end(&mut stderr).unwrap();
+    let status = child.wait().unwrap();
+    Output {
+        status,
+        stdout,
+        stderr,
+    }
+}
+
+#[test]
+fn test_spawn_auto_does_not_hang_when_one_agy_account_hangs() {
+    let env = SpawnTestEnv::new();
+    let hung_agy = write_executable(
+        &env._root.path().join("hung-agy"),
+        r#"#!/usr/bin/env sh
+set -eu
+if [ "${1:-}" = "usage" ] && [ "${2:-}" = "--json" ]; then
+  case "$HOME" in
+    */agy-accounts/acct-hung)
+      exec sleep 60
+      ;;
+    */agy-accounts/acct-ok)
+      echo '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.90,"reset_time":"2026-12-17T05:00:00Z"},{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.85,"reset_time":"2026-12-20T00:00:00Z"}]}]}}}'
+      exit 0
+      ;;
+    *)
+      echo '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.40,"reset_time":"2026-12-17T05:00:00Z"},{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.50,"reset_time":"2026-12-20T00:00:00Z"}]}]}}}'
+      exit 0
+      ;;
+  esac
+fi
+exit 0
+"#,
+    );
+    assert!(
+        env.run(&["accounts", "add", "acct-hung", "--no-login"])
+            .status
+            .success()
+    );
+    assert!(
+        env.run(&["accounts", "add", "acct-ok", "--no-login"])
+            .status
+            .success()
+    );
+
+    let repo_str = env.repo_dir.to_string_lossy().into_owned();
+    let hung_agy_str = hung_agy.to_string_lossy().into_owned();
+    let out = run_spawn_bounded(
+        &env,
+        &[
+            "spawn",
+            "--name",
+            "auto-hung",
+            "--repo",
+            &repo_str,
+            "--runtime",
+            "agy",
+            "--account",
+            "auto",
+            "--no-auto-trust",
+            "--task",
+            "Pick healthy account even if another hangs",
+            "--json",
+        ],
+        &[
+            ("VESAPA_GALAXY_AGY_BIN", &hung_agy_str),
+            ("VESAPA_GALAXY_AGY_USAGE_TIMEOUT_MS", "300"),
+        ],
+        Duration::from_secs(3),
+    );
+    assert!(
+        out.status.success(),
+        "spawn --account auto should succeed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
+    assert_eq!(json["account"], "acct-ok");
 }

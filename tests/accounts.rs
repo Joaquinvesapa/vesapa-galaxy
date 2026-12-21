@@ -1,8 +1,11 @@
 use serde_json::Value;
 use std::fs;
+use std::io::Read;
 use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 struct TestEnv {
@@ -682,4 +685,105 @@ fn test_accounts_list_from_isolated_agy_home_resolves_default_to_real_home_only_
             "invalid VESAPA_GALAXY_REAL_HOME '{bad}' must be ignored"
         );
     }
+}
+
+fn run_bounded_output(mut cmd: Command, limit: Duration) -> Output {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+    let mut child = cmd.spawn().expect("spawn vesapa-galaxy");
+    let pgid = child.id();
+    let deadline = Instant::now() + limit;
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            let _ = Command::new("sh")
+                .args(["-c", r#"kill -s KILL -- "-$0" 2>/dev/null"#])
+                .arg(pgid.to_string())
+                .status();
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("command did not finish within {limit:?}");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    child.stdout.take().unwrap().read_to_end(&mut stdout).unwrap();
+    child.stderr.take().unwrap().read_to_end(&mut stderr).unwrap();
+    let status = child.wait().unwrap();
+    Output {
+        status,
+        stdout,
+        stderr,
+    }
+}
+
+#[test]
+fn test_accounts_usage_times_out_hung_account_and_keeps_healthy_ones() {
+    let hung_agy = r#"#!/usr/bin/env sh
+set -eu
+if [ "${1:-}" = "usage" ] && [ "${2:-}" = "--json" ]; then
+  case "$HOME" in
+    */agy-accounts/acct-hung)
+      exec sleep 60
+      ;;
+    */agy-accounts/acct-ok)
+      echo '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.90,"reset_time":"2026-12-17T05:00:00Z"},{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.80,"reset_time":"2026-12-20T00:00:00Z"}]}]}}}'
+      exit 0
+      ;;
+    *)
+      echo '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.40,"reset_time":"2026-12-17T05:00:00Z"},{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.50,"reset_time":"2026-12-20T00:00:00Z"}]}]}}}'
+      exit 0
+      ;;
+  esac
+fi
+exit 0
+"#;
+    let env = TestEnv::new(hung_agy);
+    assert!(
+        env.run(&["accounts", "add", "acct-hung", "--no-login"])
+            .status
+            .success()
+    );
+    assert!(
+        env.run(&["accounts", "add", "acct-ok", "--no-login"])
+            .status
+            .success()
+    );
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_vesapa-galaxy"));
+    cmd.env("HOME", &env.real_home)
+        .env("VESAPA_GALAXY_AGY_BIN", &env.fake_agy)
+        .env("VESAPA_GALAXY_AGY_USAGE_TIMEOUT_MS", "300")
+        .env_remove("VESAPA_GALAXY_REAL_HOME")
+        .arg("--config-dir")
+        .arg(&env.config_dir)
+        .arg("--data-dir")
+        .arg(&env.data_dir)
+        .args(["accounts", "usage", "--json"]);
+
+    let out = run_bounded_output(cmd, Duration::from_secs(3));
+    assert!(
+        out.status.success(),
+        "usage should succeed with a timed-out account: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let reports: Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
+    let arr = reports.as_array().unwrap();
+    assert_eq!(arr.len(), 3);
+
+    let hung = arr.iter().find(|r| r["name"] == "acct-hung").unwrap();
+    let err = hung["error"].as_str().expect("hung account must have error");
+    assert!(
+        err.contains("did not answer within 300 ms"),
+        "expected timeout error, got: {err}"
+    );
+
+    let ok = arr.iter().find(|r| r["name"] == "acct-ok").unwrap();
+    assert!(ok["error"].is_null(), "acct-ok should succeed: {ok}");
+    assert!((ok["gemini_5h"]["remaining_fraction"].as_f64().unwrap() - 0.90).abs() < 1e-6);
+
+    let def = arr.iter().find(|r| r["name"] == "default").unwrap();
+    assert!(def["error"].is_null(), "default should succeed: {def}");
 }

@@ -457,7 +457,10 @@ fn is_not_found_answer(raw: &[u8]) -> bool {
 
 /// Runs `cmd` to its end, or returns `None` after killing it at the deadline. The reader threads
 /// are not joined: something started by `cmd` may keep the pipes open.
-fn output_with_deadline(mut cmd: Command, timeout: Duration) -> io::Result<Option<Output>> {
+pub(crate) fn output_with_deadline(
+    mut cmd: Command,
+    timeout: Duration,
+) -> io::Result<Option<Output>> {
     let deadline = Instant::now() + timeout;
     let mut child = cmd
         .stdin(Stdio::null())
@@ -495,6 +498,15 @@ fn output_with_deadline(mut cmd: Command, timeout: Duration) -> io::Result<Optio
         let _ = child.wait();
     }
     result
+}
+
+pub(crate) fn env_timeout_ms(key: &str, default: Duration) -> Duration {
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .map(Duration::from_millis)
+        .unwrap_or(default)
 }
 
 fn read_in_background(

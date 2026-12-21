@@ -154,7 +154,7 @@ another one, accepts only what is certain. Both remember where they have been, s
 - `pick_best_account`: the choice of `--account auto`.
 - `is_setup_pending`: has `agy` not finished its first questions in that account?
 
-**How it works.** `query_usage` asks all the accounts at the same time, one thread each. An account that fails shows its error and does not stop the others. `pick_best_account` compares first what is left in the five hour window, and then in the weekly one. If the login of a new account
+**How it works.** `query_usage` asks all the accounts at the same time, one thread each, with a 30-second limit per account. An account that fails or hangs shows its error and does not stop the others. `pick_best_account` compares first what is left in the five hour window, and then in the weekly one. If the login of a new account
 fails and there is no token, its folder is deleted.
 
 **Refuses** reserved, repeated or invalid names, accounts that are symbolic links, and deleting one with a login or conversations without `--force`.

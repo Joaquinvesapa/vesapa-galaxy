@@ -548,7 +548,7 @@ Asks every account how much quota it has left, all at the same time.
 ]
 ```
 
-`remaining_fraction` goes from 0 to 1. The `third_party` fields are for models that are not Gemini. An account that could not be asked has its reason in `error`. There is no time limit: if `agy` hangs, the command waits, and so does `spawn` with `--account auto`. With several accounts, the table ends with the one that `--account auto`
+`remaining_fraction` goes from 0 to 1. The `third_party` fields are for models that are not Gemini. An account that could not be asked has its reason in `error`. Each account has 30 seconds to answer; if one hangs, it becomes an error on that account and the others still count. With several accounts, the table ends with the one that `--account auto`
 would choose.
 
 ### accounts remove

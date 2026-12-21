@@ -1,3 +1,4 @@
+use crate::hc::{env_timeout_ms, output_with_deadline};
 use crate::paths::{Paths, validate_account_name};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -8,6 +9,12 @@ use std::io;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
+
+/// Deadline for `agy usage --json`. `spawn --account auto` calls it while holding the run's lock
+/// and the parent's shared lock, so a hung network request or login prompt cannot block forever.
+const USAGE_TIMEOUT: Duration = Duration::from_secs(30);
+const USAGE_TIMEOUT_ENV: &str = "VESAPA_GALAXY_AGY_USAGE_TIMEOUT_MS";
 
 const DEV_TOOLING_SYMLINKS: &[&str] = &[".gitconfig", ".ssh", ".config", ".local", ".cache"];
 
@@ -286,6 +293,7 @@ pub fn add_account(
     if !no_login {
         let agy_bin = resolve_agy_bin(agy_bin);
         let env_vars = build_isolated_env(paths, &account_dir);
+        // No time limit: interactive login waits for the person to finish signing in.
         let status_res = Command::new(agy_bin)
             .args(["acp", "--login"])
             .envs(env_vars)
@@ -447,8 +455,18 @@ fn query_single_account(paths: &Paths, account: &AccountInfo, agy_bin: &str) -> 
     }
     cmd.envs(env_vars);
 
-    let output = match cmd.output() {
-        Ok(output) => output,
+    let timeout = env_timeout_ms(USAGE_TIMEOUT_ENV, USAGE_TIMEOUT);
+    let output = match output_with_deadline(cmd, timeout) {
+        Ok(Some(output)) => output,
+        Ok(None) => {
+            return AccountUsage::with_error(
+                account,
+                format!(
+                    "`{agy_bin} usage --json` did not answer within {} ms",
+                    timeout.as_millis()
+                ),
+            );
+        }
         Err(err) => {
             return AccountUsage::with_error(
                 account,
