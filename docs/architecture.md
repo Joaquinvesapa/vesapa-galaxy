@@ -137,7 +137,7 @@ There are three sources, and each one answers different questions:
 | Question | Who knows |
 |---|---|
 | Is the agent alive? Is it working, blocked or done? | `hc`, live |
-| What is this terminal? | Its labels in `hc`: `galaxy=1`, `slug`, `repo`, `role`, `runtime`, `account`, `branch`, and `reviews` for a verifier |
+| What is this terminal? | Its labels in `hc`: `galaxy=1`, `slug`, `repo`, `role`, `runtime`, `account`, `branch`, `worktree`, and `reviews` for a verifier |
 | How many steps are done? | The label `progress`, set by the agent itself |
 | Who started it? When was it created or closed? | `meta.json` |
 | Did it leave a report? | `report.md` is there and is not blank |
