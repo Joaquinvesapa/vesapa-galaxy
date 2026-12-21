@@ -1,8 +1,11 @@
 use serde_json::Value;
 use std::fs;
+use std::io::Read;
 use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 struct BrainCentralTestEnv {
@@ -114,6 +117,9 @@ for arg in "$@"; do
   i=$((i + 1))
   printf '%s' "$arg" > "$DIR/$(printf '%03d' "$i").arg"
 done
+if [ -n "${FAKE_HERDR_HANG:-}" ]; then
+  exec sleep 60
+fi
 if [ -n "${FAKE_HERDR_FAIL_STDERR:-}" ]; then
   printf '%s\n' "$FAKE_HERDR_FAIL_STDERR" >&2
   exit 1
@@ -1034,5 +1040,101 @@ fn test_central_validates_effort_from_config_and_cli_and_allows_empty_config() {
     assert!(
         !env.capture_dir.join("claude-args").exists(),
         "claude must not be launched on invalid CLI --effort"
+    );
+}
+
+fn run_command_bounded(mut cmd: Command, limit: Duration) -> Output {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+    let mut child = cmd.spawn().expect("spawn command");
+    let pgid = child.id();
+    let deadline = Instant::now() + limit;
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            let _ = Command::new("sh")
+                .args(["-c", r#"kill -s KILL -- "-$0" 2>/dev/null"#])
+                .arg(pgid.to_string())
+                .status();
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("command did not finish within {limit:?}");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    child.stdout.take().unwrap().read_to_end(&mut stdout).unwrap();
+    child.stderr.take().unwrap().read_to_end(&mut stderr).unwrap();
+    let status = child.wait().unwrap();
+    Output {
+        status,
+        stdout,
+        stderr,
+    }
+}
+
+#[test]
+fn test_central_times_out_when_herdr_app_hangs_and_suggests_here() {
+    let env = BrainCentralTestEnv::new();
+    assert!(env.run(&["brain", "init"]).status.success());
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_vesapa-galaxy"));
+    cmd.env("HOME", &env.real_home)
+        .env("VESAPA_GALAXY_CLAUDE_BIN", &env.fake_claude)
+        .env("VESAPA_GALAXY_HERDR_APP_BIN", &env.fake_herdr_app)
+        .env("FAKE_CAPTURE_DIR", &env.capture_dir)
+        .env("FAKE_HERDR_HANG", "1")
+        .env("VESAPA_GALAXY_HERDR_APP_TIMEOUT_MS", "300")
+        .env_remove("VESAPA_GALAXY_REAL_HOME")
+        .arg("--config-dir")
+        .arg(&env.config_dir)
+        .arg("--data-dir")
+        .arg(&env.data_dir)
+        .arg("central");
+
+    let out = run_command_bounded(cmd, Duration::from_secs(3));
+    assert!(!out.status.success(), "hung herdr-app must fail");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("did not answer within 300 ms"),
+        "expected timeout message, got: {stderr}"
+    );
+    assert!(
+        stderr.contains("--here"),
+        "timeout error must keep naming --here, got: {stderr}"
+    );
+    assert!(
+        !env.capture_dir.join("claude-args").exists(),
+        "timeout must not launch claude directly"
+    );
+
+    // Even in an interactive PTY, a timeout must fail rather than falling back to launching a
+    // second Central directly.
+    let mut pty_cmd = Command::new("script");
+    pty_cmd
+        .args(["-qec", "\"$GALAXY_BIN\" central", "/dev/null"])
+        .env("SHELL", "/bin/sh")
+        .env("GALAXY_BIN", env!("CARGO_BIN_EXE_vesapa-galaxy"))
+        .env("HOME", &env.real_home)
+        .env("VESAPA_GALAXY_CONFIG_DIR", &env.config_dir)
+        .env("VESAPA_GALAXY_DATA_DIR", &env.data_dir)
+        .env("VESAPA_GALAXY_CLAUDE_BIN", &env.fake_claude)
+        .env("VESAPA_GALAXY_HERDR_APP_BIN", &env.fake_herdr_app)
+        .env("FAKE_CAPTURE_DIR", &env.capture_dir)
+        .env("FAKE_HERDR_HANG", "1")
+        .env("VESAPA_GALAXY_HERDR_APP_TIMEOUT_MS", "300");
+
+    let pty_out = run_command_bounded(pty_cmd, Duration::from_secs(3));
+    assert!(!pty_out.status.success(), "PTY timeout must fail");
+    let screen = String::from_utf8_lossy(&pty_out.stdout);
+    assert!(
+        screen.contains("did not answer within 300 ms") && screen.contains("--here"),
+        "PTY timeout screen: {screen}"
+    );
+    assert!(
+        !env.capture_dir.join("claude-args").exists(),
+        "PTY timeout must not fall back to claude"
     );
 }
