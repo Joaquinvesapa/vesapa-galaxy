@@ -1413,6 +1413,121 @@ fn test_n2_without_metadata_a_late_refusal_says_how_to_finish_by_hand() {
     assert!(branches.trim().is_empty(), "{branches}");
 }
 
+impl Env {
+    /// What `hc label` does: any agent can do it to its own terminal.
+    fn relabel(&self, address: &str, key: &str, value: &str) {
+        let file = self.stub.join(format!("terms/{address}.json"));
+        let mut term: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        term["labels"][key] = json!(value);
+        fs::write(file, term.to_string()).unwrap();
+    }
+
+    fn label(&self, address: &str, key: &str) -> Value {
+        let file = self.stub.join(format!("terms/{address}.json"));
+        let term: Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+        term["labels"][key].clone()
+    }
+
+    fn set_meta_aside(&self, slug: &str) {
+        fs::rename(
+            self.meta_path(slug),
+            self.path(&format!("{slug}-meta-aside.json")),
+        )
+        .unwrap();
+    }
+
+    fn has_branch(&self, branch: &str) -> bool {
+        !self
+            .git(&self.repo, &["branch", "--list", branch])
+            .trim()
+            .is_empty()
+    }
+}
+
+/// Without `meta.json` only the terminal tells what the run is, and an agent can change its labels.
+#[test]
+fn test_without_metadata_labels_do_not_choose_what_close_deletes() {
+    let env = Env::new();
+    env.git(&env.repo, &["branch", "develop"]);
+    let run = env.spawn(None, "kid", &[]);
+    let other = env.spawn(None, "other", &[]);
+    assert_eq!(env.label(&run.address, "worktree"), json!(run.worktree));
+    env.set_meta_aside("kid");
+
+    // The branch label names another branch
+    env.relabel(&run.address, "branch", "develop");
+    let err = env.refused(&["close", "kid", "--delete-branch", "--force"]);
+    assert!(
+        err.contains("'orq/kid'") && err.contains("--delete-branch"),
+        "{err}"
+    );
+    assert!(env.has_branch("develop") && env.has_branch("orq/kid"));
+    assert!(env.is_live(&run.address) && run.worktree.is_dir());
+
+    // The worktree label names the worktree of another run
+    env.relabel(&run.address, "worktree", other.worktree.to_str().unwrap());
+    let err = env.refused(&["close", "kid"]);
+    assert!(err.contains("--keep-worktree"), "{err}");
+    assert!(other.worktree.is_dir() && env.is_live(&run.address));
+
+    // Closed without touching either
+    env.ok(&["close", "kid", "--keep-worktree"]);
+    assert!(env.has_branch("develop") && other.worktree.is_dir() && run.worktree.is_dir());
+    assert!(!env.is_live(&run.address) && env.is_live(&other.address));
+}
+
+/// What spawn made is still removed without `meta.json`: its own worktree and branch.
+#[test]
+fn test_without_metadata_close_removes_the_own_worktree_and_branch() {
+    let env = Env::new();
+
+    // In `.orq/`, also for a run older than the label
+    let run = env.spawn(None, "kid", &[]);
+    env.set_meta_aside("kid");
+    let file = env.stub.join(format!("terms/{}.json", run.address));
+    let mut term: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    term["labels"].as_object_mut().unwrap().remove("worktree");
+    fs::write(&file, term.to_string()).unwrap();
+    env.ok(&["close", "kid", "--delete-branch"]);
+    assert!(!run.worktree.exists() && !env.has_branch("orq/kid"));
+
+    // Where `--worktree-dir` said: its label and the folder hc started it in agree
+    let custom = env.path("custom/away");
+    let out = env.spawn_as(
+        None,
+        "away",
+        &env.repo,
+        &["--worktree-dir", custom.to_str().unwrap()],
+    );
+    let run = Run::parse(&success(out, "away"));
+    env.set_meta_aside("away");
+    env.ok(&["close", "away", "--delete-branch"]);
+    assert!(!run.worktree.exists() && !env.has_branch("orq/away"));
+}
+
+/// The commands to finish by hand follow the same rule.
+#[test]
+fn test_without_metadata_finishing_by_hand_leaves_a_relabeled_branch_alone() {
+    let env = Env::new();
+    env.git(&env.repo, &["branch", "develop"]);
+    let run = env.spawn(None, "kid", &[]);
+    env.git(&run.worktree, &["checkout", "-q", "--detach"]);
+    env.set_meta_aside("kid");
+    env.relabel(&run.address, "branch", "develop");
+    let wt = run.worktree.to_str().unwrap();
+    env.behave(
+        "exec-kill",
+        &format!("git -C '{wt}' commit -q --allow-empty -m late"),
+    );
+    let err = env.refused(&["close", "kid"]);
+    assert!(err.contains("cannot find it again"), "{err}");
+    assert!(!err.contains("branch -d develop"), "{err}");
+    assert!(err.contains("'develop'"), "{err}");
+    env.shell(&advice(&err, "-saved"));
+    env.shell(&advice(&err, "worktree remove"));
+    assert!(!run.worktree.exists() && env.has_branch("develop"));
+}
+
 #[test]
 fn test_n2_commits_of_unfinished_operations_are_saved() {
     let env = Env::new();

@@ -282,7 +282,10 @@ its terminal is gone: `close` cannot find it any more, and its worktree and bran
 `close` and `spawn` refuse, because without `hc` they cannot know what is alive.
 
 **`meta.json` is damaged.** `close` says which file it is, and gives the command to set it aside without losing it. After that, the run
-can be closed with what its labels say.
+can be closed with what its terminal says. Any agent can change its labels, so `close` then deletes only the branch `orq/<slug>`, and
+removes only the worktree `<repo>/.orq/<slug>`, or the one `--worktree-dir` gave if the `worktree` label and the folder `hc` started the
+terminal in both name it. Otherwise it refuses `--delete-branch`, or asks for `--keep-worktree`, and says why. The commands to finish by
+hand follow the same rule.
 
 ## Runs with workers of their own
 

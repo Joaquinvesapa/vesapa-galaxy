@@ -877,6 +877,15 @@ pub fn close_run(paths: &Paths, hc: &HcClient, args: &CloseArgs) -> Result<Close
             )
         })?)
     };
+    if meta.is_none() {
+        check_what_labels_name(
+            args,
+            hc_detail.as_ref(),
+            git.as_ref(),
+            repo_root.as_deref(),
+            &branch,
+        )?;
+    }
     if let Some(git) = git.as_ref() {
         nested_checkout_blockers(&tree, &args.slug, git, &mut blockers).with_context(|| {
             format!(
@@ -1315,7 +1324,68 @@ impl GitState {
     }
 }
 
-/// Without `meta.json`, `close` found the run only through its terminal, which is gone now.
+/// Without `meta.json`, the run's branch is the one its name gives. The `branch` label of its
+/// terminal can be changed by any agent.
+fn is_own_branch(slug: &str, branch: &str) -> bool {
+    branch == format!("orq/{slug}")
+}
+
+/// Without `meta.json` the run is known only by its terminal, and any agent can change its labels
+/// with `hc label`. So `close` deletes only what is the run's by its name or by where `hc` started
+/// it: the branch `orq/<slug>`, and the worktree `<repo>/.orq/<slug>` or (for `--worktree-dir`) a
+/// linked worktree that both the `worktree` label and the terminal's starting folder name. `hc`
+/// keeps that folder as `hc run --cwd` gave it, whatever the agent does afterwards.
+fn check_what_labels_name(
+    args: &CloseArgs,
+    detail: Option<&HcTerminalDetail>,
+    git: Option<&GitState>,
+    repo_root: Option<&Path>,
+    branch: &str,
+) -> Result<()> {
+    let slug = &args.slug;
+    if args.delete_branch && !is_own_branch(slug, branch) {
+        bail!(
+            "refusing to close '{slug}' with --delete-branch: it has no meta.json, and the label of its terminal names branch '{branch}', not 'orq/{slug}'; any agent can change that label, so close without --delete-branch, and delete the branch by hand if it really is the run's"
+        );
+    }
+    let Some(git @ GitState::Worktree { path, entry, .. }) = git else {
+        return Ok(());
+    };
+    if git.worktree_is_gone() {
+        return Ok(());
+    }
+    let own = worktree::canonical(path);
+    let expected = repo_root.map(|rr| rr.join(".orq").join(slug));
+    if expected
+        .as_deref()
+        .is_some_and(|e| worktree::canonical(e) == own)
+    {
+        return Ok(());
+    }
+    let names_it = |p: Option<&str>| p.is_some_and(|p| worktree::canonical(Path::new(p)) == own);
+    let linked = matches!(entry, Some((i, _)) if *i > 0);
+    if linked
+        && names_it(
+            detail
+                .and_then(|d| d.labels.get("worktree"))
+                .map(String::as_str),
+        )
+        && names_it(detail.and_then(|d| d.cwd.as_deref()))
+    {
+        return Ok(());
+    }
+    bail!(
+        "refusing to close '{slug}': it has no meta.json, and {} is neither {} nor a linked worktree named by both the label and the starting folder of its terminal; any agent can change that label, so pass --keep-worktree to close the run and leave that folder alone",
+        path.display(),
+        expected.map_or_else(
+            || format!("<repo>/.orq/{slug}"),
+            |e| e.display().to_string()
+        )
+    )
+}
+
+/// Without `meta.json`, `close` found the run only through its terminal, which is gone now. The
+/// worktree passed [`check_what_labels_name`]; a branch that is not the run's own is left alone.
 fn finish_by_hand(
     slug: &str,
     worktree: Option<&Path>,
@@ -1325,6 +1395,23 @@ fn finish_by_hand(
     let lead = format!(
         "; '{slug}' has no meta.json and its terminal is gone, so `close` cannot find it again: save its work as said below, then"
     );
+    if !is_own_branch(slug, branch) {
+        let left = format!(
+            "; the label of its terminal names branch '{branch}', not 'orq/{slug}', so that branch is left alone"
+        );
+        return match (worktree, repo_root) {
+            (Some(wt), Some(rr)) => format!(
+                "{lead} remove its worktree with `git -C {} worktree remove {}`{left}",
+                quote(rr),
+                quote(wt)
+            ),
+            (Some(wt), None) => format!(
+                "{lead} remove its worktree {} with `git worktree remove`{left}",
+                wt.display()
+            ),
+            _ => format!("{lead} check its worktree and branch by hand{left}"),
+        };
+    }
     match (worktree, repo_root) {
         (Some(wt), Some(rr)) => format!(
             "{lead} remove its worktree and branch with `git -C {rr} worktree remove {wt} && git -C {rr} branch -d {branch}`",

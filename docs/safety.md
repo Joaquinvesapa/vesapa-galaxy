@@ -135,6 +135,18 @@ Commits in no branch are easy to have without noticing: an agent in the middle o
 detached `HEAD`, or with a ref of its own worktree (`refs/worktree/...`). Git deletes their last reference together with the worktree. The message gives the command that saves them in a new branch,
 such as `orq/login-flow-saved`.
 
+### Without `meta.json`
+
+A run whose `meta.json` was set aside is known only by its terminal, and any agent can change the labels of its own terminal with
+`hc label`. So `close` trusts only what belongs to the run by its name or by where `hc` started it:
+
+- `--delete-branch` deletes only the branch `orq/<slug>`. If the `branch` label names another one, `close` refuses `--delete-branch`.
+- The worktree is removed only if it is `<repo>/.orq/<slug>`, or, for one made with `--worktree-dir`, a linked worktree of that repository
+  that both the `worktree` label and the folder the terminal was started in name. `hc` keeps that folder as it was when the terminal
+  started, whatever the agent does later. Otherwise `close` refuses and asks for `--keep-worktree`.
+
+The commands to finish by hand, after a late refusal, follow the same rule: a branch that is not `orq/<slug>` is left alone.
+
 ### Who decides
 
 `close` also refuses when the caller may not close that run, when `hc` does not answer, and when `meta.json` is damaged. It checks the caller
