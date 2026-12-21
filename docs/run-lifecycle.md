@@ -246,8 +246,8 @@ still there until the new agent writes over it. A new name avoids the confusion.
 ## When something fails
 
 **`spawn` fails while creating.** It undoes what it did, in the opposite order: it ends the terminal it started (by its address, so it cannot end
-another one), removes the worktree and the branch, and deletes the folder of the run if it created it. It holds `.worktrees.lock` meanwhile,
-and if Git cannot remove the worktree, it deletes the folder and makes Git forget that worktree alone: never `git worktree prune`, which
+another one), removes the worktree and the branch, and deletes the folder of the run if it created it. It holds `.worktrees.lock` meanwhile
+(if it cannot take it, it keeps the worktree, the branch and the folder of the run, and the error says so), and if Git cannot remove the worktree, it deletes the folder and makes Git forget that worktree alone: never `git worktree prune`, which
 would also forget any other worktree whose folder is away at that moment.
 
 `hc run` can fail after starting the terminal, for example when its answer cannot be read. Then `spawn` has no address, so before removing

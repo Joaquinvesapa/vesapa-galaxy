@@ -254,6 +254,8 @@ struct RollbackGuard<'a> {
     created_run_dir: bool,
     /// Address of the launched terminal. Not its name: that could be another terminal's address.
     launched: Option<String>,
+    /// Why the worktree, branch and run folder must stay, and what to do about them.
+    keep: Option<String>,
     armed: bool,
 }
 
@@ -283,25 +285,32 @@ impl<'a> RollbackGuard<'a> {
                 }
                 Ok(())
             });
-        match ended {
-            Ok(()) => err,
-            Err(why) => {
-                self.created_worktree = false;
-                self.created_run_dir = false;
-                err.context(format!(
-                    "kept its worktree {}, branch '{}' and run folder {}, since a terminal of '{slug}' may still be running there ({why:#}); check `{} ls --all --label slug={slug}`, end it, then remove them",
-                    self.worktree.display(),
-                    self.branch,
-                    self.run_dir.display(),
-                    self.hc.bin()
-                ))
-            }
+        if let Err(why) = ended {
+            self.keep = Some(format!(
+                "a terminal of '{slug}' may still be running there ({why:#}); check `{} ls --all --label slug={slug}`, end it, then remove them",
+                self.hc.bin()
+            ));
+        }
+        self.fail(err)
+    }
+
+    /// Undoes the spawn and adds to `err` what it had to keep.
+    fn fail(&mut self, err: anyhow::Error) -> anyhow::Error {
+        match self.rollback() {
+            Some(reason) => err.context(format!(
+                "kept its worktree {}, branch '{}' and run folder {}, since {reason}",
+                self.worktree.display(),
+                self.branch,
+                self.run_dir.display(),
+            )),
+            None => err,
         }
     }
 
-    fn rollback(&mut self) {
+    /// Returns why the worktree, branch and run folder were kept, if they were.
+    fn rollback(&mut self) -> Option<String> {
         if !self.armed {
-            return;
+            return None;
         }
         self.armed = false;
 
@@ -310,9 +319,24 @@ impl<'a> RollbackGuard<'a> {
             let _ = self.hc.rm(address);
         }
 
+        // Git fails if a worktree disappears while another command looks at them all
+        let worktrees_lock = match self.keep {
+            Some(_) => None,
+            None => match RunLock::worktrees(self.paths) {
+                Ok(lock) => Some(lock),
+                Err(why) => {
+                    self.keep = Some(format!(
+                        "`.worktrees.lock` cannot be taken ({why:#}), and removing a worktree without it may break another command that looks at them; remove them once it can"
+                    ));
+                    None
+                }
+            },
+        };
+        if self.keep.is_some() {
+            return self.keep.take();
+        }
+
         if self.created_worktree {
-            // Git fails if a worktree disappears while another command looks at them all
-            let _worktrees_lock = RunLock::worktrees(self.paths);
             if worktree::remove(&self.repo_root, &self.worktree, true).is_err() {
                 // Without its folder git only forgets this one, while `git worktree prune` would
                 // forget every worktree whose folder is away right now
@@ -327,15 +351,18 @@ impl<'a> RollbackGuard<'a> {
                 .status();
         }
 
+        drop(worktrees_lock);
+
         if self.created_run_dir {
             let _ = fs::remove_dir_all(&self.run_dir);
         }
+        None
     }
 }
 
 impl Drop for RollbackGuard<'_> {
     fn drop(&mut self) {
-        self.rollback();
+        let _ = self.rollback();
     }
 }
 
@@ -528,11 +555,12 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
         created_worktree: true,
         created_run_dir: false,
         launched: None,
+        keep: None,
         armed: true,
     };
 
     // 7. Create runs/<slug> (0700) and runs/<slug>/tmp (0700) and render prompt.md (0600)
-    let created_run_dir = prepare_run_dirs(paths, &run_dir)?;
+    let created_run_dir = prepare_run_dirs(paths, &run_dir).map_err(|err| rollback.fail(err))?;
     rollback.created_run_dir = created_run_dir;
 
     let tmp_dir = run_dir.join("tmp");
@@ -565,7 +593,8 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
         review: review_ctx,
     });
 
-    write_file_atomic_0600(&prompt_file, prompt_text.as_bytes())?;
+    write_file_atomic_0600(&prompt_file, prompt_text.as_bytes())
+        .map_err(|err| rollback.fail(err))?;
 
     // 8. Build child command argv and call hc.run_bg
     let agy_settings = match resolved_account.as_deref() {
@@ -663,9 +692,10 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
         tmp_dir,
     };
 
-    let meta_bytes =
-        serde_json::to_vec_pretty(&meta).context("failed to serialize run metadata")?;
-    write_file_atomic_0600(&meta_file, &meta_bytes)?;
+    let meta_bytes = serde_json::to_vec_pretty(&meta).context("failed to serialize run metadata");
+    meta_bytes
+        .and_then(|bytes| write_file_atomic_0600(&meta_file, &bytes))
+        .map_err(|err| rollback.fail(err))?;
 
     // Child is live and metadata is durably persisted; disarm rollback.
     rollback.disarm();

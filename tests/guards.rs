@@ -1824,6 +1824,28 @@ fn test_rollback_ends_a_terminal_whose_launch_was_not_confirmed() {
     assert_eq!(fs::read_dir(env.stub.join("terms")).unwrap().count(), 1);
 }
 
+/// Without the lock, removing a worktree could break another command that is looking at them.
+#[test]
+fn test_rollback_without_the_worktrees_lock_keeps_everything() {
+    let env = Env::new();
+    let lock = env.path("data/locks/.worktrees.lock");
+    env.behave(
+        "exec-run",
+        &format!("rm -f '{0}' && mkdir '{0}'", lock.display()),
+    );
+    let meta = env.path("data/runs/kid/meta.json");
+    env.behave("block-meta", meta.to_str().unwrap());
+    let err = refused(env.spawn_as(None, "kid", &env.repo, &[]), "no lock");
+    assert!(err.contains("kept its worktree"), "{err}");
+    assert!(err.contains(".worktrees.lock"), "{err}");
+    assert!(env.repo.join(".orq/kid").is_dir());
+    let branches = env.git(&env.repo, &["branch", "--list", "orq/kid"]);
+    assert!(branches.contains("orq/kid"), "{branches}");
+    assert!(env.path("data/runs/kid").is_dir());
+    // The terminal it started is ended all the same
+    assert_eq!(fs::read_dir(env.stub.join("terms")).unwrap().count(), 0);
+}
+
 /// Git fails if a worktree disappears while it looks at them all, so this tool takes turns.
 #[test]
 fn test_closes_take_turns_to_look_at_worktrees_and_to_remove_them() {
