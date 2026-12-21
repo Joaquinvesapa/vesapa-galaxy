@@ -2,6 +2,7 @@
 name = "vesapa-galaxy"
 version = "0.2.0"
 edition = "2024"
+rust-version = "1.89"
 license = "MIT"
 description = "No-daemon CLI orchestrator of orchestrators over herdr-core (hc), Claude Code, and Antigravity (agy)"
 
