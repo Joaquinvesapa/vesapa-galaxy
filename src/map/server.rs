@@ -1,13 +1,13 @@
 use crate::hc::HcClient;
 use crate::map::assets::asset_for_path;
 use crate::map::http::{
-    COOKIE_NAME, HttpRequest, ParseError, constant_time_eq, has_valid_cookie, is_json_content_type,
+    HttpRequest, ParseError, constant_time_eq, cookie_name, has_valid_cookie, is_json_content_type,
     query_token, read_request_with_timeout, validate_host, validate_origin, write_json,
     write_plain_error, write_response, write_sse_headers,
 };
 use crate::map::names::NameBook;
 use crate::map::open::{open_map_window, open_worker_terminal};
-use crate::map::{MapArgs, MapState, collect_map_state_with_timeout};
+use crate::map::{MapArgs, MapState, RefreshCache, collect_map_state_cached};
 use crate::paths::Paths;
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -15,7 +15,7 @@ use serde_json::json;
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -33,6 +33,8 @@ const RESPONSE_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const REJECT_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
 const STARTUP_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_HC_RETRY_BACKOFF: Duration = Duration::from_secs(15);
+/// The longest a refresh waits for `hc events` to be quiet.
+const MAX_DEBOUNCE_WAIT: Duration = Duration::from_secs(2);
 
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -358,8 +360,9 @@ pub fn serve_map(paths: &Paths, args: &MapArgs) -> Result<()> {
 
     let hc = HcClient::new(args.hc_bin.clone());
     let mut names = NameBook::load(paths);
+    let mut cache = RefreshCache::default();
     let (initial_state, initial_json, initial_version, initial_available) =
-        match collect_map_state_with_timeout(paths, &hc, timings.hc_snapshot_timeout) {
+        match collect_map_state_cached(paths, &hc, timings.hc_snapshot_timeout, &mut cache) {
             Ok(mut state) => {
                 names.apply(&mut state);
                 match serde_json::to_string(&state) {
@@ -432,14 +435,22 @@ pub fn serve_map(paths: &Paths, args: &MapArgs) -> Result<()> {
         run_hc_events_supervisor(sup_ctx, sup_refresh, sup_hc_child, &sup_hc_bin, sup_retry);
     });
 
-    // Thread 2: refresher (250ms debounce on hc change lines + 5s periodic poll).
+    // Thread 2: refresher (250 ms of quiet after hc change lines, 2 s at most, + 5 s periodic poll).
     let ref_ctx = Arc::clone(&ctx);
     let ref_pair = Arc::clone(&refresh_pair);
     let ref_paths = paths.clone();
     let ref_hc = hc.clone();
     let ref_timings = timings.clone();
     let refresher_handle = thread::spawn(move || {
-        run_state_refresher(ref_ctx, ref_pair, &ref_paths, &ref_hc, names, &ref_timings);
+        run_state_refresher(
+            ref_ctx,
+            ref_pair,
+            &ref_paths,
+            &ref_hc,
+            names,
+            cache,
+            &ref_timings,
+        );
     });
 
     // Main accept & lifecycle loop.
@@ -448,20 +459,11 @@ pub fn serve_map(paths: &Paths, args: &MapArgs) -> Result<()> {
             break;
         }
 
-        {
-            let st = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
-            if st.active_clients == 0 {
-                if st.ever_connected {
-                    if st
-                        .last_disconnect
-                        .is_some_and(|t| t.elapsed() >= timings.idle_timeout)
-                    {
-                        break;
-                    }
-                } else if st.started_at.elapsed() >= timings.startup_timeout {
-                    break;
-                }
-            }
+        if is_idle_for_good(
+            &ctx.shared.lock().unwrap_or_else(|e| e.into_inner()),
+            &timings,
+        ) {
+            break;
         }
 
         match listener.accept() {
@@ -521,6 +523,21 @@ pub fn serve_map(paths: &Paths, args: &MapArgs) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// No window is connected and none is on its way. `last_disconnect` is also set by every token
+/// exchange (a new window, or the reuse check of `vesapa-galaxy map`), so a window that is about to
+/// connect always gets the whole idle time.
+fn is_idle_for_good(st: &SharedState, timings: &ServerTimings) -> bool {
+    if st.active_clients > 0 {
+        return false;
+    }
+    if st.ever_connected {
+        st.last_disconnect
+            .is_some_and(|t| t.elapsed() >= timings.idle_timeout)
+    } else {
+        st.last_disconnect.unwrap_or(st.started_at).elapsed() >= timings.startup_timeout
+    }
 }
 
 fn run_hc_events_supervisor(
@@ -700,6 +717,7 @@ fn run_state_refresher(
     paths: &Paths,
     hc: &HcClient,
     mut names: NameBook,
+    mut cache: RefreshCache,
     timings: &ServerTimings,
 ) {
     let (ref lock, ref cv) = *refresh_pair;
@@ -722,24 +740,15 @@ fn run_state_refresher(
             deb
         };
 
-        if need_debounce {
-            // Wait ~250ms to coalesce rapid bursts of `hc events` change lines.
-            let sig = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let (mut sig, _) = cv
-                .wait_timeout_while(sig, timings.debounce, |s| !s.shutdown && !s.immediate)
-                .unwrap_or_else(|e| e.into_inner());
-            if sig.shutdown {
-                break;
-            }
-            sig.dirty = false;
-            sig.immediate = false;
+        if need_debounce && wait_for_quiet(lock, cv, timings.debounce) {
+            break;
         }
 
         if is_shutdown(&ctx) {
             break;
         }
 
-        match collect_map_state_with_timeout(paths, hc, timings.hc_snapshot_timeout) {
+        match collect_map_state_cached(paths, hc, timings.hc_snapshot_timeout, &mut cache) {
             Ok(mut new_state) => {
                 names.apply(&mut new_state);
                 let Ok(new_json) = serde_json::to_string(&new_state) else {
@@ -776,6 +785,35 @@ fn run_state_refresher(
             }
         }
     }
+}
+
+/// Debounce: waits until `hc events` has been quiet for `debounce`, so a burst of change lines
+/// gives one refresh, but never longer than [`MAX_DEBOUNCE_WAIT`] in all, so a stream that never
+/// stops still refreshes. Returns true on shutdown.
+fn wait_for_quiet(lock: &Mutex<RefreshSignal>, cv: &Condvar, debounce: Duration) -> bool {
+    let started = Instant::now();
+    let limit = MAX_DEBOUNCE_WAIT.max(debounce);
+    let mut sig = lock.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        let left = limit.saturating_sub(started.elapsed());
+        if sig.shutdown || sig.immediate || left.is_zero() {
+            break;
+        }
+        let (next, res) = cv
+            .wait_timeout_while(sig, debounce.min(left), |s| {
+                !s.shutdown && !s.immediate && !s.dirty
+            })
+            .unwrap_or_else(|e| e.into_inner());
+        sig = next;
+        if res.timed_out() {
+            break;
+        }
+        // Another line: start the quiet time again.
+        sig.dirty = false;
+    }
+    sig.dirty = false;
+    sig.immediate = false;
+    sig.shutdown
 }
 
 fn reject_connection_limit(mut stream: TcpStream) {
@@ -856,8 +894,16 @@ fn handle_connection(mut stream: TcpStream, ctx: &Arc<ServerContext>) {
         if let Some(tok) = query_token(&req)
             && constant_time_eq(tok.as_bytes(), ctx.token.as_bytes())
         {
+            {
+                // A window is on its way: give it the whole idle time to connect its stream.
+                let mut st = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
+                if st.active_clients == 0 {
+                    st.last_disconnect = Some(Instant::now());
+                }
+            }
             let cookie = format!(
-                "{COOKIE_NAME}={}; Path=/; HttpOnly; SameSite=Strict",
+                "{}={}; Path=/; HttpOnly; SameSite=Strict",
+                cookie_name(ctx.port),
                 ctx.token
             );
             let _ = write_response(
@@ -875,7 +921,7 @@ fn handle_connection(mut stream: TcpStream, ctx: &Arc<ServerContext>) {
     }
 
     // Every other route (including `/`, assets, `/events`, `/open`) requires the auth cookie.
-    if !has_valid_cookie(&req, &ctx.token) {
+    if !has_valid_cookie(&req, &cookie_name(ctx.port), &ctx.token) {
         let _ = write_plain_error(&mut stream, 403, "Forbidden", &[], "forbidden\n");
         return;
     }
@@ -973,6 +1019,38 @@ fn handle_sse(stream: &mut TcpStream, ctx: &Arc<ServerContext>) {
         ctx: Arc::clone(ctx),
     };
 
+    // Without the watcher (no clone), the next failed write still ends the stream.
+    let gone = Arc::new(AtomicBool::new(false));
+    if let Ok(reader) = stream.try_clone() {
+        let ctx = Arc::clone(ctx);
+        let gone = Arc::clone(&gone);
+        thread::spawn(move || watch_client_leaves(reader, &ctx, &gone));
+    }
+    stream_events(stream, ctx, &gone);
+    // Wakes the watcher, which holds a clone of the socket.
+    let _ = stream.shutdown(Shutdown::Both);
+}
+
+/// Reads the socket of an event stream until the browser closes it, then wakes the stream so the
+/// server learns at once that the window is gone, not one heartbeat later when a write fails.
+fn watch_client_leaves(mut reader: TcpStream, ctx: &ServerContext, gone: &AtomicBool) {
+    let _ = reader.set_read_timeout(None);
+    let mut buf = [0u8; 256];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    gone.store(true, Ordering::SeqCst);
+    // Under the lock, so the stream cannot miss the wake between its check and its wait.
+    let _st = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
+    ctx.shared_cv.notify_all();
+}
+
+fn stream_events(stream: &mut TcpStream, ctx: &ServerContext, gone: &AtomicBool) {
     let mut last_state_version: u64 = 0;
     let mut last_source_version: u64 = 0;
     let mut sent_initial_source = false;
@@ -980,7 +1058,7 @@ fn handle_sse(stream: &mut TcpStream, ctx: &Arc<ServerContext>) {
     loop {
         let (state_payload, source_payload, should_heartbeat) = {
             let st = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
-            if st.shutdown {
+            if st.shutdown || gone.load(Ordering::SeqCst) {
                 break;
             }
 
@@ -1009,7 +1087,7 @@ fn handle_sse(stream: &mut TcpStream, ctx: &Arc<ServerContext>) {
                     .shared_cv
                     .wait_timeout(st, ctx.heartbeat_interval)
                     .unwrap_or_else(|e| e.into_inner());
-                if st.shutdown {
+                if st.shutdown || gone.load(Ordering::SeqCst) {
                     break;
                 }
                 let has_state = st.state_version != last_state_version && st.state_json.is_some();
@@ -1373,6 +1451,6 @@ fn probe_server(port: u16, token: &str) -> bool {
     };
     let head = String::from_utf8_lossy(&buf[..n]);
     head.starts_with("HTTP/1.1 302 ")
-        && head.contains(&format!("Set-Cookie: {COOKIE_NAME}="))
+        && head.contains(&format!("Set-Cookie: {}=", cookie_name(port)))
         && head.contains("Location: /")
 }

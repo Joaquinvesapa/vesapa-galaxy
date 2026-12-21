@@ -1697,3 +1697,198 @@ fn test_map_verifiers_expose_reviews_and_receive_probe_aliases() {
         serde_json::json!([2, 4])
     );
 }
+
+/// Starts a map server on a free port with `env` and returns `(port, pid, token)`.
+fn start_server(tmp: &Path, hc: &Path, env: &[(&str, &str)]) -> (u16, u32, String) {
+    let port = free_port();
+    let mut cmd = map_cmd(tmp, hc);
+    for (key, value) in env {
+        cmd.env(key, value);
+    }
+    cmd.arg("--port").arg(port.to_string()).arg("--no-open");
+    let out = run_output(cmd);
+    assert!(
+        out.status.success(),
+        "map launch failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rec = read_server_record(tmp);
+    (
+        port,
+        rec["pid"].as_u64().unwrap() as u32,
+        rec["token"].as_str().unwrap().to_string(),
+    )
+}
+
+fn quiet_hc(tmp: &Path) -> PathBuf {
+    write_executable(
+        tmp,
+        "stub-hc-quiet",
+        "#!/usr/bin/env sh\nprintf '%s\\n' '{\"seq\":1,\"terminals\":[]}'\nexec sleep 60\n",
+    )
+}
+
+#[test]
+fn test_map_reuse_and_token_exchange_restart_the_idle_clock() {
+    let tmp = TempDir::new().unwrap();
+    let hc = quiet_hc(tmp.path());
+    let (port, pid, token) = start_server(
+        tmp.path(),
+        &hc,
+        &[
+            ("VESAPA_GALAXY_MAP_IDLE_MS", "3000"),
+            ("VESAPA_GALAXY_MAP_STARTUP_MS", "15000"),
+            ("VESAPA_GALAXY_MAP_HEARTBEAT_MS", "100"),
+        ],
+    );
+    let _guard = PidCleanupGuard { pid };
+    let (_resp, cookie) = exchange_token_for_cookie(port, &token);
+
+    // The last window closes; 2 s later (of an idle time of 3 s) `vesapa-galaxy map` reuses the server.
+    let mut sse = connect_sse(port, &cookie);
+    assert!(read_sse_frame(&mut sse, Duration::from_secs(3)).is_some());
+    drop(sse);
+    let closed = Instant::now();
+    thread::sleep(Duration::from_millis(2000));
+    let mut reuse = map_cmd(tmp.path(), &hc);
+    reuse.arg("--port").arg(port.to_string()).arg("--no-open");
+    assert!(run_output(reuse).status.success());
+    assert_eq!(
+        read_server_record(tmp.path())["pid"].as_u64(),
+        Some(pid as u64)
+    );
+
+    // The page takes its time to connect: the server must still be there 3.8 s after the window closed.
+    thread::sleep(Duration::from_millis(3800).saturating_sub(closed.elapsed()));
+    assert!(
+        proc_alive(pid),
+        "server exited {:?} after the last window closed although it was reused 2 s after",
+        closed.elapsed()
+    );
+    let mut sse = connect_sse(port, &cookie);
+    assert!(read_sse_frame(&mut sse, Duration::from_secs(3)).is_some());
+    drop(sse);
+
+    // Same with only the token exchange `GET /?k=`, which is what the new window does first.
+    let closed = Instant::now();
+    thread::sleep(Duration::from_millis(2000));
+    let (resp, _) = exchange_token_for_cookie(port, &token);
+    assert!(resp.starts_with("HTTP/1.1 302 "), "{resp}");
+    thread::sleep(Duration::from_millis(3800).saturating_sub(closed.elapsed()));
+    assert!(
+        proc_alive(pid),
+        "server exited {:?} after the last window closed although the token was exchanged 2 s after",
+        closed.elapsed()
+    );
+    let mut sse = connect_sse(port, &cookie);
+    assert!(read_sse_frame(&mut sse, Duration::from_secs(3)).is_some());
+}
+
+#[test]
+fn test_map_server_notices_a_closed_stream_at_once() {
+    let tmp = TempDir::new().unwrap();
+    let hc = quiet_hc(tmp.path());
+    // The default heartbeat (10 s): the end of the stream must not wait for it.
+    let (port, pid, token) = start_server(
+        tmp.path(),
+        &hc,
+        &[
+            ("VESAPA_GALAXY_MAP_IDLE_MS", "300"),
+            ("VESAPA_GALAXY_MAP_STARTUP_MS", "15000"),
+        ],
+    );
+    let _guard = PidCleanupGuard { pid };
+    let (_resp, cookie) = exchange_token_for_cookie(port, &token);
+    let mut sse = connect_sse(port, &cookie);
+    assert!(read_sse_frame(&mut sse, Duration::from_secs(3)).is_some());
+    drop(sse);
+    let closed = Instant::now();
+    assert!(
+        wait_until(Duration::from_secs(3), || !proc_alive(pid)),
+        "server still alive {:?} after its only window closed (idle time 300 ms)",
+        closed.elapsed()
+    );
+}
+
+#[test]
+fn test_map_cookie_name_carries_the_port() {
+    let tmp = TempDir::new().unwrap();
+    let hc = quiet_hc(tmp.path());
+    let (port, pid, token) = start_server(
+        tmp.path(),
+        &hc,
+        &[("VESAPA_GALAXY_MAP_STARTUP_MS", "15000")],
+    );
+    let _guard = PidCleanupGuard { pid };
+    let (_resp, cookie) = exchange_token_for_cookie(port, &token);
+    assert_eq!(cookie, format!("vesapa_galaxy_map_{port}={token}"));
+
+    // The cookie of a server on another port, even with the right token, is not ours.
+    let other = format!(
+        "GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: vesapa_galaxy_map_{}={token}\r\nConnection: close\r\n\r\n",
+        port.wrapping_add(1)
+    );
+    let resp = send_raw_http(port, other.as_bytes());
+    assert!(resp.starts_with("HTTP/1.1 403 "), "{resp}");
+    let ours = format!(
+        "GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"
+    );
+    let resp = send_raw_http(port, ours.as_bytes());
+    assert!(resp.starts_with("HTTP/1.1 200 "), "{resp}");
+}
+
+#[test]
+fn test_map_burst_of_hc_lines_gives_one_refresh() {
+    let tmp = TempDir::new().unwrap();
+    let calls = tmp.path().join("hc-calls.log");
+    let go = tmp.path().join("go");
+    // Every `hc events` logs itself and prints its snapshot. When `go` appears, the long stream
+    // prints 15 change lines 50 ms apart: one burst of 750 ms.
+    let hc = write_executable(
+        tmp.path(),
+        "stub-hc-burst",
+        &format!(
+            r#"#!/usr/bin/env sh
+echo call >> "{calls}"
+printf '%s\n' '{{"seq":1,"terminals":[]}}'
+while [ ! -f "{go}" ]; do sleep 0.02; done
+i=0
+while [ $i -lt 15 ]; do
+  printf '%s\n' '{{"seq":2}}'
+  i=$((i + 1))
+  sleep 0.05
+done
+exec sleep 60
+"#,
+            calls = calls.display(),
+            go = go.display()
+        ),
+    );
+    let (_port, pid, _token) = start_server(
+        tmp.path(),
+        &hc,
+        &[
+            ("VESAPA_GALAXY_MAP_STARTUP_MS", "15000"),
+            ("VESAPA_GALAXY_MAP_POLL_MS", "60000"),
+            ("VESAPA_GALAXY_MAP_DEBOUNCE_MS", "250"),
+        ],
+    );
+    let _guard = PidCleanupGuard { pid };
+    let count = || {
+        fs::read_to_string(&calls)
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    };
+    // The first snapshot, the long stream and the refresh of its first line.
+    assert!(wait_until(Duration::from_secs(5), || count() >= 3));
+    thread::sleep(Duration::from_millis(500));
+    let before = count();
+
+    fs::write(&go, "").unwrap();
+    thread::sleep(Duration::from_millis(2500));
+    let refreshes = count() - before;
+    assert_eq!(
+        refreshes, 1,
+        "a burst of 15 lines in 750 ms gave {refreshes} refreshes"
+    );
+}

@@ -345,10 +345,8 @@ test("state ranking, ask labels, reason filtering, nicknames, central, and local
   assert.equal(panelDisconnected.includes("data-open-terminal"), false);
 });
 
-test("live page switches document.title on disconnect and restores it on reconnect", () => {
-  assert.equal(Galaxy.liveTitle(false), "Galaxia de agentes");
-  assert.equal(Galaxy.liveTitle(true), "Galaxia sin conexión");
-
+// Mounts the live page on a minimal DOM with a fake EventSource.
+function mountLive() {
   // Minimal DOM + EventSource harness to exercise connectEvents -> updateNotice -> document.title.
   const makeNode = (cls = "") => {
     const classes = new Set(cls.split(/\s+/).filter(Boolean));
@@ -469,6 +467,14 @@ test("live page switches document.title on disconnect and restores it on reconne
   vm.runInNewContext(src, sandbox, { filename: GALAXY_JS_PATH });
   sandbox.Galaxy.mount({ id: "01", render() { return {}; } });
 
+  return { doc, notice, es: esInstance };
+}
+
+test("live page switches document.title on disconnect and restores it on reconnect", () => {
+  assert.equal(Galaxy.liveTitle(false), "Galaxia de agentes");
+  assert.equal(Galaxy.liveTitle(true), "Galaxia sin conexión");
+
+  const { doc, notice, es: esInstance } = mountLive();
   assert.equal(doc.title, "Galaxia de agentes");
   assert.equal(esInstance.url, "/events");
 
@@ -497,6 +503,54 @@ test("live page switches document.title on disconnect and restores it on reconne
   });
   assert.equal(doc.title, "Galaxia de agentes");
   assert.equal(notice.hidden, true);
+});
+
+test("a stream closed for good asks to run vesapa-galaxy map again", () => {
+  const { doc, notice, es } = mountLive();
+  // While EventSource retries (CONNECTING), the page waits for the server.
+  es.readyState = 0;
+  es.emit("error");
+  assert.equal(doc.title, "Galaxia sin conexión");
+  assert.ok(notice.innerHTML.includes("Sin conexión. Volvé a abrirla con"));
+  es.emit("open");
+  assert.equal(notice.hidden, true);
+
+  // A non-200 answer (the 403 of a server that restarted) closes it for good (CLOSED).
+  es.readyState = 2;
+  es.emit("error");
+  assert.equal(doc.title, "Galaxia sin conexión");
+  assert.equal(notice.hidden, false);
+  assert.ok(
+    notice.innerHTML.includes("Corré <code>vesapa-galaxy map</code> de nuevo"),
+    notice.innerHTML,
+  );
+});
+
+test("opening a terminal gives up after its time limit", async () => {
+  let seen = null;
+  const never = (url, opts) =>
+    new Promise((_, reject) => {
+      seen = { url, opts };
+      opts.signal.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })));
+    });
+  const started = Date.now();
+  await assert.rejects(Galaxy.postJson("/open", { slug: "login-flow" }, 50, never), { name: "AbortError" });
+  assert.ok(Date.now() - started < 1000, "it waited too long");
+  assert.equal(seen.url, "/open");
+  assert.equal(seen.opts.method, "POST");
+  assert.equal(seen.opts.headers["Content-Type"], "application/json");
+  assert.equal(seen.opts.body, JSON.stringify({ slug: "login-flow" }));
+
+  // A body that never ends is also cut by the same limit.
+  const slowBody = (url, opts) =>
+    Promise.resolve({
+      ok: true,
+      json: () => new Promise((_, reject) => opts.signal.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })))),
+    });
+  await assert.rejects(Galaxy.postJson("/open", { slug: "login-flow" }, 50, slowBody), { name: "AbortError" });
+
+  const fine = async () => ({ ok: true, json: async () => ({ ok: true }) });
+  assert.deepEqual(await Galaxy.postJson("/open", { slug: "login-flow" }, 50, fine), { ok: true, body: { ok: true } });
 });
 
 test("prototype property names in ask, state, role, or mark never render native code", () => {
