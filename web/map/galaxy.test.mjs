@@ -505,6 +505,27 @@ test("live page switches document.title on disconnect and restores it on reconne
   assert.equal(notice.hidden, true);
 });
 
+test("a stream closed for good asks to run vesapa-galaxy map again", () => {
+  const { doc, notice, es } = mountLive();
+  // While EventSource retries (CONNECTING), the page waits for the server.
+  es.readyState = 0;
+  es.emit("error");
+  assert.equal(doc.title, "Galaxia sin conexión");
+  assert.ok(notice.innerHTML.includes("Sin conexión. Volvé a abrirla con"));
+  es.emit("open");
+  assert.equal(notice.hidden, true);
+
+  // A non-200 answer (the 403 of a server that restarted) closes it for good (CLOSED).
+  es.readyState = 2;
+  es.emit("error");
+  assert.equal(doc.title, "Galaxia sin conexión");
+  assert.equal(notice.hidden, false);
+  assert.ok(
+    notice.innerHTML.includes("Corré <code>vesapa-galaxy map</code> de nuevo"),
+    notice.innerHTML,
+  );
+});
+
 test("opening a terminal gives up after its time limit", async () => {
   let seen = null;
   const never = (url, opts) =>

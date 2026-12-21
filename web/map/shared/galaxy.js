@@ -227,6 +227,7 @@
     liveScene: null,
     sourceUnavailable: false,
     disconnected: false,
+    ended: false, // the stream was refused (a server that restarted): EventSource never retries
     openError: "",
     opening: false,
   };
@@ -507,7 +508,9 @@
     if (!notice) return;
     if (S.disconnected) {
       notice.className = "notice notice-err";
-      notice.innerHTML = 'Sin conexión. Volvé a abrirla con <code>vesapa-galaxy map</code>';
+      notice.innerHTML = S.ended
+        ? 'Esta ventana perdió la conexión para siempre. Corré <code>vesapa-galaxy map</code> de nuevo'
+        : 'Sin conexión. Volvé a abrirla con <code>vesapa-galaxy map</code>';
       notice.hidden = false;
     } else if (S.sourceUnavailable) {
       notice.className = "notice notice-warn";
@@ -1479,8 +1482,10 @@
     });
     es.addEventListener("error", () => {
       first = true;
-      if (!S.disconnected) {
+      const ended = es.readyState === 2; // EventSource.CLOSED: refused, it will not retry
+      if (!S.disconnected || S.ended !== ended) {
         S.disconnected = true;
+        S.ended = ended;
         update();
       }
     });
