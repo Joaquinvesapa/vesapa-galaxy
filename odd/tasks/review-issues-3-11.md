@@ -1,6 +1,6 @@
 # Fixes for the outside review (issues #3 to #11)
 
-Status: **approved** (2026-12-21) with the proposals of D1 to D5, and `test/native-stub-hc` left for later. Phase 1 in progress.
+Status: **approved** (2026-12-21) with the proposals of D1 to D5, and `test/native-stub-hc` left for later. Phase 1 done; phase 2 next.
 
 ## Goal
 
@@ -46,18 +46,18 @@ in the issue instead of changing code.
 Two workers at once, with no files in common. No verifier: small changes that Central can judge from the diff.
 
 Worker `send-dash` (`agy`):
-- [ ] **T1** (S1, #5): `hc send [--force] -- <target> <text>`, and the same `--` in `get`, `read`, `keys`, `kill` and `rm`.
+- [x] **T1** (S1, #5): `hc send [--force] -- <target> <text>`, and the same `--` in `get`, `read`, `keys`, `kill` and `rm`.
   Stubs must accept it. Check each form against the real `hc` with a terminal that does not exist.
 - Files: `src/hc.rs`, the `hc` stubs in `tests/`.
 - Done when: `vesapa-galaxy send` delivers `- a list`, `-x` and `--force` as text, in a test and against the real `hc`.
 
 Worker `repo-tooling` (`agy`):
-- [ ] **T2** (S2, #11): remove `jobs` and the `--threads` link option from `.cargo/config.toml` (they belong in the owner's own
+- [x] **T2** (S2, #11): remove `jobs` and the `--threads` link option from `.cargo/config.toml` (they belong in the owner's own
   configuration); keep `RUST_TEST_THREADS = "4"` there only if the user says so. Add `rust-version` to `Cargo.toml`: the
   floor is 1.89 (`File::lock`); there is no `rustup` here, so CI confirms it. Add `.github/workflows/ci.yml` with `fmt`,
   `clippy`, `cargo test` and `node --test web/map/galaxy.test.mjs`, on stable and on that minimum. Add the map tests to
   `AGENTS.md`.
-- [ ] **T3** (S2, #11): check `[central].effort` when the configuration is read (`low`, `medium`, `high`, `xhigh`, `max`),
+- [x] **T3** (S2, #11): check `[central].effort` when the configuration is read (`low`, `medium`, `high`, `xhigh`, `max`),
   and document that `effort = ""` turns it off.
 - Files: `.cargo/config.toml`, `Cargo.toml`, `.github/`, `AGENTS.md`, `CONTRIBUTING.md`, `src/brain.rs`, `src/central.rs`,
   `tests/brain_central.rs`, `docs/cli.md`.
@@ -139,3 +139,15 @@ Central reads the diff and the reports, and merges one branch at a time. Pushing
   map (#9, #10), and only with several accounts (#6, #7).
 - **L3** (2026-12-21, approval): "Bien me sirve asi. recordemos de hacer TDD para lo que vayamos a implementar y tratemos de
   probar lo que podamos". D1 to D5 as proposed; `test/native-stub-hc` stays for later.
+- **L4** (2026-12-21, phase 1 done):
+  - **T1 (`41f3c17`, `b325423`)**: `--` before the positional arguments of every `hc` call, and `allow_hyphen_values` on the
+    message of `vesapa-galaxy send`. Central's review found that the first commit fixed only the call to `hc`: `vesapa-galaxy
+    send <slug> "- a list"` still failed in our own argument parsing, because the test used `--`. Real tries: every new `hc`
+    form against a terminal that does not exist answers "not found" instead of a usage error; a two-line list sent to a live
+    worker without `--` arrived as text.
+  - **T2 (`811d015`, `fe7c27e`)**: `.cargo/config.toml` removed (the build now links with GNU ld, red before and green after),
+    `rust-version = "1.89"`, `.github/workflows/ci.yml` on stable and 1.89, map tests in `AGENTS.md`. The workflow and the
+    minimum version are only proven after a push. The owner's options went to their own Cargo configuration (D5).
+  - **T3 (`ade8daf`)**: a wrong `effort`, in `config.toml` or on the command line, fails before launching anything; `effort = ""`
+    is documented.
+  - Checks on `main` after both merges: `fmt`, `clippy`, 208 Rust tests and 15 map tests pass.
