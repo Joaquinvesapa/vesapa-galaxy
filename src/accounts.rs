@@ -557,43 +557,71 @@ fn parse_usage_json(account: &AccountInfo, stdout: &[u8], agy_bin: &str) -> Acco
     report
 }
 
-/// Picks the account with the highest `(gemini_5h, gemini_weekly)` remaining fraction
-/// among error-free accounts that finished first-run setup and report at least one Gemini
-/// quota bucket.
+/// Returns why `report` cannot be picked by `--account auto`, or `None` when it is healthy
+/// (no error, first-run setup finished, and its lowest reported Gemini quota is above 0).
+pub fn auto_skip_reason(report: &AccountUsage) -> Option<String> {
+    if let Some(err) = report.error.as_deref() {
+        return Some(err.to_string());
+    }
+    if report.setup_pending {
+        return Some("setup pending".to_string());
+    }
+    match effective_gemini_quota(report) {
+        Some((low, _)) if low > 0.0 => None,
+        Some(_) => Some(format!(
+            "no remaining Gemini quota (5h {}, weekly {})",
+            format_pct(report.gemini_5h.as_ref()),
+            format_pct(report.gemini_weekly.as_ref()),
+        )),
+        None => Some("no Gemini quota reported".to_string()),
+    }
+}
+
+/// Picks the account with the highest remaining Gemini quota among error-free accounts that
+/// finished first-run setup and still have quota left (scored by the lower of the 5-hour and
+/// weekly buckets, breaking ties by the higher one). Accounts at 0 or below are skipped.
 pub fn pick_best_account(reports: &[AccountUsage]) -> Option<&str> {
     let mut best: Option<(&str, f64, f64)> = None;
 
     for report in reports {
-        if report.error.is_some() || report.setup_pending {
+        if auto_skip_reason(report).is_some() {
             continue;
         }
-        if report.gemini_5h.is_none() && report.gemini_weekly.is_none() {
+        let Some((low, high)) = effective_gemini_quota(report) else {
             continue;
-        }
-        let s5 = bucket_score(report.gemini_5h.as_ref());
-        let sw = bucket_score(report.gemini_weekly.as_ref());
+        };
 
         let is_better = match best {
             None => true,
-            Some((_, best_5h, best_wk)) => s5
-                .total_cmp(&best_5h)
-                .then_with(|| sw.total_cmp(&best_wk))
+            Some((_, best_low, best_high)) => low
+                .total_cmp(&best_low)
+                .then_with(|| high.total_cmp(&best_high))
                 .is_gt(),
         };
 
         if is_better {
-            best = Some((report.name.as_str(), s5, sw));
+            best = Some((report.name.as_str(), low, high));
         }
     }
 
     best.map(|(name, _, _)| name)
 }
 
-fn bucket_score(bucket: Option<&QuotaBucket>) -> f64 {
-    bucket
-        .map(|b| b.remaining_fraction)
-        .filter(|v| v.is_finite())
-        .unwrap_or(-1.0)
+fn effective_gemini_quota(report: &AccountUsage) -> Option<(f64, f64)> {
+    match (report.gemini_5h.as_ref(), report.gemini_weekly.as_ref()) {
+        (Some(b5), Some(bw))
+            if b5.remaining_fraction.is_finite() && bw.remaining_fraction.is_finite() =>
+        {
+            Some((
+                b5.remaining_fraction.min(bw.remaining_fraction),
+                b5.remaining_fraction.max(bw.remaining_fraction),
+            ))
+        }
+        (Some(b), None) | (None, Some(b)) if b.remaining_fraction.is_finite() => {
+            Some((b.remaining_fraction, -1.0))
+        }
+        _ => None,
+    }
 }
 
 /// Removes an isolated `agy` account directory without touching symlink targets in `real_home`.
@@ -1020,6 +1048,43 @@ mod tests {
             sample_usage("acct-2", None, None, None),
         ];
         assert_eq!(pick_best_account(&all_errored), None);
+    }
+
+    #[test]
+    fn test_pick_best_account_scores_by_lower_quota() {
+        let reports = vec![
+            sample_usage("acct-empty-wk", Some(1.00), Some(0.00), None),
+            sample_usage("acct-healthy", Some(0.90), Some(0.80), None),
+        ];
+        assert_eq!(pick_best_account(&reports), Some("acct-healthy"));
+
+        let balanced = vec![
+            sample_usage("acct-low-wk", Some(1.00), Some(0.20), None),
+            sample_usage("acct-balanced", Some(0.70), Some(0.70), None),
+        ];
+        assert_eq!(pick_best_account(&balanced), Some("acct-balanced"));
+
+        let empty_5h = vec![
+            sample_usage("acct-empty-5h", Some(0.00), Some(1.00), None),
+            sample_usage("acct-small", Some(0.30), Some(0.40), None),
+        ];
+        assert_eq!(pick_best_account(&empty_5h), Some("acct-small"));
+    }
+
+    #[test]
+    fn test_pick_best_account_skips_zero_or_negative_quotas() {
+        assert_eq!(
+            pick_best_account(&[sample_usage("acct-zero", Some(0.0), Some(0.0), None)]),
+            None
+        );
+        assert_eq!(
+            pick_best_account(&[sample_usage("acct-zero-wk", Some(1.0), Some(0.0), None)]),
+            None
+        );
+        assert_eq!(
+            pick_best_account(&[sample_usage("acct-neg", Some(-0.1), Some(0.8), None)]),
+            None
+        );
     }
 
     #[test]

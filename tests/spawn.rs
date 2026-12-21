@@ -2699,8 +2699,18 @@ fn run_spawn_bounded(
     }
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
-    child.stdout.take().unwrap().read_to_end(&mut stdout).unwrap();
-    child.stderr.take().unwrap().read_to_end(&mut stderr).unwrap();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_end(&mut stdout)
+        .unwrap();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_end(&mut stderr)
+        .unwrap();
     let status = child.wait().unwrap();
     Output {
         status,
@@ -2860,15 +2870,24 @@ esac
         ],
         Duration::from_secs(3),
     );
-    assert!(!out.status.success(), "spawn must fail when hc run times out");
+    assert!(
+        !out.status.success(),
+        "spawn must fail when hc run times out"
+    );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         stderr.contains("did not answer within 300 ms"),
         "expected timeout error, got: {stderr}"
     );
     let log = fs::read_to_string(env.hc_state_dir.join("cleanup.log")).unwrap_or_default();
-    assert!(log.contains("kill t_hung"), "expected kill of recorded terminal, log:\n{log}");
-    assert!(log.contains("rm t_hung"), "expected rm of recorded terminal, log:\n{log}");
+    assert!(
+        log.contains("kill t_hung"),
+        "expected kill of recorded terminal, log:\n{log}"
+    );
+    assert!(
+        log.contains("rm t_hung"),
+        "expected rm of recorded terminal, log:\n{log}"
+    );
     assert!(
         !env.hc_state_dir.join("recorded.json").exists(),
         "recorded terminal should have been ended"
@@ -2974,4 +2993,244 @@ esac
     );
     let json: Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
     assert_eq!(json["auto_trusted"], false);
+}
+
+#[test]
+fn test_spawn_auto_scores_by_lower_quota_and_skips_empty_accounts() {
+    let env = SpawnTestEnv::new();
+    let agy_bin = write_executable(
+        &env._root.path().join("quota-agy"),
+        r#"#!/usr/bin/env sh
+set -eu
+if [ "${1:-}" = "usage" ] && [ "${2:-}" = "--json" ]; then
+  case "$HOME" in
+    */agy-accounts/acct-empty-wk)
+      echo '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":1.0,"reset_time":"2026-12-17T05:00:00Z"},{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.0,"reset_time":"2026-12-20T00:00:00Z"}]}]}}}'
+      ;;
+    */agy-accounts/acct-good)
+      echo '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.90,"reset_time":"2026-12-17T05:00:00Z"},{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.80,"reset_time":"2026-12-20T00:00:00Z"}]}]}}}'
+      ;;
+    *)
+      echo '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.40,"reset_time":"2026-12-17T05:00:00Z"},{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.50,"reset_time":"2026-12-20T00:00:00Z"}]}]}}}'
+      ;;
+  esac
+  exit 0
+fi
+exit 0
+"#,
+    );
+    add_account(&env, "acct-empty-wk");
+    add_account(&env, "acct-good");
+
+    let repo_str = env.repo_dir.to_string_lossy().into_owned();
+    let agy_str = agy_bin.to_string_lossy().into_owned();
+    let out = env.run_with_env(
+        &[
+            "spawn",
+            "--name",
+            "score-min",
+            "--repo",
+            &repo_str,
+            "--runtime",
+            "agy",
+            "--account",
+            "auto",
+            "--no-auto-trust",
+            "--task",
+            "Pick account by lower quota",
+            "--json",
+        ],
+        &[("VESAPA_GALAXY_AGY_BIN", &agy_str)],
+    );
+    assert!(
+        out.status.success(),
+        "spawn should succeed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
+    assert_eq!(json["account"], "acct-good");
+}
+
+#[test]
+fn test_spawn_auto_stops_when_all_accounts_have_zero_quota() {
+    let env = SpawnTestEnv::new();
+    let zero_agy = write_executable(
+        &env._root.path().join("zero-agy"),
+        r#"#!/usr/bin/env sh
+set -eu
+if [ "${1:-}" = "usage" ] && [ "${2:-}" = "--json" ]; then
+  case "$HOME" in
+    */agy-accounts/acct-zero)
+      echo '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.0,"reset_time":"2026-12-17T05:00:00Z"},{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.50,"reset_time":"2026-12-20T00:00:00Z"}]}]}}}'
+      ;;
+    *)
+      echo '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":1.0,"reset_time":"2026-12-17T05:00:00Z"},{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.0,"reset_time":"2026-12-20T00:00:00Z"}]}]}}}'
+      ;;
+  esac
+  exit 0
+fi
+exit 0
+"#,
+    );
+    add_account(&env, "acct-zero");
+
+    let repo_str = env.repo_dir.to_string_lossy().into_owned();
+    let agy_str = zero_agy.to_string_lossy().into_owned();
+    let out = env.run_with_env(
+        &[
+            "spawn",
+            "--name",
+            "all-empty",
+            "--repo",
+            &repo_str,
+            "--runtime",
+            "agy",
+            "--account",
+            "auto",
+            "--no-auto-trust",
+            "--task",
+            "Should refuse empty accounts",
+        ],
+        &[("VESAPA_GALAXY_AGY_BIN", &agy_str)],
+    );
+    assert!(
+        !out.status.success(),
+        "spawn --account auto must refuse when every account is at 0%"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("default"),
+        "stderr must list default: {stderr}"
+    );
+    assert!(
+        stderr.contains("acct-zero"),
+        "stderr must list acct-zero: {stderr}"
+    );
+    assert!(!env.repo_dir.join(".orq/all-empty").exists());
+}
+
+#[test]
+fn test_spawn_auto_does_not_fall_back_to_failed_or_pending_default() {
+    let env = SpawnTestEnv::new();
+    let broken_default_agy = write_executable(
+        &env._root.path().join("broken-default-agy"),
+        r#"#!/usr/bin/env sh
+set -eu
+if [ "${1:-}" = "usage" ] && [ "${2:-}" = "--json" ]; then
+  case "$HOME" in
+    */agy-accounts/acct-pending)
+      echo '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":1.0,"reset_time":"2026-12-17T05:00:00Z"},{"id":"gemini-weekly","window":"weekly","remaining_fraction":1.0,"reset_time":"2026-12-20T00:00:00Z"}]}]}}}'
+      exit 0
+      ;;
+    *)
+      echo "not logged in" >&2
+      exit 1
+      ;;
+  esac
+fi
+exit 0
+"#,
+    );
+    add_account(&env, "acct-pending");
+    write_agy_state(
+        &env.data_dir.join("agy-accounts/acct-pending"),
+        "cache/onboarding.json",
+        r#"{"onboardingComplete": false}"#,
+    );
+
+    let repo_str = env.repo_dir.to_string_lossy().into_owned();
+    let agy_str = broken_default_agy.to_string_lossy().into_owned();
+    let out = env.run_with_env(
+        &[
+            "spawn",
+            "--name",
+            "broken-default",
+            "--repo",
+            &repo_str,
+            "--runtime",
+            "agy",
+            "--account",
+            "auto",
+            "--no-auto-trust",
+            "--task",
+            "Must not fall back to errored default",
+        ],
+        &[("VESAPA_GALAXY_AGY_BIN", &agy_str)],
+    );
+    assert!(
+        !out.status.success(),
+        "spawn --account auto must refuse when default errored and other account is pending"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("default") && stderr.contains("not logged in"),
+        "stderr must list default's error: {stderr}"
+    );
+    assert!(
+        stderr.contains("acct-pending") && stderr.contains("setup pending"),
+        "stderr must list acct-pending's reason: {stderr}"
+    );
+    assert!(!env.repo_dir.join(".orq/broken-default").exists());
+
+    // Also: default with pending setup + isolated account at 0% must refuse rather than using default.
+    let pending_default_agy = write_executable(
+        &env._root.path().join("pending-default-agy"),
+        r#"#!/usr/bin/env sh
+set -eu
+if [ "${1:-}" = "usage" ] && [ "${2:-}" = "--json" ]; then
+  case "$HOME" in
+    */agy-accounts/acct-pending)
+      echo '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.0,"reset_time":"2026-12-17T05:00:00Z"},{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.0,"reset_time":"2026-12-20T00:00:00Z"}]}]}}}'
+      ;;
+    *)
+      echo '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":1.0,"reset_time":"2026-12-17T05:00:00Z"},{"id":"gemini-weekly","window":"weekly","remaining_fraction":1.0,"reset_time":"2026-12-20T00:00:00Z"}]}]}}}'
+      ;;
+  esac
+  exit 0
+fi
+exit 0
+"#,
+    );
+    write_agy_state(
+        &env.real_home,
+        "cache/onboarding.json",
+        r#"{"onboardingComplete": false}"#,
+    );
+    write_agy_state(
+        &env.data_dir.join("agy-accounts/acct-pending"),
+        "cache/onboarding.json",
+        r#"{"onboardingComplete": true}"#,
+    );
+
+    let pending_agy_str = pending_default_agy.to_string_lossy().into_owned();
+    let out2 = env.run_with_env(
+        &[
+            "spawn",
+            "--name",
+            "pending-default",
+            "--repo",
+            &repo_str,
+            "--runtime",
+            "agy",
+            "--account",
+            "auto",
+            "--no-auto-trust",
+            "--task",
+            "Must not fall back to setup-pending default",
+        ],
+        &[("VESAPA_GALAXY_AGY_BIN", &pending_agy_str)],
+    );
+    assert!(
+        !out2.status.success(),
+        "spawn --account auto must refuse when default has pending setup and other account is empty"
+    );
+    let stderr2 = String::from_utf8_lossy(&out2.stderr);
+    assert!(
+        stderr2.contains("default") && stderr2.contains("setup pending"),
+        "stderr2 must list default's reason: {stderr2}"
+    );
+    assert!(
+        stderr2.contains("acct-pending"),
+        "stderr2 must list acct-pending: {stderr2}"
+    );
 }
