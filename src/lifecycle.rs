@@ -739,10 +739,12 @@ pub fn close_run(paths: &Paths, hc: &HcClient, args: &CloseArgs) -> Result<Close
         bail!("run '{}' is gone: another command closed it", args.slug);
     }
 
+    // Without meta.json, only the folder hc started the terminal in, which no agent can change,
+    // says which worktree (and so which repository) is the run's; never a label
     let worktree = meta
         .as_ref()
         .map(|m| m.worktree.clone())
-        .or_else(|| worktree_from_hc(hc_detail.as_ref()));
+        .or_else(|| started_in(hc_detail.as_ref()));
 
     let repo_root = meta
         .as_ref()
@@ -878,13 +880,7 @@ pub fn close_run(paths: &Paths, hc: &HcClient, args: &CloseArgs) -> Result<Close
         })?)
     };
     if meta.is_none() {
-        check_what_labels_name(
-            args,
-            hc_detail.as_ref(),
-            git.as_ref(),
-            repo_root.as_deref(),
-            &branch,
-        )?;
+        check_what_labels_name(args, hc_detail.as_ref(), worktree.as_deref(), &branch)?;
     }
     if let Some(git) = git.as_ref() {
         nested_checkout_blockers(&tree, &args.slug, git, &mut blockers).with_context(|| {
@@ -1330,16 +1326,20 @@ fn is_own_branch(slug: &str, branch: &str) -> bool {
     branch == format!("orq/{slug}")
 }
 
+/// The folder `hc run --cwd` started the terminal in. `hc` keeps it whatever the agent does later
+/// (a `cd` shows only in `foreground.cwd`), unlike labels, which any agent can change.
+fn started_in(detail: Option<&HcTerminalDetail>) -> Option<PathBuf> {
+    detail.and_then(|d| d.cwd.as_deref()).map(PathBuf::from)
+}
+
 /// Without `meta.json` the run is known only by its terminal, and any agent can change its labels
-/// with `hc label`. So `close` deletes only what is the run's by its name or by where `hc` started
-/// it: the branch `orq/<slug>`, and the worktree `<repo>/.orq/<slug>` or (for `--worktree-dir`) a
-/// linked worktree that both the `worktree` label and the terminal's starting folder name. `hc`
-/// keeps that folder as `hc run --cwd` gave it, whatever the agent does afterwards.
+/// with `hc label`. The worktree, and so the repository, come from [`started_in`]; the branch is
+/// the one the run's name gives, so a `branch` label that names another one refuses
+/// `--delete-branch`. A `worktree` label that names another folder is only reported.
 fn check_what_labels_name(
     args: &CloseArgs,
     detail: Option<&HcTerminalDetail>,
-    git: Option<&GitState>,
-    repo_root: Option<&Path>,
+    worktree: Option<&Path>,
     branch: &str,
 ) -> Result<()> {
     let slug = &args.slug;
@@ -1348,44 +1348,21 @@ fn check_what_labels_name(
             "refusing to close '{slug}' with --delete-branch: it has no meta.json, and the label of its terminal names branch '{branch}', not 'orq/{slug}'; any agent can change that label, so close without --delete-branch, and delete the branch by hand if it really is the run's"
         );
     }
-    let Some(git @ GitState::Worktree { path, entry, .. }) = git else {
-        return Ok(());
-    };
-    if git.worktree_is_gone() {
-        return Ok(());
-    }
-    let own = worktree::canonical(path);
-    let expected = repo_root.map(|rr| rr.join(".orq").join(slug));
-    if expected
-        .as_deref()
-        .is_some_and(|e| worktree::canonical(e) == own)
+    let label = detail.and_then(|d| d.labels.get("worktree"));
+    if let (Some(label), Some(wt)) = (label, worktree)
+        && worktree::canonical(Path::new(label)) != worktree::canonical(wt)
     {
-        return Ok(());
+        eprintln!(
+            "warning: the worktree label of '{slug}' names {label}, but its terminal was started in {}; that folder is the one taken as its worktree",
+            wt.display()
+        );
     }
-    let names_it = |p: Option<&str>| p.is_some_and(|p| worktree::canonical(Path::new(p)) == own);
-    let linked = matches!(entry, Some((i, _)) if *i > 0);
-    if linked
-        && names_it(
-            detail
-                .and_then(|d| d.labels.get("worktree"))
-                .map(String::as_str),
-        )
-        && names_it(detail.and_then(|d| d.cwd.as_deref()))
-    {
-        return Ok(());
-    }
-    bail!(
-        "refusing to close '{slug}': it has no meta.json, and {} is neither {} nor a linked worktree named by both the label and the starting folder of its terminal; any agent can change that label, so pass --keep-worktree to close the run and leave that folder alone",
-        path.display(),
-        expected.map_or_else(
-            || format!("<repo>/.orq/{slug}"),
-            |e| e.display().to_string()
-        )
-    )
+    Ok(())
 }
 
 /// Without `meta.json`, `close` found the run only through its terminal, which is gone now. The
-/// worktree passed [`check_what_labels_name`]; a branch that is not the run's own is left alone.
+/// worktree is the one it was started in ([`started_in`]); a branch that is not the run's own is
+/// left alone.
 fn finish_by_hand(
     slug: &str,
     worktree: Option<&Path>,

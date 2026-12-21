@@ -20,7 +20,8 @@ covers the local server of the map, in short.
 or tries to start more agents than it should, gets a refusal and an explanation.
 
 **It is not** a barrier against a hostile process. Every agent runs as your own user. It can call `hc` and `git` directly, edit `meta.json`, remove
-`HC_TERMINAL_ID` from its environment, or open a terminal without labels. If you need to contain code that you do not trust, use a
+`HC_TERMINAL_ID` from its environment, open a terminal without labels, or start one with `hc run --no-parent` (or `--parent` another terminal), so that its chain of
+parents reaches no run. If you need to contain code that you do not trust, use a
 separate user, a container or a virtual machine.
 
 It also does not judge the quality of the work. That is the job of tests, verifiers and your own review.
@@ -32,7 +33,7 @@ Each command finds out who is calling. `hc` gives every program in its terminals
 
 - If the terminal has the label `galaxy=1`, **a run is calling**, and the rules below apply.
 - If it does not, but it was started from the terminal of a run (with `hc run`, at any depth), **that run is calling**: the nearest one
-  up the chain of parents in `hc`. A shell that an agent opens does not give it more access than the agent has.
+  up the chain of parents in `hc`. A shell that an agent opens with a plain `hc run` does not give it more access than the agent has (`--no-parent` is out of scope, see above).
 - If neither, or there is no such variable, **you or Central are calling**, with full access.
 - If `hc` cannot answer, about the terminal or about one of its parents, **the command is refused**. Nobody gets the benefit of the doubt.
 
@@ -140,10 +141,11 @@ such as `orq/login-flow-saved`.
 A run whose `meta.json` was set aside is known only by its terminal, and any agent can change the labels of its own terminal with
 `hc label`. So `close` trusts only what belongs to the run by its name or by where `hc` started it:
 
-- `--delete-branch` deletes only the branch `orq/<slug>`. If the `branch` label names another one, `close` refuses `--delete-branch`.
-- The worktree is removed only if it is `<repo>/.orq/<slug>`, or, for one made with `--worktree-dir`, a linked worktree of that repository
-  that both the `worktree` label and the folder the terminal was started in name. `hc` keeps that folder as it was when the terminal
-  started, whatever the agent does later. Otherwise `close` refuses and asks for `--keep-worktree`.
+- The worktree is the folder the terminal was started in (`cwd` in `hc get`). `hc` keeps it as `hc run --cwd` gave it, whatever the
+  agent does later: a `cd` shows only in `foreground.cwd`. The repository is the one that worktree belongs to. The `worktree` label
+  never chooses either: if it names another folder, `close` says so and goes on with the starting folder.
+- `--delete-branch` deletes only the branch `orq/<slug>` of that repository. If the `branch` label names another one, `close` refuses
+  `--delete-branch`.
 
 The commands to finish by hand, after a late refusal, follow the same rule: a branch that is not `orq/<slug>` is left alone.
 

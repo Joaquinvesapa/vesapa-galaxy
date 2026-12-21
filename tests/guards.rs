@@ -1464,16 +1464,72 @@ fn test_without_metadata_labels_do_not_choose_what_close_deletes() {
     assert!(env.has_branch("develop") && env.has_branch("orq/kid"));
     assert!(env.is_live(&run.address) && run.worktree.is_dir());
 
-    // The worktree label names the worktree of another run
+    // The worktree label names the worktree of another run: what hc started it in counts
     env.relabel(&run.address, "worktree", other.worktree.to_str().unwrap());
-    let err = env.refused(&["close", "kid"]);
-    assert!(err.contains("--keep-worktree"), "{err}");
-    assert!(other.worktree.is_dir() && env.is_live(&run.address));
-
-    // Closed without touching either
-    env.ok(&["close", "kid", "--keep-worktree"]);
-    assert!(env.has_branch("develop") && other.worktree.is_dir() && run.worktree.is_dir());
+    let out = env.run(&["close", "kid"]);
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "{err}");
+    assert!(
+        err.contains("label"),
+        "the changed label is not mentioned: {err}"
+    );
+    assert!(env.has_branch("develop") && other.worktree.is_dir() && !run.worktree.exists());
     assert!(!env.is_live(&run.address) && env.is_live(&other.address));
+}
+
+/// The label of the worktree names `.orq/<slug>` of another repository, left there by an earlier
+/// run with the same name: neither that worktree nor that repository's branch is touched.
+#[test]
+fn test_without_metadata_a_label_cannot_name_another_repository() {
+    let env = Env::new();
+    let other_repo = env.init_repo("paper-trail");
+    let stale = other_repo.join(".orq/kid");
+    env.git(
+        &other_repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "orq/kid",
+            stale.to_str().unwrap(),
+        ],
+    );
+    let run = env.spawn(None, "kid", &[]);
+    env.set_meta_aside("kid");
+    env.relabel(&run.address, "worktree", stale.to_str().unwrap());
+    env.ok(&["close", "kid", "--delete-branch"]);
+    assert!(
+        stale.is_dir(),
+        "the worktree of another repository was removed"
+    );
+    let other_branch = env.git(&other_repo, &["branch", "--list", "orq/kid"]);
+    assert!(
+        !other_branch.trim().is_empty(),
+        "the branch of another repository was deleted"
+    );
+    assert!(!run.worktree.exists() && !env.has_branch("orq/kid"));
+}
+
+/// A `--worktree-dir` run from before the `worktree` label: the folder hc started it in is enough.
+#[test]
+fn test_without_metadata_an_old_worktree_dir_run_is_closed_by_its_cwd() {
+    let env = Env::new();
+    let custom = env.path("custom/a");
+    let out = env.spawn_as(
+        None,
+        "ra",
+        &env.repo,
+        &["--worktree-dir", custom.to_str().unwrap()],
+    );
+    let run = Run::parse(&success(out, "ra"));
+    env.set_meta_aside("ra");
+    let file = env.stub.join(format!("terms/{}.json", run.address));
+    let mut term: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    term["labels"].as_object_mut().unwrap().remove("worktree");
+    fs::write(&file, term.to_string()).unwrap();
+    env.ok(&["close", "ra", "--delete-branch"]);
+    assert!(!run.worktree.exists() && !env.has_branch("orq/ra"));
 }
 
 /// What spawn made is still removed without `meta.json`: its own worktree and branch.
