@@ -370,6 +370,12 @@ vesapa-galaxy send login-flow "Add a test for expired sessions."
 | `--force` | Passed to `hc send` |
 | `--hc-bin <bin>` | Another program for `hc` |
 
+Messages starting with `-` (such as a Markdown list) work directly. To pass text that matches an option of `send` (such as `--force`), put `--` before `<SLUG>`:
+
+```sh
+vesapa-galaxy send -- login-flow "--force"
+```
+
 ## close
 
 Keeps what the run learned, cleans its `tmp/`, ends its terminal and removes its worktree. The branch stays. Before touching anything it checks that

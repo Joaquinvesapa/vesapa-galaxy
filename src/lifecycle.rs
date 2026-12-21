@@ -83,6 +83,7 @@ pub struct SendArgs {
     pub slug: String,
 
     /// Message text to send to the child terminal
+    #[arg(allow_hyphen_values = true)]
     pub message: String,
 
     /// Pass `--force` to `hc send`
