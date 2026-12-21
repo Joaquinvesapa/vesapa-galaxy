@@ -184,7 +184,7 @@ fails and there is no token, its folder is deleted.
 - `CentralLaunchPlan` and `CentralLaunchResult`: what would be run, and what happened.
 
 **How it works.** It joins `ORCHESTRATOR.md` with an index of the projects and passes both to `claude` with `--append-system-prompt`. The folder is that of the brain, which is also how the map recognizes Central. It opens a tab with
-`herdr-app do tab.new`, or uses the current terminal with `--here`.
+`herdr-app do tab.new`, or uses the current terminal with `--here` or when no window of `herdr-app` is open on this machine.
 
 **Refuses** to start without `ORCHESTRATOR.md`, unless `--init` is used; empty options; and combinations that make no sense, such as `--here` with `--space`.
 

@@ -142,6 +142,10 @@ vesapa-galaxy central --dry-run --json         # only shows what it would do
 The JSON has `mode` (`herdr-app` or `here`), `cwd`, `argv`, `herdr_payload`, `dry_run` and `launched`, plus `herdr_output` if `herdr-app` answered something. With `--here`, the
 command ends with the code of `claude`.
 
+If no window of `herdr-app` is open on this machine, for example when you are connected from the `herdr-app` of another
+one, Central says so and starts in this terminal, as with `--here`. It fails instead with `--space`, with `--json`, without
+an interactive terminal, or if `herdr-app` gives any other error.
+
 ## spawn
 
 Creates a branch, a worktree and a terminal, and starts an agent with a task. Step by step in

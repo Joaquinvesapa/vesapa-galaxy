@@ -506,6 +506,85 @@ fn test_central_launches_herdr_app_tab_new_with_exact_json_payload() {
     assert!(stderr.contains("--here"), "stderr: {stderr}");
 }
 
+const NO_WINDOW_STDERR: &str =
+    "herdr-app: no Herdr window at /tmp/herdr-app.sock: Connection refused (os error 111)";
+
+/// Runs `central` inside a pseudo-terminal made by `script`, which returns its exit code.
+fn run_central_in_pty(env: &BrainCentralTestEnv, args: &str, extra_env: &[(&str, &str)]) -> Output {
+    let mut cmd = Command::new("script");
+    cmd.args([
+        "-qec",
+        &format!("\"$GALAXY_BIN\" central {args}"),
+        "/dev/null",
+    ])
+    .env("SHELL", "/bin/sh")
+    .env("GALAXY_BIN", env!("CARGO_BIN_EXE_vesapa-galaxy"))
+    .env("HOME", &env.real_home)
+    .env("VESAPA_GALAXY_CONFIG_DIR", &env.config_dir)
+    .env("VESAPA_GALAXY_DATA_DIR", &env.data_dir)
+    .env("VESAPA_GALAXY_CLAUDE_BIN", &env.fake_claude)
+    .env("VESAPA_GALAXY_HERDR_APP_BIN", &env.fake_herdr_app)
+    .env("FAKE_CAPTURE_DIR", &env.capture_dir)
+    .stdin(std::process::Stdio::null());
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    cmd.output().expect("run script")
+}
+
+#[test]
+fn test_central_falls_back_to_this_terminal_without_herdr_window() {
+    let env = BrainCentralTestEnv::new();
+    assert!(env.run(&["brain", "init"]).status.success());
+
+    let out = run_central_in_pty(
+        &env,
+        "",
+        &[
+            ("FAKE_HERDR_FAIL_STDERR", NO_WINDOW_STDERR),
+            ("FAKE_CLAUDE_EXIT_CODE", "7"),
+        ],
+    );
+    let screen = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(7), "screen: {screen}");
+    assert!(
+        screen.contains("No herdr-app window on this machine"),
+        "screen: {screen}"
+    );
+    assert!(!screen.contains("Launched Central"), "screen: {screen}");
+    assert_eq!(env.read_captured_args("herdr-args")[1], "tab.new");
+    let captured = env.read_captured_args("claude-args");
+    assert!(captured.iter().any(|a| a == "--append-system-prompt"));
+}
+
+#[test]
+fn test_central_does_not_fall_back_when_it_should_fail() {
+    let env = BrainCentralTestEnv::new();
+    assert!(env.run(&["brain", "init"]).status.success());
+
+    // Another error may come after the tab was created: a fallback could open a second Central
+    for (args, stderr) in [
+        ("", "ipc closed"),
+        ("--space galaxy", NO_WINDOW_STDERR),
+        ("--json", NO_WINDOW_STDERR),
+    ] {
+        let out = run_central_in_pty(&env, args, &[("FAKE_HERDR_FAIL_STDERR", stderr)]);
+        let screen = String::from_utf8_lossy(&out.stdout);
+        assert!(!out.status.success(), "args: {args}, screen: {screen}");
+        assert!(screen.contains(stderr), "args: {args}, screen: {screen}");
+    }
+
+    // Without an interactive terminal
+    let out = env.run_with_env(
+        &["central"],
+        &[("FAKE_HERDR_FAIL_STDERR", NO_WINDOW_STDERR)],
+    );
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--here"));
+
+    assert!(!env.capture_dir.join("claude-args").exists());
+}
+
 #[test]
 fn test_central_here_runs_claude_directly_in_config_dir() {
     let env = BrainCentralTestEnv::new();

@@ -200,7 +200,7 @@ fn handle_brain(paths: &Paths, action: BrainAction) -> Result<()> {
 
 fn handle_central(paths: &Paths, args: CentralArgs) -> Result<ExitCode> {
     let result = central::run_central(paths, &args)?;
-    if args.dry_run || !args.here {
+    if result.dry_run || result.plan.mode != "here" {
         if args.json {
             println!("{}", serde_json::to_string_pretty(&result)?);
         } else {
