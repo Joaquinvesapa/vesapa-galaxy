@@ -94,6 +94,12 @@ The map has its own lock, `map-server.lock`, so that two launches share one serv
 
 All of this is checked **before touching anything**. If `close` refuses, the terminal, the files, the branch and the notes are as they were.
 
+The agent works until its terminal ends, so the checks on the worktree run once more after that, before the worktree is removed. If something
+appeared meanwhile, such as a commit on a detached `HEAD`, `close` stops there and says what: the terminal was ended (and the learnings and `tmp/`
+handled), but the worktree and the branch were not touched and the run is not marked closed, so running `close` again goes on once it is settled.
+A run without `meta.json` (for example, after setting a damaged one aside) is found only through its terminal, so `close` cannot find it again
+after that: the message then ends with the commands that remove its worktree and branch by hand, to run once its work is saved.
+
 ### The work of others
 
 `--force` never skips these checks. `--keep-worktree` skips the ones about the worktree.
@@ -129,7 +135,8 @@ such as `orq/login-flow-saved`.
 
 ### Who decides
 
-`close` also refuses when the caller may not close that run, when `hc` does not answer, and when `meta.json` is damaged.
+`close` also refuses when the caller may not close that run, when `hc` does not answer, and when `meta.json` is damaged. It checks the caller
+again once it holds the lock of the run, in case the run changed hands while it waited.
 
 Refusals end with commands that can be pasted as they are. Paths with spaces or odd characters are already quoted, and the tests run
 those commands to check that they work.
@@ -183,7 +190,6 @@ Details in [map.md](map.md#the-local-server).
 - Plain files that Git ignores are deleted with the worktree, as `git worktree remove` does. Examples: a local `.env`, or a small database made for
   testing.
 - Commits made on a detached `HEAD` and then left behind by going back to a branch. Only the record of that worktree had them.
-- A repository cloned in an ignored folder of the worktree after the checks, while the terminal is being ended.
 
 **Cases that refuse or wait more than needed**
 
@@ -194,7 +200,6 @@ Details in [map.md](map.md#the-local-server).
 
 - A leader that runs Claude Code can pass `--mode`, `--on` and `--worktree-dir` to `spawn`. The rules for `agy` ask for approval instead.
 - An `agy` worker keeps its permission to write to its parent, even if the agent there ends later and leaves a shell.
-- When `spawn` undoes a failed start, it changes worktrees without taking `.worktrees.lock`. A `close` at that same moment could fail.
 
 **Other computers**
 

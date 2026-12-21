@@ -13,8 +13,9 @@ use tempfile::TempDir;
 
 const LIMIT: Duration = Duration::from_secs(40);
 
-/// Files in `$STUB_DIR` change its behavior: `hang-<sub>`, `delay-<sub>` (ms), `out-<sub>` and
-/// `err-<sub>` (raw answers). Terminals are `terms/<address>.json`.
+/// Files in `$STUB_DIR` change its behavior: `hang-<sub>`, `delay-<sub>` (ms), `exec-<sub>` (a shell
+/// line it runs and waits for first), `out-<sub>` and `err-<sub>` (raw answers), and `garble-run`
+/// (start the terminal, then answer what is not JSON). Terminals are `terms/<address>.json`.
 const STUB_HC: &str = r#"#!/usr/bin/env node
 const fs = require('fs');
 const dir = process.env.STUB_DIR;
@@ -26,6 +27,8 @@ const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 
 fs.appendFileSync(at('log'), JSON.stringify([sub, ...args]) + '\n');
 if (has(`hang-${sub}`)) sleep(20000);
 if (has(`delay-${sub}`)) sleep(Number(text(`delay-${sub}`)));
+if (has(`exec-${sub}`)) require('child_process').execFileSync('sh', ['-c', text(`exec-${sub}`)],
+  { stdio: ['ignore', 'ignore', 'inherit'] });
 if (has(`out-${sub}`)) { process.stdout.write(text(`out-${sub}`)); process.exit(0); }
 if (has(`err-${sub}`)) { process.stderr.write(text(`err-${sub}`)); process.exit(1); }
 const file = (a) => at(`terms/${a}.json`);
@@ -82,7 +85,7 @@ if (sub === 'run') {
     parent: process.env.HC_TERMINAL_ID || null, labels: labels(own), turn: 0 };
   save(t);
   if (has('block-meta')) fs.mkdirSync(text('block-meta'));
-  console.log(JSON.stringify(t));
+  console.log(has('garble-run') ? 'started, but this is not JSON' : JSON.stringify(t));
 } else if (sub === 'ls') {
   const want = Object.entries(labels(args));
   const terminals = all()
@@ -529,6 +532,35 @@ fn test_c1_a_run_touches_only_its_descendants() {
     for args in [vec!["send", "sibling", "hi"], vec!["close", "sibling"]] {
         success(env.run_as(Some(central), &args), &format!("{args:?}"));
     }
+}
+
+/// While close waits for the run, Central may close it and spawn another one with its name.
+#[test]
+fn test_c1_access_is_checked_again_once_the_run_is_locked() {
+    let env = Env::new();
+    let central = "t5";
+    env.add_terminal(shell_terminal(central));
+    let lead = env.spawn(Some(central), "lead", &["--role", "sub-orchestrator"]);
+    let kid = env.spawn(Some(&lead.address), "kid", &[]);
+    let lock = fs::File::create(env.path("data/locks/kid.lock")).unwrap();
+    lock.lock().unwrap();
+    let before = env.calls("ls");
+    let closing = env.start(Some(&lead.address), &["close", "kid"]);
+    let deadline = Instant::now() + LIMIT;
+    while env.calls("ls") == before {
+        assert!(Instant::now() < deadline, "close never checked the caller");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(Duration::from_millis(400));
+    // Now 'kid' is Central's
+    env.edit_meta("kid", |m| {
+        m.insert("parent_run".to_string(), Value::Null);
+    });
+    lock.unlock().unwrap();
+    let err = refused(finish(closing), "close of a run that changed hands");
+    assert!(err.contains("this terminal is the run 'lead'"), "{err}");
+    assert!(env.is_live(&kid.address) && kid.worktree.is_dir());
+    assert!(!env.is_closed("kid"));
 }
 
 #[test]
@@ -1229,6 +1261,95 @@ fn test_n2_commits_on_a_detached_head_are_saved_before_closing() {
     env.ok(&["close", "four", "--force"]);
 }
 
+/// The agent lives until the kill, so close looks at its worktree again before removing it.
+#[test]
+fn test_n2_work_done_while_the_terminal_stops_is_not_lost() {
+    let env = Env::new();
+    let run = env.spawn(None, "kid", &[]);
+    env.git(&run.worktree, &["checkout", "-q", "--detach"]);
+    let wt = run.worktree.to_str().unwrap();
+    env.behave(
+        "exec-kill",
+        &format!("git -C '{wt}' commit -q --allow-empty -m late"),
+    );
+    let err = env.refused(&["close", "kid"]);
+    assert!(err.contains("while its terminal stopped"), "{err}");
+    assert!(err.contains("its terminal was ended"), "{err}");
+    assert!(
+        err.contains("worktree and branch were not touched"),
+        "{err}"
+    );
+    assert!(err.contains("1 commit(s)"), "{err}");
+    assert!(!env.is_closed("kid") && !env.is_live(&run.address));
+    let commit = env.git(&run.worktree, &["rev-parse", "HEAD"]);
+    let commit = commit.trim();
+    assert!(
+        env.git(&env.repo, &["cat-file", "-t", commit])
+            .contains("commit")
+    );
+
+    // A second close finishes the job, once the commit is saved
+    fs::remove_file(env.stub.join("exec-kill")).unwrap();
+    let err = env.refused(&["close", "kid"]);
+    env.shell(&advice(&err, "branch"));
+    env.ok(&["close", "kid"]);
+    assert!(env.is_closed("kid") && !run.worktree.exists());
+    assert!(env.branches_with(commit).contains("orq/kid-saved"));
+
+    // Files that appear are refused too, and --force still discards them
+    let run = env.spawn(None, "files", &[]);
+    let wt = run.worktree.to_str().unwrap();
+    env.behave("exec-kill", &format!("echo late > '{wt}/late.txt'"));
+    let err = env.refused(&["close", "files"]);
+    assert!(err.contains("while its terminal stopped"), "{err}");
+    assert!(err.contains("1 uncommitted file(s)"), "{err}");
+    assert!(run.worktree.join("late.txt").is_file() && !env.is_closed("files"));
+    env.ok(&["close", "files", "--force"]);
+    assert!(env.is_closed("files") && !run.worktree.exists());
+
+    // And so is a repository cloned in an ignored folder, which not even --force deletes
+    let run = env.spawn(None, "clone", &[]);
+    let (wt, repo) = (run.worktree.to_str().unwrap(), env.repo.to_str().unwrap());
+    env.behave(
+        "exec-kill",
+        &format!("git clone -q '{repo}' '{wt}/ignored/copy'"),
+    );
+    let err = env.refused(&["close", "clone", "--force"]);
+    assert!(err.contains("while its terminal stopped"), "{err}");
+    assert!(err.contains("ignored/copy"), "{err}");
+    assert!(run.worktree.join("ignored/copy/.git").is_dir() && !env.is_closed("clone"));
+}
+
+/// Without `meta.json` the terminal was the only way to find the run, and the second look comes
+/// after the kill: the refusal says how to finish by hand.
+#[test]
+fn test_n2_without_metadata_a_late_refusal_says_how_to_finish_by_hand() {
+    let env = Env::new();
+    let run = env.spawn(None, "kid", &[]);
+    env.git(&run.worktree, &["checkout", "-q", "--detach"]);
+    fs::rename(env.meta_path("kid"), env.path("meta-aside.json")).unwrap();
+    let wt = run.worktree.to_str().unwrap();
+    env.behave(
+        "exec-kill",
+        &format!("git -C '{wt}' commit -q --allow-empty -m late"),
+    );
+    let err = env.refused(&["close", "kid"]);
+    assert!(err.contains("cannot find it again"), "{err}");
+    let commit = env.git(&run.worktree, &["rev-parse", "HEAD"]);
+    let commit = commit.trim();
+    fs::remove_file(env.stub.join("exec-kill")).unwrap();
+    let again = env.refused(&["close", "kid"]);
+    assert!(again.contains("not found"), "{again}");
+
+    // The commands work as written: first save, then remove
+    env.shell(&advice(&err, "-saved"));
+    env.shell(&advice(&err, "worktree remove"));
+    assert!(!run.worktree.exists());
+    assert!(env.branches_with(commit).contains("orq/kid-saved"));
+    let branches = env.git(&env.repo, &["branch", "--list", "orq/kid"]);
+    assert!(branches.trim().is_empty(), "{branches}");
+}
+
 #[test]
 fn test_n2_commits_of_unfinished_operations_are_saved() {
     let env = Env::new();
@@ -1652,6 +1773,77 @@ fn test_rollback_ends_the_terminal_it_started() {
     );
     assert_eq!(fs::read_dir(env.stub.join("terms")).unwrap().count(), 0);
     assert!(!env.repo.join(".orq/kid").exists());
+}
+
+/// `git worktree prune` would forget every worktree whose folder is away right now.
+#[test]
+fn test_rollback_forgets_only_its_own_worktree() {
+    let env = Env::new();
+    let (other, away) = (env.path("other"), env.path("away"));
+    let other_str = other.to_str().unwrap();
+    env.git(
+        &env.repo,
+        &["worktree", "add", "-q", "-b", "other", other_str],
+    );
+    fs::rename(&other, &away).unwrap();
+    // git cannot remove the new worktree, and the spawn fails after the launch
+    let wt = env.repo.join(".orq/kid");
+    env.behave("exec-run", &format!("rm '{}/.git'", wt.display()));
+    let meta = env.path("data/runs/kid/meta.json");
+    env.behave("block-meta", meta.to_str().unwrap());
+    refused(env.spawn_as(None, "kid", &env.repo, &[]), "no metadata");
+    assert!(!wt.exists());
+    let list = env.git(&env.repo, &["worktree", "list", "--porcelain"]);
+    assert!(list.contains(other_str), "{list}");
+    assert!(!list.contains("/.orq/kid"), "{list}");
+    assert!(
+        !env.git(&env.repo, &["branch", "--list", "orq/kid"])
+            .contains("kid")
+    );
+    // The moved worktree can still be put back
+    fs::rename(&away, &other).unwrap();
+    env.git(&other, &["status", "--short"]);
+}
+
+/// `hc run` may start the terminal and still fail to say so.
+#[test]
+fn test_rollback_ends_a_terminal_whose_launch_was_not_confirmed() {
+    let env = Env::new();
+    env.behave("garble-run", "");
+    let err = refused(env.spawn_as(None, "kid", &env.repo, &[]), "garbled answer");
+    assert!(err.contains("JSON"), "{err}");
+    assert_eq!((env.calls("kill"), env.calls("rm")), (1, 1));
+    assert_eq!(fs::read_dir(env.stub.join("terms")).unwrap().count(), 0);
+    assert!(!env.repo.join(".orq/kid").exists());
+
+    // If it cannot be ended, its folder stays
+    env.behave("err-kill", "kill failed\n");
+    let err = refused(env.spawn_as(None, "kid", &env.repo, &[]), "unkillable");
+    assert!(err.contains("kept its worktree"), "{err}");
+    assert!(env.repo.join(".orq/kid").is_dir());
+    assert_eq!(fs::read_dir(env.stub.join("terms")).unwrap().count(), 1);
+}
+
+/// Without the lock, removing a worktree could break another command that is looking at them.
+#[test]
+fn test_rollback_without_the_worktrees_lock_keeps_everything() {
+    let env = Env::new();
+    let lock = env.path("data/locks/.worktrees.lock");
+    env.behave(
+        "exec-run",
+        &format!("rm -f '{0}' && mkdir '{0}'", lock.display()),
+    );
+    let meta = env.path("data/runs/kid/meta.json");
+    env.behave("block-meta", meta.to_str().unwrap());
+    let err = refused(env.spawn_as(None, "kid", &env.repo, &[]), "no lock");
+    assert!(err.contains("kept its worktree"), "{err}");
+    assert!(err.contains(".worktrees.lock"), "{err}");
+    assert!(env.repo.join(".orq/kid").is_dir());
+    let branches = env.git(&env.repo, &["branch", "--list", "orq/kid"]);
+    assert!(branches.contains("orq/kid"), "{branches}");
+    assert!(env.path("data/runs/kid").is_dir());
+    // The terminal it started is ended all the same
+    assert_eq!(fs::read_dir(env.stub.join("terms")).unwrap().count(), 0);
 }
 
 /// Git fails if a worktree disappears while it looks at them all, so this tool takes turns.

@@ -190,7 +190,9 @@ flowchart TB
     start["close login-flow"] --> caller{"May the caller<br/>close it?"}
     caller -- no --> refuse["Refuse.<br/>Nothing was touched"]
     caller -- yes --> lock["Take the lock of the run"]
-    lock --> done{"Already closed,<br/>nothing left?"}
+    lock --> again{"May the caller<br/>still close it?"}
+    again -- no --> refuse
+    again -- yes --> done{"Already closed,<br/>nothing left?"}
     done -- yes --> say["Say so and exit"]
     done -- no --> kids{"Open children or<br/>live terminals below?"}
     kids -- "yes, or in doubt" --> refuse
@@ -205,6 +207,9 @@ flowchart TB
     dirty -- no --> act["Learnings, tmp, terminal,<br/>worktree, date"]
 ```
 
+The caller is checked twice: first without waiting, and again once the lock is held, because while `close` waited the run may have
+been closed and started again by someone the caller may not touch.
+
 Once everything is checked, it works in this order:
 
 1. **Learnings.** The text of `learnings.md` is added to `projects/atlas-api.learnings.md` in the brain, with the date and the slug. The file is
@@ -212,8 +217,13 @@ Once everything is checked, it works in this order:
 2. **`tmp/`.** Binary files and files over 64 KiB are deleted, along with symbolic links (never what they point to). Small text files stay.
    So does `tmp/.keep`, whether it is a file or a folder, and any Git repository in there, whole.
 3. **Terminal.** It is stopped and removed from `hc`.
-4. **Worktree.** It is removed with `git worktree remove`. With `--delete-branch`, the branch goes too.
-5. **Date.** `closed_at` is written in `meta.json`.
+4. **A second look.** The agent was alive until the step before, so the checks on the worktree run again: other repositories inside,
+   commits in no branch, uncommitted files, and the rest. If something appeared, `close` stops here with a message that says what,
+   with the terminal already ended, but without touching the worktree or the branch and without writing `closed_at`. Running `close` again,
+   once it is settled, goes on from here, except for a run without `meta.json`: `close` found it only through its terminal and cannot
+   find it again, so the message ends with the commands that remove its worktree and branch by hand, once its work is saved.
+5. **Worktree.** It is removed with `git worktree remove`. With `--delete-branch`, the branch goes too.
+6. **Date.** `closed_at` is written in `meta.json`.
 
 Closing twice is safe. If a close was interrupted, running it again does what was left. If another command is closing the same run, the second one
 waits and then says that it is already closed.
@@ -236,7 +246,13 @@ still there until the new agent writes over it. A new name avoids the confusion.
 ## When something fails
 
 **`spawn` fails while creating.** It undoes what it did, in the opposite order: it ends the terminal it started (by its address, so it cannot end
-another one), removes the worktree and the branch, and deletes the folder of the run if it created it. The folder `.orq/` and the line in
+another one), removes the worktree and the branch, and deletes the folder of the run if it created it. It holds `.worktrees.lock` meanwhile
+(if it cannot take it, it keeps the worktree, the branch and the folder of the run, and the error says so), and if Git cannot remove the worktree, it deletes the folder and makes Git forget that worktree alone: never `git worktree prune`, which
+would also forget any other worktree whose folder is away at that moment.
+
+`hc run` can fail after starting the terminal, for example when its answer cannot be read. Then `spawn` has no address, so before removing
+anything it ends every terminal with the labels `galaxy=1` and `slug=login-flow`. That is safe: it holds the lock of the name, and it already
+saw that no other terminal had it. If one cannot be ended, it keeps the worktree, the branch and the folder of the run, and the error says so. The folder `.orq/` and the line in
 `.git/info/exclude` stay. They do no harm.
 
 ```mermaid
@@ -256,7 +272,8 @@ sequenceDiagram
 ```
 
 **`close` fails after the checks.** It does not go back, because ending a terminal cannot be undone. It stops where it is and reports the error. The
-branch and the report are still there, and running `close` again goes on from that point.
+branch and the report are still there, and running `close` again goes on from that point. A run without `meta.json` is the exception once
+its terminal is gone: `close` cannot find it any more, and its worktree and branch are removed by hand with `git worktree remove` and `git branch -d`.
 
 **The agent dies, or the computer restarts.** The worktree, the branch and the folder of the run are still there. `ls` does not show the run any more, but
 `ls --all` does, with the state `finished`, or `gone` if `hc` forgot the terminal. You can read its report, look at its branch and close it.
