@@ -760,6 +760,44 @@ fn test_send_delivers_dash_prefixed_messages_as_plain_text() {
 }
 
 #[test]
+fn test_send_accepts_dash_prefixed_messages_without_double_dash() {
+    let env = LifecycleTestEnv::new();
+    env.spawn_claude("worker-1", "worker", "No-double-dash send test");
+
+    for (label, args) in [
+        ("markdown list", vec!["send", "worker-1", "- a list item"]),
+        ("short option", vec!["send", "worker-1", "-x go"]),
+        (
+            "force before slug with list text",
+            vec!["send", "--force", "worker-1", "- a list item"],
+        ),
+        (
+            "force after list text",
+            vec!["send", "worker-1", "- a list item", "--force"],
+        ),
+    ] {
+        let out = env.run(&args);
+        assert!(
+            out.status.success(),
+            "{label} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let parsed = env.read_log("send-parsed.txt");
+    let lines: Vec<&str> = parsed.lines().collect();
+    assert_eq!(
+        lines,
+        vec![
+            "force=0\tt_worker-1\t- a list item",
+            "force=0\tt_worker-1\t-x go",
+            "force=1\tt_worker-1\t- a list item",
+            "force=1\tt_worker-1\t- a list item",
+        ]
+    );
+}
+
+#[test]
 fn test_close_refuses_dirty_worktree_without_force_and_leaves_everything_intact() {
     let env = LifecycleTestEnv::new();
     let spawned = env.spawn_claude("dirty-run", "worker", "Dirty close guard");
