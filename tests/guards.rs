@@ -1740,6 +1740,36 @@ fn test_rollback_ends_the_terminal_it_started() {
     assert!(!env.repo.join(".orq/kid").exists());
 }
 
+/// `git worktree prune` would forget every worktree whose folder is away right now.
+#[test]
+fn test_rollback_forgets_only_its_own_worktree() {
+    let env = Env::new();
+    let (other, away) = (env.path("other"), env.path("away"));
+    let other_str = other.to_str().unwrap();
+    env.git(
+        &env.repo,
+        &["worktree", "add", "-q", "-b", "other", other_str],
+    );
+    fs::rename(&other, &away).unwrap();
+    // git cannot remove the new worktree, and the spawn fails after the launch
+    let wt = env.repo.join(".orq/kid");
+    env.behave("exec-run", &format!("rm '{}/.git'", wt.display()));
+    let meta = env.path("data/runs/kid/meta.json");
+    env.behave("block-meta", meta.to_str().unwrap());
+    refused(env.spawn_as(None, "kid", &env.repo, &[]), "no metadata");
+    assert!(!wt.exists());
+    let list = env.git(&env.repo, &["worktree", "list", "--porcelain"]);
+    assert!(list.contains(other_str), "{list}");
+    assert!(!list.contains("/.orq/kid"), "{list}");
+    assert!(
+        !env.git(&env.repo, &["branch", "--list", "orq/kid"])
+            .contains("kid")
+    );
+    // The moved worktree can still be put back
+    fs::rename(&away, &other).unwrap();
+    env.git(&other, &["status", "--short"]);
+}
+
 /// Git fails if a worktree disappears while it looks at them all, so this tool takes turns.
 #[test]
 fn test_closes_take_turns_to_look_at_worktrees_and_to_remove_them() {

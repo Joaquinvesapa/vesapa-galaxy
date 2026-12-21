@@ -198,7 +198,6 @@ Details in [map.md](map.md#the-local-server).
 
 - A leader that runs Claude Code can pass `--mode`, `--on` and `--worktree-dir` to `spawn`. The rules for `agy` ask for approval instead.
 - An `agy` worker keeps its permission to write to its parent, even if the agent there ends later and leaves a shell.
-- When `spawn` undoes a failed start, it changes worktrees without taking `.worktrees.lock`. A `close` at that same moment could fail.
 
 **Other computers**
 

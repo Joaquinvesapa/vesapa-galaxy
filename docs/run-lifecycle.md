@@ -244,7 +244,9 @@ still there until the new agent writes over it. A new name avoids the confusion.
 ## When something fails
 
 **`spawn` fails while creating.** It undoes what it did, in the opposite order: it ends the terminal it started (by its address, so it cannot end
-another one), removes the worktree and the branch, and deletes the folder of the run if it created it. The folder `.orq/` and the line in
+another one), removes the worktree and the branch, and deletes the folder of the run if it created it. It holds `.worktrees.lock` meanwhile,
+and if Git cannot remove the worktree, it deletes the folder and makes Git forget that worktree alone: never `git worktree prune`, which
+would also forget any other worktree whose folder is away at that moment. The folder `.orq/` and the line in
 `.git/info/exclude` stay. They do no harm.
 
 ```mermaid

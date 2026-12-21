@@ -2,7 +2,7 @@ use crate::accounts;
 use crate::guard::{self, Caller, RunLock, RunTree, Tie};
 use crate::hc::{HcClient, HcRunSpec};
 use crate::paths::{Paths, validate_slug};
-use crate::worktree::{dirty_count, main_checkout, resolve_commit, rev_parse_path};
+use crate::worktree::{self, dirty_count, main_checkout, resolve_commit, rev_parse_path};
 use anyhow::{Context, Result, bail};
 use clap::{Args, ValueEnum};
 use serde::{Deserialize, Serialize};
@@ -244,6 +244,7 @@ impl RepoContext {
 }
 
 struct RollbackGuard<'a> {
+    paths: &'a Paths,
     hc: &'a HcClient,
     repo_root: PathBuf,
     worktree: PathBuf,
@@ -273,22 +274,13 @@ impl<'a> RollbackGuard<'a> {
         }
 
         if self.created_worktree {
-            let wt_removed = Command::new("git")
-                .arg("-C")
-                .arg(&self.repo_root)
-                .args(["worktree", "remove", "--force"])
-                .arg(&self.worktree)
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
-
-            if !wt_removed {
+            // Git fails if a worktree disappears while another command looks at them all
+            let _worktrees_lock = RunLock::worktrees(self.paths);
+            if worktree::remove(&self.repo_root, &self.worktree, true).is_err() {
+                // Without its folder git only forgets this one, while `git worktree prune` would
+                // forget every worktree whose folder is away right now
                 let _ = fs::remove_dir_all(&self.worktree);
-                let _ = Command::new("git")
-                    .arg("-C")
-                    .arg(&self.repo_root)
-                    .args(["worktree", "prune"])
-                    .status();
+                let _ = worktree::remove(&self.repo_root, &self.worktree, true);
             }
 
             let _ = Command::new("git")
@@ -490,6 +482,7 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
     let canonical_worktree = fs::canonicalize(&worktree_path).unwrap_or(worktree_path);
 
     let mut rollback = RollbackGuard {
+        paths,
         hc,
         repo_root: repo_ctx.repo_root.clone(),
         worktree: canonical_worktree.clone(),
