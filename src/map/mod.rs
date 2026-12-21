@@ -1,5 +1,6 @@
 pub mod assets;
 pub mod http;
+pub mod memo;
 pub mod names;
 pub mod open;
 pub mod order;
@@ -10,13 +11,15 @@ use crate::paths::{Paths, validate_slug};
 use crate::spawn::{RunMeta, format_unix_secs_rfc3339};
 use anyhow::Result;
 use clap::Args;
+use memo::{Memo, ReadStats, Stamp};
 use names::NameBook;
-use order::{CentralOrder, claude_config_dir, read_central_order, truncate_chars};
+use order::{CentralOrder, TranscriptCache, claude_config_dir, read_central_order, truncate_chars};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs;
-use std::io;
+use std::fs::{self, File};
+use std::io::{self, Read};
+
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -177,21 +180,42 @@ pub fn collect_map_state_with_timeout(
     hc: &HcClient,
     snapshot_timeout: Duration,
 ) -> Result<MapState> {
+    collect_map_state_cached(paths, hc, snapshot_timeout, &mut RefreshCache::default())
+}
+
+/// What a refresh keeps from the one before, so that the next one reads only what changed: each
+/// `meta.json`, whether each report has text, and Central's last order, by date and size.
+#[derive(Debug, Default)]
+pub struct RefreshCache {
+    metas: Memo<Option<RunMeta>>,
+    reports: Memo<bool>,
+    transcripts: TranscriptCache,
+    stats: ReadStats,
+}
+
+/// Same as [`collect_map_state_with_timeout`], reusing what `cache` kept from the last refresh.
+pub fn collect_map_state_cached(
+    paths: &Paths,
+    hc: &HcClient,
+    snapshot_timeout: Duration,
+    cache: &mut RefreshCache,
+) -> Result<MapState> {
     let terminals = hc.events_snapshot_with_timeout(snapshot_timeout)?;
     let brain_dir =
         fs::canonicalize(&paths.config_dir).unwrap_or_else(|_| paths.config_dir.clone());
     let brain_projects = scan_brain_projects(&paths.projects_dir());
-    let disk_runs = scan_disk_runs(&paths.runs_dir());
+    let disk_runs = scan_disk_runs(&paths.runs_dir(), cache);
     let claude_dir = claude_config_dir(&paths.real_home);
 
     let mut central_orders = BTreeMap::new();
+    cache.transcripts.turn();
     for term in &terminals {
         if is_central_terminal(term, &brain_dir)
             && let Some(pid) = term
                 .pid
                 .and_then(|p| u32::try_from(p).ok())
                 .filter(|&p| p > 0)
-            && let Some(order) = read_central_order(&claude_dir, pid)
+            && let Some(order) = read_central_order(&claude_dir, pid, &mut cache.transcripts)
         {
             central_orders.insert(term.address.clone(), order);
         }
@@ -760,7 +784,12 @@ fn scan_brain_projects(projects_dir: &Path) -> Vec<String> {
     names.into_iter().collect()
 }
 
-fn scan_disk_runs(runs_dir: &Path) -> Vec<DiskRun> {
+/// Runs on disk. A closed run never needs its report (only open workers show `review`), so it is
+/// not touched: the history of closed runs costs one `meta.json`, kept by date and size.
+fn scan_disk_runs(runs_dir: &Path, cache: &mut RefreshCache) -> Vec<DiskRun> {
+    cache.metas.turn();
+    cache.reports.turn();
+
     let Ok(dir_meta) = fs::symlink_metadata(runs_dir) else {
         return Vec::new();
     };
@@ -788,14 +817,15 @@ fn scan_disk_runs(runs_dir: &Path) -> Vec<DiskRun> {
             continue;
         }
 
-        let meta = read_run_meta_best_effort(&run_dir.join("meta.json"));
+        let meta = read_run_meta_cached(&run_dir.join("meta.json"), cache);
         let default_report = run_dir.join("report.md");
         let has_report = match meta.as_ref() {
+            Some(m) if non_empty(m.closed_at.as_deref()).is_some() => false,
             Some(m) => {
-                file_is_non_blank(&m.report_file)
-                    || (m.report_file != default_report && file_is_non_blank(&default_report))
+                report_has_text(&m.report_file, cache)
+                    || (m.report_file != default_report && report_has_text(&default_report, cache))
             }
-            None => file_is_non_blank(&default_report),
+            None => report_has_text(&default_report, cache),
         };
 
         runs.push(DiskRun {
@@ -809,28 +839,52 @@ fn scan_disk_runs(runs_dir: &Path) -> Vec<DiskRun> {
     runs
 }
 
-fn read_run_meta_best_effort(path: &Path) -> Option<RunMeta> {
+fn read_run_meta_cached(path: &Path, cache: &mut RefreshCache) -> Option<RunMeta> {
     let meta = fs::symlink_metadata(path).ok()?;
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
         return None;
     }
-    let raw = fs::read_to_string(path).ok()?;
-    serde_json::from_str(&raw).ok()
+    let stats = &mut cache.stats;
+    cache.metas.get_or(path, Stamp::of(&meta), || {
+        let raw = fs::read_to_string(path).ok()?;
+        stats.files += 1;
+        stats.bytes += raw.len() as u64;
+        serde_json::from_str(&raw).ok()
+    })
 }
 
-fn file_is_non_blank(path: &Path) -> bool {
+fn report_has_text(path: &Path, cache: &mut RefreshCache) -> bool {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return false;
     };
     if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.len() == 0 {
         return false;
     }
-    match fs::read_to_string(path) {
-        Ok(text) => !text.trim().is_empty(),
-        Err(err) if err.kind() == io::ErrorKind::InvalidData => fs::read(path)
-            .map(|bytes| bytes.iter().any(|b| !b.is_ascii_whitespace()))
-            .unwrap_or(false),
-        Err(_) => false,
+    let stats = &mut cache.stats;
+    cache
+        .reports
+        .get_or(path, Stamp::of(&meta), || file_is_non_blank(path, stats))
+}
+
+/// Reads up to the first byte that is not ASCII whitespace.
+fn file_is_non_blank(path: &Path, stats: &mut ReadStats) -> bool {
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    stats.files += 1;
+    let mut buf = [0u8; 4096];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => return false,
+            Ok(n) => {
+                stats.bytes += n as u64;
+                if buf[..n].iter().any(|b| !b.is_ascii_whitespace()) {
+                    return true;
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return false,
+        }
     }
 }
 
@@ -1341,7 +1395,7 @@ mod tests {
         fs::create_dir_all(&blank).unwrap();
         fs::write(blank.join("report.md"), "   \n\t  ").unwrap();
 
-        let scanned = scan_disk_runs(&runs);
+        let scanned = scan_disk_runs(&runs, &mut RefreshCache::default());
         assert_eq!(scanned.len(), 2);
         let by_slug: HashMap<&str, &DiskRun> =
             scanned.iter().map(|r| (r.slug.as_str(), r)).collect();
@@ -1349,6 +1403,84 @@ mod tests {
         assert!(by_slug["broken-run"].has_report);
         assert!(by_slug["blank-report"].meta.is_none());
         assert!(!by_slug["blank-report"].has_report);
+    }
+
+    fn write_run(runs: &Path, slug: &str, closed_at: Option<&str>, report: &str) -> PathBuf {
+        let dir = runs.join(slug);
+        fs::create_dir_all(&dir).unwrap();
+        let mut meta = make_meta(slug, "atlas-api", "2026-12-01T10:00:00Z", closed_at);
+        meta.report_file = dir.join("report.md");
+        fs::write(&meta.report_file, report).unwrap();
+        fs::write(dir.join("meta.json"), serde_json::to_vec(&meta).unwrap()).unwrap();
+        meta.report_file
+    }
+
+    #[test]
+    fn test_scan_never_reads_the_report_of_a_closed_run() {
+        let tmp = TempDir::new().unwrap();
+        let runs = tmp.path().join("runs");
+        write_run(&runs, "login-flow", None, "# Report\n");
+        write_run(
+            &runs,
+            "paper-trail",
+            Some("2026-12-17T10:00:00Z"),
+            "# Report\n",
+        );
+        write_run(
+            &runs,
+            "atlas-old",
+            Some("2026-11-01T10:00:00Z"),
+            "# Report\n",
+        );
+
+        let mut cache = RefreshCache::default();
+        let scanned = scan_disk_runs(&runs, &mut cache);
+        assert_eq!(scanned.len(), 3);
+        assert!(scanned.iter().all(|r| r.meta.is_some()));
+        let open = scanned.iter().find(|r| r.slug == "login-flow").unwrap();
+        assert!(open.has_report);
+        // Three meta.json and the report of the only open run.
+        assert_eq!(cache.stats.files, 4, "{:?}", cache.stats);
+    }
+
+    #[test]
+    fn test_scan_stops_reading_a_report_at_its_first_character() {
+        let tmp = TempDir::new().unwrap();
+        let runs = tmp.path().join("runs");
+        let report = format!("\n \t\n# Report\n{}", "All done. ".repeat(400_000));
+        write_run(&runs, "login-flow", None, &report);
+        write_run(&runs, "blank-one", None, &" \n".repeat(10_000));
+
+        let mut cache = RefreshCache::default();
+        let scanned = scan_disk_runs(&runs, &mut cache);
+        let by_slug: HashMap<&str, &DiskRun> =
+            scanned.iter().map(|r| (r.slug.as_str(), r)).collect();
+        assert!(by_slug["login-flow"].has_report);
+        assert!(!by_slug["blank-one"].has_report);
+        // Both meta.json, the blank report whole (20 KB) and one block of the long one (4 MB).
+        assert!(cache.stats.bytes < 64 * 1024, "{:?}", cache.stats);
+    }
+
+    #[test]
+    fn test_scan_keeps_unchanged_files_by_date_and_size() {
+        let tmp = TempDir::new().unwrap();
+        let runs = tmp.path().join("runs");
+        let report = write_run(&runs, "login-flow", None, "");
+
+        let mut cache = RefreshCache::default();
+        assert!(!scan_disk_runs(&runs, &mut cache)[0].has_report);
+        fs::write(&report, "# Report\n").unwrap();
+        assert!(scan_disk_runs(&runs, &mut cache)[0].has_report);
+
+        cache.stats = ReadStats::default();
+        let again = scan_disk_runs(&runs, &mut cache);
+        assert!(again[0].has_report && again[0].meta.is_some());
+        assert_eq!(cache.stats.files, 0, "nothing changed: {:?}", cache.stats);
+
+        // Blank again, with a new size: read again.
+        fs::write(&report, "\n\n\n").unwrap();
+        assert!(!scan_disk_runs(&runs, &mut cache)[0].has_report);
+        assert_eq!(cache.stats.files, 1, "{:?}", cache.stats);
     }
 
     #[test]
@@ -1604,18 +1736,35 @@ mod tests {
                 first.centrals[0].order.as_ref().map(|o| o.text.as_str()),
                 Some("Ship login-flow")
             );
-            let mut times = Vec::new();
-            for _ in 0..30 {
-                let start = std::time::Instant::now();
-                collect_map_state(&paths, &hc).unwrap();
-                times.push(start.elapsed());
+            fn median(mut run: impl FnMut()) -> Duration {
+                let mut times: Vec<Duration> = (0..30)
+                    .map(|_| {
+                        let start = std::time::Instant::now();
+                        run();
+                        start.elapsed()
+                    })
+                    .collect();
+                times.sort();
+                times[times.len() / 2]
             }
-            times.sort();
+            // `map --json`: nothing kept from one refresh to the next.
+            let fresh = median(|| {
+                collect_map_state(&paths, &hc).unwrap();
+            });
+            // The server: one cache for its whole life.
+            let mut cache = RefreshCache::default();
+            let timeout = DEFAULT_EVENTS_SNAPSHOT_TIMEOUT;
+            collect_map_state_cached(&paths, &hc, timeout, &mut cache).unwrap();
+            cache.stats = ReadStats::default();
+            let kept = median(|| {
+                collect_map_state_cached(&paths, &hc, timeout, &mut cache).unwrap();
+            });
+            let per_refresh = cache.stats.bytes / 30;
+            let snapshot = median(|| {
+                hc.events_snapshot_with_timeout(timeout).unwrap();
+            });
             println!(
-                "refresh runs={runs}: median {:?}, min {:?}, max {:?}",
-                times[times.len() / 2],
-                times[0],
-                times[times.len() - 1]
+                "refresh runs={runs}: fresh {fresh:?}, server {kept:?} ({per_refresh} bytes read), hc events alone {snapshot:?}"
             );
         }
     }

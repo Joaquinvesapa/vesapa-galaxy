@@ -7,7 +7,7 @@ use crate::map::http::{
 };
 use crate::map::names::NameBook;
 use crate::map::open::{open_map_window, open_worker_terminal};
-use crate::map::{MapArgs, MapState, collect_map_state_with_timeout};
+use crate::map::{MapArgs, MapState, RefreshCache, collect_map_state_cached};
 use crate::paths::Paths;
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -360,8 +360,9 @@ pub fn serve_map(paths: &Paths, args: &MapArgs) -> Result<()> {
 
     let hc = HcClient::new(args.hc_bin.clone());
     let mut names = NameBook::load(paths);
+    let mut cache = RefreshCache::default();
     let (initial_state, initial_json, initial_version, initial_available) =
-        match collect_map_state_with_timeout(paths, &hc, timings.hc_snapshot_timeout) {
+        match collect_map_state_cached(paths, &hc, timings.hc_snapshot_timeout, &mut cache) {
             Ok(mut state) => {
                 names.apply(&mut state);
                 match serde_json::to_string(&state) {
@@ -441,7 +442,15 @@ pub fn serve_map(paths: &Paths, args: &MapArgs) -> Result<()> {
     let ref_hc = hc.clone();
     let ref_timings = timings.clone();
     let refresher_handle = thread::spawn(move || {
-        run_state_refresher(ref_ctx, ref_pair, &ref_paths, &ref_hc, names, &ref_timings);
+        run_state_refresher(
+            ref_ctx,
+            ref_pair,
+            &ref_paths,
+            &ref_hc,
+            names,
+            cache,
+            &ref_timings,
+        );
     });
 
     // Main accept & lifecycle loop.
@@ -708,6 +717,7 @@ fn run_state_refresher(
     paths: &Paths,
     hc: &HcClient,
     mut names: NameBook,
+    mut cache: RefreshCache,
     timings: &ServerTimings,
 ) {
     let (ref lock, ref cv) = *refresh_pair;
@@ -738,7 +748,7 @@ fn run_state_refresher(
             break;
         }
 
-        match collect_map_state_with_timeout(paths, hc, timings.hc_snapshot_timeout) {
+        match collect_map_state_cached(paths, hc, timings.hc_snapshot_timeout, &mut cache) {
             Ok(mut new_state) => {
                 names.apply(&mut new_state);
                 let Ok(new_json) = serde_json::to_string(&new_state) else {

@@ -1,5 +1,6 @@
+use crate::map::memo::{Memo, ReadStats, Stamp};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -77,16 +78,70 @@ pub(crate) fn claude_config_dir(real_home: &Path) -> PathBuf {
         .unwrap_or_else(|| real_home.join(".claude"))
 }
 
-/// Best-effort lookup of Central's last user prompt from Claude Code's session metadata
-/// and transcript tail. Never returns an error; any failure yields `None`.
-pub(crate) fn read_central_order(claude_dir: &Path, terminal_pid: u32) -> Option<CentralOrder> {
-    resolve_central_order_with(claude_dir, terminal_pid, read_proc_children)
+/// What a refresh keeps of Central's transcripts: where each session's file is, and the last order
+/// read from it with the date and size it had.
+#[derive(Debug, Default)]
+pub(crate) struct TranscriptCache {
+    files: HashMap<String, PathBuf>,
+    orders: Memo<Option<CentralOrder>>,
+    pub(crate) stats: ReadStats,
 }
 
+impl TranscriptCache {
+    /// Called once per refresh, before reading the orders of that refresh.
+    pub(crate) fn turn(&mut self) {
+        self.orders.turn();
+        self.files.retain(|_, path| is_regular_file(path));
+    }
+
+    fn transcript_for(&mut self, claude_dir: &Path, session_id: &str) -> Option<PathBuf> {
+        if let Some(path) = self.files.get(session_id)
+            && is_regular_file(path)
+        {
+            return Some(path.clone());
+        }
+        let path = find_transcript_file(claude_dir, session_id)?;
+        self.files.insert(session_id.to_string(), path.clone());
+        Some(path)
+    }
+}
+
+fn is_regular_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
+}
+
+/// Best-effort lookup of Central's last user prompt from Claude Code's session metadata
+/// and transcript tail. Never returns an error; any failure yields `None`.
+pub(crate) fn read_central_order(
+    claude_dir: &Path,
+    terminal_pid: u32,
+    cache: &mut TranscriptCache,
+) -> Option<CentralOrder> {
+    resolve_central_order_cached(claude_dir, terminal_pid, read_proc_children, cache)
+}
+
+#[cfg(test)]
 pub(crate) fn resolve_central_order_with<F>(
     claude_dir: &Path,
     terminal_pid: u32,
     children_of: F,
+) -> Option<CentralOrder>
+where
+    F: Fn(u32) -> Vec<u32>,
+{
+    resolve_central_order_cached(
+        claude_dir,
+        terminal_pid,
+        children_of,
+        &mut TranscriptCache::default(),
+    )
+}
+
+pub(crate) fn resolve_central_order_cached<F>(
+    claude_dir: &Path,
+    terminal_pid: u32,
+    children_of: F,
+    cache: &mut TranscriptCache,
 ) -> Option<CentralOrder>
 where
     F: Fn(u32) -> Vec<u32>,
@@ -102,8 +157,17 @@ where
 
     while let Some((pid, depth)) = queue.pop_front() {
         if let Some(session_id) = read_session_id(claude_dir, pid) {
-            let transcript = find_transcript_file(claude_dir, &session_id)?;
-            return read_last_order_from_transcript(&transcript);
+            let transcript = cache.transcript_for(claude_dir, &session_id)?;
+            let meta = fs::symlink_metadata(&transcript).ok()?;
+            if !meta.file_type().is_file() {
+                return None;
+            }
+            let stats = &mut cache.stats;
+            return cache.orders.get_or(&transcript, Stamp::of(&meta), || {
+                stats.files += 1;
+                stats.bytes += meta.len().min(TRANSCRIPT_TAIL_BYTES);
+                read_last_order_from_transcript(&transcript)
+            });
         }
 
         if depth < MAX_DESCENDANT_DEPTH {
@@ -412,6 +476,34 @@ mod tests {
         assert_eq!(order.text, "Deploy phase 1");
         // Must stay at the human order time, not move to later leafUuid a2
         assert_eq!(order.at.as_deref(), Some("2026-12-17T10:00:00Z"));
+    }
+
+    #[test]
+    fn test_central_order_reads_an_unchanged_transcript_once() {
+        let tmp = TempDir::new().unwrap();
+        let order_line = |text: &str| {
+            format!(
+                "{{\"type\":\"user\",\"origin\":{{\"kind\":\"human\"}},\"timestamp\":\"2026-12-17T10:00:00Z\",\"message\":{{\"role\":\"user\",\"content\":\"{text}\"}}}}\n{{\"type\":\"last-prompt\",\"lastPrompt\":\"{text}\"}}\n"
+            )
+        };
+        write_session_and_transcript(tmp.path(), 300, "sess-c", &order_line("Ship login-flow"));
+        let transcript = tmp.path().join("projects/demo-project/sess-c.jsonl");
+
+        let mut cache = TranscriptCache::default();
+        let first = resolve_central_order_cached(tmp.path(), 300, |_| Vec::new(), &mut cache);
+        assert_eq!(first.unwrap().text, "Ship login-flow");
+        let again = resolve_central_order_cached(tmp.path(), 300, |_| Vec::new(), &mut cache);
+        assert_eq!(again.unwrap().text, "Ship login-flow");
+        assert_eq!(cache.stats.files, 1, "{:?}", cache.stats);
+
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .unwrap();
+        std::io::Write::write_all(&mut file, order_line("Review paper-trail").as_bytes()).unwrap();
+        let changed = resolve_central_order_cached(tmp.path(), 300, |_| Vec::new(), &mut cache);
+        assert_eq!(changed.unwrap().text, "Review paper-trail");
+        assert_eq!(cache.stats.files, 2, "{:?}", cache.stats);
     }
 
     #[test]
