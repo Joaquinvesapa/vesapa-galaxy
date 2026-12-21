@@ -198,7 +198,7 @@ credential is copied.
 The account called `default` is your normal one, without any isolation.
 
 **One account per task.** The account is chosen when the run starts and does not change, also when you take over its terminal. With
-`--account auto`, `spawn` asks every account for its quota and scores each one by the lower of its five hour and weekly windows. It skips accounts that failed to answer, have not finished their first setup, or have no quota left. If no account qualifies, `spawn` stops with an error listing why each account was skipped instead of falling back to a broken or empty `default`.
+`--account auto`, `spawn` asks every account for its quota and skips accounts that failed to answer, have not finished their first setup, or have no quota left. Eligible accounts that report both five hour and weekly windows rank ahead of accounts that report only one window, scored by the lower of the two; a single-window account is picked only when no two-window account qualifies. If no account qualifies, `spawn` stops with an error listing why each account was skipped instead of falling back to a broken or empty `default`.
 
 Having this option does not mean that your provider allows it. Each person must follow the terms of their provider.
 

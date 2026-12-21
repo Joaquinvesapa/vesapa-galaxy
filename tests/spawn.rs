@@ -3234,3 +3234,94 @@ exit 0
         "stderr2 must list acct-pending: {stderr2}"
     );
 }
+
+#[test]
+fn test_spawn_auto_prefers_full_two_bucket_account_over_weekly_only() {
+    let env = SpawnTestEnv::new();
+    let agy_bin = write_executable(
+        &env._root.path().join("tier-agy"),
+        r#"#!/usr/bin/env sh
+set -eu
+if [ "${1:-}" = "usage" ] && [ "${2:-}" = "--json" ]; then
+  case "$HOME" in
+    */agy-accounts/acct-free-a|*/agy-accounts/acct-free-b)
+      echo '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":1.0,"reset_time":"2026-12-28T00:00:00Z"}]}]}}}'
+      exit 0
+      ;;
+    *)
+      if [ "${FAKE_DEFAULT_MODE:-ok}" = "broken" ]; then
+        echo "not logged in" >&2
+        exit 1
+      fi
+      echo '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.70,"reset_time":"2026-12-21T18:00:00Z"},{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.92,"reset_time":"2026-12-28T13:00:00Z"}]}]}}}'
+      exit 0
+      ;;
+  esac
+fi
+exit 0
+"#,
+    );
+    add_account(&env, "acct-free-a");
+    add_account(&env, "acct-free-b");
+
+    let repo_str = env.repo_dir.to_string_lossy().into_owned();
+    let agy_str = agy_bin.to_string_lossy().into_owned();
+
+    // 1. default reports both buckets (0.70 / 0.92) while two accounts report only weekly 1.0:
+    // default must win.
+    let out = env.run_with_env(
+        &[
+            "spawn",
+            "--name",
+            "prefer-both",
+            "--repo",
+            &repo_str,
+            "--runtime",
+            "agy",
+            "--account",
+            "auto",
+            "--no-auto-trust",
+            "--task",
+            "Prefer account with both Gemini buckets",
+            "--json",
+        ],
+        &[("VESAPA_GALAXY_AGY_BIN", &agy_str)],
+    );
+    assert!(
+        out.status.success(),
+        "spawn should succeed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
+    assert_eq!(json["account"], "default");
+
+    // 2. When default is broken, a weekly-only account may win.
+    let out_fallback = env.run_with_env(
+        &[
+            "spawn",
+            "--name",
+            "weekly-fallback",
+            "--repo",
+            &repo_str,
+            "--runtime",
+            "agy",
+            "--account",
+            "auto",
+            "--no-auto-trust",
+            "--task",
+            "Fallback to weekly-only account when default is broken",
+            "--json",
+        ],
+        &[
+            ("VESAPA_GALAXY_AGY_BIN", &agy_str),
+            ("FAKE_DEFAULT_MODE", "broken"),
+        ],
+    );
+    assert!(
+        out_fallback.status.success(),
+        "spawn should succeed using weekly-only account: stderr={}",
+        String::from_utf8_lossy(&out_fallback.stderr)
+    );
+    let json_fb: Value = serde_json::from_slice(&out_fallback.stdout).expect("valid JSON");
+    assert_eq!(json_fb["account"], "acct-free-a");
+}

@@ -567,7 +567,7 @@ pub fn auto_skip_reason(report: &AccountUsage) -> Option<String> {
         return Some("setup pending".to_string());
     }
     match effective_gemini_quota(report) {
-        Some((low, _)) if low > 0.0 => None,
+        Some((_, low, _)) if low > 0.0 => None,
         Some(_) => Some(format!(
             "no remaining Gemini quota (5h {}, weekly {})",
             format_pct(report.gemini_5h.as_ref()),
@@ -578,47 +578,52 @@ pub fn auto_skip_reason(report: &AccountUsage) -> Option<String> {
 }
 
 /// Picks the account with the highest remaining Gemini quota among error-free accounts that
-/// finished first-run setup and still have quota left (scored by the lower of the 5-hour and
-/// weekly buckets, breaking ties by the higher one). Accounts at 0 or below are skipped.
+/// finished first-run setup and still have quota left (above 0).
+///
+/// Accounts reporting both Gemini buckets (5-hour and weekly) always rank ahead of accounts that
+/// report only one bucket, and are scored by the lower of the two (breaking ties by the higher
+/// one). A single-bucket account is picked only when no eligible two-bucket account qualifies.
 pub fn pick_best_account(reports: &[AccountUsage]) -> Option<&str> {
-    let mut best: Option<(&str, f64, f64)> = None;
+    let mut best: Option<(&str, bool, f64, f64)> = None;
 
     for report in reports {
         if auto_skip_reason(report).is_some() {
             continue;
         }
-        let Some((low, high)) = effective_gemini_quota(report) else {
+        let Some((has_both, low, high)) = effective_gemini_quota(report) else {
             continue;
         };
 
         let is_better = match best {
             None => true,
-            Some((_, best_low, best_high)) => low
-                .total_cmp(&best_low)
+            Some((_, best_both, best_low, best_high)) => has_both
+                .cmp(&best_both)
+                .then_with(|| low.total_cmp(&best_low))
                 .then_with(|| high.total_cmp(&best_high))
                 .is_gt(),
         };
 
         if is_better {
-            best = Some((report.name.as_str(), low, high));
+            best = Some((report.name.as_str(), has_both, low, high));
         }
     }
 
-    best.map(|(name, _, _)| name)
+    best.map(|(name, _, _, _)| name)
 }
 
-fn effective_gemini_quota(report: &AccountUsage) -> Option<(f64, f64)> {
+fn effective_gemini_quota(report: &AccountUsage) -> Option<(bool, f64, f64)> {
     match (report.gemini_5h.as_ref(), report.gemini_weekly.as_ref()) {
         (Some(b5), Some(bw))
             if b5.remaining_fraction.is_finite() && bw.remaining_fraction.is_finite() =>
         {
             Some((
+                true,
                 b5.remaining_fraction.min(bw.remaining_fraction),
                 b5.remaining_fraction.max(bw.remaining_fraction),
             ))
         }
         (Some(b), None) | (None, Some(b)) if b.remaining_fraction.is_finite() => {
-            Some((b.remaining_fraction, -1.0))
+            Some((false, b.remaining_fraction, -1.0))
         }
         _ => None,
     }
@@ -1085,6 +1090,29 @@ mod tests {
             pick_best_account(&[sample_usage("acct-neg", Some(-0.1), Some(0.8), None)]),
             None
         );
+    }
+
+    #[test]
+    fn test_pick_best_account_prefers_accounts_with_both_buckets_over_partial() {
+        let real_shape = vec![
+            sample_usage("default", Some(0.70), Some(0.92), None),
+            sample_usage("acct-free-1", None, Some(1.00), None),
+            sample_usage("acct-free-2", None, Some(1.00), None),
+        ];
+        assert_eq!(pick_best_account(&real_shape), Some("default"));
+
+        let empty_default = vec![
+            sample_usage("default", Some(1.00), Some(0.00), None),
+            sample_usage("acct-free-1", None, Some(0.80), None),
+            sample_usage("acct-free-2", None, Some(1.00), None),
+        ];
+        assert_eq!(pick_best_account(&empty_default), Some("acct-free-2"));
+
+        let broken_default = vec![
+            sample_usage("default", None, None, Some("not logged in")),
+            sample_usage("acct-free-1", None, Some(1.00), None),
+        ];
+        assert_eq!(pick_best_account(&broken_default), Some("acct-free-1"));
     }
 
     #[test]
