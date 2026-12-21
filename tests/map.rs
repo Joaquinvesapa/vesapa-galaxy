@@ -1836,3 +1836,59 @@ fn test_map_cookie_name_carries_the_port() {
     let resp = send_raw_http(port, ours.as_bytes());
     assert!(resp.starts_with("HTTP/1.1 200 "), "{resp}");
 }
+
+#[test]
+fn test_map_burst_of_hc_lines_gives_one_refresh() {
+    let tmp = TempDir::new().unwrap();
+    let calls = tmp.path().join("hc-calls.log");
+    let go = tmp.path().join("go");
+    // Every `hc events` logs itself and prints its snapshot. When `go` appears, the long stream
+    // prints 15 change lines 50 ms apart: one burst of 750 ms.
+    let hc = write_executable(
+        tmp.path(),
+        "stub-hc-burst",
+        &format!(
+            r#"#!/usr/bin/env sh
+echo call >> "{calls}"
+printf '%s\n' '{{"seq":1,"terminals":[]}}'
+while [ ! -f "{go}" ]; do sleep 0.02; done
+i=0
+while [ $i -lt 15 ]; do
+  printf '%s\n' '{{"seq":2}}'
+  i=$((i + 1))
+  sleep 0.05
+done
+exec sleep 60
+"#,
+            calls = calls.display(),
+            go = go.display()
+        ),
+    );
+    let (_port, pid, _token) = start_server(
+        tmp.path(),
+        &hc,
+        &[
+            ("VESAPA_GALAXY_MAP_STARTUP_MS", "15000"),
+            ("VESAPA_GALAXY_MAP_POLL_MS", "60000"),
+            ("VESAPA_GALAXY_MAP_DEBOUNCE_MS", "250"),
+        ],
+    );
+    let _guard = PidCleanupGuard { pid };
+    let count = || {
+        fs::read_to_string(&calls)
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    };
+    // The first snapshot, the long stream and the refresh of its first line.
+    assert!(wait_until(Duration::from_secs(5), || count() >= 3));
+    thread::sleep(Duration::from_millis(500));
+    let before = count();
+
+    fs::write(&go, "").unwrap();
+    thread::sleep(Duration::from_millis(2500));
+    let refreshes = count() - before;
+    assert_eq!(
+        refreshes, 1,
+        "a burst of 15 lines in 750 ms gave {refreshes} refreshes"
+    );
+}

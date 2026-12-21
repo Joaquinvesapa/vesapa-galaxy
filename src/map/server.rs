@@ -33,6 +33,8 @@ const RESPONSE_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const REJECT_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
 const STARTUP_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_HC_RETRY_BACKOFF: Duration = Duration::from_secs(15);
+/// The longest a refresh waits for `hc events` to be quiet.
+const MAX_DEBOUNCE_WAIT: Duration = Duration::from_secs(2);
 
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -432,7 +434,7 @@ pub fn serve_map(paths: &Paths, args: &MapArgs) -> Result<()> {
         run_hc_events_supervisor(sup_ctx, sup_refresh, sup_hc_child, &sup_hc_bin, sup_retry);
     });
 
-    // Thread 2: refresher (250ms debounce on hc change lines + 5s periodic poll).
+    // Thread 2: refresher (250 ms of quiet after hc change lines, 2 s at most, + 5 s periodic poll).
     let ref_ctx = Arc::clone(&ctx);
     let ref_pair = Arc::clone(&refresh_pair);
     let ref_paths = paths.clone();
@@ -728,17 +730,8 @@ fn run_state_refresher(
             deb
         };
 
-        if need_debounce {
-            // Wait ~250ms to coalesce rapid bursts of `hc events` change lines.
-            let sig = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let (mut sig, _) = cv
-                .wait_timeout_while(sig, timings.debounce, |s| !s.shutdown && !s.immediate)
-                .unwrap_or_else(|e| e.into_inner());
-            if sig.shutdown {
-                break;
-            }
-            sig.dirty = false;
-            sig.immediate = false;
+        if need_debounce && wait_for_quiet(lock, cv, timings.debounce) {
+            break;
         }
 
         if is_shutdown(&ctx) {
@@ -782,6 +775,35 @@ fn run_state_refresher(
             }
         }
     }
+}
+
+/// Debounce: waits until `hc events` has been quiet for `debounce`, so a burst of change lines
+/// gives one refresh, but never longer than [`MAX_DEBOUNCE_WAIT`] in all, so a stream that never
+/// stops still refreshes. Returns true on shutdown.
+fn wait_for_quiet(lock: &Mutex<RefreshSignal>, cv: &Condvar, debounce: Duration) -> bool {
+    let started = Instant::now();
+    let limit = MAX_DEBOUNCE_WAIT.max(debounce);
+    let mut sig = lock.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        let left = limit.saturating_sub(started.elapsed());
+        if sig.shutdown || sig.immediate || left.is_zero() {
+            break;
+        }
+        let (next, res) = cv
+            .wait_timeout_while(sig, debounce.min(left), |s| {
+                !s.shutdown && !s.immediate && !s.dirty
+            })
+            .unwrap_or_else(|e| e.into_inner());
+        sig = next;
+        if res.timed_out() {
+            break;
+        }
+        // Another line: start the quiet time again.
+        sig.dirty = false;
+    }
+    sig.dirty = false;
+    sig.immediate = false;
+    sig.shutdown
 }
 
 fn reject_connection_limit(mut stream: TcpStream) {
