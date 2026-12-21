@@ -1,6 +1,6 @@
 # Fixes for the outside review (issues #3 to #11)
 
-Status: **approved** (2026-12-21) with the proposals of D1 to D5, and `test/native-stub-hc` left for later. Phase 1 done; phase 2: phases 1 to 4 done; left: pushing and answering the issues, with the user's word.
+Status: **approved** (2026-12-21) with the proposals of D1 to D5, and `test/native-stub-hc` left for later. Phase 1 done; phase 2: **done** (2026-12-21). Issue 10 stays open for its two minor points.
 
 ## Goal
 
@@ -107,7 +107,7 @@ Worker `call-limits` (`agy`), after merging phase 2:
 - Files: `src/hc.rs`, `src/accounts.rs`, `src/central.rs`, `src/spawn.rs`, `tests/{accounts,brain_central,spawn}.rs`.
 
 ### Close
-- [ ] **T10** (local part done, see L9): correct the status line of `odd/tasks/galaxy-map.md`, add this file to the table in `docs/development.md`, install,
+- [x] **T10**: correct the status line of `odd/tasks/galaxy-map.md`, add this file to the table in `docs/development.md`, install,
   and answer and close each issue with its commit, with the user's word.
 
 ## Decisions for the user
@@ -202,3 +202,7 @@ Central reads the diff and the reports, and merges one branch at a time. Pushing
   - Checks on `main`: `fmt`, `clippy`, 250 Rust tests, 17 map tests. Installed.
 - **L9** (2026-12-21, close, local part of T10): status line of `odd/tasks/galaxy-map.md` corrected, this file added to the
   table in `docs/development.md`. Left: push, then answer and close issues 3 to 11 with their commits, with the user's word.
+- **L10** (2026-12-21, close): pushed `main` (`d00138b..c0da203`) with the user's word. The first CI run passed on stable and on
+  Rust 1.89, which confirms `rust-version`. Each issue got an answer with its commits; 3 to 9 and 11 are closed. Issue 10 stays
+  open for its minor points: the accept loop still wakes every 25 ms, and the 503 of the connection cap is written on the
+  accept thread.
