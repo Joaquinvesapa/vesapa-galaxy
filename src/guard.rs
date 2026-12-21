@@ -12,36 +12,130 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 // ---------------------------------------------------------------------------------------------
 // Locks
 
+/// Runs in tests just before a file is opened, to put something in its place.
+#[cfg(test)]
+pub(crate) mod seam {
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+
+    type Hook = Box<dyn FnOnce(&Path)>;
+
+    thread_local! {
+        static BEFORE_OPEN: RefCell<Option<(PathBuf, Hook)>> = const { RefCell::new(None) };
+    }
+
+    /// `hook` runs once, at the next open of `at` on this thread.
+    pub(crate) fn before_open_once(at: &Path, hook: impl FnOnce(&Path) + 'static) {
+        BEFORE_OPEN.with(|h| *h.borrow_mut() = Some((at.to_path_buf(), Box::new(hook))));
+    }
+
+    pub(crate) fn run(path: &Path) {
+        let hook = BEFORE_OPEN.with(|h| {
+            let mut h = h.borrow_mut();
+            match h.as_ref() {
+                Some((at, _)) if at == path => h.take().map(|(_, hook)| hook),
+                _ => None,
+            }
+        });
+        if let Some(hook) = hook {
+            hook(path);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn before_open(path: &Path) {
+    seam::run(path);
+}
+
+#[cfg(not(test))]
+pub(crate) fn before_open(_path: &Path) {}
+
+/// Opens the regular file at `path` with `options`, never through a symbolic link, even one put
+/// there between a look and the open. The standard library has no `O_NOFOLLOW` (its value differs
+/// between platforms, and this crate takes no `libc`), so: a missing file is created with
+/// `create_new` (`O_EXCL`, which fails on any link, even a dangling one), and an existing one is
+/// opened and must be the very file (device and inode) seen just before. `options` must not ask
+/// to create or truncate. `None` when the file does not exist and `create` is false; a created file
+/// gets mode `0600`.
+pub(crate) fn open_no_follow(
+    path: &Path,
+    options: &OpenOptions,
+    create: bool,
+    what: &str,
+) -> Result<Option<File>> {
+    let inspect = || {
+        fs::symlink_metadata(path)
+            .map(Some)
+            .or_else(|err| match err.kind() {
+                io::ErrorKind::NotFound => Ok(None),
+                _ => {
+                    Err(err).with_context(|| format!("failed to inspect {what} {}", path.display()))
+                }
+            })
+    };
+    let mut seen = inspect()?;
+    if seen.is_none() {
+        if !create {
+            return Ok(None);
+        }
+        before_open(path);
+        match options.clone().create_new(true).mode(0o600).open(path) {
+            Ok(file) => return Ok(Some(file)),
+            // Somebody else created it first, or put a link there: look again
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => seen = inspect()?,
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("failed to create {what} {}", path.display()));
+            }
+        }
+    }
+    let Some(seen) = seen else {
+        bail!(
+            "{what} {} disappeared while it was being opened",
+            path.display()
+        );
+    };
+    if seen.file_type().is_symlink() {
+        bail!("refusing to use symlinked {what}: {}", path.display());
+    }
+    if !seen.is_file() {
+        bail!(
+            "{what} path exists and is not a regular file: {}",
+            path.display()
+        );
+    }
+    before_open(path);
+    let file = options
+        .open(path)
+        .with_context(|| format!("failed to open {what} {}", path.display()))?;
+    let opened = file
+        .metadata()
+        .with_context(|| format!("failed to inspect {what} {}", path.display()))?;
+    if (opened.dev(), opened.ino()) != (seen.dev(), seen.ino()) {
+        bail!(
+            "refusing to use {what} {}: it was replaced while being opened, maybe by a symlink",
+            path.display()
+        );
+    }
+    Ok(Some(file))
+}
+
 /// Opens `path` as a lock file (mode `0600`), without locking it. Rust opens files with
 /// `O_CLOEXEC`, so child processes never inherit it, and the OS releases the lock when the holder
 /// exits or dies.
 fn open_lock_file(path: &Path) -> Result<File> {
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            bail!("refusing to use symlinked lock file: {}", path.display());
-        }
-        if !meta.is_file() {
-            bail!(
-                "lock file path exists and is not a regular file: {}",
-                path.display()
-            );
-        }
-    }
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(path)
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    let file = open_no_follow(path, &options, true, "lock file")?
         .with_context(|| format!("failed to open lock file {}", path.display()))?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+    file.set_permissions(fs::Permissions::from_mode(0o600))
         .with_context(|| format!("failed to set 0600 permissions on {}", path.display()))?;
     Ok(file)
 }
@@ -697,6 +791,49 @@ pub(crate) fn check_task_file(paths: &Paths, caller: &CallerRun, file: &Path) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::symlink;
+
+    /// Puts a link to `target` at `at` just before it is opened.
+    fn link_before_open(at: &Path, target: &Path) {
+        let target = target.to_path_buf();
+        seam::before_open_once(at, move |path| {
+            let _ = fs::remove_file(path);
+            symlink(&target, path).unwrap();
+        });
+    }
+
+    #[test]
+    fn test_lock_file_refuses_a_link_put_in_after_the_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("kid.lock");
+        let target = dir.path().join("precious");
+        fs::write(&lock, "").unwrap();
+        fs::write(&target, "precious").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+        link_before_open(&lock, &target);
+        let err = format!("{:#}", open_lock_file(&lock).unwrap_err());
+        assert!(err.contains("symlink"), "{err}");
+        let meta = fs::metadata(&target).unwrap();
+        assert_eq!(
+            meta.permissions().mode() & 0o777,
+            0o644,
+            "target was changed"
+        );
+        assert_eq!(fs::read_to_string(&target).unwrap(), "precious");
+
+        // Missing at the check: a dangling link must not create its target
+        let lock = dir.path().join("new.lock");
+        let target = dir.path().join("created");
+        link_before_open(&lock, &target);
+        let err = format!("{:#}", open_lock_file(&lock).unwrap_err());
+        assert!(err.contains("symlink"), "{err}");
+        assert!(fs::symlink_metadata(&target).is_err(), "target was created");
+
+        // Nothing in between: it opens, also when it already exists
+        let lock = dir.path().join("plain.lock");
+        open_lock_file(&lock).unwrap();
+        open_lock_file(&lock).unwrap();
+    }
 
     fn term(address: &str, name: &str, parent: Option<&str>) -> HcTerminalSummary {
         serde_json::from_value(serde_json::json!({

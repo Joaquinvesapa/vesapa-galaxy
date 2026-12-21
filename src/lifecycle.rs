@@ -1,6 +1,6 @@
 use crate::guard::{
-    self, Access, RunLock, RunTree, Tie, check_access, get_terminal, load_run_meta, run_terminal,
-    set_aside_command,
+    self, Access, RunLock, RunTree, Tie, check_access, get_terminal, load_run_meta, open_no_follow,
+    run_terminal, set_aside_command,
 };
 use crate::hc::{HcClient, HcTerminalDetail, HcTerminalStatus, is_not_found};
 use crate::paths::{Paths, validate_slug};
@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write as _};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::io::{self, Read as _, Write as _};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -1830,7 +1830,18 @@ fn capture_learnings(
         }
     }
 
-    let content = fs::read_to_string(learnings_file)
+    let mut content = String::new();
+    let Some(mut source) = open_no_follow(
+        learnings_file,
+        OpenOptions::new().read(true),
+        false,
+        "learnings file",
+    )?
+    else {
+        return Ok(None);
+    };
+    source
+        .read_to_string(&mut content)
         .with_context(|| format!("failed to read learnings file {}", learnings_file.display()))?;
     let trimmed = content.trim();
     if trimmed.is_empty() {
@@ -1843,52 +1854,28 @@ fn capture_learnings(
     let target_path = paths
         .projects_dir()
         .join(format!("{repo_name}.learnings.md"));
-    let existing_bytes = match fs::symlink_metadata(&target_path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                bail!(
-                    "refusing to write symlinked project learnings file: {}",
-                    target_path.display()
-                );
-            }
-            if !meta.is_file() {
-                bail!(
-                    "project learnings path exists and is not a regular file: {}",
-                    target_path.display()
-                );
-            }
-            fs::read(&target_path).with_context(|| {
-                format!(
-                    "failed to read project learnings file {}",
-                    target_path.display()
-                )
-            })?
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Vec::new(),
-        Err(err) => {
-            return Err(err).with_context(|| {
-                format!(
-                    "failed to inspect project learnings file {}",
-                    target_path.display()
-                )
-            });
-        }
-    };
-
     let today = &utc_now_rfc3339()[..10];
     let entry = format_learnings_entry(today, slug, runtime, role, trimmed);
 
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(&target_path)
-        .with_context(|| {
-            format!(
-                "failed to open project learnings file {} for appending",
-                target_path.display()
-            )
-        })?;
+    let mut file = open_no_follow(
+        &target_path,
+        OpenOptions::new().read(true).append(true),
+        true,
+        "project learnings file",
+    )?
+    .with_context(|| {
+        format!(
+            "failed to open project learnings file {} for appending",
+            target_path.display()
+        )
+    })?;
+    let mut existing_bytes = Vec::new();
+    file.read_to_end(&mut existing_bytes).with_context(|| {
+        format!(
+            "failed to read project learnings file {}",
+            target_path.display()
+        )
+    })?;
 
     if !existing_bytes.is_empty() {
         if existing_bytes.ends_with(b"\n\n") {
@@ -2230,7 +2217,67 @@ fn delete_git_branch(repo_root: &Path, branch: &str, force: bool) -> Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::guard::seam;
+    use std::os::unix::fs::symlink;
     use tempfile::TempDir;
+
+    fn link_before_open(at: &Path, target: &Path) {
+        let target = target.to_path_buf();
+        seam::before_open_once(at, move |path| {
+            let _ = fs::remove_file(path);
+            symlink(&target, path).unwrap();
+        });
+    }
+
+    #[test]
+    fn test_learnings_refuse_a_link_put_in_after_the_check() {
+        let tmp = TempDir::new().unwrap();
+        let paths = Paths {
+            real_home: tmp.path().join("home"),
+            config_dir: tmp.path().join("config"),
+            data_dir: tmp.path().join("data"),
+        };
+        let run_dir = tmp.path().join("run");
+        fs::create_dir_all(&run_dir).unwrap();
+        let learnings = run_dir.join("learnings.md");
+        let capture = |paths: &Paths| {
+            capture_learnings(paths, &learnings, "atlas-api", "kid", "claude", "worker")
+        };
+
+        // The project file is replaced by a link: its target is not written
+        fs::write(&learnings, "- a lesson\n").unwrap();
+        fs::create_dir_all(paths.projects_dir()).unwrap();
+        let project = paths.projects_dir().join("atlas-api.learnings.md");
+        fs::write(&project, "old\n").unwrap();
+        let victim = tmp.path().join("victim.md");
+        fs::write(&victim, "victim\n").unwrap();
+        link_before_open(&project, &victim);
+        let err = format!("{:#}", capture(&paths).unwrap_err());
+        assert!(err.contains("symlink"), "{err}");
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "victim\n");
+        assert!(
+            learnings.is_file(),
+            "learnings must stay to be captured again"
+        );
+
+        // The run's file is replaced by a link: what it points to is not copied
+        fs::remove_file(&project).unwrap();
+        let secret = tmp.path().join("secret.txt");
+        fs::write(&secret, "secret\n").unwrap();
+        link_before_open(&learnings, &secret);
+        let err = format!("{:#}", capture(&paths).unwrap_err());
+        assert!(err.contains("symlink"), "{err}");
+        assert!(
+            fs::symlink_metadata(&project).is_err(),
+            "nothing was captured"
+        );
+
+        // Nothing in between: captured
+        fs::remove_file(&learnings).unwrap();
+        fs::write(&learnings, "- a lesson\n").unwrap();
+        assert_eq!(capture(&paths).unwrap(), Some(project.clone()));
+        assert!(fs::read_to_string(&project).unwrap().contains("- a lesson"));
+    }
 
     #[test]
     fn test_run_meta_backwards_compatible_without_closed_at() {
