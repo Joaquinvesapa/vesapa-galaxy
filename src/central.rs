@@ -6,9 +6,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fmt::Write as _;
 use std::fs;
-use std::io;
+use std::io::{self, IsTerminal};
 use std::path::PathBuf;
 use std::process::Command;
+
+/// What `herdr-app do` prints when no window is open on this machine, for example when the user is
+/// connected from the `herdr-app` of another one. Nothing was launched in that case.
+const NO_HERDR_WINDOW: &str = "no Herdr window at";
 
 #[derive(Debug, Clone, Args)]
 pub struct CentralArgs {
@@ -192,39 +196,7 @@ pub fn run_central(paths: &Paths, args: &CentralArgs) -> Result<CentralLaunchRes
     }
 
     if args.here {
-        let status = Command::new(claude_bin)
-            .args(&plan.argv[1..])
-            .current_dir(&plan.cwd)
-            .status()
-            .with_context(|| {
-                format!("failed to execute `{claude_bin}` in {}", plan.cwd.display())
-            })?;
-
-        let exit_code = match status.code() {
-            Some(code) => code,
-            None => {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::process::ExitStatusExt;
-                    match status.signal() {
-                        Some(sig) => 128 + sig,
-                        None => bail!("`{claude_bin}` terminated by signal"),
-                    }
-                }
-                #[cfg(not(unix))]
-                {
-                    bail!("`{claude_bin}` terminated by signal");
-                }
-            }
-        };
-
-        return Ok(CentralLaunchResult {
-            plan,
-            dry_run: false,
-            launched: true,
-            herdr_output: None,
-            exit_code: Some(exit_code),
-        });
+        return launch_here(claude_bin, plan);
     }
 
     let payload = plan
@@ -247,6 +219,21 @@ pub fn run_central(paths: &Paths, args: &CentralArgs) -> Result<CentralLaunchRes
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
         let detail = if !stderr.is_empty() { stderr } else { stdout };
+        let can_run_here = args.space.is_none()
+            && !args.json
+            && io::stdin().is_terminal()
+            && io::stdout().is_terminal();
+        if can_run_here && detail.contains(NO_HERDR_WINDOW) {
+            eprintln!("No herdr-app window on this machine: starting Central in this terminal.");
+            return launch_here(
+                claude_bin,
+                CentralLaunchPlan {
+                    mode: "here".to_string(),
+                    herdr_payload: None,
+                    ..plan
+                },
+            );
+        }
         bail!(
             "`{herdr_app_bin} do tab.new` failed ({}): {detail} — try `--here` to launch Claude directly in the current terminal",
             output.status
@@ -260,6 +247,41 @@ pub fn run_central(paths: &Paths, args: &CentralArgs) -> Result<CentralLaunchRes
         launched: true,
         herdr_output: (!herdr_stdout.is_empty()).then_some(herdr_stdout),
         exit_code: None,
+    })
+}
+
+/// Runs Claude Code in the current terminal and waits for it to end.
+fn launch_here(claude_bin: &str, plan: CentralLaunchPlan) -> Result<CentralLaunchResult> {
+    let status = Command::new(claude_bin)
+        .args(&plan.argv[1..])
+        .current_dir(&plan.cwd)
+        .status()
+        .with_context(|| format!("failed to execute `{claude_bin}` in {}", plan.cwd.display()))?;
+
+    let exit_code = match status.code() {
+        Some(code) => code,
+        None => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::ExitStatusExt;
+                match status.signal() {
+                    Some(sig) => 128 + sig,
+                    None => bail!("`{claude_bin}` terminated by signal"),
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                bail!("`{claude_bin}` terminated by signal");
+            }
+        }
+    };
+
+    Ok(CentralLaunchResult {
+        plan,
+        dry_run: false,
+        launched: true,
+        herdr_output: None,
+        exit_code: Some(exit_code),
     })
 }
 

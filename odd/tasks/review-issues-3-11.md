@@ -1,0 +1,141 @@
+# Fixes for the outside review (issues #3 to #11)
+
+Status: **approved** (2026-12-21) with the proposals of D1 to D5, and `test/native-stub-hc` left for later. Phase 1 in progress.
+
+## Goal
+
+Close the nine issues that `gonzalonicolasr` opened on 2026-12-18 after reading the code. Order by what is most likely to
+happen first, then by what can lose work. Each fix comes with a test that fails without it.
+
+## Specs
+
+- **S1 (#5)**: any text can be sent to a worker, also when it starts with `-`.
+- **S2 (#11)**: the repository builds on a normal Linux machine, every check runs by itself on GitHub, and agents that follow
+  `AGENTS.md` run the map tests too.
+- **S3 (#3)**: `close` never loses a commit or a change made while it runs, and never closes a run that the caller may not touch.
+- **S4 (#4)**: a failed `spawn` leaves nothing of its own behind (terminal, worktree, branch) and touches nothing of others.
+- **S5 (#8)**: what `docs/safety.md` promises about who may touch what is true at the edges too.
+- **S6 (#9)**: opening the map always ends in a live page, or in a message that says what to do.
+- **S7 (#10)**: the cost of a map refresh does not grow with the number of closed runs.
+- **S8 (#6)**: no command waits forever for another program while it holds a lock.
+- **S9 (#7)**: `--account auto` never picks an account that is known to be empty or broken.
+
+## What was checked before planning
+
+Read in the code at `d00138b`: the order of steps in `close`, the global `prune`, `launched` being set too late, `send`
+without `--`, `agy usage` and `exec` without a limit, the account score, the caller without `galaxy=1`, the missing
+`refs/worktree`, the fixed cookie name, the idle clock, the reports read on every refresh, and the missing CI and
+`rust-version`.
+
+Reproduced (2026-12-21): `-Wl,--threads=4` fails to link with GNU ld (`-fuse-ld=bfd`). It works on the owner's machine only
+because a personal `~/.cargo/config.toml` forces `lld`.
+
+The rest is not reproduced yet. Each task starts by reproducing its problem; if it does not happen, say so in the log and
+in the issue instead of changing code.
+
+## Before starting
+
+- [x] **P1**: commit the pending change of `central` (it falls back to the current terminal without a `herdr-app` window).
+  Workers start from the last commit, and T3 and T8 touch the same file.
+- [x] **P2**: decide about the branch `test/native-stub-hc`, which rewrites the `hc` stub of `tests/guards.rs` and has
+  uncommitted work. Phases 1 and 2 change that stub: merge it first, or leave it for later and accept the conflict. Decided: later.
+
+## Tasks
+
+### Phase 1: what happens every day (#5, #11)
+Two workers at once, with no files in common. No verifier: small changes that Central can judge from the diff.
+
+Worker `send-dash` (`agy`):
+- [ ] **T1** (S1, #5): `hc send [--force] -- <target> <text>`, and the same `--` in `get`, `read`, `keys`, `kill` and `rm`.
+  Stubs must accept it. Check each form against the real `hc` with a terminal that does not exist.
+- Files: `src/hc.rs`, the `hc` stubs in `tests/`.
+- Done when: `vesapa-galaxy send` delivers `- a list`, `-x` and `--force` as text, in a test and against the real `hc`.
+
+Worker `repo-tooling` (`agy`):
+- [ ] **T2** (S2, #11): remove `jobs` and the `--threads` link option from `.cargo/config.toml` (they belong in the owner's own
+  configuration); keep `RUST_TEST_THREADS = "4"` there only if the user says so. Add `rust-version` to `Cargo.toml`: the
+  floor is 1.89 (`File::lock`); there is no `rustup` here, so CI confirms it. Add `.github/workflows/ci.yml` with `fmt`,
+  `clippy`, `cargo test` and `node --test web/map/galaxy.test.mjs`, on stable and on that minimum. Add the map tests to
+  `AGENTS.md`.
+- [ ] **T3** (S2, #11): check `[central].effort` when the configuration is read (`low`, `medium`, `high`, `xhigh`, `max`),
+  and document that `effort = ""` turns it off.
+- Files: `.cargo/config.toml`, `Cargo.toml`, `.github/`, `AGENTS.md`, `CONTRIBUTING.md`, `src/brain.rs`, `src/central.rs`,
+  `tests/brain_central.rs`, `docs/cli.md`.
+- Done when: the build links with `-C link-arg=-fuse-ld=bfd`, and a wrong `effort` fails before opening a tab. The workflow
+  can only be seen running after a push, which needs the user's word.
+
+### Phase 2: rare, but it loses work (#3, #4, #8)
+After merging phase 1. One worker at a time, because all of them touch `close`, `spawn` and `tests/guards.rs`.
+
+Worker `safe-close` (`claude`), then a verifier with `--reviews safe-close`:
+- [ ] **T4** (S3, #3): after the terminal is gone, take the worktrees lock, read the git state again and repeat the same
+  checks as before. If something changed, stop before deleting and without `closed_at`; a second `close` must be able to go on.
+  Repeat `check_access` once the run's lock is taken, and keep the first one, which refuses without waiting.
+- [ ] **T5** (S4, #4): the rollback takes the worktrees lock and uses `worktree::remove`, never `git worktree prune`. If
+  `run_bg` fails, look for the terminal by its `slug` and `galaxy` labels and kill it before removing the folder. If it
+  cannot be killed, keep the folder and say so.
+- Files: `src/lifecycle.rs`, `src/spawn.rs`, `tests/{guards,lifecycle,spawn}.rs`.
+- Done when: a stub that commits between the check and the kill loses nothing; another worktree whose folder is missing
+  survives a failed `spawn`; an unreadable answer of `hc run` leaves no terminal alive.
+
+Worker `guard-edges` (`claude`), after merging `safe-close`, then a verifier with `--reviews guard-edges`:
+- [ ] **T6** (S5, #8): a terminal opened by a run counts as that run; without `meta.json`, `close` only deletes a branch
+  `orq/<slug>` and a worktree under `<repo>/.orq/<slug>`, and `spawn` adds the `worktree` label; `refs/worktree/*` counts
+  as commits to save; lock and learnings files are opened without following links, with no new dependency.
+- Check that Central and a plain terminal of the user keep full access, with the new binary in read-only commands against
+  the real `hc`, before installing it.
+- Files: `src/guard.rs`, `src/lifecycle.rs`, `src/spawn.rs`, `src/worktree.rs`, `tests/guards.rs`, `docs/safety.md`.
+
+### Phase 3: the map (#9, #10)
+Worker `map-life` (`claude`). It shares no files with phase 2, so it may run alongside it (see D4).
+
+- [ ] **T7** (S6, S7, #9, #10): the reuse check and the token exchange restart the idle clock; the stream notices at once that
+  the window is gone; the cookie name carries the port; the page says to run `vesapa-galaxy map` again when the stream is
+  dead; `herdr-app do` runs in its own process group with a limit, and the page's request has one too. Then skip runs
+  closed more than 48 hours ago before touching their report, stop reading a report at the first character that is not blank,
+  keep results by date and size (reports and Central's transcript), and make the 250 ms wait a real debounce.
+- Files: `src/map/`, `web/map/`, `tests/map.rs`, `docs/map.md`.
+- Done when: closing the map and reopening it at 28 s ends live; a new build replaces the server and the old window says what
+  to do; a refresh with 500 invented runs costs about the same as with 30, measured before and after.
+
+### Phase 4: only with several `agy` accounts (#6, #7)
+Worker `call-limits` (`agy`), after merging phase 2:
+- [ ] **T8** (S8, #6): a limit for `agy usage` (about 30 s), for every call to `hc`, and for `herdr-app do tab.new`. When `hc run`
+  reaches its limit the terminal may exist: it must go through the cleanup of T5.
+- [ ] **T9** (S9, #7): score each account by the lower of its two quotas, skip the empty ones, and fall back to `default` only if
+  its own report is healthy; otherwise stop with an error.
+- Files: `src/hc.rs`, `src/accounts.rs`, `src/central.rs`, `src/spawn.rs`, `tests/{accounts,brain_central,spawn}.rs`.
+
+### Close
+- [ ] **T10**: correct the status line of `odd/tasks/galaxy-map.md`, add this file to the table in `docs/development.md`, install,
+  and answer and close each issue with its commit, with the user's word.
+
+## Decisions for the user
+
+- **D1** (#9): the link of the map carries its key, which other users of the same computer could read. A one-time code closes
+  that. Proposed: leave it out for now and answer it in the issue.
+- **D2** (#10): keeping the state from the long `hc events` stream is the complete solution, but a bigger change. Proposed: do the
+  cheap ones, measure, and decide with the numbers.
+- **D3** (#11): a first tag or release, so that a bug report can name a version. Proposed: after phase 4.
+- **D4**: run phase 3 alongside phase 2 (faster, two workers on the machine at once) or after it. Proposed: alongside.
+- **D5** (#11): keep `RUST_TEST_THREADS = "4"` in the repository, which affects everyone, or move it to the owner's own
+  configuration with the rest. Proposed: move it.
+
+## Checks in every phase
+
+**Test first** (user decision, 2026-12-21). For each fix: write the test, run it and see it fail for the reason the issue
+gives, then fix, then see it pass. The report shows the failing line and the passing one. Besides the tests, try each fix
+for real wherever it is safe: the real `hc` with terminals that do not exist, the real map in a browser, a real build.
+
+`cargo fmt --check`, `cargo clippy --all-targets --no-deps -- -D warnings`, `RUST_TEST_THREADS=4 cargo test --no-fail-fast` and
+`node --test web/map/galaxy.test.mjs`. Two workers at once share the machine: low priority and few threads.
+Central reads the diff and the reports, and merges one branch at a time. Pushing needs the user's word.
+
+## Log
+
+- **L1** (2026-12-18, request): "Si, vamos a hacer un plan para lo 9".
+- **L2** (2026-12-21, request): "quiero que armemos un plan de implementación en este orden de prioridad que me decis primero
+  antes de mandar a implementar TODO". The order: what happens every day (#5, #11), rare but it loses work (#3, #4, #8), the
+  map (#9, #10), and only with several accounts (#6, #7).
+- **L3** (2026-12-21, approval): "Bien me sirve asi. recordemos de hacer TDD para lo que vayamos a implementar y tratemos de
+  probar lo que podamos". D1 to D5 as proposed; `test/native-stub-hc` stays for later.
