@@ -448,20 +448,11 @@ pub fn serve_map(paths: &Paths, args: &MapArgs) -> Result<()> {
             break;
         }
 
-        {
-            let st = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
-            if st.active_clients == 0 {
-                if st.ever_connected {
-                    if st
-                        .last_disconnect
-                        .is_some_and(|t| t.elapsed() >= timings.idle_timeout)
-                    {
-                        break;
-                    }
-                } else if st.started_at.elapsed() >= timings.startup_timeout {
-                    break;
-                }
-            }
+        if is_idle_for_good(
+            &ctx.shared.lock().unwrap_or_else(|e| e.into_inner()),
+            &timings,
+        ) {
+            break;
         }
 
         match listener.accept() {
@@ -521,6 +512,21 @@ pub fn serve_map(paths: &Paths, args: &MapArgs) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// No window is connected and none is on its way. `last_disconnect` is also set by every token
+/// exchange (a new window, or the reuse check of `vesapa-galaxy map`), so a window that is about to
+/// connect always gets the whole idle time.
+fn is_idle_for_good(st: &SharedState, timings: &ServerTimings) -> bool {
+    if st.active_clients > 0 {
+        return false;
+    }
+    if st.ever_connected {
+        st.last_disconnect
+            .is_some_and(|t| t.elapsed() >= timings.idle_timeout)
+    } else {
+        st.last_disconnect.unwrap_or(st.started_at).elapsed() >= timings.startup_timeout
+    }
 }
 
 fn run_hc_events_supervisor(
@@ -856,6 +862,13 @@ fn handle_connection(mut stream: TcpStream, ctx: &Arc<ServerContext>) {
         if let Some(tok) = query_token(&req)
             && constant_time_eq(tok.as_bytes(), ctx.token.as_bytes())
         {
+            {
+                // A window is on its way: give it the whole idle time to connect its stream.
+                let mut st = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
+                if st.active_clients == 0 {
+                    st.last_disconnect = Some(Instant::now());
+                }
+            }
             let cookie = format!(
                 "{COOKIE_NAME}={}; Path=/; HttpOnly; SameSite=Strict",
                 ctx.token

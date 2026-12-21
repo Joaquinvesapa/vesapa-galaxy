@@ -1697,3 +1697,89 @@ fn test_map_verifiers_expose_reviews_and_receive_probe_aliases() {
         serde_json::json!([2, 4])
     );
 }
+
+/// Starts a map server on a free port with `env` and returns `(port, pid, token)`.
+fn start_server(tmp: &Path, hc: &Path, env: &[(&str, &str)]) -> (u16, u32, String) {
+    let port = free_port();
+    let mut cmd = map_cmd(tmp, hc);
+    for (key, value) in env {
+        cmd.env(key, value);
+    }
+    cmd.arg("--port").arg(port.to_string()).arg("--no-open");
+    let out = run_output(cmd);
+    assert!(
+        out.status.success(),
+        "map launch failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rec = read_server_record(tmp);
+    (
+        port,
+        rec["pid"].as_u64().unwrap() as u32,
+        rec["token"].as_str().unwrap().to_string(),
+    )
+}
+
+fn quiet_hc(tmp: &Path) -> PathBuf {
+    write_executable(
+        tmp,
+        "stub-hc-quiet",
+        "#!/usr/bin/env sh\nprintf '%s\\n' '{\"seq\":1,\"terminals\":[]}'\nexec sleep 60\n",
+    )
+}
+
+#[test]
+fn test_map_reuse_and_token_exchange_restart_the_idle_clock() {
+    let tmp = TempDir::new().unwrap();
+    let hc = quiet_hc(tmp.path());
+    let (port, pid, token) = start_server(
+        tmp.path(),
+        &hc,
+        &[
+            ("VESAPA_GALAXY_MAP_IDLE_MS", "3000"),
+            ("VESAPA_GALAXY_MAP_STARTUP_MS", "15000"),
+            ("VESAPA_GALAXY_MAP_HEARTBEAT_MS", "100"),
+        ],
+    );
+    let _guard = PidCleanupGuard { pid };
+    let (_resp, cookie) = exchange_token_for_cookie(port, &token);
+
+    // The last window closes; 2 s later (of an idle time of 3 s) `vesapa-galaxy map` reuses the server.
+    let mut sse = connect_sse(port, &cookie);
+    assert!(read_sse_frame(&mut sse, Duration::from_secs(3)).is_some());
+    drop(sse);
+    let closed = Instant::now();
+    thread::sleep(Duration::from_millis(2000));
+    let mut reuse = map_cmd(tmp.path(), &hc);
+    reuse.arg("--port").arg(port.to_string()).arg("--no-open");
+    assert!(run_output(reuse).status.success());
+    assert_eq!(
+        read_server_record(tmp.path())["pid"].as_u64(),
+        Some(pid as u64)
+    );
+
+    // The page takes its time to connect: the server must still be there 3.8 s after the window closed.
+    thread::sleep(Duration::from_millis(3800).saturating_sub(closed.elapsed()));
+    assert!(
+        proc_alive(pid),
+        "server exited {:?} after the last window closed although it was reused 2 s after",
+        closed.elapsed()
+    );
+    let mut sse = connect_sse(port, &cookie);
+    assert!(read_sse_frame(&mut sse, Duration::from_secs(3)).is_some());
+    drop(sse);
+
+    // Same with only the token exchange `GET /?k=`, which is what the new window does first.
+    let closed = Instant::now();
+    thread::sleep(Duration::from_millis(2000));
+    let (resp, _) = exchange_token_for_cookie(port, &token);
+    assert!(resp.starts_with("HTTP/1.1 302 "), "{resp}");
+    thread::sleep(Duration::from_millis(3800).saturating_sub(closed.elapsed()));
+    assert!(
+        proc_alive(pid),
+        "server exited {:?} after the last window closed although the token was exchanged 2 s after",
+        closed.elapsed()
+    );
+    let mut sse = connect_sse(port, &cookie);
+    assert!(read_sse_frame(&mut sse, Duration::from_secs(3)).is_some());
+}
