@@ -97,6 +97,8 @@ All of this is checked **before touching anything**. If `close` refuses, the ter
 The agent works until its terminal ends, so the checks on the worktree run once more after that, before the worktree is removed. If something
 appeared meanwhile, such as a commit on a detached `HEAD`, `close` stops there and says what: the terminal was ended (and the learnings and `tmp/`
 handled), but the worktree and the branch were not touched and the run is not marked closed, so running `close` again goes on once it is settled.
+A run without `meta.json` (for example, after setting a damaged one aside) is found only through its terminal, so `close` cannot find it again
+after that: the message then ends with the commands that remove its worktree and branch by hand, to run once its work is saved.
 
 ### The work of others
 

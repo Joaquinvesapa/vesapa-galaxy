@@ -1320,6 +1320,36 @@ fn test_n2_work_done_while_the_terminal_stops_is_not_lost() {
     assert!(run.worktree.join("ignored/copy/.git").is_dir() && !env.is_closed("clone"));
 }
 
+/// Without `meta.json` the terminal was the only way to find the run, and the second look comes
+/// after the kill: the refusal says how to finish by hand.
+#[test]
+fn test_n2_without_metadata_a_late_refusal_says_how_to_finish_by_hand() {
+    let env = Env::new();
+    let run = env.spawn(None, "kid", &[]);
+    env.git(&run.worktree, &["checkout", "-q", "--detach"]);
+    fs::rename(env.meta_path("kid"), env.path("meta-aside.json")).unwrap();
+    let wt = run.worktree.to_str().unwrap();
+    env.behave(
+        "exec-kill",
+        &format!("git -C '{wt}' commit -q --allow-empty -m late"),
+    );
+    let err = env.refused(&["close", "kid"]);
+    assert!(err.contains("cannot find it again"), "{err}");
+    let commit = env.git(&run.worktree, &["rev-parse", "HEAD"]);
+    let commit = commit.trim();
+    fs::remove_file(env.stub.join("exec-kill")).unwrap();
+    let again = env.refused(&["close", "kid"]);
+    assert!(again.contains("not found"), "{again}");
+
+    // The commands work as written: first save, then remove
+    env.shell(&advice(&err, "-saved"));
+    env.shell(&advice(&err, "worktree remove"));
+    assert!(!run.worktree.exists());
+    assert!(env.branches_with(commit).contains("orq/kid-saved"));
+    let branches = env.git(&env.repo, &["branch", "--list", "orq/kid"]);
+    assert!(branches.trim().is_empty(), "{branches}");
+}
+
 #[test]
 fn test_n2_commits_of_unfinished_operations_are_saved() {
     let env = Env::new();

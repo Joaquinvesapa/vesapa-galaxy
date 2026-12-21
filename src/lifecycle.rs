@@ -920,10 +920,19 @@ pub fn close_run(paths: &Paths, hc: &HcClient, args: &CloseArgs) -> Result<Close
         Some(_) => Some(
             recheck_worktree(args, &tree, worktree.as_deref(), repo_root.as_deref(), &branch)
                 .with_context(|| {
-                    format!(
+                    let mut msg = format!(
                         "'{}' is not closed: its worktree changed while its terminal stopped; its terminal was ended, but its worktree and branch were not touched",
                         args.slug
-                    )
+                    );
+                    if meta.is_none() {
+                        msg.push_str(&finish_by_hand(
+                            &args.slug,
+                            worktree.as_deref(),
+                            repo_root.as_deref(),
+                            &branch,
+                        ));
+                    }
+                    msg
                 })?,
         ),
         None => None,
@@ -1303,6 +1312,31 @@ impl GitState {
                 entry.is_none() && fs::symlink_metadata(path).is_err()
             }
         }
+    }
+}
+
+/// Without `meta.json`, `close` found the run only through its terminal, which is gone now.
+fn finish_by_hand(
+    slug: &str,
+    worktree: Option<&Path>,
+    repo_root: Option<&Path>,
+    branch: &str,
+) -> String {
+    let lead = format!(
+        "; '{slug}' has no meta.json and its terminal is gone, so `close` cannot find it again: save its work as said below, then"
+    );
+    match (worktree, repo_root) {
+        (Some(wt), Some(rr)) => format!(
+            "{lead} remove its worktree and branch with `git -C {rr} worktree remove {wt} && git -C {rr} branch -d {branch}`",
+            rr = quote(rr),
+            wt = quote(wt),
+            branch = quote(Path::new(branch)),
+        ),
+        (Some(wt), None) => format!(
+            "{lead} remove its worktree {} with `git worktree remove` and its branch '{branch}' with `git branch -d`",
+            wt.display()
+        ),
+        _ => format!("{lead} delete its branch '{branch}' with `git branch -d`"),
     }
 }
 

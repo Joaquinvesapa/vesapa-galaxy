@@ -220,7 +220,8 @@ Once everything is checked, it works in this order:
 4. **A second look.** The agent was alive until the step before, so the checks on the worktree run again: other repositories inside,
    commits in no branch, uncommitted files, and the rest. If something appeared, `close` stops here with a message that says what,
    with the terminal already ended, but without touching the worktree or the branch and without writing `closed_at`. Running `close` again,
-   once it is settled, goes on from here.
+   once it is settled, goes on from here, except for a run without `meta.json`: `close` found it only through its terminal and cannot
+   find it again, so the message ends with the commands that remove its worktree and branch by hand, once its work is saved.
 5. **Worktree.** It is removed with `git worktree remove`. With `--delete-branch`, the branch goes too.
 6. **Date.** `closed_at` is written in `meta.json`.
 
@@ -271,7 +272,8 @@ sequenceDiagram
 ```
 
 **`close` fails after the checks.** It does not go back, because ending a terminal cannot be undone. It stops where it is and reports the error. The
-branch and the report are still there, and running `close` again goes on from that point.
+branch and the report are still there, and running `close` again goes on from that point. A run without `meta.json` is the exception once
+its terminal is gone: `close` cannot find it any more, and its worktree and branch are removed by hand with `git worktree remove` and `git branch -d`.
 
 **The agent dies, or the computer restarts.** The worktree, the branch and the folder of the run are still there. `ls` does not show the run any more, but
 `ls --all` does, with the state `finished`, or `gone` if `hc` forgot the terminal. You can read its report, look at its branch and close it.
