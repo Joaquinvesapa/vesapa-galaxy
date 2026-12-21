@@ -95,8 +95,8 @@ The map has its own lock, `map-server.lock`, so that two launches share one serv
 All of this is checked **before touching anything**. If `close` refuses, the terminal, the files, the branch and the notes are as they were.
 
 The agent works until its terminal ends, so the checks on the worktree run once more after that, before the worktree is removed. If something
-appeared meanwhile, such as a commit on a detached `HEAD`, `close` stops there and says what: the terminal is gone, but nothing else was removed and
-the run is not marked closed, so running `close` again goes on once it is settled.
+appeared meanwhile, such as a commit on a detached `HEAD`, `close` stops there and says what: the terminal was ended (and the learnings and `tmp/`
+handled), but the worktree and the branch were not touched and the run is not marked closed, so running `close` again goes on once it is settled.
 
 ### The work of others
 

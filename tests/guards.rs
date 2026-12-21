@@ -1274,6 +1274,11 @@ fn test_n2_work_done_while_the_terminal_stops_is_not_lost() {
     );
     let err = env.refused(&["close", "kid"]);
     assert!(err.contains("while its terminal stopped"), "{err}");
+    assert!(err.contains("its terminal was ended"), "{err}");
+    assert!(
+        err.contains("worktree and branch were not touched"),
+        "{err}"
+    );
     assert!(err.contains("1 commit(s)"), "{err}");
     assert!(!env.is_closed("kid") && !env.is_live(&run.address));
     let commit = env.git(&run.worktree, &["rev-parse", "HEAD"]);

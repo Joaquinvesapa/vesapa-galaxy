@@ -921,7 +921,7 @@ pub fn close_run(paths: &Paths, hc: &HcClient, args: &CloseArgs) -> Result<Close
             recheck_worktree(args, &tree, worktree.as_deref(), repo_root.as_deref(), &branch)
                 .with_context(|| {
                     format!(
-                        "'{}' is not closed: its worktree changed while its terminal stopped, and nothing was removed",
+                        "'{}' is not closed: its worktree changed while its terminal stopped; its terminal was ended, but its worktree and branch were not touched",
                         args.slug
                     )
                 })?,
