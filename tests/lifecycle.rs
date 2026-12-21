@@ -261,11 +261,19 @@ case "$sub" in
   get)
     printf '%s\n' "$*" >> "$state_dir/get-log.txt"
     target=""
+    after_dash=0
     for arg in "$@"; do
-      case "$arg" in
-        --json) ;;
-        *) target="$arg" ;;
-      esac
+      if [ "$after_dash" -eq 0 ]; then
+        case "$arg" in
+          --) after_dash=1; continue ;;
+          --json) continue ;;
+          -?*)
+            printf "error: unexpected argument '%s' found\n" "$arg" >&2
+            exit 2
+            ;;
+        esac
+      fi
+      target="$arg"
     done
     target="${target#t_}"
     if [ -f "$state_dir/get-${target}.json" ]; then
@@ -278,14 +286,25 @@ case "$sub" in
     printf '%s\n' "$*" >> "$state_dir/read-log.txt"
     lines=""
     target=""
-    prev=""
+    expect_lines=0
+    after_dash=0
     for arg in "$@"; do
-      if [ "$prev" = "--lines" ]; then
+      if [ "$expect_lines" -eq 1 ]; then
         lines="$arg"
-      else
-        target="${arg#t_}"
+        expect_lines=0
+        continue
       fi
-      prev="$arg"
+      if [ "$after_dash" -eq 0 ]; then
+        case "$arg" in
+          --) after_dash=1; continue ;;
+          --lines) expect_lines=1; continue ;;
+          -?*)
+            printf "error: unexpected argument '%s' found\n" "$arg" >&2
+            exit 2
+            ;;
+        esac
+      fi
+      target="${arg#t_}"
     done
     if [ -f "$state_dir/screen-${target}.txt" ]; then
       cat "$state_dir/screen-${target}.txt"
@@ -300,9 +319,40 @@ case "$sub" in
       echo "simulated send failure" >&2
       exit 1
     fi
+    force=0
+    after_dash=0
+    pos_count=0
+    target=""
+    text=""
+    for arg in "$@"; do
+      if [ "$after_dash" -eq 0 ]; then
+        case "$arg" in
+          --) after_dash=1; continue ;;
+          --force) force=1; continue ;;
+          -?*)
+            printf "error: unexpected argument '%s' found\n" "$arg" >&2
+            exit 2
+            ;;
+        esac
+      fi
+      pos_count=$((pos_count + 1))
+      if [ "$pos_count" -eq 1 ]; then
+        target="$arg"
+      elif [ "$pos_count" -eq 2 ]; then
+        text="$arg"
+      fi
+    done
+    if [ "$pos_count" -lt 2 ]; then
+      printf 'error: the following required arguments were not provided:\n  <TEXT>\n' >&2
+      exit 2
+    fi
+    printf 'force=%s\t%s\t%s\n' "$force" "$target" "$text" >> "$state_dir/send-parsed.txt"
     exit 0
     ;;
   kill)
+    if [ "${1:-}" = "--" ]; then
+      shift
+    fi
     target="${1#t_}"
     printf 'kill %s\n' "$target" >> "$state_dir/cmd-log.txt"
     touch "$state_dir/killed-${target}"
@@ -312,6 +362,9 @@ case "$sub" in
     exit 0
     ;;
   rm)
+    if [ "${1:-}" = "--" ]; then
+      shift
+    fi
     target="${1#t_}"
     printf 'rm %s\n' "$target" >> "$state_dir/cmd-log.txt"
     retry_file="$state_dir/rm-retry-${target}"
@@ -549,7 +602,7 @@ fn test_read_defaults_to_report_falls_back_to_screen_and_honors_explicit_flags()
     );
     assert!(
         env.read_log("read-log.txt")
-            .contains("--lines 100 t_read-run")
+            .contains("--lines 100 -- t_read-run")
     );
 
     // Explicit --report fails clearly naming path when missing
@@ -612,7 +665,7 @@ fn test_read_defaults_to_report_falls_back_to_screen_and_honors_explicit_flags()
     );
     assert!(
         env.read_log("read-log.txt")
-            .contains("--lines 42 t_read-run")
+            .contains("--lines 42 -- t_read-run")
     );
 
     // 4. Mutually exclusive flags rejected by clap
@@ -644,8 +697,8 @@ fn test_send_forwards_message_and_force_flag_to_hc() {
     assert_eq!(
         lines,
         vec![
-            "t_worker-1 Please run cargo test",
-            "--force t_worker-1 Wrap up now"
+            "-- t_worker-1 Please run cargo test",
+            "--force -- t_worker-1 Wrap up now"
         ]
     );
 
@@ -658,6 +711,52 @@ fn test_send_forwards_message_and_force_flag_to_hc() {
     // Log must remain unchanged after rejected calls
     let log_after = env.read_log("send-log.txt");
     assert_eq!(log_after, log);
+}
+
+#[test]
+fn test_send_delivers_dash_prefixed_messages_as_plain_text() {
+    let env = LifecycleTestEnv::new();
+    env.spawn_claude("worker-dash", "worker", "Dash send test");
+
+    for (label, args) in [
+        (
+            "markdown list",
+            vec!["send", "--", "worker-dash", "- a list item"],
+        ),
+        ("short option", vec!["send", "--", "worker-dash", "-x go"]),
+        (
+            "force as text",
+            vec!["send", "--", "worker-dash", "--force"],
+        ),
+        (
+            "force option with force text",
+            vec!["send", "--force", "--", "worker-dash", "--force"],
+        ),
+        (
+            "force option with list text",
+            vec!["send", "--force", "--", "worker-dash", "- a list item"],
+        ),
+    ] {
+        let out = env.run(&args);
+        assert!(
+            out.status.success(),
+            "{label} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let parsed = env.read_log("send-parsed.txt");
+    let lines: Vec<&str> = parsed.lines().collect();
+    assert_eq!(
+        lines,
+        vec![
+            "force=0\tt_worker-dash\t- a list item",
+            "force=0\tt_worker-dash\t-x go",
+            "force=0\tt_worker-dash\t--force",
+            "force=1\tt_worker-dash\t--force",
+            "force=1\tt_worker-dash\t- a list item",
+        ]
+    );
 }
 
 #[test]

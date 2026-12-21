@@ -48,6 +48,24 @@ const find = (target) => {
 const option = (name) => { const i = args.indexOf(name); return i < 0 ? undefined : args[i + 1]; };
 const labels = (argv) => Object.fromEntries(argv.flatMap((a, i) =>
   a === '--label' ? [argv[i + 1].split(/=(.*)/s).slice(0, 2)] : []));
+const parseArgs = (argv, flags = [], valueOpts = []) => {
+  const opts = {};
+  const pos = [];
+  let afterDash = false;
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (afterDash) { pos.push(a); continue; }
+    if (a === '--') { afterDash = true; continue; }
+    if (flags.includes(a)) { opts[a] = true; continue; }
+    if (valueOpts.includes(a)) { opts[a] = argv[++i]; continue; }
+    if (a.startsWith('-') && a.length > 1) {
+      process.stderr.write(`error: unexpected argument '${a}' found\n`);
+      process.exit(2);
+    }
+    pos.push(a);
+  }
+  return { opts, pos };
+};
 if (sub === 'run') {
   const own = args.slice(0, args.indexOf('--'));
   let n = 10;
@@ -74,15 +92,27 @@ if (sub === 'run') {
       ...t, ...(name && { name }), ...(status && { status: status.state }) }));
   console.log(JSON.stringify({ hidden_finished: 0, machines: [], terminals }));
 } else if (sub === 'get') {
-  console.log(JSON.stringify(find(args.filter((a) => a !== '--json')[0])));
+  const { pos } = parseArgs(args, ['--json']);
+  console.log(JSON.stringify(find(pos[0])));
 } else if (sub === 'kill') {
-  save({ ...find(args[0]), state: 'finished' });
+  const { pos } = parseArgs(args);
+  save({ ...find(pos[0]), state: 'finished' });
 } else if (sub === 'rm') {
-  fs.unlinkSync(file(find(args[0]).address));
+  const { pos } = parseArgs(args);
+  fs.unlinkSync(file(find(pos[0]).address));
 } else if (sub === 'read') {
-  console.log(`screen of ${find(args[args.length - 1]).address}`);
+  const { pos } = parseArgs(args, [], ['--lines']);
+  console.log(`screen of ${find(pos[0]).address}`);
+} else if (sub === 'keys') {
+  const { pos } = parseArgs(args);
+  find(pos[0]);
 } else if (sub === 'send') {
-  find(args.filter((a) => a !== '--force')[0]);
+  const { pos } = parseArgs(args, ['--force']);
+  if (pos.length < 2) {
+    process.stderr.write('error: the following required arguments were not provided:\n  <TEXT>\n');
+    process.exit(2);
+  }
+  find(pos[0]);
 } else {
   process.exit(2);
 }

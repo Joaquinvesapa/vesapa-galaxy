@@ -225,11 +225,19 @@ case "$sub" in
     ;;
   get)
     target=""
+    after_dash=0
     for arg in "$@"; do
-      case "$arg" in
-        --json) ;;
-        *) target="$arg" ;;
-      esac
+      if [ "$after_dash" -eq 0 ]; then
+        case "$arg" in
+          --) after_dash=1; continue ;;
+          --json) continue ;;
+          -?*)
+            printf "error: unexpected argument '%s' found\n" "$arg" >&2
+            exit 2
+            ;;
+        esac
+      fi
+      target="$arg"
     done
 
     # The caller: a terminal of the user, not a run
@@ -463,7 +471,7 @@ fn test_spawn_agy_isolated_account_creates_worktree_meta_prompt_and_auto_trusts(
     // Verify auto-trust pressed enter exactly once, on the terminal that `hc run` returned
     let keys_log = env.read_keys_log();
     let lines: Vec<_> = keys_log.lines().collect();
-    assert_eq!(lines, vec!["t10f enter"]);
+    assert_eq!(lines, vec!["-- t10f enter"]);
 }
 
 #[test]

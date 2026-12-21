@@ -253,7 +253,7 @@ impl HcClient {
 
     pub fn get(&self, target: &str) -> Result<HcTerminalDetail> {
         let mut cmd = Command::new(&self.bin);
-        cmd.args(["get", "--json", target]);
+        cmd.args(["get", "--json", "--", target]);
 
         let output = self.query(cmd, "get", QUERY_TIMEOUT)?;
         serde_json::from_slice(&output.stdout)
@@ -265,7 +265,7 @@ impl HcClient {
             bail!("`{} keys` requires at least one key name", self.bin);
         }
         let mut cmd = Command::new(&self.bin);
-        cmd.arg("keys").arg(target).args(keys);
+        cmd.args(["keys", "--", target]).args(keys);
         self.exec(cmd, "keys")?;
         Ok(())
     }
@@ -276,28 +276,28 @@ impl HcClient {
         if force {
             cmd.arg("--force");
         }
-        cmd.arg(target).arg(message);
+        cmd.args(["--", target, message]);
         self.exec(cmd, "send")?;
         Ok(())
     }
 
     pub fn read(&self, target: &str, lines: usize) -> Result<String> {
         let mut cmd = Command::new(&self.bin);
-        cmd.args(["read", "--lines", &lines.to_string(), target]);
+        cmd.args(["read", "--lines", &lines.to_string(), "--", target]);
         let output = self.exec(cmd, "read")?;
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
     pub fn kill(&self, target: &str) -> Result<()> {
         let mut cmd = Command::new(&self.bin);
-        cmd.args(["kill", target]);
+        cmd.args(["kill", "--", target]);
         self.exec(cmd, "kill")?;
         Ok(())
     }
 
     pub fn rm(&self, target: &str) -> Result<()> {
         let mut cmd = Command::new(&self.bin);
-        cmd.args(["rm", target]);
+        cmd.args(["rm", "--", target]);
         self.exec(cmd, "rm")?;
         Ok(())
     }
@@ -608,11 +608,114 @@ esac
         assert_eq!(snap[0].address, "t10f");
 
         let calls = fs::read_to_string(&log_file).unwrap();
-        assert!(calls.contains("keys demo enter"));
-        assert!(calls.contains("send --force demo continue"));
-        assert!(calls.contains("read --lines 50 demo"));
-        assert!(calls.contains("kill demo"));
-        assert!(calls.contains("rm demo"));
+        assert!(calls.contains("get --json -- demo"));
+        assert!(calls.contains("keys -- demo enter"));
+        assert!(calls.contains("send --force -- demo continue"));
+        assert!(calls.contains("read --lines 50 -- demo"));
+        assert!(calls.contains("kill -- demo"));
+        assert!(calls.contains("rm -- demo"));
+    }
+
+    #[test]
+    fn test_hc_client_separates_positionals_with_double_dash() {
+        let tmp = TempDir::new().unwrap();
+        let parsed_log = tmp.path().join("parsed.log");
+        let raw_log = tmp.path().join("raw.log");
+        let script = format!(
+            r#"#!/usr/bin/env sh
+set -eu
+sub="$1"
+shift
+printf '%s %s\n' "$sub" "$*" >> "{raw}"
+case "$sub" in
+  send)
+    force=0
+    after_dash=0
+    pos_count=0
+    target=""
+    text=""
+    for arg in "$@"; do
+      if [ "$after_dash" -eq 0 ]; then
+        case "$arg" in
+          --) after_dash=1; continue ;;
+          --force) force=1; continue ;;
+          -?*)
+            printf "error: unexpected argument '%s' found\n" "$arg" >&2
+            exit 2
+            ;;
+        esac
+      fi
+      pos_count=$((pos_count + 1))
+      if [ "$pos_count" -eq 1 ]; then
+        target="$arg"
+      elif [ "$pos_count" -eq 2 ]; then
+        text="$arg"
+      fi
+    done
+    if [ "$pos_count" -lt 2 ]; then
+      printf 'error: the following required arguments were not provided:\n  <TEXT>\n' >&2
+      exit 2
+    fi
+    printf 'send force=%s target=%s text=%s\n' "$force" "$target" "$text" >> "{parsed}"
+    ;;
+  get)
+    printf '{{"address":"t10f","name":"demo","state":"live","labels":{{}}}}\n'
+    ;;
+  read)
+    printf 'ok\n'
+    ;;
+  keys|kill|rm)
+    ;;
+  *)
+    exit 99
+    ;;
+esac
+"#,
+            raw = raw_log.display(),
+            parsed = parsed_log.display(),
+        );
+
+        let hc = make_stub_hc(tmp.path(), &script);
+
+        hc.send("t10f", "- a list item", false).unwrap();
+        hc.send("t10f", "-x go", false).unwrap();
+        hc.send("t10f", "--force", false).unwrap();
+        hc.send("t10f", "--force", true).unwrap();
+        hc.send("t10f", "- a list item", true).unwrap();
+        hc.get("t10f").unwrap();
+        hc.read("t10f", 25).unwrap();
+        hc.keys("t10f", &["enter"]).unwrap();
+        hc.kill("t10f").unwrap();
+        hc.rm("t10f").unwrap();
+
+        let parsed = fs::read_to_string(&parsed_log).unwrap();
+        assert_eq!(
+            parsed.lines().collect::<Vec<_>>(),
+            vec![
+                "send force=0 target=t10f text=- a list item",
+                "send force=0 target=t10f text=-x go",
+                "send force=0 target=t10f text=--force",
+                "send force=1 target=t10f text=--force",
+                "send force=1 target=t10f text=- a list item",
+            ]
+        );
+
+        let raw = fs::read_to_string(&raw_log).unwrap();
+        assert_eq!(
+            raw.lines().collect::<Vec<_>>(),
+            vec![
+                "send -- t10f - a list item",
+                "send -- t10f -x go",
+                "send -- t10f --force",
+                "send --force -- t10f --force",
+                "send --force -- t10f - a list item",
+                "get --json -- t10f",
+                "read --lines 25 -- t10f",
+                "keys -- t10f enter",
+                "kill -- t10f",
+                "rm -- t10f",
+            ]
+        );
     }
 
     #[test]
