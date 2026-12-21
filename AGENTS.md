@@ -16,7 +16,7 @@ The legacy v1 daemon/SQLite/TUI codebase is only in the Git history.
 | Runtime | Native Linux binary (`vesapa-galaxy`) orchestrating `hc`, `claude`, and `agy` |
 | CLI framework | `clap` (derive + env) |
 | Persistence | Markdown brain in `~/.config/vesapa-galaxy/`; runtime state in `~/.local/share/vesapa-galaxy/`; live process registry in `hc` labels |
-| Test runner | `cargo test` |
+| Test runner | `cargo test` and `node --test web/map/galaxy.test.mjs` |
 | Linter / formatter | `clippy` + `rustfmt` |
 | Package manager | `cargo` (`Cargo.lock` is committed) |
 
@@ -26,6 +26,7 @@ The legacy v1 daemon/SQLite/TUI codebase is only in the Git history.
 cargo fmt --check
 cargo clippy --all-targets --no-deps -- -D warnings
 cargo test --no-fail-fast
+node --test web/map/galaxy.test.mjs
 cargo install --path . --locked
 ```
 
@@ -33,7 +34,7 @@ cargo install --path . --locked
 
 | Field | Value |
 |-------|-------|
-| How the suite is run | `cargo test --no-fail-fast` |
+| How the suite is run | `cargo test --no-fail-fast` and `node --test web/map/galaxy.test.mjs` |
 | Isolation | Tests use temporary `--config-dir`, `--data-dir`, and fake `HOME`/binary stubs; they never touch the user's real `~/.config/vesapa-galaxy`, `~/.local/share/vesapa-galaxy`, or live `hc` sessions |
 
 ## Code conventions

@@ -24,7 +24,7 @@ Remove anything private before you paste it. `vesapa-galaxy map --no-open` print
 1. Fork the repository and work on a branch.
 2. Keep it to one thing, and follow the style of the code around it.
 3. Add a test that fails without your change. For a bug, start with the test that shows it.
-4. Run the checks. A pull request must pass all of them:
+4. Run the checks (CI runs them on every push and pull request; a pull request must pass all of them):
 
    ```sh
    cargo fmt --check

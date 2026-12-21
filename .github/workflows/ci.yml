@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  stable:
+    name: Stable (fmt, clippy, test, map)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Prepare test environment
+        run: |
+          command -v script >/dev/null || (sudo apt-get update && sudo apt-get install -y bsdutils util-linux)
+          git config --global user.name "CI"
+          git config --global user.email "ci@example.com"
+          git config --global init.defaultBranch main
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Run clippy
+        run: cargo clippy --all-targets --no-deps -- -D warnings
+
+      - name: Run Rust tests
+        run: cargo test --locked --no-fail-fast
+
+      - name: Run map tests
+        run: node --test web/map/galaxy.test.mjs
+
+  msrv:
+    name: MSRV (Rust 1.89)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.89"
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Prepare test environment
+        run: |
+          command -v script >/dev/null || (sudo apt-get update && sudo apt-get install -y bsdutils util-linux)
+          git config --global user.name "CI"
+          git config --global user.email "ci@example.com"
+          git config --global init.defaultBranch main
+
+      - name: Build all targets
+        run: cargo build --all-targets --locked
+
+      - name: Run Rust tests
+        run: cargo test --locked --no-fail-fast

@@ -16,8 +16,7 @@ How to build the program, check a change, and write tests that do not touch your
 You need:
 
 - **Linux.** The program reads `/proc` and uses Unix permissions and signals.
-- **Rust**, a recent stable version with `rustfmt` and `clippy`. The code uses edition 2024 and the file locks of the standard library. `.cargo/config.toml` passes an option of the LLD linker
-  on x86_64, which recent Rust already uses there.
+- **Rust 1.89 or newer**, with `rustfmt` and `clippy`. The code uses edition 2024 and the file locks of the standard library.
 - **Git**, because the tests create real repositories.
 - **Node**, for the tests of the map and for the stand-in of `hc` in `tests/guards.rs`.
 - **Chromium**, only for the layout check of the map.
@@ -31,11 +30,9 @@ cargo build
 cargo install --path . --locked     # puts it in ~/.cargo/bin
 ```
 
-`.cargo/config.toml` also limits how many compilers run at once, to leave the computer usable while it builds.
-
 ## Checks
 
-A change has to pass all of these:
+A change has to pass all of these (CI in `.github/workflows/ci.yml` runs them on stable, and builds and tests on Rust 1.89):
 
 ```sh
 cargo fmt --check
