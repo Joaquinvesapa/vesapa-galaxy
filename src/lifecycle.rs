@@ -1895,13 +1895,15 @@ fn capture_learnings(
     }
 
     let mut content = String::new();
-    // Also for writing, though nothing is written: opening a FIFO only to read waits for a writer
-    let Some(mut source) = open_no_follow(
-        learnings_file,
-        OpenOptions::new().read(true).write(true),
-        false,
-        "learnings file",
-    )?
+    // Also for writing, though nothing is written: opening a FIFO only to read waits for a writer.
+    // A file the agent made read-only is opened to read, with the same checks, so the guard
+    // against a FIFO holds only for writable files.
+    let open =
+        |options: &OpenOptions| open_no_follow(learnings_file, options, false, "learnings file");
+    let Some(mut source) = (match open(OpenOptions::new().read(true).write(true)) {
+        Err(err) if is_permission_denied(&err) => open(OpenOptions::new().read(true)),
+        other => other,
+    })?
     else {
         return Ok(None);
     };
@@ -1970,6 +1972,12 @@ fn capture_learnings(
     })?;
 
     Ok(Some(target_path))
+}
+
+fn is_permission_denied(err: &anyhow::Error) -> bool {
+    err.chain()
+        .filter_map(|cause| cause.downcast_ref::<io::Error>())
+        .any(|cause| cause.kind() == io::ErrorKind::PermissionDenied)
 }
 
 fn format_learnings_entry(date: &str, slug: &str, runtime: &str, role: &str, body: &str) -> String {

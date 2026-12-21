@@ -2006,6 +2006,20 @@ fn test_a_run_is_not_reached_by_its_address_or_by_another_name() {
     assert_eq!(env.calls("send") + env.calls("read") + env.calls("kill"), 0);
 }
 
+/// An agent may leave its notes read-only: they are still captured, as before the FIFO guard.
+#[test]
+fn test_read_only_learnings_are_still_captured() {
+    let env = Env::new();
+    env.spawn(None, "kid", &[]);
+    let learnings = env.path("data/runs/kid/learnings.md");
+    fs::write(&learnings, "- a lesson\n").unwrap();
+    fs::set_permissions(&learnings, fs::Permissions::from_mode(0o444)).unwrap();
+    env.ok(&["close", "kid"]);
+    assert!(env.is_closed("kid"));
+    let captured = fs::read_to_string(env.path("config/projects/demo.learnings.md")).unwrap();
+    assert!(captured.contains("- a lesson"), "{captured}");
+}
+
 #[test]
 fn test_symlinked_lock_file_is_refused() {
     let env = Env::new();
