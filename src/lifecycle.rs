@@ -1,6 +1,6 @@
 use crate::guard::{
-    self, Access, RunLock, RunTree, Tie, check_access, get_terminal, load_run_meta, run_terminal,
-    set_aside_command,
+    self, Access, RunLock, RunTree, Tie, check_access, get_terminal, load_run_meta, open_no_follow,
+    run_terminal, set_aside_command,
 };
 use crate::hc::{HcClient, HcTerminalDetail, HcTerminalStatus, is_not_found};
 use crate::paths::{Paths, validate_slug};
@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write as _};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::io::{self, Read as _, Write as _};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -739,10 +739,12 @@ pub fn close_run(paths: &Paths, hc: &HcClient, args: &CloseArgs) -> Result<Close
         bail!("run '{}' is gone: another command closed it", args.slug);
     }
 
+    // Without meta.json, only the folder hc started the terminal in, which no agent can change,
+    // says which worktree (and so which repository) is the run's; never a label
     let worktree = meta
         .as_ref()
         .map(|m| m.worktree.clone())
-        .or_else(|| worktree_from_hc(hc_detail.as_ref()));
+        .or_else(|| started_in(hc_detail.as_ref()));
 
     let repo_root = meta
         .as_ref()
@@ -877,6 +879,9 @@ pub fn close_run(paths: &Paths, hc: &HcClient, args: &CloseArgs) -> Result<Close
             )
         })?)
     };
+    if meta.is_none() {
+        check_what_labels_name(args, hc_detail.as_ref(), worktree.as_deref(), &branch)?;
+    }
     if let Some(git) = git.as_ref() {
         nested_checkout_blockers(&tree, &args.slug, git, &mut blockers).with_context(|| {
             format!(
@@ -1315,7 +1320,49 @@ impl GitState {
     }
 }
 
-/// Without `meta.json`, `close` found the run only through its terminal, which is gone now.
+/// Without `meta.json`, the run's branch is the one its name gives. The `branch` label of its
+/// terminal can be changed by any agent.
+fn is_own_branch(slug: &str, branch: &str) -> bool {
+    branch == format!("orq/{slug}")
+}
+
+/// The folder `hc run --cwd` started the terminal in. `hc` keeps it whatever the agent does later
+/// (a `cd` shows only in `foreground.cwd`), unlike labels, which any agent can change.
+fn started_in(detail: Option<&HcTerminalDetail>) -> Option<PathBuf> {
+    detail.and_then(|d| d.cwd.as_deref()).map(PathBuf::from)
+}
+
+/// Without `meta.json` the run is known only by its terminal, and any agent can change its labels
+/// with `hc label`. The worktree, and so the repository, come from [`started_in`]; the branch is
+/// the one the run's name gives, so a `branch` label that names another one refuses
+/// `--delete-branch`. A `worktree` label that names another folder is only reported.
+fn check_what_labels_name(
+    args: &CloseArgs,
+    detail: Option<&HcTerminalDetail>,
+    worktree: Option<&Path>,
+    branch: &str,
+) -> Result<()> {
+    let slug = &args.slug;
+    if args.delete_branch && !is_own_branch(slug, branch) {
+        bail!(
+            "refusing to close '{slug}' with --delete-branch: it has no meta.json, and the label of its terminal names branch '{branch}', not 'orq/{slug}'; any agent can change that label, so close without --delete-branch, and delete the branch by hand if it really is the run's"
+        );
+    }
+    let label = detail.and_then(|d| d.labels.get("worktree"));
+    if let (Some(label), Some(wt)) = (label, worktree)
+        && worktree::canonical(Path::new(label)) != worktree::canonical(wt)
+    {
+        eprintln!(
+            "warning: the worktree label of '{slug}' names {label}, but its terminal was started in {}; that folder is the one taken as its worktree",
+            wt.display()
+        );
+    }
+    Ok(())
+}
+
+/// Without `meta.json`, `close` found the run only through its terminal, which is gone now. The
+/// worktree is the one it was started in ([`started_in`]); a branch that is not the run's own is
+/// left alone.
 fn finish_by_hand(
     slug: &str,
     worktree: Option<&Path>,
@@ -1325,6 +1372,23 @@ fn finish_by_hand(
     let lead = format!(
         "; '{slug}' has no meta.json and its terminal is gone, so `close` cannot find it again: save its work as said below, then"
     );
+    if !is_own_branch(slug, branch) {
+        let left = format!(
+            "; the label of its terminal names branch '{branch}', not 'orq/{slug}', so that branch is left alone"
+        );
+        return match (worktree, repo_root) {
+            (Some(wt), Some(rr)) => format!(
+                "{lead} remove its worktree with `git -C {} worktree remove {}`{left}",
+                quote(rr),
+                quote(wt)
+            ),
+            (Some(wt), None) => format!(
+                "{lead} remove its worktree {} with `git worktree remove`{left}",
+                wt.display()
+            ),
+            _ => format!("{lead} check its worktree and branch by hand{left}"),
+        };
+    }
     match (worktree, repo_root) {
         (Some(wt), Some(rr)) => format!(
             "{lead} remove its worktree and branch with `git -C {rr} worktree remove {wt} && git -C {rr} branch -d {branch}`",
@@ -1830,7 +1894,21 @@ fn capture_learnings(
         }
     }
 
-    let content = fs::read_to_string(learnings_file)
+    let mut content = String::new();
+    // Also for writing, though nothing is written: opening a FIFO only to read waits for a writer.
+    // A file the agent made read-only is opened to read, with the same checks, so the guard
+    // against a FIFO holds only for writable files.
+    let open =
+        |options: &OpenOptions| open_no_follow(learnings_file, options, false, "learnings file");
+    let Some(mut source) = (match open(OpenOptions::new().read(true).write(true)) {
+        Err(err) if is_permission_denied(&err) => open(OpenOptions::new().read(true)),
+        other => other,
+    })?
+    else {
+        return Ok(None);
+    };
+    source
+        .read_to_string(&mut content)
         .with_context(|| format!("failed to read learnings file {}", learnings_file.display()))?;
     let trimmed = content.trim();
     if trimmed.is_empty() {
@@ -1843,52 +1921,28 @@ fn capture_learnings(
     let target_path = paths
         .projects_dir()
         .join(format!("{repo_name}.learnings.md"));
-    let existing_bytes = match fs::symlink_metadata(&target_path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                bail!(
-                    "refusing to write symlinked project learnings file: {}",
-                    target_path.display()
-                );
-            }
-            if !meta.is_file() {
-                bail!(
-                    "project learnings path exists and is not a regular file: {}",
-                    target_path.display()
-                );
-            }
-            fs::read(&target_path).with_context(|| {
-                format!(
-                    "failed to read project learnings file {}",
-                    target_path.display()
-                )
-            })?
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Vec::new(),
-        Err(err) => {
-            return Err(err).with_context(|| {
-                format!(
-                    "failed to inspect project learnings file {}",
-                    target_path.display()
-                )
-            });
-        }
-    };
-
     let today = &utc_now_rfc3339()[..10];
     let entry = format_learnings_entry(today, slug, runtime, role, trimmed);
 
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(&target_path)
-        .with_context(|| {
-            format!(
-                "failed to open project learnings file {} for appending",
-                target_path.display()
-            )
-        })?;
+    let mut file = open_no_follow(
+        &target_path,
+        OpenOptions::new().read(true).append(true),
+        true,
+        "project learnings file",
+    )?
+    .with_context(|| {
+        format!(
+            "failed to open project learnings file {} for appending",
+            target_path.display()
+        )
+    })?;
+    let mut existing_bytes = Vec::new();
+    file.read_to_end(&mut existing_bytes).with_context(|| {
+        format!(
+            "failed to read project learnings file {}",
+            target_path.display()
+        )
+    })?;
 
     if !existing_bytes.is_empty() {
         if existing_bytes.ends_with(b"\n\n") {
@@ -1918,6 +1972,12 @@ fn capture_learnings(
     })?;
 
     Ok(Some(target_path))
+}
+
+fn is_permission_denied(err: &anyhow::Error) -> bool {
+    err.chain()
+        .filter_map(|cause| cause.downcast_ref::<io::Error>())
+        .any(|cause| cause.kind() == io::ErrorKind::PermissionDenied)
 }
 
 fn format_learnings_entry(date: &str, slug: &str, runtime: &str, role: &str, body: &str) -> String {
@@ -2230,7 +2290,113 @@ fn delete_git_branch(repo_root: &Path, branch: &str, force: bool) -> Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::guard::seam;
+    use std::os::unix::fs::symlink;
     use tempfile::TempDir;
+
+    fn link_before_open(at: &Path, target: &Path) {
+        let target = target.to_path_buf();
+        seam::before_open_once(at, move |path| {
+            let _ = fs::remove_file(path);
+            symlink(&target, path).unwrap();
+        });
+    }
+
+    /// Opening a FIFO to read waits for a writer: `close` would hang while it holds the run lock.
+    #[test]
+    fn test_learnings_link_to_a_fifo_is_refused_without_waiting() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, mpsc};
+        use std::time::Duration;
+
+        let tmp = TempDir::new().unwrap();
+        let paths = Paths {
+            real_home: tmp.path().join("home"),
+            config_dir: tmp.path().join("config"),
+            data_dir: tmp.path().join("data"),
+        };
+        let run_dir = tmp.path().join("run");
+        fs::create_dir_all(&run_dir).unwrap();
+        let learnings = run_dir.join("learnings.md");
+        fs::write(&learnings, "- a lesson\n").unwrap();
+        let fifo = tmp.path().join("fifo");
+        let made = Command::new("mkfifo").arg(&fifo).status().unwrap();
+        assert!(made.success());
+        link_before_open(&learnings, &fifo);
+
+        // The seam is per thread: the capture runs here, a watchdog unblocks it from another one
+        let (done, wait) = mpsc::channel::<()>();
+        let hung = Arc::new(AtomicBool::new(false));
+        let watchdog = {
+            let (hung, fifo) = (hung.clone(), fifo.clone());
+            std::thread::spawn(move || {
+                if wait.recv_timeout(Duration::from_secs(3)).is_err() {
+                    hung.store(true, Ordering::SeqCst);
+                    let _ = OpenOptions::new().write(true).open(&fifo);
+                }
+            })
+        };
+        let result = capture_learnings(&paths, &learnings, "atlas-api", "kid", "claude", "worker");
+        let _ = done.send(());
+        watchdog.join().unwrap();
+        assert!(
+            !hung.load(Ordering::SeqCst),
+            "opening the link to a FIFO waited"
+        );
+        let err = format!("{:#}", result.unwrap_err());
+        assert!(err.contains("symlink"), "{err}");
+        assert!(!paths.projects_dir().exists(), "nothing was captured");
+    }
+
+    #[test]
+    fn test_learnings_refuse_a_link_put_in_after_the_check() {
+        let tmp = TempDir::new().unwrap();
+        let paths = Paths {
+            real_home: tmp.path().join("home"),
+            config_dir: tmp.path().join("config"),
+            data_dir: tmp.path().join("data"),
+        };
+        let run_dir = tmp.path().join("run");
+        fs::create_dir_all(&run_dir).unwrap();
+        let learnings = run_dir.join("learnings.md");
+        let capture = |paths: &Paths| {
+            capture_learnings(paths, &learnings, "atlas-api", "kid", "claude", "worker")
+        };
+
+        // The project file is replaced by a link: its target is not written
+        fs::write(&learnings, "- a lesson\n").unwrap();
+        fs::create_dir_all(paths.projects_dir()).unwrap();
+        let project = paths.projects_dir().join("atlas-api.learnings.md");
+        fs::write(&project, "old\n").unwrap();
+        let victim = tmp.path().join("victim.md");
+        fs::write(&victim, "victim\n").unwrap();
+        link_before_open(&project, &victim);
+        let err = format!("{:#}", capture(&paths).unwrap_err());
+        assert!(err.contains("symlink"), "{err}");
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "victim\n");
+        assert!(
+            learnings.is_file(),
+            "learnings must stay to be captured again"
+        );
+
+        // The run's file is replaced by a link: what it points to is not copied
+        fs::remove_file(&project).unwrap();
+        let secret = tmp.path().join("secret.txt");
+        fs::write(&secret, "secret\n").unwrap();
+        link_before_open(&learnings, &secret);
+        let err = format!("{:#}", capture(&paths).unwrap_err());
+        assert!(err.contains("symlink"), "{err}");
+        assert!(
+            fs::symlink_metadata(&project).is_err(),
+            "nothing was captured"
+        );
+
+        // Nothing in between: captured
+        fs::remove_file(&learnings).unwrap();
+        fs::write(&learnings, "- a lesson\n").unwrap();
+        assert_eq!(capture(&paths).unwrap(), Some(project.clone()));
+        assert!(fs::read_to_string(&project).unwrap().contains("- a lesson"));
+    }
 
     #[test]
     fn test_run_meta_backwards_compatible_without_closed_at() {

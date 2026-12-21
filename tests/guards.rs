@@ -82,7 +82,7 @@ if (sub === 'run') {
     }
   }
   const t = { address: `t${n}`, name: option('--name'), cwd: option('--cwd'), state: 'live',
-    parent: process.env.HC_TERMINAL_ID || null, labels: labels(own), turn: 0 };
+    parent: process.env.HC_TERMINAL_ID || null, labels: labels(own), turn: 0, created_ms: Date.now() };
   save(t);
   if (has('block-meta')) fs.mkdirSync(text('block-meta'));
   console.log(has('garble-run') ? 'started, but this is not JSON' : JSON.stringify(t));
@@ -91,12 +91,15 @@ if (sub === 'run') {
   const terminals = all()
     .filter((t) => args.includes('--all') || t.state === 'live')
     .filter((t) => want.every(([k, v]) => (t.labels || {})[k] === v))
-    .map(({ labels, name, status, ...t }) => ({
-      ...t, ...(name && { name }), ...(status && { status: status.state }) }));
+    .map(({ labels, name, parent, status, ...t }) => ({
+      ...t, ...(name && { name }), ...(parent && { parent }), ...(status && { status: status.state }) }));
   console.log(JSON.stringify({ hidden_finished: 0, machines: [], terminals }));
 } else if (sub === 'get') {
   const { pos } = parseArgs(args, ['--json']);
-  console.log(JSON.stringify(find(pos[0])));
+  // Like the real `hc get`, empty fields are null
+  const t = find(pos[0]);
+  console.log(JSON.stringify({ ...t, name: t.name || null, parent: t.parent || null,
+    status: t.status || null }));
 } else if (sub === 'kill') {
   const { pos } = parseArgs(args);
   save({ ...find(pos[0]), state: 'finished' });
@@ -412,9 +415,23 @@ fn advice(message: &str, part: &str) -> String {
         .to_string()
 }
 
-/// Like the real `hc`, where a terminal nobody named has a null name.
+/// Like the real `hc`, where a terminal nobody named has a null name. Opened long ago.
 fn shell_terminal(address: &str) -> Value {
-    json!({"address": address, "name": null, "state": "live", "parent": null, "labels": {}})
+    json!({"address": address, "name": null, "state": "live", "parent": null, "labels": {},
+        "created_ms": 1})
+}
+
+/// A terminal opened now, as the stub stamps `hc run`.
+fn new_terminal(address: &str, parent: &str) -> Value {
+    let mut term = shell_terminal(address);
+    term["parent"] = json!(parent);
+    term["created_ms"] = json!(now_ms());
+    term
+}
+
+fn now_ms() -> u64 {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    now.unwrap().as_millis() as u64
 }
 
 // The harness itself ----------------------------------------------------------------------------
@@ -561,6 +578,85 @@ fn test_c1_access_is_checked_again_once_the_run_is_locked() {
     assert!(err.contains("this terminal is the run 'lead'"), "{err}");
     assert!(env.is_live(&kid.address) && kid.worktree.is_dir());
     assert!(!env.is_closed("kid"));
+}
+
+/// A terminal that a run started with `hc run`, or that one of those started, acts as that run.
+#[test]
+fn test_c1_a_terminal_started_by_a_run_is_that_run() {
+    let env = Env::new();
+    let central = "t5";
+    env.add_terminal(shell_terminal(central));
+    let other = env.spawn(Some(central), "other", &[]);
+    let kid = env.spawn(Some(central), "kid", &[]);
+    let lead = env.lead("lead");
+    env.add_terminal(new_terminal("t40", &kid.address));
+    env.add_terminal(new_terminal("t41", "t40"));
+
+    for caller in ["t40", "t41"] {
+        for args in [
+            vec!["close", "other"],
+            vec!["send", "other", "hi"],
+            vec!["status", "other"],
+            vec!["read", "other", "--screen"],
+            vec!["close", "kid", "--keep-worktree"],
+            vec!["spawn", "--name", "x", "--repo", ".", "--task", "x"],
+        ] {
+            let err = env.refused_as(caller, &args);
+            assert!(err.contains("the run 'kid'"), "{caller} {args:?}: {err}");
+        }
+        success(env.run_as(Some(caller), &["status", "kid"]), caller);
+    }
+    assert!(env.is_live(&other.address) && other.worktree.is_dir());
+    assert!(env.is_live(&kid.address) && !env.is_closed("kid"));
+
+    // A leader's helper spawns for the leader
+    env.add_terminal(new_terminal("t42", &lead.address));
+    success(
+        env.spawn_as(Some("t42"), "grandkid", &env.repo, &[]),
+        "grandkid",
+    );
+    assert_eq!(env.meta("grandkid")["parent_run"], "lead");
+
+    // Central, and a shell of the user whose chain reaches no run, keep full access
+    env.add_terminal(new_terminal("t43", central));
+    for caller in [central, "t43"] {
+        success(env.run_as(Some(caller), &["status", "other"]), caller);
+    }
+    success(env.run_as(Some("t43"), &["close", "other"]), "t43");
+
+    // A parent that hc cannot tell about is not taken for the user
+    env.add_terminal(new_terminal("t44", "t-gone"));
+    let err = env.refused_as("t44", &["status", "kid"]);
+    assert!(err.contains("cannot tell who is calling"), "{err}");
+}
+
+/// `hc` gives the address of a removed terminal to a new one, so a parent opened after its child is
+/// somebody else now: the chain is unknown, as when the parent is missing.
+#[test]
+fn test_c1_a_parent_younger_than_its_child_is_not_trusted() {
+    let env = Env::new();
+    let central = "t5";
+    env.add_terminal(shell_terminal(central));
+    let other = env.spawn(Some(central), "other", &[]);
+    let kid = env.spawn(Some(central), "kid", &[]);
+
+    // A run's helper, kept after its run was removed, whose parent's address a user shell took
+    let mut shell = new_terminal("t50", central);
+    shell["created_ms"] = json!(now_ms() + 60_000);
+    env.add_terminal(shell);
+    let mut helper = new_terminal("t51", "t50");
+    helper["created_ms"] = json!(now_ms() - 60_000);
+    env.add_terminal(helper);
+    let err = env.refused_as("t51", &["close", "other"]);
+    assert!(err.contains("cannot tell who is calling"), "{err}");
+    assert!(env.is_live(&other.address) && other.worktree.is_dir());
+
+    // A user shell whose parent's address a run took
+    let mut shell = new_terminal("t52", &kid.address);
+    shell["created_ms"] = json!(1000);
+    env.add_terminal(shell);
+    let err = env.refused_as("t52", &["status", "other"]);
+    assert!(err.contains("cannot tell who is calling"), "{err}");
 }
 
 #[test]
@@ -1350,6 +1446,177 @@ fn test_n2_without_metadata_a_late_refusal_says_how_to_finish_by_hand() {
     assert!(branches.trim().is_empty(), "{branches}");
 }
 
+impl Env {
+    /// What `hc label` does: any agent can do it to its own terminal.
+    fn relabel(&self, address: &str, key: &str, value: &str) {
+        let file = self.stub.join(format!("terms/{address}.json"));
+        let mut term: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        term["labels"][key] = json!(value);
+        fs::write(file, term.to_string()).unwrap();
+    }
+
+    fn label(&self, address: &str, key: &str) -> Value {
+        let file = self.stub.join(format!("terms/{address}.json"));
+        let term: Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+        term["labels"][key].clone()
+    }
+
+    fn set_meta_aside(&self, slug: &str) {
+        fs::rename(
+            self.meta_path(slug),
+            self.path(&format!("{slug}-meta-aside.json")),
+        )
+        .unwrap();
+    }
+
+    fn has_branch(&self, branch: &str) -> bool {
+        !self
+            .git(&self.repo, &["branch", "--list", branch])
+            .trim()
+            .is_empty()
+    }
+}
+
+/// Without `meta.json` only the terminal tells what the run is, and an agent can change its labels.
+#[test]
+fn test_without_metadata_labels_do_not_choose_what_close_deletes() {
+    let env = Env::new();
+    env.git(&env.repo, &["branch", "develop"]);
+    let run = env.spawn(None, "kid", &[]);
+    let other = env.spawn(None, "other", &[]);
+    assert_eq!(env.label(&run.address, "worktree"), json!(run.worktree));
+    env.set_meta_aside("kid");
+
+    // The branch label names another branch
+    env.relabel(&run.address, "branch", "develop");
+    let err = env.refused(&["close", "kid", "--delete-branch", "--force"]);
+    assert!(
+        err.contains("'orq/kid'") && err.contains("--delete-branch"),
+        "{err}"
+    );
+    assert!(env.has_branch("develop") && env.has_branch("orq/kid"));
+    assert!(env.is_live(&run.address) && run.worktree.is_dir());
+
+    // The worktree label names the worktree of another run: what hc started it in counts
+    env.relabel(&run.address, "worktree", other.worktree.to_str().unwrap());
+    let out = env.run(&["close", "kid"]);
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "{err}");
+    assert!(
+        err.contains("label"),
+        "the changed label is not mentioned: {err}"
+    );
+    assert!(env.has_branch("develop") && other.worktree.is_dir() && !run.worktree.exists());
+    assert!(!env.is_live(&run.address) && env.is_live(&other.address));
+}
+
+/// The label of the worktree names `.orq/<slug>` of another repository, left there by an earlier
+/// run with the same name: neither that worktree nor that repository's branch is touched.
+#[test]
+fn test_without_metadata_a_label_cannot_name_another_repository() {
+    let env = Env::new();
+    let other_repo = env.init_repo("paper-trail");
+    let stale = other_repo.join(".orq/kid");
+    env.git(
+        &other_repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "orq/kid",
+            stale.to_str().unwrap(),
+        ],
+    );
+    let run = env.spawn(None, "kid", &[]);
+    env.set_meta_aside("kid");
+    env.relabel(&run.address, "worktree", stale.to_str().unwrap());
+    env.ok(&["close", "kid", "--delete-branch"]);
+    assert!(
+        stale.is_dir(),
+        "the worktree of another repository was removed"
+    );
+    let other_branch = env.git(&other_repo, &["branch", "--list", "orq/kid"]);
+    assert!(
+        !other_branch.trim().is_empty(),
+        "the branch of another repository was deleted"
+    );
+    assert!(!run.worktree.exists() && !env.has_branch("orq/kid"));
+}
+
+/// A `--worktree-dir` run from before the `worktree` label: the folder hc started it in is enough.
+#[test]
+fn test_without_metadata_an_old_worktree_dir_run_is_closed_by_its_cwd() {
+    let env = Env::new();
+    let custom = env.path("custom/a");
+    let out = env.spawn_as(
+        None,
+        "ra",
+        &env.repo,
+        &["--worktree-dir", custom.to_str().unwrap()],
+    );
+    let run = Run::parse(&success(out, "ra"));
+    env.set_meta_aside("ra");
+    let file = env.stub.join(format!("terms/{}.json", run.address));
+    let mut term: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    term["labels"].as_object_mut().unwrap().remove("worktree");
+    fs::write(&file, term.to_string()).unwrap();
+    env.ok(&["close", "ra", "--delete-branch"]);
+    assert!(!run.worktree.exists() && !env.has_branch("orq/ra"));
+}
+
+/// What spawn made is still removed without `meta.json`: its own worktree and branch.
+#[test]
+fn test_without_metadata_close_removes_the_own_worktree_and_branch() {
+    let env = Env::new();
+
+    // In `.orq/`, also for a run older than the label
+    let run = env.spawn(None, "kid", &[]);
+    env.set_meta_aside("kid");
+    let file = env.stub.join(format!("terms/{}.json", run.address));
+    let mut term: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    term["labels"].as_object_mut().unwrap().remove("worktree");
+    fs::write(&file, term.to_string()).unwrap();
+    env.ok(&["close", "kid", "--delete-branch"]);
+    assert!(!run.worktree.exists() && !env.has_branch("orq/kid"));
+
+    // Where `--worktree-dir` said: its label and the folder hc started it in agree
+    let custom = env.path("custom/away");
+    let out = env.spawn_as(
+        None,
+        "away",
+        &env.repo,
+        &["--worktree-dir", custom.to_str().unwrap()],
+    );
+    let run = Run::parse(&success(out, "away"));
+    env.set_meta_aside("away");
+    env.ok(&["close", "away", "--delete-branch"]);
+    assert!(!run.worktree.exists() && !env.has_branch("orq/away"));
+}
+
+/// The commands to finish by hand follow the same rule.
+#[test]
+fn test_without_metadata_finishing_by_hand_leaves_a_relabeled_branch_alone() {
+    let env = Env::new();
+    env.git(&env.repo, &["branch", "develop"]);
+    let run = env.spawn(None, "kid", &[]);
+    env.git(&run.worktree, &["checkout", "-q", "--detach"]);
+    env.set_meta_aside("kid");
+    env.relabel(&run.address, "branch", "develop");
+    let wt = run.worktree.to_str().unwrap();
+    env.behave(
+        "exec-kill",
+        &format!("git -C '{wt}' commit -q --allow-empty -m late"),
+    );
+    let err = env.refused(&["close", "kid"]);
+    assert!(err.contains("cannot find it again"), "{err}");
+    assert!(!err.contains("branch -d develop"), "{err}");
+    assert!(err.contains("'develop'"), "{err}");
+    env.shell(&advice(&err, "-saved"));
+    env.shell(&advice(&err, "worktree remove"));
+    assert!(!run.worktree.exists() && env.has_branch("develop"));
+}
+
 #[test]
 fn test_n2_commits_of_unfinished_operations_are_saved() {
     let env = Env::new();
@@ -1407,6 +1674,22 @@ fn test_n2_commits_of_unfinished_operations_are_saved() {
     env.git(&run.worktree, &["bisect", "start"]);
     env.git(&run.worktree, &["bisect", "bad"]);
     env.ok(&["close", "clean"]);
+}
+
+/// `refs/worktree/*` belong to one worktree, and git deletes them with it.
+#[test]
+fn test_n2_commits_only_in_worktree_refs_are_saved() {
+    let env = Env::new();
+    let run = env.spawn(None, "private", &[]);
+    env.git(&run.worktree, &["checkout", "-q", "--detach"]);
+    let commit = env.commit(&run.worktree, "kept");
+    env.git(&run.worktree, &["update-ref", "refs/worktree/kept", "HEAD"]);
+    env.git(&run.worktree, &["checkout", "-q", "orq/private"]);
+    let err = env.refused(&["close", "private"]);
+    assert!(err.contains("in no branch, tag or remote"), "{err}");
+    env.shell(&advice(&err, "branch"));
+    env.ok(&["close", "private"]);
+    assert!(env.branches_with(&commit).contains("orq/private-saved"));
 }
 
 #[test]
@@ -1721,6 +2004,20 @@ fn test_a_run_is_not_reached_by_its_address_or_by_another_name() {
         assert!(env.refused(&args).contains("not found"), "{args:?}");
     }
     assert_eq!(env.calls("send") + env.calls("read") + env.calls("kill"), 0);
+}
+
+/// An agent may leave its notes read-only: they are still captured, as before the FIFO guard.
+#[test]
+fn test_read_only_learnings_are_still_captured() {
+    let env = Env::new();
+    env.spawn(None, "kid", &[]);
+    let learnings = env.path("data/runs/kid/learnings.md");
+    fs::write(&learnings, "- a lesson\n").unwrap();
+    fs::set_permissions(&learnings, fs::Permissions::from_mode(0o444)).unwrap();
+    env.ok(&["close", "kid"]);
+    assert!(env.is_closed("kid"));
+    let captured = fs::read_to_string(env.path("config/projects/demo.learnings.md")).unwrap();
+    assert!(captured.contains("- a lesson"), "{captured}");
 }
 
 #[test]

@@ -635,6 +635,11 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
                 .unwrap_or_else(|| "none".to_string()),
         ),
         ("branch".to_string(), branch.clone()),
+        // Without meta.json, `close` removes it only where hc started the terminal
+        (
+            "worktree".to_string(),
+            canonical_worktree.to_string_lossy().into_owned(),
+        ),
     ];
     if let Some(target) = reviewed_run.as_ref() {
         labels.push(("reviews".to_string(), target.slug.clone()));

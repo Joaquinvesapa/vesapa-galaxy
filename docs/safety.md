@@ -20,7 +20,8 @@ covers the local server of the map, in short.
 or tries to start more agents than it should, gets a refusal and an explanation.
 
 **It is not** a barrier against a hostile process. Every agent runs as your own user. It can call `hc` and `git` directly, edit `meta.json`, remove
-`HC_TERMINAL_ID` from its environment, or open a terminal without labels. If you need to contain code that you do not trust, use a
+`HC_TERMINAL_ID` from its environment, open a terminal without labels, or start one with `hc run --no-parent` (or `--parent` another terminal), so that its chain of
+parents reaches no run. If you need to contain code that you do not trust, use a
 separate user, a container or a virtual machine.
 
 It also does not judge the quality of the work. That is the job of tests, verifiers and your own review.
@@ -31,8 +32,12 @@ Each command finds out who is calling. `hc` gives every program in its terminals
 `hc` about it:
 
 - If the terminal has the label `galaxy=1`, **a run is calling**, and the rules below apply.
-- If it does not, or there is no such variable, **you or Central are calling**, with full access.
-- If `hc` cannot answer, **the command is refused**. Nobody gets the benefit of the doubt.
+- If it does not, but it was started from the terminal of a run (with `hc run`, at any depth), **that run is calling**: the nearest one
+  up the chain of parents in `hc`. A shell that an agent opens with a plain `hc run` does not give it more access than the agent has (`--no-parent` is out of scope, see above).
+- If neither, or there is no such variable, **you or Central are calling**, with full access.
+- If `hc` cannot answer, about the terminal or about one of its parents, **the command is refused**. Nobody gets the benefit of the doubt.
+  A parent that `hc` opened after its child counts as unknown too: `hc` gives the address of a removed terminal to a new one, so that
+  parent is somebody else now.
 
 | Command | You or Central | A run |
 |---|---|---|
@@ -129,9 +134,22 @@ The submodules of the worktree itself are not "another repository".
 | With `--delete-branch`: the branch is checked out elsewhere | Still refuses | Cannot be combined |
 | With `--delete-branch`: the branch is not merged | Deletes it | Cannot be combined |
 
-Commits in no branch are easy to have without noticing: an agent in the middle of a rebase, a merge, a cherry-pick or a bisect, or on a
-detached `HEAD`. Git deletes their last reference together with the worktree. The message gives the command that saves them in a new branch,
+Commits in no branch are easy to have without noticing: an agent in the middle of a rebase, a merge, a cherry-pick or a bisect, on a
+detached `HEAD`, or with a ref of its own worktree (`refs/worktree/...`). Git deletes their last reference together with the worktree. The message gives the command that saves them in a new branch,
 such as `orq/login-flow-saved`.
+
+### Without `meta.json`
+
+A run whose `meta.json` was set aside is known only by its terminal, and any agent can change the labels of its own terminal with
+`hc label`. So `close` trusts only what belongs to the run by its name or by where `hc` started it:
+
+- The worktree is the folder the terminal was started in (`cwd` in `hc get`). `hc` keeps it as `hc run --cwd` gave it, whatever the
+  agent does later: a `cd` shows only in `foreground.cwd`. The repository is the one that worktree belongs to. The `worktree` label
+  never chooses either: if it names another folder, `close` says so and goes on with the starting folder.
+- `--delete-branch` deletes only the branch `orq/<slug>` of that repository. If the `branch` label names another one, `close` refuses
+  `--delete-branch`.
+
+The commands to finish by hand, after a late refusal, follow the same rule: a branch that is not `orq/<slug>` is left alone.
 
 ### Who decides
 
@@ -172,6 +190,8 @@ Two limits:
 
 - Folders with private state have mode `0700`, and files written by the program `0600`.
 - Symbolic links are refused, not followed, in the folder of the brain, the runs, the accounts, the locks, the reports and the notes.
+  A lock file or a file of notes that is replaced by a link while it is being opened is refused too: a new file is created only if
+  nothing is there, and an existing one must still be the same file once it is open.
 - Isolated accounts have links to your `.ssh` and `.gitconfig`. Nothing is copied. `accounts remove` deletes the links, not what they point to.
 - `accounts remove` refuses if there is a saved login or conversations, unless you pass `--force`.
 - A prompt is visible to other programs of your user: it is in `prompt.md`, and also in the arguments of the process. **Do not write

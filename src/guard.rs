@@ -12,36 +12,133 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 // ---------------------------------------------------------------------------------------------
 // Locks
 
+/// Runs in tests just before a file is opened, to put something in its place.
+#[cfg(test)]
+pub(crate) mod seam {
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+
+    type Hook = Box<dyn FnOnce(&Path)>;
+
+    thread_local! {
+        static BEFORE_OPEN: RefCell<Option<(PathBuf, Hook)>> = const { RefCell::new(None) };
+    }
+
+    /// `hook` runs once, at the next open of `at` on this thread.
+    pub(crate) fn before_open_once(at: &Path, hook: impl FnOnce(&Path) + 'static) {
+        BEFORE_OPEN.with(|h| *h.borrow_mut() = Some((at.to_path_buf(), Box::new(hook))));
+    }
+
+    pub(crate) fn run(path: &Path) {
+        let hook = BEFORE_OPEN.with(|h| {
+            let mut h = h.borrow_mut();
+            match h.as_ref() {
+                Some((at, _)) if at == path => h.take().map(|(_, hook)| hook),
+                _ => None,
+            }
+        });
+        if let Some(hook) = hook {
+            hook(path);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn before_open(path: &Path) {
+    seam::run(path);
+}
+
+#[cfg(not(test))]
+pub(crate) fn before_open(_path: &Path) {}
+
+/// Opens the regular file at `path` with `options`, never through a symbolic link, even one put
+/// there between a look and the open. The standard library has no `O_NOFOLLOW` (its value differs
+/// between platforms, and this crate takes no `libc`), so: a missing file is created with
+/// `create_new` (`O_EXCL`, which fails on any link, even a dangling one), and an existing one is
+/// opened and must be the very file (device and inode) seen just before. `options` must not ask
+/// to create or truncate, and should ask to write: opening a FIFO that a link put in place only to
+/// read would wait for a writer before the comparison could refuse it. A caller that falls back to
+/// reading a file it may not write (the run's `learnings.md`) keeps that guard only for writable
+/// files: a link to a FIFO it cannot write would still make the read-only open wait. `None` when
+/// the file does not exist and `create` is false; a created file gets mode `0600`.
+pub(crate) fn open_no_follow(
+    path: &Path,
+    options: &OpenOptions,
+    create: bool,
+    what: &str,
+) -> Result<Option<File>> {
+    let inspect = || {
+        fs::symlink_metadata(path)
+            .map(Some)
+            .or_else(|err| match err.kind() {
+                io::ErrorKind::NotFound => Ok(None),
+                _ => {
+                    Err(err).with_context(|| format!("failed to inspect {what} {}", path.display()))
+                }
+            })
+    };
+    let mut seen = inspect()?;
+    if seen.is_none() {
+        if !create {
+            return Ok(None);
+        }
+        before_open(path);
+        match options.clone().create_new(true).mode(0o600).open(path) {
+            Ok(file) => return Ok(Some(file)),
+            // Somebody else created it first, or put a link there: look again
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => seen = inspect()?,
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("failed to create {what} {}", path.display()));
+            }
+        }
+    }
+    let Some(seen) = seen else {
+        bail!(
+            "{what} {} disappeared while it was being opened",
+            path.display()
+        );
+    };
+    if seen.file_type().is_symlink() {
+        bail!("refusing to use symlinked {what}: {}", path.display());
+    }
+    if !seen.is_file() {
+        bail!(
+            "{what} path exists and is not a regular file: {}",
+            path.display()
+        );
+    }
+    before_open(path);
+    let file = options
+        .open(path)
+        .with_context(|| format!("failed to open {what} {}", path.display()))?;
+    let opened = file
+        .metadata()
+        .with_context(|| format!("failed to inspect {what} {}", path.display()))?;
+    if (opened.dev(), opened.ino()) != (seen.dev(), seen.ino()) {
+        bail!(
+            "refusing to use {what} {}: it was replaced while being opened, maybe by a symlink",
+            path.display()
+        );
+    }
+    Ok(Some(file))
+}
+
 /// Opens `path` as a lock file (mode `0600`), without locking it. Rust opens files with
 /// `O_CLOEXEC`, so child processes never inherit it, and the OS releases the lock when the holder
 /// exits or dies.
 fn open_lock_file(path: &Path) -> Result<File> {
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            bail!("refusing to use symlinked lock file: {}", path.display());
-        }
-        if !meta.is_file() {
-            bail!(
-                "lock file path exists and is not a regular file: {}",
-                path.display()
-            );
-        }
-    }
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(path)
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    let file = open_no_follow(path, &options, true, "lock file")?
         .with_context(|| format!("failed to open lock file {}", path.display()))?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+    file.set_permissions(fs::Permissions::from_mode(0o600))
         .with_context(|| format!("failed to set 0600 permissions on {}", path.display()))?;
     Ok(file)
 }
@@ -543,10 +640,10 @@ pub(crate) struct CallerRun {
 pub(crate) enum Caller {
     /// Central, the user's own shells, or outside `hc`: full access.
     User {
-        /// The terminal was itself started from another one, maybe by a run.
+        /// The terminal was itself started from another one (none of them a run).
         has_parent: bool,
     },
-    /// A terminal labeled `galaxy=1`.
+    /// A terminal labeled `galaxy=1`, or one that such a terminal started.
     Run(CallerRun),
 }
 
@@ -574,19 +671,58 @@ pub(crate) fn is_agent_terminal(hc: &HcClient, id: &str) -> bool {
     hc.get(id).is_ok_and(|detail| runs_agent(&detail))
 }
 
-/// Tells who is calling from `HC_TERMINAL_ID`. If `hc` cannot say, nobody gets the benefit of the
-/// doubt.
+/// Tells who is calling from `HC_TERMINAL_ID`. A terminal that a run started (with `hc run`, at
+/// any depth) acts as the nearest run up its chain of parents. If `hc` cannot say, nobody gets the
+/// benefit of the doubt.
 pub(crate) fn resolve_caller(hc: &HcClient) -> Result<Caller> {
     let Some(id) = caller_terminal_id() else {
         return Ok(Caller::User { has_parent: false });
     };
-    let detail = hc.get(&id).with_context(|| {
-        format!("refusing to continue: cannot tell who is calling from terminal {id}")
-    })?;
-    if !is_galaxy(&detail) {
-        return Ok(Caller::User {
-            has_parent: detail.parent.is_some_and(|p| !p.is_empty()),
-        });
+    let cannot_tell =
+        || format!("refusing to continue: cannot tell who is calling from terminal {id}");
+    let mut detail = hc.get(&id).with_context(cannot_tell)?;
+    let has_parent = detail.parent.as_deref().is_some_and(|p| !p.is_empty());
+    let mut seen = HashSet::from([detail.address.clone()]);
+    while !is_galaxy(&detail) {
+        let Some(parent) = detail.parent.clone().filter(|p| !p.is_empty()) else {
+            return Ok(Caller::User { has_parent });
+        };
+        if !seen.insert(parent.clone()) {
+            bail!("{}: its chain of parent terminals loops", cannot_tell());
+        }
+        let child = detail;
+        detail = hc.get(&parent).with_context(|| {
+            format!(
+                "{}: `{}` cannot say what its parent terminal {parent} is",
+                cannot_tell(),
+                hc.bin()
+            )
+        })?;
+        // `hc get` also finds terminals by name
+        if detail.address != parent {
+            bail!(
+                "{}: `{}` answered for {} when asked for its parent terminal {parent}",
+                cannot_tell(),
+                hc.bin(),
+                detail.address
+            );
+        }
+        // `hc` gives the address of a removed terminal to a new one: a parent opened after its
+        // child is somebody else now
+        match (detail.created_ms, child.created_ms) {
+            (Some(parent_ms), Some(child_ms)) if parent_ms <= child_ms => {}
+            (None, _) | (_, None) => bail!(
+                "{}: `{}` does not say when {parent} or {} was opened",
+                cannot_tell(),
+                hc.bin(),
+                child.address
+            ),
+            _ => bail!(
+                "{}: its parent terminal {parent} was opened after {}, so it is not the one that started it (hc gives the address of a removed terminal to a new one)",
+                cannot_tell(),
+                child.address
+            ),
+        }
     }
     let slug = detail
         .labels
@@ -697,6 +833,49 @@ pub(crate) fn check_task_file(paths: &Paths, caller: &CallerRun, file: &Path) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::symlink;
+
+    /// Puts a link to `target` at `at` just before it is opened.
+    fn link_before_open(at: &Path, target: &Path) {
+        let target = target.to_path_buf();
+        seam::before_open_once(at, move |path| {
+            let _ = fs::remove_file(path);
+            symlink(&target, path).unwrap();
+        });
+    }
+
+    #[test]
+    fn test_lock_file_refuses_a_link_put_in_after_the_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("kid.lock");
+        let target = dir.path().join("precious");
+        fs::write(&lock, "").unwrap();
+        fs::write(&target, "precious").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+        link_before_open(&lock, &target);
+        let err = format!("{:#}", open_lock_file(&lock).unwrap_err());
+        assert!(err.contains("symlink"), "{err}");
+        let meta = fs::metadata(&target).unwrap();
+        assert_eq!(
+            meta.permissions().mode() & 0o777,
+            0o644,
+            "target was changed"
+        );
+        assert_eq!(fs::read_to_string(&target).unwrap(), "precious");
+
+        // Missing at the check: a dangling link must not create its target
+        let lock = dir.path().join("new.lock");
+        let target = dir.path().join("created");
+        link_before_open(&lock, &target);
+        let err = format!("{:#}", open_lock_file(&lock).unwrap_err());
+        assert!(err.contains("symlink"), "{err}");
+        assert!(fs::symlink_metadata(&target).is_err(), "target was created");
+
+        // Nothing in between: it opens, also when it already exists
+        let lock = dir.path().join("plain.lock");
+        open_lock_file(&lock).unwrap();
+        open_lock_file(&lock).unwrap();
+    }
 
     fn term(address: &str, name: &str, parent: Option<&str>) -> HcTerminalSummary {
         serde_json::from_value(serde_json::json!({
