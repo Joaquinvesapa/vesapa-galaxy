@@ -1,6 +1,6 @@
 # Fixes for the outside review (issues #3 to #11)
 
-Status: **approved** (2026-12-21) with the proposals of D1 to D5, and `test/native-stub-hc` left for later. Phase 1 done; phase 2: phases 2 and 3 done; phase 4 next.
+Status: **approved** (2026-12-21) with the proposals of D1 to D5, and `test/native-stub-hc` left for later. Phase 1 done; phase 2: phases 1 to 4 done; left: pushing and answering the issues, with the user's word.
 
 ## Goal
 
@@ -100,14 +100,14 @@ Worker `map-life` (`claude`). It shares no files with phase 2, so it may run alo
 
 ### Phase 4: only with several `agy` accounts (#6, #7)
 Worker `call-limits` (`agy`), after merging phase 2:
-- [ ] **T8** (S8, #6): a limit for `agy usage` (about 30 s), for every call to `hc`, and for `herdr-app do tab.new`. When `hc run`
+- [x] **T8** (S8, #6): a limit for `agy usage` (about 30 s), for every call to `hc`, and for `herdr-app do tab.new`. When `hc run`
   reaches its limit the terminal may exist: it must go through the cleanup of T5.
-- [ ] **T9** (S9, #7): score each account by the lower of its two quotas, skip the empty ones, and fall back to `default` only if
+- [x] **T9** (S9, #7): score each account by the lower of its two quotas, skip the empty ones, and fall back to `default` only if
   its own report is healthy; otherwise stop with an error.
 - Files: `src/hc.rs`, `src/accounts.rs`, `src/central.rs`, `src/spawn.rs`, `tests/{accounts,brain_central,spawn}.rs`.
 
 ### Close
-- [ ] **T10**: correct the status line of `odd/tasks/galaxy-map.md`, add this file to the table in `docs/development.md`, install,
+- [ ] **T10** (local part done, see L9): correct the status line of `odd/tasks/galaxy-map.md`, add this file to the table in `docs/development.md`, install,
   and answer and close each issue with its commit, with the user's word.
 
 ## Decisions for the user
@@ -192,3 +192,13 @@ Central reads the diff and the reports, and merges one branch at a time. Pushing
     remove a third run's clean worktree. Same before this work (the "hostile agent" class in `docs/safety.md`).
   - Checks on `main`: `fmt`, `clippy`, 236 Rust tests, 17 map tests. The new binary was tried read-only from Central before
     installing (full access kept), and closed both runs.
+- **L8** (2026-12-21, T8 and T9 done): `c4755ee` (`agy usage` limited to 30 s; a hung account is its own error), `7667fd7`
+  (every `hc` call has a written limit: 10 s for queries, 15 s for `run --bg`, 300 s for `send`, which may wait on purpose
+  for a person's draft; a `run --bg` that times out goes through the cleanup of T5), `69f4cc7` (`herdr-app do tab.new` 10 s),
+  `f3e36ed` (automatic account by the lower quota, empty accounts skipped, `default` only if healthy). Each test failed first;
+  real tries with hanging stubs and, read-only, the real `agy`.
+  - Central's review: on the real `agy` the branch recommended an isolated Free account, which reports only a weekly bucket,
+    over `default`. Fixed in `bb2feb5`: accounts with both buckets rank first; the real try recommends `default` again.
+  - Checks on `main`: `fmt`, `clippy`, 250 Rust tests, 17 map tests. Installed.
+- **L9** (2026-12-21, close, local part of T10): status line of `odd/tasks/galaxy-map.md` corrected, this file added to the
+  table in `docs/development.md`. Left: push, then answer and close issues 3 to 11 with their commits, with the user's word.

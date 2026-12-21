@@ -1,6 +1,6 @@
 # Galaxy map: live view of the orchestration
 
-Status: **approved** (2026-12-17). Phase 1 in progress.
+Status: **done** (2026-12-17). All six phases are checked off below; later work on the same parts lives in other files of `odd/tasks/`.
 
 ## Goal
 

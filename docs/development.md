@@ -186,6 +186,7 @@ The folder `odd/tasks/` has one file for each big piece of work. It is written b
 |---|---|
 | [odd/tasks/v2-no-daemon-orchestrator.md](../odd/tasks/v2-no-daemon-orchestrator.md) | The change from version 1 to version 2 |
 | [odd/tasks/galaxy-map.md](../odd/tasks/galaxy-map.md) | The map, safe leaders, steps and verifiers |
+| [odd/tasks/review-issues-3-11.md](../odd/tasks/review-issues-3-11.md) | The fixes for issues 3 to 11, from an outside review |
 
 They are a record of their moment, so some details have changed since then. For how things are today, read the code and these documents.
 
