@@ -10,9 +10,17 @@ use std::time::{Duration, Instant};
 
 pub const DEFAULT_EVENTS_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Deadline for the `hc` questions that answer at once (`ls`, `get`). `send` has none: it may wait
-/// for the user to finish a draft.
+/// Deadline for `hc` commands that answer at once (`ls`, `get`, `read`, `keys`, `kill`, `rm`).
 const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+/// Deadline for `hc run --bg`, which returns as soon as the background terminal starts (extra
+/// headroom for starting `hc` or targeting another machine with `--on`).
+const RUN_BG_TIMEOUT: Duration = Duration::from_secs(15);
+/// Deadline for `hc send`: it waits on purpose for a person's unfinished draft in the terminal,
+/// so it needs a long limit rather than giving up right away.
+const SEND_TIMEOUT: Duration = Duration::from_secs(300);
+
+const HC_TIMEOUT_ENV: &str = "VESAPA_GALAXY_HC_TIMEOUT_MS";
+const HC_SEND_TIMEOUT_ENV: &str = "VESAPA_GALAXY_HC_SEND_TIMEOUT_MS";
 
 /// `hc` answered that the terminal does not exist (`{"error":{"kind":"not_found",...}}`).
 /// Any other failure says nothing about the terminal.
@@ -229,7 +237,8 @@ impl HcClient {
             cmd.arg("--").args(&spec.argv);
         }
 
-        let output = self.exec(cmd, "run")?;
+        // `hc run --bg` returns as soon as the terminal starts; bounded by RUN_BG_TIMEOUT (15 s).
+        let output = self.query(cmd, "run", env_timeout_ms(HC_TIMEOUT_ENV, RUN_BG_TIMEOUT))?;
         serde_json::from_slice(&output.stdout)
             .with_context(|| format!("failed to parse `{} run --bg` JSON output", self.bin))
     }
@@ -245,7 +254,8 @@ impl HcClient {
         }
         cmd.arg("--json");
 
-        let output = self.query(cmd, "ls", QUERY_TIMEOUT)?;
+        // `hc ls` answers at once; bounded by QUERY_TIMEOUT (10 s).
+        let output = self.query(cmd, "ls", env_timeout_ms(HC_TIMEOUT_ENV, QUERY_TIMEOUT))?;
         let parsed: HcLsResponse = serde_json::from_slice(&output.stdout)
             .with_context(|| format!("failed to parse `{} ls --json` output", self.bin))?;
         Ok(parsed.terminals)
@@ -255,7 +265,8 @@ impl HcClient {
         let mut cmd = Command::new(&self.bin);
         cmd.args(["get", "--json", "--", target]);
 
-        let output = self.query(cmd, "get", QUERY_TIMEOUT)?;
+        // `hc get` answers at once; bounded by QUERY_TIMEOUT (10 s).
+        let output = self.query(cmd, "get", env_timeout_ms(HC_TIMEOUT_ENV, QUERY_TIMEOUT))?;
         serde_json::from_slice(&output.stdout)
             .with_context(|| format!("failed to parse `{} get {target}` JSON output", self.bin))
     }
@@ -266,7 +277,8 @@ impl HcClient {
         }
         let mut cmd = Command::new(&self.bin);
         cmd.args(["keys", "--", target]).args(keys);
-        self.exec(cmd, "keys")?;
+        // `hc keys` answers at once; bounded by QUERY_TIMEOUT (10 s).
+        self.query(cmd, "keys", env_timeout_ms(HC_TIMEOUT_ENV, QUERY_TIMEOUT))?;
         Ok(())
     }
 
@@ -277,28 +289,42 @@ impl HcClient {
             cmd.arg("--force");
         }
         cmd.args(["--", target, message]);
-        self.exec(cmd, "send")?;
+        // `hc send` may wait on purpose for a person's unfinished draft; bounded by SEND_TIMEOUT (300 s).
+        let timeout = env_timeout_ms(HC_SEND_TIMEOUT_ENV, SEND_TIMEOUT);
+        let output = output_with_deadline(cmd, timeout)
+            .with_context(|| format!("failed to execute `{} send`", self.bin))?
+            .with_context(|| {
+                format!(
+                    "`{} send` did not answer within {} ms (it may have been waiting for an unfinished draft; the text may still arrive)",
+                    self.bin,
+                    timeout.as_millis()
+                )
+            })?;
+        self.check_status(output, "send")?;
         Ok(())
     }
 
     pub fn read(&self, target: &str, lines: usize) -> Result<String> {
         let mut cmd = Command::new(&self.bin);
         cmd.args(["read", "--lines", &lines.to_string(), "--", target]);
-        let output = self.exec(cmd, "read")?;
+        // `hc read` answers at once; bounded by QUERY_TIMEOUT (10 s).
+        let output = self.query(cmd, "read", env_timeout_ms(HC_TIMEOUT_ENV, QUERY_TIMEOUT))?;
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
     pub fn kill(&self, target: &str) -> Result<()> {
         let mut cmd = Command::new(&self.bin);
         cmd.args(["kill", "--", target]);
-        self.exec(cmd, "kill")?;
+        // `hc kill` answers at once; bounded by QUERY_TIMEOUT (10 s).
+        self.query(cmd, "kill", env_timeout_ms(HC_TIMEOUT_ENV, QUERY_TIMEOUT))?;
         Ok(())
     }
 
     pub fn rm(&self, target: &str) -> Result<()> {
         let mut cmd = Command::new(&self.bin);
         cmd.args(["rm", "--", target]);
-        self.exec(cmd, "rm")?;
+        // `hc rm` answers at once; bounded by QUERY_TIMEOUT (10 s).
+        self.query(cmd, "rm", env_timeout_ms(HC_TIMEOUT_ENV, QUERY_TIMEOUT))?;
         Ok(())
     }
 
@@ -402,14 +428,8 @@ impl HcClient {
         Ok(snapshot.terminals)
     }
 
-    fn exec(&self, mut cmd: Command, subcmd: &str) -> Result<Output> {
-        let output = cmd
-            .output()
-            .with_context(|| format!("failed to execute `{} {subcmd}`", self.bin))?;
-        self.check_status(output, subcmd)
-    }
-
-    /// Like `exec`, but gives up (and kills the process) after `timeout`.
+    /// Runs `cmd` with a deadline, killing the process and returning an error if it does not
+    /// finish within `timeout`.
     fn query(&self, cmd: Command, subcmd: &str, timeout: Duration) -> Result<Output> {
         let output = output_with_deadline(cmd, timeout)
             .with_context(|| format!("failed to execute `{} {subcmd}`", self.bin))?

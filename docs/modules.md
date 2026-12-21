@@ -94,8 +94,7 @@ exception is `central --here`, which ends with the code of `claude`.
 
 **How it works.**
 
-- `ls` and `get` have ten seconds to answer. After that, the process is killed and it is an error. `send` has no limit, because it may wait for you to finish
-  writing.
+- Every `hc` call has a deadline and kills the process if it does not answer: ten seconds for `ls`, `get`, `read`, `keys`, `kill` and `rm`; fifteen seconds for `run --bg`; and five minutes for `send`, which may wait for you to finish writing a draft (its timeout error warns that the text may still arrive).
 - `events_snapshot` reads only the first line of `hc events`, which is the complete state, and ends the process.
 - It accepts the real differences between subcommands: a missing name is `null` in `get` and absent in `ls`, and the status is an object in one and a text in the other.
 

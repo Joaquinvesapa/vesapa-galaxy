@@ -2778,3 +2778,200 @@ exit 0
     let json: Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
     assert_eq!(json["account"], "acct-ok");
 }
+
+#[test]
+fn test_spawn_cleans_up_terminal_when_hc_run_times_out() {
+    let env = SpawnTestEnv::new();
+    let hang_hc = write_executable(
+        &env._root.path().join("hang-run-hc"),
+        r#"#!/usr/bin/env sh
+set -eu
+state_dir="${FAKE_HC_STATE_DIR:?FAKE_HC_STATE_DIR must be set}"
+sub="${1:-}"
+shift || true
+case "$sub" in
+  ls)
+    if [ -f "$state_dir/recorded.json" ]; then
+      printf '{"terminals":[%s]}\n' "$(cat "$state_dir/recorded.json")"
+    else
+      printf '{"terminals":[]}\n'
+    fi
+    exit 0
+    ;;
+  run)
+    name=""
+    cwd=""
+    prev=""
+    for arg in "$@"; do
+      if [ "$prev" = "--name" ]; then
+        name="$arg"
+      elif [ "$prev" = "--cwd" ]; then
+        cwd="$arg"
+      fi
+      prev="$arg"
+    done
+    printf '{"address":"t_hung","agent":"claude","cwd":"%s","name":"%s","parent":"t0","state":"live","turn":0}' "$cwd" "$name" > "$state_dir/recorded.json"
+    exec sleep 60
+    ;;
+  kill)
+    if [ "${1:-}" = "--" ]; then shift; fi
+    printf 'kill %s\n' "$1" >> "$state_dir/cleanup.log"
+    if [ -f "$state_dir/fail-kill" ]; then
+      echo "simulated kill failure" >&2
+      exit 1
+    fi
+    rm -f "$state_dir/recorded.json"
+    exit 0
+    ;;
+  rm)
+    if [ "${1:-}" = "--" ]; then shift; fi
+    printf 'rm %s\n' "$1" >> "$state_dir/cleanup.log"
+    exit 0
+    ;;
+  *)
+    echo "unexpected subcmd: $sub" >&2
+    exit 99
+    ;;
+esac
+"#,
+    );
+
+    let repo_str = env.repo_dir.to_string_lossy().into_owned();
+    let hang_hc_str = hang_hc.to_string_lossy().into_owned();
+
+    // 1. hc run records a live terminal and then hangs: spawn times out, kills & removes the
+    // terminal via end_unconfirmed_launch, and rolls back worktree, branch, and run dir.
+    let out = run_spawn_bounded(
+        &env,
+        &[
+            "spawn",
+            "--name",
+            "run-timeout",
+            "--repo",
+            &repo_str,
+            "--runtime",
+            "claude",
+            "--task",
+            "Timeout on hc run",
+        ],
+        &[
+            ("VESAPA_GALAXY_HC_BIN", &hang_hc_str),
+            ("VESAPA_GALAXY_HC_TIMEOUT_MS", "300"),
+        ],
+        Duration::from_secs(3),
+    );
+    assert!(!out.status.success(), "spawn must fail when hc run times out");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("did not answer within 300 ms"),
+        "expected timeout error, got: {stderr}"
+    );
+    let log = fs::read_to_string(env.hc_state_dir.join("cleanup.log")).unwrap_or_default();
+    assert!(log.contains("kill t_hung"), "expected kill of recorded terminal, log:\n{log}");
+    assert!(log.contains("rm t_hung"), "expected rm of recorded terminal, log:\n{log}");
+    assert!(
+        !env.hc_state_dir.join("recorded.json").exists(),
+        "recorded terminal should have been ended"
+    );
+    assert!(!env.repo_dir.join(".orq/run-timeout").exists());
+    assert!(!git_branch_exists(&env.repo_dir, "orq/run-timeout"));
+    assert!(!env.data_dir.join("runs/run-timeout").exists());
+
+    // 2. If killing the unconfirmed terminal fails, worktree, branch and run folder stay.
+    fs::write(env.hc_state_dir.join("fail-kill"), "1").unwrap();
+    let out_keep = run_spawn_bounded(
+        &env,
+        &[
+            "spawn",
+            "--name",
+            "run-timeout-keep",
+            "--repo",
+            &repo_str,
+            "--runtime",
+            "claude",
+            "--task",
+            "Timeout on hc run with unkillable terminal",
+        ],
+        &[
+            ("VESAPA_GALAXY_HC_BIN", &hang_hc_str),
+            ("VESAPA_GALAXY_HC_TIMEOUT_MS", "300"),
+        ],
+        Duration::from_secs(3),
+    );
+    assert!(!out_keep.status.success());
+    let stderr_keep = String::from_utf8_lossy(&out_keep.stderr);
+    assert!(
+        stderr_keep.contains("kept its worktree"),
+        "expected kept worktree notice when kill fails, got: {stderr_keep}"
+    );
+    assert!(env.repo_dir.join(".orq/run-timeout-keep").is_dir());
+    assert!(git_branch_exists(&env.repo_dir, "orq/run-timeout-keep"));
+    assert!(env.data_dir.join("runs/run-timeout-keep").is_dir());
+}
+
+#[test]
+fn test_spawn_does_not_hang_when_hc_keys_hangs() {
+    let env = SpawnTestEnv::new();
+    let hang_keys_hc = write_executable(
+        &env._root.path().join("hang-keys-hc"),
+        r#"#!/usr/bin/env sh
+set -eu
+sub="${1:-}"
+shift || true
+case "$sub" in
+  ls)
+    printf '{"terminals":[]}\n'
+    ;;
+  run)
+    printf '{"address":"t10f","agent":"agy","cwd":"/tmp/wt","name":"keys-hang","parent":"t74","state":"live","turn":0}\n'
+    ;;
+  get)
+    printf '{"address":"t10f","agent":"agy","name":"keys-hang","parent":"t74","state":"live","status":{"app":"antigravity","msg":"Trust this folder?","state":"blocked"},"turn":0,"labels":{"galaxy":"1"}}\n'
+    ;;
+  keys)
+    exec sleep 60
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+"#,
+    );
+    let repo_str = env.repo_dir.to_string_lossy().into_owned();
+    let hang_keys_str = hang_keys_hc.to_string_lossy().into_owned();
+    let out = run_spawn_bounded(
+        &env,
+        &[
+            "spawn",
+            "--name",
+            "keys-hang",
+            "--repo",
+            &repo_str,
+            "--runtime",
+            "agy",
+            "--account",
+            "default",
+            "--task",
+            "Auto-trust keys hang test",
+            "--json",
+        ],
+        &[
+            ("VESAPA_GALAXY_HC_BIN", &hang_keys_str),
+            ("VESAPA_GALAXY_TRUST_WAIT_MS", "500"),
+            ("VESAPA_GALAXY_HC_TIMEOUT_MS", "300"),
+        ],
+        Duration::from_secs(3),
+    );
+    assert!(
+        out.status.success(),
+        "spawn should still succeed with warning when hc keys times out: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("did not answer within 300 ms"),
+        "expected timeout warning for hc keys, got: {stderr}"
+    );
+    let json: Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
+    assert_eq!(json["auto_trusted"], false);
+}
