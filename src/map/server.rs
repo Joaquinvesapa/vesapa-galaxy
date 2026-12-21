@@ -15,7 +15,7 @@ use serde_json::json;
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -986,6 +986,38 @@ fn handle_sse(stream: &mut TcpStream, ctx: &Arc<ServerContext>) {
         ctx: Arc::clone(ctx),
     };
 
+    // Without the watcher (no clone), the next failed write still ends the stream.
+    let gone = Arc::new(AtomicBool::new(false));
+    if let Ok(reader) = stream.try_clone() {
+        let ctx = Arc::clone(ctx);
+        let gone = Arc::clone(&gone);
+        thread::spawn(move || watch_client_leaves(reader, &ctx, &gone));
+    }
+    stream_events(stream, ctx, &gone);
+    // Wakes the watcher, which holds a clone of the socket.
+    let _ = stream.shutdown(Shutdown::Both);
+}
+
+/// Reads the socket of an event stream until the browser closes it, then wakes the stream so the
+/// server learns at once that the window is gone, not one heartbeat later when a write fails.
+fn watch_client_leaves(mut reader: TcpStream, ctx: &ServerContext, gone: &AtomicBool) {
+    let _ = reader.set_read_timeout(None);
+    let mut buf = [0u8; 256];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    gone.store(true, Ordering::SeqCst);
+    // Under the lock, so the stream cannot miss the wake between its check and its wait.
+    let _st = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
+    ctx.shared_cv.notify_all();
+}
+
+fn stream_events(stream: &mut TcpStream, ctx: &ServerContext, gone: &AtomicBool) {
     let mut last_state_version: u64 = 0;
     let mut last_source_version: u64 = 0;
     let mut sent_initial_source = false;
@@ -993,7 +1025,7 @@ fn handle_sse(stream: &mut TcpStream, ctx: &Arc<ServerContext>) {
     loop {
         let (state_payload, source_payload, should_heartbeat) = {
             let st = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
-            if st.shutdown {
+            if st.shutdown || gone.load(Ordering::SeqCst) {
                 break;
             }
 
@@ -1022,7 +1054,7 @@ fn handle_sse(stream: &mut TcpStream, ctx: &Arc<ServerContext>) {
                     .shared_cv
                     .wait_timeout(st, ctx.heartbeat_interval)
                     .unwrap_or_else(|e| e.into_inner());
-                if st.shutdown {
+                if st.shutdown || gone.load(Ordering::SeqCst) {
                     break;
                 }
                 let has_state = st.state_version != last_state_version && st.state_json.is_some();

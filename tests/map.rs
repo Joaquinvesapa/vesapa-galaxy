@@ -1783,3 +1783,29 @@ fn test_map_reuse_and_token_exchange_restart_the_idle_clock() {
     let mut sse = connect_sse(port, &cookie);
     assert!(read_sse_frame(&mut sse, Duration::from_secs(3)).is_some());
 }
+
+#[test]
+fn test_map_server_notices_a_closed_stream_at_once() {
+    let tmp = TempDir::new().unwrap();
+    let hc = quiet_hc(tmp.path());
+    // The default heartbeat (10 s): the end of the stream must not wait for it.
+    let (port, pid, token) = start_server(
+        tmp.path(),
+        &hc,
+        &[
+            ("VESAPA_GALAXY_MAP_IDLE_MS", "300"),
+            ("VESAPA_GALAXY_MAP_STARTUP_MS", "15000"),
+        ],
+    );
+    let _guard = PidCleanupGuard { pid };
+    let (_resp, cookie) = exchange_token_for_cookie(port, &token);
+    let mut sse = connect_sse(port, &cookie);
+    assert!(read_sse_frame(&mut sse, Duration::from_secs(3)).is_some());
+    drop(sse);
+    let closed = Instant::now();
+    assert!(
+        wait_until(Duration::from_secs(3), || !proc_alive(pid)),
+        "server still alive {:?} after its only window closed (idle time 300 ms)",
+        closed.elapsed()
+    );
+}
