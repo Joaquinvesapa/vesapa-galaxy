@@ -531,6 +531,35 @@ fn test_c1_a_run_touches_only_its_descendants() {
     }
 }
 
+/// While close waits for the run, Central may close it and spawn another one with its name.
+#[test]
+fn test_c1_access_is_checked_again_once_the_run_is_locked() {
+    let env = Env::new();
+    let central = "t5";
+    env.add_terminal(shell_terminal(central));
+    let lead = env.spawn(Some(central), "lead", &["--role", "sub-orchestrator"]);
+    let kid = env.spawn(Some(&lead.address), "kid", &[]);
+    let lock = fs::File::create(env.path("data/locks/kid.lock")).unwrap();
+    lock.lock().unwrap();
+    let before = env.calls("ls");
+    let closing = env.start(Some(&lead.address), &["close", "kid"]);
+    let deadline = Instant::now() + LIMIT;
+    while env.calls("ls") == before {
+        assert!(Instant::now() < deadline, "close never checked the caller");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(Duration::from_millis(400));
+    // Now 'kid' is Central's
+    env.edit_meta("kid", |m| {
+        m.insert("parent_run".to_string(), Value::Null);
+    });
+    lock.unlock().unwrap();
+    let err = refused(finish(closing), "close of a run that changed hands");
+    assert!(err.contains("this terminal is the run 'lead'"), "{err}");
+    assert!(env.is_live(&kid.address) && kid.worktree.is_dir());
+    assert!(!env.is_closed("kid"));
+}
+
 #[test]
 fn test_c1_unknown_caller_is_refused() {
     let env = Env::new();

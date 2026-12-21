@@ -700,7 +700,8 @@ pub fn send_message(paths: &Paths, hc: &HcClient, args: &SendArgs) -> Result<()>
 }
 
 /// Safety-critical child lifecycle cleanup:
-/// 1. Check the caller, take the run's lock (no child can be spawned meanwhile) and load metadata.
+/// 1. Check the caller, take the run's lock (no child can be spawned meanwhile), check the caller
+///    again (the run may have changed hands while we waited) and load metadata.
 /// 2. Open-child & nested-checkout guards BEFORE any mutation (`--force` never skips these;
 ///    `--keep-worktree` skips only the worktree checks).
 /// 3. Everything git would refuse later (uncommitted changes, lock, submodules, unmerged branch),
@@ -711,9 +712,11 @@ pub fn send_message(paths: &Paths, hc: &HcClient, args: &SendArgs) -> Result<()>
 /// 7. Remove Git worktree (unless `--keep-worktree`) and preserve branch unless `--delete-branch`.
 /// 8. Record `closed_at` in `meta.json`.
 pub fn close_run(paths: &Paths, hc: &HcClient, args: &CloseArgs) -> Result<CloseResult> {
-    // 1. Check the caller, lock the run and resolve metadata
+    // 1. Check the caller, lock the run and resolve metadata. The first check refuses without
+    // waiting; the second one sees the run as it is once nobody else can close or respawn it.
     check_access(paths, hc, &args.slug, "close", Access::Act)?;
     let _lock = RunLock::wait_exclusive(paths, &args.slug)?;
+    check_access(paths, hc, &args.slug, "close", Access::Act)?;
     let run_dir = paths.run_dir(&args.slug)?;
     let meta_file = run_dir.join("meta.json");
     let mut meta = load_run_meta(paths, &run_dir).with_context(|| {

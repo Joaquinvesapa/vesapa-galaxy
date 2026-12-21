@@ -129,7 +129,8 @@ such as `orq/login-flow-saved`.
 
 ### Who decides
 
-`close` also refuses when the caller may not close that run, when `hc` does not answer, and when `meta.json` is damaged.
+`close` also refuses when the caller may not close that run, when `hc` does not answer, and when `meta.json` is damaged. It checks the caller
+again once it holds the lock of the run, in case the run changed hands while it waited.
 
 Refusals end with commands that can be pasted as they are. Paths with spaces or odd characters are already quoted, and the tests run
 those commands to check that they work.

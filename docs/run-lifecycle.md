@@ -190,7 +190,9 @@ flowchart TB
     start["close login-flow"] --> caller{"May the caller<br/>close it?"}
     caller -- no --> refuse["Refuse.<br/>Nothing was touched"]
     caller -- yes --> lock["Take the lock of the run"]
-    lock --> done{"Already closed,<br/>nothing left?"}
+    lock --> again{"May the caller<br/>still close it?"}
+    again -- no --> refuse
+    again -- yes --> done{"Already closed,<br/>nothing left?"}
     done -- yes --> say["Say so and exit"]
     done -- no --> kids{"Open children or<br/>live terminals below?"}
     kids -- "yes, or in doubt" --> refuse
@@ -204,6 +206,9 @@ flowchart TB
     dirty -- yes --> refuse
     dirty -- no --> act["Learnings, tmp, terminal,<br/>worktree, date"]
 ```
+
+The caller is checked twice: first without waiting, and again once the lock is held, because while `close` waited the run may have
+been closed and started again by someone the caller may not touch.
 
 Once everything is checked, it works in this order:
 
