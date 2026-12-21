@@ -709,8 +709,18 @@ fn run_bounded_output(mut cmd: Command, limit: Duration) -> Output {
     }
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
-    child.stdout.take().unwrap().read_to_end(&mut stdout).unwrap();
-    child.stderr.take().unwrap().read_to_end(&mut stderr).unwrap();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_end(&mut stdout)
+        .unwrap();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_end(&mut stderr)
+        .unwrap();
     let status = child.wait().unwrap();
     Output {
         status,
@@ -774,7 +784,9 @@ exit 0
     assert_eq!(arr.len(), 3);
 
     let hung = arr.iter().find(|r| r["name"] == "acct-hung").unwrap();
-    let err = hung["error"].as_str().expect("hung account must have error");
+    let err = hung["error"]
+        .as_str()
+        .expect("hung account must have error");
     assert!(
         err.contains("did not answer within 300 ms"),
         "expected timeout error, got: {err}"
