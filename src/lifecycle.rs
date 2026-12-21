@@ -709,8 +709,10 @@ pub fn send_message(paths: &Paths, hc: &HcClient, args: &SendArgs) -> Result<()>
 /// 4. Capture learnings.md -> <config_dir>/projects/<repo>.learnings.md (idempotent).
 /// 5. Prune heavy/binary files from runs/<slug>/tmp/ without following symlinks, preserving tmp/.keep.
 /// 6. Stop & remove hc terminal (`hc kill` + retry `hc rm`).
-/// 7. Remove Git worktree (unless `--keep-worktree`) and preserve branch unless `--delete-branch`.
-/// 8. Record `closed_at` in `meta.json`.
+/// 7. Check the worktree again as in 2 and 3, since the agent was alive until 6, and stop there
+///    (without `closed_at`) if anything appeared.
+/// 8. Remove Git worktree (unless `--keep-worktree`) and preserve branch unless `--delete-branch`.
+/// 9. Record `closed_at` in `meta.json`.
 pub fn close_run(paths: &Paths, hc: &HcClient, args: &CloseArgs) -> Result<CloseResult> {
     // 1. Check the caller, lock the run and resolve metadata. The first check refuses without
     // waiting; the second one sees the run as it is once nobody else can close or respawn it.
@@ -910,8 +912,24 @@ pub fn close_run(paths: &Paths, hc: &HcClient, args: &CloseArgs) -> Result<Close
     // 5. Stop and remove hc terminal
     let (hc_killed, hc_removed) = stop_and_remove_hc(hc, hc_detail.as_ref())?;
 
-    // 6. Remove Git worktree (unless --keep-worktree) and optionally delete branch
+    // 6. The agent lived until the kill: look at its worktree again, with the same checks, before
+    // removing it (removing a worktree also deletes its reflog). Without `closed_at`, another
+    // close goes on from here.
     let worktrees_lock = RunLock::worktrees(paths)?;
+    let git = match git {
+        Some(_) => Some(
+            recheck_worktree(args, &tree, worktree.as_deref(), repo_root.as_deref(), &branch)
+                .with_context(|| {
+                    format!(
+                        "'{}' is not closed: its worktree changed while its terminal stopped, and nothing was removed",
+                        args.slug
+                    )
+                })?,
+        ),
+        None => None,
+    };
+
+    // 7. Remove Git worktree (unless --keep-worktree) and optionally delete branch
     let mut worktree_removed = false;
     if let Some(GitState::Worktree {
         path,
@@ -936,7 +954,7 @@ pub fn close_run(paths: &Paths, hc: &HcClient, args: &CloseArgs) -> Result<Close
     }
     drop(worktrees_lock);
 
-    // 7. Record closed_at in meta.json
+    // 8. Record closed_at in meta.json
     let closed_at = utc_now_rfc3339();
     if let Some(ref mut m) = meta {
         m.closed_at = Some(closed_at.clone());
@@ -1286,6 +1304,24 @@ impl GitState {
             }
         }
     }
+}
+
+/// The checks made before the kill, made again on what git says now.
+fn recheck_worktree(
+    args: &CloseArgs,
+    tree: &RunTree,
+    worktree: Option<&Path>,
+    repo_root: Option<&Path>,
+    branch: &str,
+) -> Result<GitState> {
+    let git = GitState::load(worktree, repo_root)?;
+    let mut blockers = Vec::new();
+    nested_checkout_blockers(tree, &args.slug, &git, &mut blockers)?;
+    if !blockers.is_empty() {
+        bail!(refusal(&args.slug, &blockers));
+    }
+    check_worktree_removable(args, &git, branch)?;
+    Ok(git)
 }
 
 /// Refuses what git would refuse later, while nothing has been touched yet. The messages end with

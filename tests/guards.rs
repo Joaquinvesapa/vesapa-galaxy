@@ -13,8 +13,9 @@ use tempfile::TempDir;
 
 const LIMIT: Duration = Duration::from_secs(40);
 
-/// Files in `$STUB_DIR` change its behavior: `hang-<sub>`, `delay-<sub>` (ms), `out-<sub>` and
-/// `err-<sub>` (raw answers). Terminals are `terms/<address>.json`.
+/// Files in `$STUB_DIR` change its behavior: `hang-<sub>`, `delay-<sub>` (ms), `exec-<sub>` (a shell
+/// line it runs and waits for first), `out-<sub>` and `err-<sub>` (raw answers). Terminals are
+/// `terms/<address>.json`.
 const STUB_HC: &str = r#"#!/usr/bin/env node
 const fs = require('fs');
 const dir = process.env.STUB_DIR;
@@ -26,6 +27,8 @@ const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 
 fs.appendFileSync(at('log'), JSON.stringify([sub, ...args]) + '\n');
 if (has(`hang-${sub}`)) sleep(20000);
 if (has(`delay-${sub}`)) sleep(Number(text(`delay-${sub}`)));
+if (has(`exec-${sub}`)) require('child_process').execFileSync('sh', ['-c', text(`exec-${sub}`)],
+  { stdio: ['ignore', 'ignore', 'inherit'] });
 if (has(`out-${sub}`)) { process.stdout.write(text(`out-${sub}`)); process.exit(0); }
 if (has(`err-${sub}`)) { process.stderr.write(text(`err-${sub}`)); process.exit(1); }
 const file = (a) => at(`terms/${a}.json`);
@@ -1256,6 +1259,60 @@ fn test_n2_commits_on_a_detached_head_are_saved_before_closing() {
     env.git(&run.worktree, &["checkout", "-q", "--detach"]);
     env.commit(&run.worktree, "lost");
     env.ok(&["close", "four", "--force"]);
+}
+
+/// The agent lives until the kill, so close looks at its worktree again before removing it.
+#[test]
+fn test_n2_work_done_while_the_terminal_stops_is_not_lost() {
+    let env = Env::new();
+    let run = env.spawn(None, "kid", &[]);
+    env.git(&run.worktree, &["checkout", "-q", "--detach"]);
+    let wt = run.worktree.to_str().unwrap();
+    env.behave(
+        "exec-kill",
+        &format!("git -C '{wt}' commit -q --allow-empty -m late"),
+    );
+    let err = env.refused(&["close", "kid"]);
+    assert!(err.contains("while its terminal stopped"), "{err}");
+    assert!(err.contains("1 commit(s)"), "{err}");
+    assert!(!env.is_closed("kid") && !env.is_live(&run.address));
+    let commit = env.git(&run.worktree, &["rev-parse", "HEAD"]);
+    let commit = commit.trim();
+    assert!(
+        env.git(&env.repo, &["cat-file", "-t", commit])
+            .contains("commit")
+    );
+
+    // A second close finishes the job, once the commit is saved
+    fs::remove_file(env.stub.join("exec-kill")).unwrap();
+    let err = env.refused(&["close", "kid"]);
+    env.shell(&advice(&err, "branch"));
+    env.ok(&["close", "kid"]);
+    assert!(env.is_closed("kid") && !run.worktree.exists());
+    assert!(env.branches_with(commit).contains("orq/kid-saved"));
+
+    // Files that appear are refused too, and --force still discards them
+    let run = env.spawn(None, "files", &[]);
+    let wt = run.worktree.to_str().unwrap();
+    env.behave("exec-kill", &format!("echo late > '{wt}/late.txt'"));
+    let err = env.refused(&["close", "files"]);
+    assert!(err.contains("while its terminal stopped"), "{err}");
+    assert!(err.contains("1 uncommitted file(s)"), "{err}");
+    assert!(run.worktree.join("late.txt").is_file() && !env.is_closed("files"));
+    env.ok(&["close", "files", "--force"]);
+    assert!(env.is_closed("files") && !run.worktree.exists());
+
+    // And so is a repository cloned in an ignored folder, which not even --force deletes
+    let run = env.spawn(None, "clone", &[]);
+    let (wt, repo) = (run.worktree.to_str().unwrap(), env.repo.to_str().unwrap());
+    env.behave(
+        "exec-kill",
+        &format!("git clone -q '{repo}' '{wt}/ignored/copy'"),
+    );
+    let err = env.refused(&["close", "clone", "--force"]);
+    assert!(err.contains("while its terminal stopped"), "{err}");
+    assert!(err.contains("ignored/copy"), "{err}");
+    assert!(run.worktree.join("ignored/copy/.git").is_dir() && !env.is_closed("clone"));
 }
 
 #[test]

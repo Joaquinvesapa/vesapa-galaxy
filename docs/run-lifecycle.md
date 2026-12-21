@@ -217,8 +217,11 @@ Once everything is checked, it works in this order:
 2. **`tmp/`.** Binary files and files over 64 KiB are deleted, along with symbolic links (never what they point to). Small text files stay.
    So does `tmp/.keep`, whether it is a file or a folder, and any Git repository in there, whole.
 3. **Terminal.** It is stopped and removed from `hc`.
-4. **Worktree.** It is removed with `git worktree remove`. With `--delete-branch`, the branch goes too.
-5. **Date.** `closed_at` is written in `meta.json`.
+4. **A second look.** The agent was alive until the step before, so the checks on the worktree run again: other repositories inside,
+   commits in no branch, uncommitted files, and the rest. If something appeared, `close` stops here with a message that says what,
+   without removing anything and without writing `closed_at`. Running `close` again, once it is settled, goes on from here.
+5. **Worktree.** It is removed with `git worktree remove`. With `--delete-branch`, the branch goes too.
+6. **Date.** `closed_at` is written in `meta.json`.
 
 Closing twice is safe. If a close was interrupted, running it again does what was left. If another command is closing the same run, the second one
 waits and then says that it is already closed.
