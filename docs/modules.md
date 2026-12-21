@@ -252,6 +252,12 @@ folder, and symbolic links.
 
 **Tests:** in the same file.
 
+### map/memo.rs
+
+**Owns** what a refresh of the map keeps from the one before. `Stamp` is the version of a file (date, size and inode), and `Memo` keeps the result of reading each file with the stamp it was read at, so an unchanged file is not read again. `Memo::turn` starts a new refresh and forgets the files that the last one did not ask for. `ReadStats` counts the files opened and the bytes read, for the tests.
+
+**Tests:** in `map/mod.rs` and `map/order.rs`, which count what each refresh reads.
+
 ### map/names.rs
 
 **Owns** planets and nicknames. `NameBook` has them in memory and in `map-names.json`. `apply` gives the missing ones and saves; `fill` only writes down those that already exist. When it reads the file, it throws away unknown or repeated names.
@@ -263,7 +269,7 @@ folder, and symbolic links.
 **Owns** the local server. `launch_or_reuse_map` finds one or starts it. `serve_map` is the server: one thread for each connection, one that listens to `hc events` (`run_hc_events_supervisor`), and one that refreshes the state (`run_state_refresher`). `ServerRecord` is the content of
 `map-server.json`, and `build_id` identifies the build that is running.
 
-**How it works.** From the stream of `hc` it only counts lines: each one means "something changed", and the state is gathered again. Several changes together wait a quarter of a second and count as one. If the result is the same, nothing is sent. Before stopping another server, it checks that it really is one of its own, with the token.
+**How it works.** From the stream of `hc` it only counts lines: each one means "something changed", and the state is gathered again. A burst of changes counts as one: it waits until `hc` has been quiet for a quarter of a second, and never more than two seconds in all. If the result is the same, nothing is sent. Before stopping another server, it checks that it really is one of its own, with the token.
 
 **Refuses** requests without a cookie, with another `Host` or `Origin`, or beyond its limits.
 
