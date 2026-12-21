@@ -922,3 +922,117 @@ fn test_config_toml_rejects_unknown_fields() {
         );
     }
 }
+
+#[test]
+fn test_central_validates_effort_from_config_and_cli_and_allows_empty_config() {
+    let env = BrainCentralTestEnv::new();
+    assert!(env.run(&["brain", "init"]).status.success());
+
+    // Wrong [central].effort in config.toml must fail before launching herdr-app or claude,
+    // naming config.toml and all valid levels.
+    fs::write(
+        env.config_dir.join("config.toml"),
+        "[central]\neffort = \"hihg\"\n",
+    )
+    .unwrap();
+    let bad_cfg = env.run(&["central"]);
+    assert!(
+        !bad_cfg.status.success(),
+        "expected invalid [central].effort in config.toml to fail before launching"
+    );
+    let bad_cfg_stderr = String::from_utf8_lossy(&bad_cfg.stderr);
+    for needle in [
+        "config.toml",
+        "hihg",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+    ] {
+        assert!(
+            bad_cfg_stderr.contains(needle),
+            "expected stderr to mention `{needle}`, got: {bad_cfg_stderr}"
+        );
+    }
+    assert!(
+        !env.capture_dir.join("herdr-args").exists(),
+        "herdr-app must not be launched on invalid config.toml effort"
+    );
+    assert!(
+        !env.capture_dir.join("claude-args").exists(),
+        "claude must not be launched on invalid config.toml effort"
+    );
+
+    // Empty effort = "" in config.toml turns off --effort without error.
+    fs::write(
+        env.config_dir.join("config.toml"),
+        "[central]\neffort = \"\"\n",
+    )
+    .unwrap();
+    let empty_cfg = env.run(&["central", "--dry-run", "--json"]);
+    assert!(
+        empty_cfg.status.success(),
+        "effort = \"\" in config.toml should disable --effort, stderr: {}",
+        String::from_utf8_lossy(&empty_cfg.stderr)
+    );
+    let empty_plan: Value = serde_json::from_slice(&empty_cfg.stdout).unwrap();
+    let empty_argv: Vec<&str> = empty_plan["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(
+        !empty_argv.contains(&"--effort"),
+        "effort = \"\" must omit --effort from claude argv: {empty_argv:?}"
+    );
+
+    // Every valid effort level is accepted in config.toml.
+    for level in ["low", "medium", "high", "xhigh", "max"] {
+        fs::write(
+            env.config_dir.join("config.toml"),
+            format!("[central]\neffort = \"{level}\"\n"),
+        )
+        .unwrap();
+        let ok = env.run(&["central", "--dry-run", "--json"]);
+        assert!(
+            ok.status.success(),
+            "expected valid config effort `{level}` to succeed: {}",
+            String::from_utf8_lossy(&ok.stderr)
+        );
+        let plan: Value = serde_json::from_slice(&ok.stdout).unwrap();
+        let argv: Vec<&str> = plan["argv"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(
+            argv.windows(2).any(|w| w == ["--effort", level]),
+            "expected --effort {level} in argv: {argv:?}"
+        );
+    }
+
+    // Wrong --effort on the command line must also fail before launching anything.
+    let bad_cli = env.run(&["central", "--here", "--effort", "hihg"]);
+    assert!(
+        !bad_cli.status.success(),
+        "expected invalid CLI --effort to fail before launching"
+    );
+    let bad_cli_stderr = String::from_utf8_lossy(&bad_cli.stderr);
+    for needle in ["--effort", "hihg", "low", "medium", "high", "xhigh", "max"] {
+        assert!(
+            bad_cli_stderr.contains(needle),
+            "expected stderr to mention `{needle}`, got: {bad_cli_stderr}"
+        );
+    }
+    assert!(
+        !env.capture_dir.join("herdr-args").exists(),
+        "herdr-app must not be launched on invalid CLI --effort"
+    );
+    assert!(
+        !env.capture_dir.join("claude-args").exists(),
+        "claude must not be launched on invalid CLI --effort"
+    );
+}

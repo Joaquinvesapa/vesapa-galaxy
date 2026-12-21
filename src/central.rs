@@ -96,6 +96,9 @@ pub fn run_central(paths: &Paths, args: &CentralArgs) -> Result<CentralLaunchRes
 
     let cli_model = validate_optional_non_empty("--model", &args.model)?;
     let cli_effort = validate_optional_non_empty("--effort", &args.effort)?;
+    if let Some(ref eff) = cli_effort {
+        brain::validate_effort_level("--effort", eff)?;
+    }
     let cli_autocompact = validate_optional_non_empty("--autocompact", &args.autocompact)?;
     let cli_name = validate_optional_non_empty("--name", &args.name)?;
     let cli_resume = validate_optional_non_empty("--resume", &args.resume)?;

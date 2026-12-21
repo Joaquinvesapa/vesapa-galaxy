@@ -129,7 +129,7 @@ vesapa-galaxy central --dry-run --json         # only shows what it would do
 | `--here` | Uses this terminal instead of a tab of `herdr-app` |
 | `--init` | Runs `brain init` if `ORCHESTRATOR.md` does not exist. Also with `--dry-run` |
 | `--model <model>` | Model. Default: `[central].model` |
-| `--effort <level>` | Reasoning effort. Default: `[central].effort` |
+| `--effort <level>` | Reasoning effort: `low`, `medium`, `high`, `xhigh` or `max`. Default: `[central].effort` |
 | `--autocompact <value>` | When to compact: `auto` or a number of tokens. Default: `[central].autocompact` |
 | `--name <name>` | Name of the tab and the session. Default: `[central].name` |
 | `--space <space>` | Space of `herdr-app` for the tab. Not with `--here` |
@@ -565,7 +565,7 @@ Lives in the folder of the brain. `brain init` creates it with these values, and
 ```toml
 [central]
 model = "opus"
-effort = "high"
+effort = "high"       # low, medium, high, xhigh, max, or "" to omit --effort
 # autocompact = "auto"
 name = "Central"
 
@@ -575,7 +575,7 @@ role = "worker"       # worker or sub-orchestrator
 account = "auto"      # auto, default, or an isolated account
 ```
 
-`[central]` is for `central`, and `[defaults]` for `spawn`. The options of the command always win. An unknown key is an error, so that a typing mistake is noticed. `account` is ignored with Claude Code.
+`[central]` is for `central`, and `[defaults]` for `spawn`. The options of the command always win. Commenting out `effort` falls back to `"high"`; set `effort = ""` to start Claude Code without `--effort`. An unknown key is an error, so that a typing mistake is noticed. `account` is ignored with Claude Code.
 
 ## Environment variables
 
