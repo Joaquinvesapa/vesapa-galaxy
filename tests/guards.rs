@@ -1409,6 +1409,22 @@ fn test_n2_commits_of_unfinished_operations_are_saved() {
     env.ok(&["close", "clean"]);
 }
 
+/// `refs/worktree/*` belong to one worktree, and git deletes them with it.
+#[test]
+fn test_n2_commits_only_in_worktree_refs_are_saved() {
+    let env = Env::new();
+    let run = env.spawn(None, "private", &[]);
+    env.git(&run.worktree, &["checkout", "-q", "--detach"]);
+    let commit = env.commit(&run.worktree, "kept");
+    env.git(&run.worktree, &["update-ref", "refs/worktree/kept", "HEAD"]);
+    env.git(&run.worktree, &["checkout", "-q", "orq/private"]);
+    let err = env.refused(&["close", "private"]);
+    assert!(err.contains("in no branch, tag or remote"), "{err}");
+    env.shell(&advice(&err, "branch"));
+    env.ok(&["close", "private"]);
+    assert!(env.branches_with(&commit).contains("orq/private-saved"));
+}
+
 #[test]
 fn test_n2_advice_for_nested_detached_worktrees_keeps_their_commits() {
     let env = Env::new();

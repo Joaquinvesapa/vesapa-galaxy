@@ -129,8 +129,8 @@ The submodules of the worktree itself are not "another repository".
 | With `--delete-branch`: the branch is checked out elsewhere | Still refuses | Cannot be combined |
 | With `--delete-branch`: the branch is not merged | Deletes it | Cannot be combined |
 
-Commits in no branch are easy to have without noticing: an agent in the middle of a rebase, a merge, a cherry-pick or a bisect, or on a
-detached `HEAD`. Git deletes their last reference together with the worktree. The message gives the command that saves them in a new branch,
+Commits in no branch are easy to have without noticing: an agent in the middle of a rebase, a merge, a cherry-pick or a bisect, on a
+detached `HEAD`, or with a ref of its own worktree (`refs/worktree/...`). Git deletes their last reference together with the worktree. The message gives the command that saves them in a new branch,
 such as `orq/login-flow-saved`.
 
 ### Who decides

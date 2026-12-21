@@ -174,7 +174,8 @@ pub(crate) fn dirty_count(worktree: &Path) -> Result<usize> {
 
 /// Commits that only this worktree holds, `HEAD` first: no branch, tag or remote ref has them, so
 /// removing the worktree would lose them. Besides `HEAD`, git keeps commits for an unfinished
-/// rebase, merge, cherry-pick, revert or bisect. `dying_branch` does not count as a safe place.
+/// rebase, merge, cherry-pick, revert or bisect, and in the refs private to the worktree
+/// (`refs/worktree/*`). `dying_branch` does not count as a safe place.
 pub(crate) fn unsaved_commits(
     repo: &Path,
     entry: &WorktreeEntry,
@@ -203,6 +204,7 @@ pub(crate) fn unsaved_commits(
                 "--format=%(objectname)",
                 "refs/bisect",
                 "refs/rewritten",
+                "refs/worktree",
             ],
         )?;
         held.extend(
