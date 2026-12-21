@@ -214,7 +214,7 @@ Details in [map.md](map.md#the-local-server).
 **Cases that refuse or wait more than needed**
 
 - A bare repository that is part of the project, like a test fixture, blocks every `close` in that project. Close with `--keep-worktree`.
-- `close` waits without a limit while a `spawn` under the same run is stuck in `hc`. It says that it is waiting.
+- `close` waits on the run lock while a `spawn` under the same run finishes its `hc` or `agy usage` calls (each bounded by its own deadline). It says that it is waiting.
 
 **Rules that are weaker than they look**
 

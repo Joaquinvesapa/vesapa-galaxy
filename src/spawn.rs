@@ -1124,23 +1124,27 @@ fn resolve_agy_account(paths: &Paths, requested: &str, agy_bin: &str) -> Result<
             if let Some(best) = accounts::pick_best_account(&reports) {
                 return Ok(best.to_string());
             }
-            if !reports.is_empty() && reports.iter().all(|r| r.error.is_some()) {
-                let details: Vec<String> = reports
-                    .iter()
-                    .map(|r| {
-                        format!(
-                            "{}: {}",
-                            r.name,
-                            r.error.as_deref().unwrap_or("unknown error")
-                        )
-                    })
-                    .collect();
-                bail!(
-                    "failed to auto-select an agy account (all usage checks failed): {}",
-                    details.join("; ")
-                );
+            if reports
+                .iter()
+                .any(|r| r.name == "default" && accounts::auto_skip_reason(r).is_none())
+            {
+                return Ok("default".to_string());
             }
-            Ok("default".to_string())
+            if reports.is_empty() {
+                bail!("failed to auto-select an agy account: no accounts found");
+            }
+            let details: Vec<String> = reports
+                .iter()
+                .map(|r| {
+                    let reason =
+                        accounts::auto_skip_reason(r).unwrap_or_else(|| "ineligible".to_string());
+                    format!("{}: {reason}", r.name)
+                })
+                .collect();
+            bail!(
+                "failed to auto-select an agy account (no usable account): {}",
+                details.join("; ")
+            );
         }
         other => Ok(other.to_string()),
     }

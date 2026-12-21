@@ -165,8 +165,8 @@ If the verdict is `FAIL`, the fix goes back to the agent that wrote the code. It
 vesapa-galaxy send login-flow "Sessions never expire when the clock changes. Fix it and add a test."
 ```
 
-`send` types the message in the terminal of the run. If you are writing something there, `hc` waits for you to finish, so `send` may
-take a while. `--force` is passed to `hc send`.
+`send` types the message in the terminal of the run. If you are writing something there, `hc` waits for you to finish, so `send` allows
+up to five minutes before giving up (and warns that the text may still arrive). `--force` is passed to `hc send`.
 
 This is why a run stays open until its work is merged.
 

@@ -144,7 +144,7 @@ command ends with the code of `claude`.
 
 If no window of `herdr-app` is open on this machine, for example when you are connected from the `herdr-app` of another
 one, Central says so and starts in this terminal, as with `--here`. It fails instead with `--space`, with `--json`, without
-an interactive terminal, or if `herdr-app` gives any other error.
+an interactive terminal, if `herdr-app` gives any other error, or if `herdr-app` does not answer within 10 seconds.
 
 ## spawn
 
@@ -548,7 +548,7 @@ Asks every account how much quota it has left, all at the same time.
 ]
 ```
 
-`remaining_fraction` goes from 0 to 1. The `third_party` fields are for models that are not Gemini. An account that could not be asked has its reason in `error`. There is no time limit: if `agy` hangs, the command waits, and so does `spawn` with `--account auto`. With several accounts, the table ends with the one that `--account auto`
+`remaining_fraction` goes from 0 to 1. The `third_party` fields are for models that are not Gemini. An account that could not be asked has its reason in `error`. Each account has 30 seconds to answer; if one hangs, it becomes an error on that account and the others still count. With several accounts, the table ends with the one that `--account auto`
 would choose.
 
 ### accounts remove
@@ -600,4 +600,4 @@ account = "auto"      # auto, default, or an isolated account
 
 Others that it reads: `HC_TERMINAL_ID`, set by `hc`, to know who is calling; `VESAPA_GALAXY_REAL_HOME`, set by `spawn` for isolated accounts; `CLAUDE_CONFIG_DIR`, to find the last order of Central; and `XDG_CONFIG_HOME` and `XDG_DATA_HOME`.
 
-The times of the map server can be changed for tests, in milliseconds: `VESAPA_GALAXY_MAP_IDLE_MS`, `VESAPA_GALAXY_MAP_STARTUP_MS`, `VESAPA_GALAXY_MAP_DEBOUNCE_MS`, `VESAPA_GALAXY_MAP_POLL_MS`, `VESAPA_GALAXY_MAP_HEARTBEAT_MS`, `VESAPA_GALAXY_MAP_RETRY_MS`, `VESAPA_GALAXY_MAP_REQ_TIMEOUT_MS` and `VESAPA_GALAXY_MAP_SNAPSHOT_TIMEOUT_MS`.
+The times of the map server and external calls can be changed for tests, in milliseconds: `VESAPA_GALAXY_MAP_IDLE_MS`, `VESAPA_GALAXY_MAP_STARTUP_MS`, `VESAPA_GALAXY_MAP_DEBOUNCE_MS`, `VESAPA_GALAXY_MAP_POLL_MS`, `VESAPA_GALAXY_MAP_HEARTBEAT_MS`, `VESAPA_GALAXY_MAP_RETRY_MS`, `VESAPA_GALAXY_MAP_REQ_TIMEOUT_MS`, `VESAPA_GALAXY_MAP_SNAPSHOT_TIMEOUT_MS`, `VESAPA_GALAXY_HC_TIMEOUT_MS`, `VESAPA_GALAXY_HC_SEND_TIMEOUT_MS`, `VESAPA_GALAXY_AGY_USAGE_TIMEOUT_MS` and `VESAPA_GALAXY_HERDR_APP_TIMEOUT_MS`.

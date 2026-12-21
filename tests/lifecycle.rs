@@ -1,9 +1,11 @@
 use serde_json::Value;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::symlink;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 struct LifecycleTestEnv {
@@ -212,6 +214,9 @@ set -eu
 state_dir="${FAKE_HC_STATE_DIR:?FAKE_HC_STATE_DIR must be set}"
 sub="${1:-}"
 shift || true
+if [ -f "$state_dir/hang-${sub}" ]; then
+  exec sleep 60
+fi
 
 # Every terminal answers to its name and to its address, `t_<name>`
 not_found() {
@@ -1496,5 +1501,161 @@ fn test_close_help_explains_force_does_not_override_children_or_nested_worktrees
     assert!(
         stdout.contains("open child") && stdout.contains("nested worktree"),
         "close --help should explain --force scope:\n{stdout}"
+    );
+}
+
+fn run_lifecycle_bounded(
+    env: &LifecycleTestEnv,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+    limit: Duration,
+) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_vesapa-galaxy"));
+    cmd.env("HOME", &env.real_home)
+        .env("VESAPA_GALAXY_HC_BIN", &env.fake_hc)
+        .env("VESAPA_GALAXY_AGY_BIN", &env.fake_agy)
+        .env("VESAPA_GALAXY_CLAUDE_BIN", &env.fake_claude)
+        .env("FAKE_HC_STATE_DIR", &env.hc_state_dir)
+        .env("VESAPA_GALAXY_TRUST_WAIT_MS", "0")
+        .env_remove("VESAPA_GALAXY_REAL_HOME")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("XDG_CACHE_HOME")
+        .env_remove("XDG_STATE_HOME")
+        .env_remove("CARGO_HOME")
+        .env_remove("RUSTUP_HOME")
+        .env_remove("GIT_CONFIG_GLOBAL")
+        .env_remove("HC_TERMINAL_ID")
+        .arg("--config-dir")
+        .arg(&env.config_dir)
+        .arg("--data-dir")
+        .arg(&env.data_dir)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+
+    let mut child = cmd.spawn().expect("spawn vesapa-galaxy");
+    let pgid = child.id();
+    let deadline = Instant::now() + limit;
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            let _ = Command::new("sh")
+                .args(["-c", r#"kill -s KILL -- "-$0" 2>/dev/null"#])
+                .arg(pgid.to_string())
+                .status();
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("command did not finish within {limit:?}");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_end(&mut stdout)
+        .unwrap();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_end(&mut stderr)
+        .unwrap();
+    let status = child.wait().unwrap();
+    Output {
+        status,
+        stdout,
+        stderr,
+    }
+}
+
+#[test]
+fn test_hc_send_times_out_and_warns_text_may_still_arrive() {
+    let env = LifecycleTestEnv::new();
+    env.spawn_claude("send-hang", "worker", "Hang send test");
+    fs::write(env.hc_state_dir.join("hang-send"), "1").unwrap();
+
+    let out = run_lifecycle_bounded(
+        &env,
+        &["send", "send-hang", "hello"],
+        &[("VESAPA_GALAXY_HC_SEND_TIMEOUT_MS", "300")],
+        Duration::from_secs(3),
+    );
+    assert!(!out.status.success(), "hung send must fail");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("did not answer within 300 ms"),
+        "expected timeout in stderr, got: {stderr}"
+    );
+    assert!(
+        stderr.contains("may still arrive"),
+        "send timeout must warn that text may still arrive, got: {stderr}"
+    );
+}
+
+#[test]
+fn test_hc_read_kill_and_rm_time_out_promptly() {
+    let env = LifecycleTestEnv::new();
+    let spawned = env.spawn_claude("ops-hang", "worker", "Hang ops test");
+    let worktree = PathBuf::from(spawned["worktree"].as_str().unwrap());
+
+    // 1. read --screen
+    fs::write(env.hc_state_dir.join("hang-read"), "1").unwrap();
+    let read_out = run_lifecycle_bounded(
+        &env,
+        &["read", "ops-hang", "--screen"],
+        &[("VESAPA_GALAXY_HC_TIMEOUT_MS", "300")],
+        Duration::from_secs(3),
+    );
+    fs::remove_file(env.hc_state_dir.join("hang-read")).unwrap();
+    assert!(!read_out.status.success(), "hung read must fail");
+    let read_err = String::from_utf8_lossy(&read_out.stderr);
+    assert!(
+        read_err.contains("did not answer within 300 ms"),
+        "read stderr: {read_err}"
+    );
+
+    // 2. kill during close
+    fs::write(env.hc_state_dir.join("hang-kill"), "1").unwrap();
+    let kill_out = run_lifecycle_bounded(
+        &env,
+        &["close", "ops-hang"],
+        &[("VESAPA_GALAXY_HC_TIMEOUT_MS", "300")],
+        Duration::from_secs(3),
+    );
+    fs::remove_file(env.hc_state_dir.join("hang-kill")).unwrap();
+    assert!(!kill_out.status.success(), "hung kill must fail close");
+    let kill_err = String::from_utf8_lossy(&kill_out.stderr);
+    assert!(
+        kill_err.contains("did not answer within 300 ms"),
+        "kill stderr: {kill_err}"
+    );
+    assert!(
+        worktree.is_dir(),
+        "worktree must remain when hc kill times out"
+    );
+
+    // 3. rm during close (close retries rm, each attempt bounded so it fails well before hanging)
+    fs::write(env.hc_state_dir.join("hang-rm"), "1").unwrap();
+    let rm_out = run_lifecycle_bounded(
+        &env,
+        &["close", "ops-hang"],
+        &[("VESAPA_GALAXY_HC_TIMEOUT_MS", "150")],
+        Duration::from_secs(5),
+    );
+    fs::remove_file(env.hc_state_dir.join("hang-rm")).unwrap();
+    assert!(!rm_out.status.success(), "hung rm must fail close");
+    let rm_err = String::from_utf8_lossy(&rm_out.stderr);
+    assert!(
+        rm_err.contains("did not answer within 150 ms"),
+        "rm stderr: {rm_err}"
     );
 }

@@ -94,8 +94,7 @@ exception is `central --here`, which ends with the code of `claude`.
 
 **How it works.**
 
-- `ls` and `get` have ten seconds to answer. After that, the process is killed and it is an error. `send` has no limit, because it may wait for you to finish
-  writing.
+- Every `hc` call has a deadline and kills the process if it does not answer: ten seconds for `ls`, `get`, `read`, `keys`, `kill` and `rm`; fifteen seconds for `run --bg`; and five minutes for `send`, which may wait for you to finish writing a draft (its timeout error warns that the text may still arrive).
 - `events_snapshot` reads only the first line of `hc events`, which is the complete state, and ends the process.
 - It accepts the real differences between subcommands: a missing name is `null` in `get` and absent in `ls`, and the status is an object in one and a text in the other.
 
@@ -154,7 +153,7 @@ another one, accepts only what is certain. Both remember where they have been, s
 - `pick_best_account`: the choice of `--account auto`.
 - `is_setup_pending`: has `agy` not finished its first questions in that account?
 
-**How it works.** `query_usage` asks all the accounts at the same time, one thread each. An account that fails shows its error and does not stop the others. `pick_best_account` compares first what is left in the five hour window, and then in the weekly one. If the login of a new account
+**How it works.** `query_usage` asks all the accounts at the same time, one thread each, with a 30-second limit per account. An account that fails or hangs shows its error and does not stop the others. `pick_best_account` ranks eligible accounts with both five hour and weekly windows ahead of partial single-window accounts, scoring by the lower window and skipping accounts with errors, pending setup, or 0% quota. If the login of a new account
 fails and there is no token, its folder is deleted.
 
 **Refuses** reserved, repeated or invalid names, accounts that are symbolic links, and deleting one with a login or conversations without `--force`.
@@ -184,7 +183,7 @@ fails and there is no token, its folder is deleted.
 - `CentralLaunchPlan` and `CentralLaunchResult`: what would be run, and what happened.
 
 **How it works.** It joins `ORCHESTRATOR.md` with an index of the projects and passes both to `claude` with `--append-system-prompt`. The folder is that of the brain, which is also how the map recognizes Central. It opens a tab with
-`herdr-app do tab.new`, or uses the current terminal with `--here` or when no window of `herdr-app` is open on this machine.
+`herdr-app do tab.new` (with a 10-second limit), or uses the current terminal with `--here` or when no window of `herdr-app` is open on this machine.
 
 **Refuses** to start without `ORCHESTRATOR.md`, unless `--init` is used; empty options; and combinations that make no sense, such as `--here` with `--space`.
 

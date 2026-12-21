@@ -1,4 +1,5 @@
 use crate::brain::{self, BrainStatus};
+use crate::hc::{env_timeout_ms, output_with_deadline};
 use crate::paths::Paths;
 use anyhow::{Context, Result, bail};
 use clap::Args;
@@ -9,10 +10,16 @@ use std::fs;
 use std::io::{self, IsTerminal};
 use std::path::PathBuf;
 use std::process::Command;
+use std::time::Duration;
 
 /// What `herdr-app do` prints when no window is open on this machine, for example when the user is
 /// connected from the `herdr-app` of another one. Nothing was launched in that case.
 const NO_HERDR_WINDOW: &str = "no Herdr window at";
+
+/// Deadline for `herdr-app do tab.new`, which talks to the local window over IPC and answers at
+/// once. Keeps `central` from hanging if the window is frozen.
+const HERDR_APP_TIMEOUT: Duration = Duration::from_secs(10);
+const HERDR_APP_TIMEOUT_ENV: &str = "VESAPA_GALAXY_HERDR_APP_TIMEOUT_MS";
 
 #[derive(Debug, Clone, Args)]
 pub struct CentralArgs {
@@ -209,12 +216,19 @@ pub fn run_central(paths: &Paths, args: &CentralArgs) -> Result<CentralLaunchRes
     let payload_str =
         serde_json::to_string(payload).context("failed to serialize herdr-app tab.new payload")?;
 
-    let output = Command::new(herdr_app_bin)
-        .args(["do", "tab.new", &payload_str])
-        .output()
+    let mut cmd = Command::new(herdr_app_bin);
+    cmd.args(["do", "tab.new", &payload_str]);
+    let timeout = env_timeout_ms(HERDR_APP_TIMEOUT_ENV, HERDR_APP_TIMEOUT);
+    let output = output_with_deadline(cmd, timeout)
         .map_err(|err| {
             anyhow::anyhow!(
                 "failed to execute `{herdr_app_bin}` do tab.new: {err} (is herdr-app running? Use `--here` to launch Claude directly in the current terminal)"
+            )
+        })?
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "`{herdr_app_bin} do tab.new` did not answer within {} ms — try `--here` to launch Claude directly in the current terminal",
+                timeout.as_millis()
             )
         })?;
 
@@ -253,7 +267,8 @@ pub fn run_central(paths: &Paths, args: &CentralArgs) -> Result<CentralLaunchRes
     })
 }
 
-/// Runs Claude Code in the current terminal and waits for it to end.
+/// Runs Claude Code interactively in the current terminal and waits for it to end (no time limit:
+/// it is the user's interactive session).
 fn launch_here(claude_bin: &str, plan: CentralLaunchPlan) -> Result<CentralLaunchResult> {
     let status = Command::new(claude_bin)
         .args(&plan.argv[1..])
