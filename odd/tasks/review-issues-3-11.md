@@ -1,6 +1,6 @@
 # Fixes for the outside review (issues #3 to #11)
 
-Status: **approved** (2026-12-21) with the proposals of D1 to D5, and `test/native-stub-hc` left for later. Phase 1 done; phase 2: **done** (2026-12-21). Issue 10 stays open for its two minor points.
+Status: **done** (2026-12-21). Approved with the proposals of D1 to D5, and `test/native-stub-hc` left for later. Issue 10 stays open for its two minor points.
 
 ## Goal
 
