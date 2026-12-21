@@ -640,6 +640,27 @@
     panel.querySelector("h2").focus({ preventScroll: true });
   };
 
+  // A request to the server with a time limit, body included: one that never answers must not leave
+  // the button dead. It rejects with an AbortError when the time is up.
+  const OPEN_TIMEOUT_MS = 20000; // more than the server's own limits for herdr-app and hyprctl
+  const postJson = async (url, payload, ms, fetchFn = fetch) => {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), ms);
+    try {
+      const res = await fetchFn(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+        signal: ctl.signal,
+      });
+      let body = null;
+      try { body = await res.json(); } catch (err) { if (err && err.name === "AbortError") throw err; }
+      return { ok: res.ok, body };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
   const openTerminal = async () => {
     if (!IS_LIVE || S.disconnected || S.opening || !S.selected) return;
     const w = byId(S.selected);
@@ -649,18 +670,12 @@
     renderSelectedPanel();
     const slug = w._rawId;
     try {
-      const res = await fetch("/open", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ slug }),
-      });
-      let body = null;
-      try { body = await res.json(); } catch (_) { body = null; }
-      if (!res.ok || !body || !body.ok) {
+      const { ok, body } = await postJson("/open", { slug }, OPEN_TIMEOUT_MS);
+      if (!ok || !body || !body.ok) {
         S.openError = (body && typeof body.error === "string" && body.error) || "No se pudo abrir la terminal.";
       }
-    } catch (_) {
-      S.openError = "No se pudo conectar con el servidor.";
+    } catch (err) {
+      S.openError = err && err.name === "AbortError" ? "El servidor no respondió a tiempo." : "No se pudo conectar con el servidor.";
     } finally {
       S.opening = false;
       if (S.selected === slug && !panel.hidden) {
@@ -1546,7 +1561,7 @@
 
   const api = {
     mount, cluster, shown, workerLabel, planetLabel, DRIFT, moreLabel, beltLabel, dockLabel, centralLabel, belt, place, glow, mark, stateText, sorted, attn, f, rad, shapeOf, PLANETS,
-    escapeHtml, adaptLiveState, formatDuration, formatAgo, isSameLocalDay, countClosedToday, liveTitle,
+    escapeHtml, adaptLiveState, formatDuration, formatAgo, isSameLocalDay, countClosedToday, liveTitle, postJson,
     renderTotalsHtml, renderFilterButtonsHtml, renderFilterOptionsHtml, renderListHtml, renderPanelHtml, renderLegendHtml, summary,
     STATE,
     get closed() { return IS_LIVE ? (S.liveScene ? S.liveScene.closed : []) : (DATA ? DATA.closedToday : []); },

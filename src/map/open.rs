@@ -5,8 +5,11 @@ use std::env;
 use std::fs;
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -14,6 +17,9 @@ const HERDR_TIMEOUT: Duration = Duration::from_secs(5);
 const HYPRCTL_TIMEOUT: Duration = Duration::from_secs(2);
 const OPENER_WAIT_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_CMD_OUTPUT_BYTES: usize = 64 * 1024;
+/// How long the output of a command that ended may keep coming: a process it left behind can hold
+/// its pipes open for as long as it lives.
+const READER_GRACE: Duration = Duration::from_millis(200);
 
 struct BoundedOutput {
     success: bool,
@@ -195,20 +201,20 @@ fn run_hyprctl_dispatch(hyprctl_bin: &str, args: &[&str]) -> bool {
     !(lower.contains("invalid") || lower.contains("error") || lower.contains("failed"))
 }
 
+/// Runs `bin` in its own process group, so that on timeout the whole group is killed, and never
+/// waits for its output past [`READER_GRACE`] after it ends.
 fn run_bounded(bin: &str, args: &[&str], timeout: Duration) -> Result<BoundedOutput> {
     let mut child = Command::new(bin)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .process_group(0)
         .spawn()
         .with_context(|| format!("failed to execute `{bin}`"))?;
 
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-
-    let stdout_handle = thread::spawn(move || read_capped(stdout_pipe));
-    let stderr_handle = thread::spawn(move || read_capped(stderr_pipe));
+    let (stdout, stdout_done) = read_capped(child.stdout.take());
+    let (stderr, stderr_done) = read_capped(child.stderr.take());
 
     let deadline = Instant::now() + timeout;
     let mut timed_out = false;
@@ -218,6 +224,7 @@ fn run_bounded(bin: &str, args: &[&str], timeout: Duration) -> Result<BoundedOut
             Ok(None) => {
                 if Instant::now() >= deadline {
                     timed_out = true;
+                    kill_group(child.id());
                     let _ = child.kill();
                     let _ = child.wait();
                     break None;
@@ -225,6 +232,7 @@ fn run_bounded(bin: &str, args: &[&str], timeout: Duration) -> Result<BoundedOut
                 thread::sleep(Duration::from_millis(10));
             }
             Err(_) => {
+                kill_group(child.id());
                 let _ = child.kill();
                 let _ = child.wait();
                 break None;
@@ -232,24 +240,67 @@ fn run_bounded(bin: &str, args: &[&str], timeout: Duration) -> Result<BoundedOut
         }
     };
 
-    let stdout = stdout_handle.join().unwrap_or_default();
-    let stderr = stderr_handle.join().unwrap_or_default();
+    let grace = Instant::now() + READER_GRACE;
+    let _ = stdout_done.recv_timeout(grace.saturating_duration_since(Instant::now()));
+    let _ = stderr_done.recv_timeout(grace.saturating_duration_since(Instant::now()));
 
     Ok(BoundedOutput {
         success: !timed_out && status.is_some_and(|s| s.success()),
-        stdout,
-        stderr,
+        stdout: take_text(&stdout),
+        stderr: take_text(&stderr),
         timed_out,
     })
 }
 
-fn read_capped<R: Read>(pipe: Option<R>) -> String {
-    let Some(pipe) = pipe else {
-        return String::new();
-    };
-    let mut buf = Vec::new();
-    let _ = pipe.take(MAX_CMD_OUTPUT_BYTES as u64).read_to_end(&mut buf);
-    String::from_utf8_lossy(&buf).into_owned()
+#[cfg(target_os = "linux")]
+fn kill_group(pgid: u32) {
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    const SIGKILL: i32 = 9;
+    // 0 and 1 would signal our own group or every process.
+    if let Ok(pgid) = i32::try_from(pgid)
+        && pgid > 1
+    {
+        unsafe {
+            kill(-pgid, SIGKILL);
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn kill_group(_pgid: u32) {}
+
+/// Reads `pipe` in the background, keeping its first [`MAX_CMD_OUTPUT_BYTES`] and draining the
+/// rest. The receiver hears when the pipe is closed by everyone who holds it.
+fn read_capped<R: Read + Send + 'static>(pipe: Option<R>) -> (Arc<Mutex<Vec<u8>>>, Receiver<()>) {
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let (done, done_rx) = mpsc::channel();
+    if let Some(mut pipe) = pipe {
+        let buf = Arc::clone(&buf);
+        thread::spawn(move || {
+            let mut chunk = [0u8; 4096];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let mut kept = buf.lock().unwrap_or_else(|e| e.into_inner());
+                        let room = MAX_CMD_OUTPUT_BYTES.saturating_sub(kept.len());
+                        kept.extend_from_slice(&chunk[..n.min(room)]);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+            let _ = done.send(());
+        });
+    }
+    (buf, done_rx)
+}
+
+fn take_text(buf: &Mutex<Vec<u8>>) -> String {
+    let kept = buf.lock().unwrap_or_else(|e| e.into_inner());
+    String::from_utf8_lossy(&kept).into_owned()
 }
 
 pub fn resolve_bin<'a>(bin: &'a str, default: &'a str) -> &'a str {
@@ -370,6 +421,72 @@ esac
         let _read = STUB_LOCK.read().unwrap();
         let err = open_worker_terminal(&herdr, "/nonexistent/hyprctl", "t9").unwrap_err();
         assert!(err.contains("terminal not found"));
+    }
+
+    fn wait_dead(pid_file: &Path) -> bool {
+        let pid = fs::read_to_string(pid_file).unwrap().trim().to_string();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            let gone = fs::read_to_string(format!("/proc/{pid}/stat"))
+                .map(|st| {
+                    st.rsplit(')')
+                        .next()
+                        .is_some_and(|r| r.trim_start().starts_with('Z'))
+                })
+                .unwrap_or(true);
+            if gone {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let _ = Command::new("kill").arg(&pid).status();
+        false
+    }
+
+    #[test]
+    fn test_run_bounded_on_timeout_kills_the_whole_group_without_waiting_for_a_grandchild() {
+        let tmp = TempDir::new().unwrap();
+        let pid_file = tmp.path().join("grandchild.pid");
+        // herdr-app hangs, and something it started keeps its stdout open.
+        let stub = write_stub(
+            tmp.path(),
+            "stub-herdr-hang",
+            &format!(
+                "#!/usr/bin/env sh\nsleep 30 &\necho $! > \"{}\"\nexec sleep 30\n",
+                pid_file.display()
+            ),
+        );
+        let _read = STUB_LOCK.read().unwrap();
+        let start = Instant::now();
+        let out = run_bounded(&stub, &[], Duration::from_millis(300)).unwrap();
+        let took = start.elapsed();
+        assert!(out.timed_out);
+        assert!(took < Duration::from_secs(2), "run_bounded took {took:?}");
+        assert!(wait_dead(&pid_file), "the grandchild outlived the timeout");
+    }
+
+    #[test]
+    fn test_run_bounded_returns_when_the_child_exits_although_a_grandchild_keeps_the_pipe() {
+        let tmp = TempDir::new().unwrap();
+        let pid_file = tmp.path().join("grandchild.pid");
+        let stub = write_stub(
+            tmp.path(),
+            "stub-herdr-daemon",
+            &format!(
+                "#!/usr/bin/env sh\nsleep 30 &\necho $! > \"{}\"\nprintf '%s\\n' '{{\"ok\":true}}'\nexit 0\n",
+                pid_file.display()
+            ),
+        );
+        let _read = STUB_LOCK.read().unwrap();
+        let start = Instant::now();
+        let out = run_bounded(&stub, &[], Duration::from_secs(5)).unwrap();
+        let took = start.elapsed();
+        let _ = Command::new("kill")
+            .arg(fs::read_to_string(&pid_file).unwrap().trim())
+            .status();
+        assert!(took < Duration::from_secs(2), "run_bounded took {took:?}");
+        assert!(out.success && !out.timed_out);
+        assert_eq!(out.stdout.trim(), r#"{"ok":true}"#);
     }
 
     #[test]
