@@ -19,7 +19,7 @@ pub const DEFAULT_CONFIG_TOML: &str = r#"# vesapa-galaxy v2 configuration
 [central]
 # Claude Code model for the Central orchestrator (1h prompt cache on subscription sessions)
 model = "opus"
-# Default reasoning effort passed to Claude Code (`low`, `medium`, `high`, `xhigh`, `max`)
+# Default reasoning effort passed to Claude Code (`low`, `medium`, `high`, `xhigh`, `max`; set "" to omit `--effort`)
 effort = "high"
 # Optional autocompact threshold (`auto` or token count); leave commented to use Claude's default
 # autocompact = "auto"
@@ -239,6 +239,19 @@ pub struct BrainStatus {
     pub total_est_tokens: usize,
 }
 
+pub const VALID_EFFORT_LEVELS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+
+/// Validates a non-empty reasoning effort level against the values accepted by Claude Code.
+pub fn validate_effort_level(source: &str, value: &str) -> Result<()> {
+    if VALID_EFFORT_LEVELS.contains(&value) {
+        return Ok(());
+    }
+    bail!(
+        "invalid {source} {value:?}: expected one of {}",
+        VALID_EFFORT_LEVELS.join(", ")
+    );
+}
+
 /// Loads `config.toml` from `paths.config_dir`, returning defaults if `config.toml` does not exist.
 /// Refuses symlinked `config_dir` or `config.toml`.
 pub fn load_config(paths: &Paths) -> Result<BrainConfig> {
@@ -288,6 +301,16 @@ pub fn load_config(paths: &Paths) -> Result<BrainConfig> {
             let cfg: BrainConfig = toml::from_str(&raw).with_context(|| {
                 format!("failed to parse TOML config {}", config_file.display())
             })?;
+            if let Some(raw_effort) = cfg.central.effort.as_deref() {
+                let trimmed = raw_effort.trim();
+                if !trimmed.is_empty() && !VALID_EFFORT_LEVELS.contains(&trimmed) {
+                    bail!(
+                        "invalid [central].effort {trimmed:?} in {}: expected one of {} (or \"\" to disable)",
+                        config_file.display(),
+                        VALID_EFFORT_LEVELS.join(", ")
+                    );
+                }
+            }
             Ok(cfg)
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(BrainConfig::default()),
@@ -1023,5 +1046,39 @@ mod tests {
         assert_eq!(estimate_tokens("abcd"), 1);
         assert_eq!(estimate_tokens("abcde"), 2);
         assert_eq!(estimate_tokens("123456789"), 3);
+    }
+
+    #[test]
+    fn test_load_config_validates_central_effort() {
+        let tmp = TempDir::new().unwrap();
+        let cfg_dir = tmp.path().join("cfg");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        let cfg_file = cfg_dir.join("config.toml");
+
+        let paths = Paths::resolve(
+            Some(cfg_dir),
+            Some(tmp.path().join("data")),
+            Some(tmp.path().join("home")),
+        )
+        .unwrap();
+
+        fs::write(&cfg_file, "[central]\neffort = \"\"\n").unwrap();
+        let empty = load_config(&paths).expect("empty effort should be allowed");
+        assert_eq!(empty.central.effort.as_deref(), Some(""));
+
+        fs::write(&cfg_file, "[central]\neffort = \"hihg\"\n").unwrap();
+        let err = load_config(&paths).unwrap_err();
+        let msg = format!("{err:#}");
+        for needle in [
+            "config.toml",
+            "hihg",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+        ] {
+            assert!(msg.contains(needle), "missing `{needle}` in: {msg}");
+        }
     }
 }
