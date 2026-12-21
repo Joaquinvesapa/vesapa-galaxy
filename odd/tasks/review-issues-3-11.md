@@ -1,6 +1,6 @@
 # Fixes for the outside review (issues #3 to #11)
 
-Status: **approved** (2026-12-21) with the proposals of D1 to D5, and `test/native-stub-hc` left for later. Phase 1 done; phase 2: T4 and T5 done, T6 next; phase 3 running.
+Status: **approved** (2026-12-21) with the proposals of D1 to D5, and `test/native-stub-hc` left for later. Phase 1 done; phase 2: T4 and T5 done, T6 running; phase 3 done.
 
 ## Goal
 
@@ -89,7 +89,7 @@ Worker `guard-edges` (`claude`), after merging `safe-close`, then a verifier wit
 ### Phase 3: the map (#9, #10)
 Worker `map-life` (`claude`). It shares no files with phase 2, so it may run alongside it (see D4).
 
-- [ ] **T7** (S6, S7, #9, #10): the reuse check and the token exchange restart the idle clock; the stream notices at once that
+- [x] **T7** (S6, S7, #9, #10): the reuse check and the token exchange restart the idle clock; the stream notices at once that
   the window is gone; the cookie name carries the port; the page says to run `vesapa-galaxy map` again when the stream is
   dead; `herdr-app do` runs in its own process group with a limit, and the page's request has one too. Then skip runs
   closed more than 48 hours ago before touching their report, stop reading a report at the first character that is not blank,
@@ -163,3 +163,17 @@ Central reads the diff and the reports, and merges one branch at a time. Pushing
     test first; the commands in the new message were run as written against the real `hc`.
   - Accepted by design: `close --force` still discards a commit made during the kill, as it did before.
   - Checks on `main` after the merge: `fmt`, `clippy`, 214 Rust tests and 15 map tests pass. Installed.
+- **L6** (2026-12-21, T7 done): nine commits, `ab4127b` to `6d88d5e`, each fix with a test that failed first.
+  - #9: the token exchange (also the reuse check) restarts the idle clock; a watcher on each stream notices at once that the
+    window closed (the server now ends 30 s after the last window, measured 48.6 s before); the cookie name carries the port,
+    and the page asks to run `vesapa-galaxy map` again when the stream is refused for good; `/open` runs in its own process
+    group, killed whole on timeout, and the page gives up after 20 s. D1 left out.
+  - #10: closed runs never have their report read, a report is read up to its first character, unchanged files are kept by
+    date, size and inode (`src/map/memo.rs`), and a burst of `hc` lines gives one refresh (quiet for 250 ms, at most 2 s).
+    Median refresh, stub `hc`: 1.3 ms with 30 runs and 4.5 ms with 500 before; 0.9 ms and 1.9 ms after, reading nothing.
+    D2 not needed: the rest is starting `hc events` and one `stat` per run.
+  - Real tries in headless Chromium with temporary folders and other ports: reopening at 28 s ends live, and a new build
+    replacing the server shows the new message instead of a dead page.
+  - Central reviewed the process-group kill and the stream watcher, and added `memo.rs` to `docs/modules.md`. Checks on `main`:
+    `fmt`, `clippy`, 224 Rust tests, 17 map tests, and the layout sweep for `workers=5&reparto=todos`. Installed.
+  - Not done, from the issue's minor notes: the accept loop still polls every 25 ms.
