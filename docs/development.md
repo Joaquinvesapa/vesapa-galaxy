@@ -199,3 +199,6 @@ The folder `odd/tasks/` has one file for each big piece of work. It is written b
 They are a record of their moment, so some details have changed since then. For how things are today, read the code and these documents.
 
 `AGENTS.md` has the short version for agents that work in this repository: what it is, the commands and the conventions.
+
+The runs of `vesapa-galaxy` in this repository also need a [log and proof](cli.md#galaxyconfigtoml): [`galaxy/config.toml`](../galaxy/config.toml) has the checks and the paths that need a verifier, and the
+logs are in `galaxy/`. This is for the owner's runs. A pull request does not need one.

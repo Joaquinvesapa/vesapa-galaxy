@@ -1,0 +1,36 @@
+# What a run has to prove here before `land` merges it. See docs/cli.md, "galaxy/config.toml".
+time_limit_minutes = 30
+keep = ["target/"]
+
+# A change here can lose work, or let something through without permission or proof
+risky_paths = [
+  "src/changes.rs",
+  "src/check.rs",
+  "src/guard.rs",
+  "src/land.rs",
+  "src/lifecycle.rs",
+  "src/map/http.rs",
+  "src/map/server.rs",
+  "src/notes.rs",
+  "src/proof.rs",
+  "src/review.rs",
+  "src/spawn.rs",
+  "src/tasks.rs",
+  "src/worktree.rs",
+]
+
+[[checks]]
+name = "format"
+run = "cargo fmt --check"
+
+[[checks]]
+name = "clippy"
+run = "cargo clippy --all-targets --no-deps -- -D warnings"
+
+[[checks]]
+name = "tests"
+run = "cargo test --locked --no-fail-fast"
+
+[[checks]]
+name = "map"
+run = "node --test web/map/galaxy.test.mjs"

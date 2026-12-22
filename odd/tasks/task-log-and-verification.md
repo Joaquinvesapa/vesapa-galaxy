@@ -1,6 +1,6 @@
 # Task log, proof and landing for vesapa-galaxy
 
-Status: **approved** (2026-12-22), P1 to P5 done on `feat/task-log`. Written against `f713ac5`.
+Status: **approved** (2026-12-22), P1 to P5 done, P6 rehearsed on `feat/task-log`; the install follows the merge of its pull request. Written against `f713ac5`.
 
 ## Goal
 
@@ -237,3 +237,5 @@ part of option 20A and was not answered separately).
 - **L20** (2026-12-22): asked in a hurry to skip the log and the checks, Central was refused by `spawn`, did the work itself and used `git merge`. The instructions now say that nobody skips the proof, and what the short
   way is. A new Central with the same request opened a small log and landed it with proof. It is one try: the program still cannot stop a `git merge`, and `task status` lists it.
 - **Pending in P6**: install, the copies of the user (the two changes of the instructions of L18 and L20, and the sentence about versions), and `galaxy/config.toml` in vesapa-galaxy.
+- **L21** (2026-12-22): the user asked for a pull request first, a merge in GitHub if everything is well, and only then to pull, install and switch on. `galaxy/config.toml` goes in the same pull request: it has no
+  effect until a version with `check` and `land` is installed.
