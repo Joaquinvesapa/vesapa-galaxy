@@ -1,6 +1,6 @@
 # Noted bugs, first batch: wrong reports, foreign worktrees, empty ranges
 
-Status: **in progress** (2026-12-21). Approved with D1 and D2 as proposed.
+Status: **done** (2026-12-21), merged and installed, not pushed. Approved with D1 and D2 as proposed.
 
 ## Goal
 
@@ -31,19 +31,19 @@ Reproduced on `a65f991` with real git repositories and the stub `hc` of `tests/g
 Two workers at once. `src/` files do not overlap; tests go to different files.
 
 Worker `spawn-records`:
-- [ ] **T1** (S1): when `spawn` reuses the folder of a closed run, move the old `report.md` to `report.previous.md`, replacing an
+- [x] **T1** (S1): when `spawn` reuses the folder of a closed run, move the old `report.md` to `report.previous.md`, replacing an
   older one, before the terminal starts. If the spawn fails, the rollback puts it back. A link is moved, never followed.
-- [ ] **T2** (S3): record the start commit in `meta.json` as an optional `base_commit`. If the computed range is empty, use the
+- [x] **T2** (S3): record the start commit in `meta.json` as an optional `base_commit`. If the computed range is empty, use the
   recorded one. Old metadata without it, or a branch without commits, gets a sentence that says so instead of `A..A`. The range
   before a merge does not change.
-- [ ] **T3** (S4): in `DEFAULT_ORCHESTRATOR_MD`, verify with `--reviews <slug>`, and bring the general rules of the owner's copy
+- [x] **T3** (S4): in `DEFAULT_ORCHESTRATOR_MD`, verify with `--reviews <slug>`, and bring the general rules of the owner's copy
   ("write the task from the symptom", when to verify, run the real commands before merging), without personal facts.
 - Files: `src/spawn.rs`, `src/brain.rs`, `tests/spawn.rs`, `tests/brain_central.rs`, `docs/run-lifecycle.md`, `docs/cli.md`.
 - Done when: after a respawn, `read` shows the screen and `ls` says REPORT no; a verifier spawned after a merge has
   `<start>..<tip>` in `prompt.md`; `brain init` in an empty folder writes `--reviews`.
 
 Worker `close-owner`, then a verifier with `--reviews close-owner`, before merging:
-- [ ] **T4** (S2): `close` refuses to remove a worktree that the `meta.json` of another open run records. For a run without
+- [x] **T4** (S2): `close` refuses to remove a worktree that the `meta.json` of another open run records. For a run without
   `meta.json`, it also refuses if a live `galaxy` terminal of another run was started in it. Both are checked again after the
   kill, and `--force` skips neither. The message names the other run and offers `--keep-worktree`.
 - Files: `src/lifecycle.rs`, `src/guard.rs` if needed, `tests/guards.rs`, `docs/safety.md`.
@@ -52,7 +52,7 @@ Worker `close-owner`, then a verifier with `--reviews close-owner`, before mergi
   the terminal check is only for runs without `meta.json`: otherwise a forged terminal could block the real owner.
 
 ### Close
-- [ ] **T5**: merge one branch at a time, run all checks on `main`, try the new binary read-only against the real `hc`, install,
+- [x] **T5**: merge one branch at a time, run all checks on `main`, try the new binary read-only against the real `hc`, install,
   and remove the fixed items from the brain. Pushing needs the user's word.
 
 ## Decisions for the user
@@ -77,3 +77,14 @@ Test first: each test fails on the old code for the reason above, then passes. T
 
 - **L1** (2026-12-21, request): reproduce the noted bugs, give a verdict on each and order them; then plan the first four.
 - **L2** (2026-12-21, approval): "Si, dale nomas avisame cuando termines". D1 and D2 as proposed.
+- **L3** (2026-12-21, T1 to T3 done): `c20a4a7` (old report moved to `report.previous.md`, put back by the rollback), `9d708b1`
+  (`base_commit` in `meta.json`, the range survives a merge), `ca428b9` (built-in instructions). Each test failed first. Central ran its
+  own reproductions again: all three symptoms are gone.
+- **L4** (2026-12-21, T4 done, three rounds): `95374df`, then an independent verifier, also with an isolated real `hc`.
+  - Round 1: the bug was fixed, but the real owner of a reused `--worktree-dir` was refused because of an old open record. Fixed in
+    `e8b4523` and `553d15c`: an old record does not count if the branch and the dates say so.
+  - Round 2: equal dates still let the old run win, one message did not say to save work first, and another told `ghost` how to take the
+    worktree. Fixed in `50708f3`, which only refuses more. Reviewed by Central with the verifier's attack tests, without a third verification.
+  - Left as known limits in `docs/safety.md`: moved or nested worktrees, an owner with damaged metadata, and a clock set back.
+- **L5** (2026-12-21, T5): checks on `main`: `fmt`, `clippy`, 275 Rust tests and 17 map tests pass. The new binary answered the same as the
+  installed one on real data, read-only. Installed, and it closed the three runs of this work.
