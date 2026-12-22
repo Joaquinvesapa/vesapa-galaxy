@@ -197,7 +197,7 @@ flowchart TB
     kids -- "yes, or in doubt" --> refuse
     kids -- no --> keep{"--keep-worktree?"}
     keep -- yes --> act
-    keep -- no --> nested{"Other repositories inside, or<br/>folders it cannot delete?"}
+    keep -- no --> nested{"Worktree of another open run,<br/>other repositories inside, or<br/>folders it cannot delete?"}
     nested -- yes --> refuse
     nested -- no --> own{"Locked, broken, or branch<br/>that cannot be deleted?"}
     own -- yes --> refuse
@@ -216,7 +216,7 @@ Once everything is checked, it works in this order:
 2. **`tmp/`.** Binary files and files over 64 KiB are deleted, along with symbolic links (never what they point to). Small text files stay.
    So does `tmp/.keep`, whether it is a file or a folder, and any Git repository in there, whole.
 3. **Terminal.** It is stopped and removed from `hc`.
-4. **A second look.** The agent was alive until the step before, so the checks on the worktree run again: other repositories inside,
+4. **A second look.** The agent was alive until the step before, so the checks on the worktree run again: another open run that owns it, other repositories inside,
    commits in no branch, uncommitted files, and the rest. If something appeared, `close` stops here with a message that says what,
    with the terminal already ended, but without touching the worktree or the branch and without writing `closed_at`. Running `close` again,
    once it is settled, goes on from here, except for a run without `meta.json`: `close` found it only through its terminal and cannot
