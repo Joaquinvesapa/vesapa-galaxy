@@ -539,7 +539,7 @@ approval of a file is for that run, and stays in later commits. The approval of 
 
 **The new tests on the old code.** With `fails_before = true`, the new test files are put on the code from before the change, and the command has to fail there. If
 it passes, the test would pass without the work, and the criterion fails. The tests have to be in files of their own. If the change also has tests inside files with code, as in many Rust
-projects, or the command does not look like one that runs tests, or it uses a changed file that does not look like a test, or the change
+projects, and the command is not a `cargo test` that names its files (`cargo test --test session`), or the command does not look like one that runs tests, or it uses a changed file that does not look like a test, or the change
 touches a dependency file, a `Makefile` or a script that may run the tests, it says `needs review`. A failure there may also be a compilation error, so it does not prove that the test is good.
 
 **Between commands.** Each one starts with the files of the commit and a new `.git`. What the setup and the earlier commands built stays until the next check, so a command can use what

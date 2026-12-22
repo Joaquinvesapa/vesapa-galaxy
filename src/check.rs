@@ -412,9 +412,6 @@ impl<'a> Runner<'a> {
             "the change has no test in a file of its own"
         } else if let Some(why) = &changed_runner {
             why
-        } else if inline_tests {
-            // Without them the command may fail there only because they are missing
-            "some new tests are in files that also have code, so they cannot be put there apart"
         } else {
             ""
         };
@@ -432,7 +429,11 @@ impl<'a> Runner<'a> {
         }
         let mut results = Vec::new();
         for run in commands {
-            let why = if let Some(file) = other_files.iter().find(|file| names_file(run, file)) {
+            let why = if inline_tests && !runs_only_cargo_test_files(run) {
+                // Without them the command may fail there only because they are missing
+                "some new tests are in files that also have code, so they cannot be put there apart"
+                    .to_string()
+            } else if let Some(file) = other_files.iter().find(|file| names_file(run, file)) {
                 format!("it uses {file}, which changed and is not recognized as a test")
             } else if let Some(file) = other_files
                 .iter()
@@ -536,6 +537,29 @@ fn runs_tests(command: &str) -> bool {
                 )
         })
     }) || names_test(command)
+}
+
+/// Whether `command` is one `cargo test` that only runs files of `tests/`, chosen with `--test`.
+/// It does not run the tests that are next to the code, so it does not miss them on the old code.
+fn runs_only_cargo_test_files(command: &str) -> bool {
+    let plain = |c: char| c.is_alphanumeric() || " -_.,:=/".contains(c);
+    let mut words = command.split_whitespace();
+    if !command.chars().all(plain) || (words.next(), words.next()) != (Some("cargo"), Some("test"))
+    {
+        return false;
+    }
+    let options: Vec<&str> = words
+        .take_while(|word| *word != "--")
+        .map(|word| word.split('=').next().unwrap_or(word))
+        .collect();
+    options.contains(&"--test")
+        && !options.iter().any(|option| {
+            matches!(
+                *option,
+                "--lib" | "--bin" | "--bins" | "--doc" | "--tests" | "--all-targets"
+            ) || option.starts_with("--bench")
+                || option.starts_with("--example")
+        })
 }
 
 fn names_test(command: &str) -> bool {
@@ -841,6 +865,30 @@ mod tests {
         // A zombie waiting for its parent is not alive
         fs::read_to_string(format!("/proc/{pid}/stat"))
             .is_ok_and(|stat| !stat.rsplit(')').next().unwrap().starts_with(" Z"))
+    }
+
+    #[test]
+    fn test_only_cargo_with_named_test_files_leaves_out_the_tests_next_to_the_code() {
+        for command in [
+            "cargo test --test map",
+            "cargo test --locked --test=map --test spawn test_one -- --exact",
+        ] {
+            assert!(runs_only_cargo_test_files(command), "{command}");
+        }
+        for command in [
+            "cargo test",
+            "cargo test test_one",
+            "cargo test -- --test map",
+            "cargo test --lib --test map",
+            "cargo test --test map --bin=atlas",
+            "cargo test --tests --test map",
+            "cargo test --test map && cargo test --lib",
+            "cargo test --test map\ncargo test",
+            "cargo build --test map",
+            "python3 -m unittest --test map",
+        ] {
+            assert!(!runs_only_cargo_test_files(command), "{command}");
+        }
     }
 
     #[test]

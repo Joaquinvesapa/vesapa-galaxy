@@ -700,6 +700,48 @@ fn test_tests_that_cannot_be_tried_apart_need_a_review() {
     }
 }
 
+/// The project of `cargo test --test session`, with a new test next to the code too.
+#[test]
+fn test_a_named_cargo_test_file_is_tried_although_there_are_tests_next_to_the_code() {
+    for (asserted, state) in [("day", "proven"), ("session", "failed")] {
+        let env = Env::new(
+            CONFIG,
+            &contract()
+                .replace("sh tests/session.sh", "cargo test --offline --test session")
+                .replace("app.sh", "src/lib.rs"),
+        );
+        fs::create_dir_all(env.repo.join("src")).unwrap();
+        let old = "pub fn name() -> &'static str {\n    \"session=never\"\n}\n";
+        fs::write(env.repo.join("src/lib.rs"), old).unwrap();
+        fs::write(
+            env.repo.join("Cargo.toml"),
+            "[package]\nname = \"atlas\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            env.repo.join("Cargo.lock"),
+            "version = 3\n\n[[package]]\nname = \"atlas\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        env.git(&["add", "."]);
+        env.git(&["commit", "-q", "-m", "more"]);
+        env.git_in(&env.worktree(), &["merge", "-q", "main"]);
+        let new = format!(
+            "{}\n#[cfg(test)]\nmod tests {{\n    #[test]\n    fn test_near() {{}}\n}}\n",
+            old.replace("never", "day")
+        );
+        let test = format!(
+            "#[test]\nfn test_name() {{\n    assert!(atlas::name().contains(\"{asserted}\"));\n}}\n"
+        );
+        env.work(&[
+            ("src/lib.rs", Some(new.as_str())),
+            ("tests/session.rs", Some(test.as_str())),
+        ]);
+        let report = env.check();
+        assert_eq!(report["state"], state, "{report:#}");
+    }
+}
+
 #[test]
 fn test_moved_marks_and_renamed_tests_are_shown() {
     let env = Env::new(CONFIG, &contract());
