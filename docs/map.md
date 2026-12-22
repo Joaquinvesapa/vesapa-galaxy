@@ -204,8 +204,9 @@ token is opened, or `vesapa-galaxy map` finds the server and reuses it), the clo
 the whole time to connect.
 
 When it ends, it first closes its port and lets go of `map-server.json`, and only then waits for its threads, which a slow `hc` can hold for some
-seconds. So `vesapa-galaxy map` works at any moment: if the old server is ending, a new one starts at once on the same port. A connection that
-the old one had not answered yet is cut, never answered by a server that is about to end.
+seconds. So `vesapa-galaxy map` works at any moment: if the old server is ending, a new one starts at once on the same port. Connections
+that the old one had not accepted yet are cut, and so is any that brings the token, so nobody gets the address of a server that is about to end. One that it had
+already accepted, with the cookie, may still get its answer meanwhile.
 
 **It sleeps while nothing happens.** On Linux, the thread that accepts connections waits with `poll`: a connection, a signal or the end of the idle time
 wakes it, and otherwise it looks around once per second. On other systems it looks every 25 ms. A client over the limit of connections gets its
@@ -343,6 +344,6 @@ How to run them is in [development.md](development.md#checks).
 - It shows one Central. If there are several, the first one.
 - Workers on other machines do not appear.
 - Metadata from before `parent_run`, or a run without metadata, links a worker to its leader only through the terminals of `hc`. If the terminal of the leader is gone, that worker hangs from the planet.
-- If `herdr-app` leaves a process behind that never stops writing, its output takes space on the disk, in a file that nobody can see, until that process ends.
+- The output of `herdr-app` has no limit on the disk, in a file that nobody can see, until it ends: 5 seconds at most for each action, but a process that it leaves behind can go on for longer.
 - The fonts are not included. If IBM Plex is not installed, the page uses the ones of the system.
 - It can open terminals, but not send messages or close workers. That is on purpose.
