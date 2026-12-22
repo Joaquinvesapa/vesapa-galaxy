@@ -380,14 +380,319 @@ fn test_central_requires_init_unless_init_flag_is_passed() {
         "expected error to suggest `brain init`, got: {stderr}"
     );
 
-    // With --init, central initializes the brain automatically and succeeds
-    let ok = env.run(&["central", "--init", "--dry-run", "--json"]);
+    // With --init, a real launch initializes the brain automatically and succeeds
+    let ok = env.run(&["central", "--init", "--json"]);
     assert!(
         ok.status.success(),
-        "central --init --dry-run failed: {}",
+        "central --init failed: {}",
         String::from_utf8_lossy(&ok.stderr)
     );
+    let ok_json: Value = serde_json::from_slice(&ok.stdout).expect("parse central --init json");
+    assert_eq!(ok_json["dry_run"], false);
+    assert_eq!(ok_json["launched"], true);
+    assert!(env.config_dir.join("config.toml").is_file());
     assert!(env.config_dir.join("ORCHESTRATOR.md").is_file());
+    assert!(env.config_dir.join("projects").is_dir());
+    assert!(env.config_dir.join("templates").is_dir());
+    assert_eq!(env.read_captured_args("herdr-args")[1], "tab.new");
+}
+
+fn extract_system_prompt(plan: &Value) -> String {
+    let argv: Vec<&str> = plan["argv"]
+        .as_array()
+        .expect("argv array")
+        .iter()
+        .map(|v| v.as_str().expect("argv string"))
+        .collect();
+    let idx = argv
+        .iter()
+        .position(|a| *a == "--append-system-prompt")
+        .expect("missing --append-system-prompt");
+    argv[idx + 1].to_string()
+}
+
+#[test]
+fn test_central_init_dry_run_writes_nothing_and_matches_real_init_prompt() {
+    // Case 1: config_dir does not exist at all
+    let env = BrainCentralTestEnv::new();
+    assert!(!env.config_dir.exists());
+
+    let dry = env.run(&["central", "--init", "--dry-run", "--json"]);
+    assert!(
+        dry.status.success(),
+        "central --init --dry-run failed: {}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    assert!(
+        !env.config_dir.exists(),
+        "central --init --dry-run must not create config_dir"
+    );
+    assert!(
+        !env.data_dir.exists(),
+        "central --init --dry-run must not create data_dir"
+    );
+    let dry_stderr = String::from_utf8_lossy(&dry.stderr);
+    assert!(
+        dry_stderr.contains("--init") && dry_stderr.contains(env.config_dir.to_str().unwrap()),
+        "expected stderr to mention --init and config_dir, got: {dry_stderr}"
+    );
+
+    let dry_json: Value = serde_json::from_slice(&dry.stdout).expect("parse dry-run json");
+    assert_eq!(dry_json["mode"], "herdr-app");
+    assert_eq!(dry_json["cwd"], env.config_dir.to_str().unwrap());
+    assert_eq!(dry_json["dry_run"], true);
+    assert_eq!(dry_json["launched"], false);
+    assert!(dry_json["herdr_payload"].is_object());
+    let dry_keys: std::collections::BTreeSet<&str> = dry_json
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        dry_keys,
+        std::collections::BTreeSet::from([
+            "argv",
+            "cwd",
+            "dry_run",
+            "herdr_payload",
+            "launched",
+            "mode",
+        ])
+    );
+
+    // Same with --here: still writes nothing
+    let dry_here = env.run(&["central", "--init", "--here", "--dry-run", "--json"]);
+    assert!(
+        dry_here.status.success(),
+        "central --init --here --dry-run failed: {}",
+        String::from_utf8_lossy(&dry_here.stderr)
+    );
+    assert!(
+        !env.config_dir.exists(),
+        "central --init --here --dry-run must not create config_dir"
+    );
+    let dry_here_stderr = String::from_utf8_lossy(&dry_here.stderr);
+    assert!(
+        dry_here_stderr.contains("--init")
+            && dry_here_stderr.contains(env.config_dir.to_str().unwrap()),
+        "expected stderr to mention --init and config_dir, got: {dry_here_stderr}"
+    );
+    let dry_here_json: Value =
+        serde_json::from_slice(&dry_here.stdout).expect("parse dry-run --here json");
+    assert_eq!(dry_here_json["mode"], "here");
+    assert!(dry_here_json["herdr_payload"].is_null());
+    assert_eq!(dry_here_json["argv"], dry_json["argv"]);
+
+    // Now perform a real --init launch and compare the resolved plan and system prompt
+    let real = env.run(&["central", "--init", "--json"]);
+    assert!(
+        real.status.success(),
+        "real central --init failed: {}",
+        String::from_utf8_lossy(&real.stderr)
+    );
+    let real_json: Value = serde_json::from_slice(&real.stdout).expect("parse real launch json");
+    assert_eq!(dry_json["argv"], real_json["argv"]);
+    assert_eq!(dry_json["herdr_payload"], real_json["herdr_payload"]);
+    assert_eq!(
+        extract_system_prompt(&dry_json),
+        extract_system_prompt(&real_json)
+    );
+    assert!(extract_system_prompt(&dry_json).contains("## Brain Index"));
+
+    // Once ORCHESTRATOR.md exists, --init --dry-run should not say it would create the brain
+    let after = env.run(&["central", "--init", "--dry-run", "--json"]);
+    assert!(after.status.success());
+    let after_stderr = String::from_utf8_lossy(&after.stderr);
+    assert!(
+        after_stderr.trim().is_empty(),
+        "did not expect init notice when ORCHESTRATOR.md already exists, got: {after_stderr}"
+    );
+
+    // Case 2: config_dir exists with custom config.toml and projects/, but without ORCHESTRATOR.md
+    let partial = BrainCentralTestEnv::new();
+    fs::create_dir_all(partial.config_dir.join("projects")).unwrap();
+    fs::write(
+        partial.config_dir.join("config.toml"),
+        "[central]\nmodel = \"sonnet\"\neffort = \"medium\"\nname = \"AtlasCentral\"\n",
+    )
+    .unwrap();
+    fs::write(
+        partial.config_dir.join("projects/atlas-api.md"),
+        "# atlas-api\n\nService notes.\n",
+    )
+    .unwrap();
+    fs::write(
+        partial.config_dir.join("projects/atlas-api.learnings.md"),
+        "# Learnings\n\n## 2026-01-01 — login-flow (agy/worker)\n\nCheck token TTL.\n",
+    )
+    .unwrap();
+    fs::write(
+        partial.config_dir.join("projects/atlas-api.open.md"),
+        "# Open\n\n- [login-flow] Rotate signing keys\n",
+    )
+    .unwrap();
+
+    let partial_dry = partial.run(&["central", "--init", "--dry-run", "--json"]);
+    assert!(
+        partial_dry.status.success(),
+        "partial central --init --dry-run failed: {}",
+        String::from_utf8_lossy(&partial_dry.stderr)
+    );
+    assert!(
+        !partial.config_dir.join("ORCHESTRATOR.md").exists(),
+        "dry-run must not create ORCHESTRATOR.md in partial brain"
+    );
+    assert!(
+        !partial.config_dir.join("templates").exists(),
+        "dry-run must not create templates/ in partial brain"
+    );
+    let partial_dry_stderr = String::from_utf8_lossy(&partial_dry.stderr);
+    assert!(
+        partial_dry_stderr.contains("--init")
+            && partial_dry_stderr.contains(partial.config_dir.to_str().unwrap()),
+        "expected stderr to mention --init and config_dir, got: {partial_dry_stderr}"
+    );
+    let partial_dry_json: Value =
+        serde_json::from_slice(&partial_dry.stdout).expect("parse partial dry-run json");
+    let partial_prompt = extract_system_prompt(&partial_dry_json);
+    assert!(partial_prompt.contains("atlas-api.md"));
+    assert!(partial_prompt.contains("1 pending learning"));
+    assert!(partial_prompt.contains("1 open item"));
+
+    // Compare against a real --init launch on the same partial brain
+    let partial_real = partial.run(&["central", "--init", "--json"]);
+    assert!(
+        partial_real.status.success(),
+        "partial real central --init failed: {}",
+        String::from_utf8_lossy(&partial_real.stderr)
+    );
+    let partial_real_json: Value =
+        serde_json::from_slice(&partial_real.stdout).expect("parse partial real json");
+    assert_eq!(partial_dry_json["argv"], partial_real_json["argv"]);
+    assert_eq!(
+        partial_dry_json["herdr_payload"],
+        partial_real_json["herdr_payload"]
+    );
+    assert_eq!(partial_prompt, extract_system_prompt(&partial_real_json));
+}
+
+#[test]
+fn test_central_init_dry_run_keeps_symlink_and_type_refusals() {
+    // Symlinked config_dir is refused
+    let sym_cfg_env = BrainCentralTestEnv::new();
+    let outside_dir = sym_cfg_env._root.path().join("outside-cfg");
+    fs::create_dir_all(&outside_dir).unwrap();
+    symlink(&outside_dir, &sym_cfg_env.config_dir).unwrap();
+    let res = sym_cfg_env.run(&["central", "--init", "--dry-run"]);
+    assert!(!res.status.success(), "must refuse symlinked config_dir");
+    assert!(
+        String::from_utf8_lossy(&res.stderr).contains("symlink"),
+        "stderr: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    assert!(!outside_dir.join("ORCHESTRATOR.md").exists());
+
+    // Non-directory config_dir is refused
+    let file_cfg_env = BrainCentralTestEnv::new();
+    fs::write(&file_cfg_env.config_dir, "not a dir").unwrap();
+    let res = file_cfg_env.run(&["central", "--init", "--dry-run"]);
+    assert!(!res.status.success(), "must refuse file config_dir");
+    assert!(
+        String::from_utf8_lossy(&res.stderr).contains("not a directory"),
+        "stderr: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+
+    // Partial config_dir with invalid targets when ORCHESTRATOR.md is missing
+    let env = BrainCentralTestEnv::new();
+    fs::create_dir_all(&env.config_dir).unwrap();
+    let ext_dir = env._root.path().join("ext-dir");
+    let ext_file = env._root.path().join("ext-file");
+    fs::create_dir_all(&ext_dir).unwrap();
+    fs::write(&ext_file, "outside").unwrap();
+
+    // Symlinked projects/
+    symlink(&ext_dir, env.config_dir.join("projects")).unwrap();
+    let res = env.run(&["central", "--init", "--dry-run"]);
+    assert!(!res.status.success(), "must refuse symlinked projects/");
+    assert!(String::from_utf8_lossy(&res.stderr).contains("symlink"));
+    fs::remove_file(env.config_dir.join("projects")).unwrap();
+
+    // Non-directory projects/
+    fs::write(env.config_dir.join("projects"), "not a dir").unwrap();
+    let res = env.run(&["central", "--init", "--dry-run"]);
+    assert!(!res.status.success(), "must refuse file at projects/");
+    assert!(String::from_utf8_lossy(&res.stderr).contains("not a directory"));
+    fs::remove_file(env.config_dir.join("projects")).unwrap();
+
+    // Symlinked templates/
+    symlink(&ext_dir, env.config_dir.join("templates")).unwrap();
+    let res = env.run(&["central", "--init", "--dry-run"]);
+    assert!(!res.status.success(), "must refuse symlinked templates/");
+    assert!(String::from_utf8_lossy(&res.stderr).contains("symlink"));
+    fs::remove_file(env.config_dir.join("templates")).unwrap();
+
+    // Non-directory templates/
+    fs::write(env.config_dir.join("templates"), "not a dir").unwrap();
+    let res = env.run(&["central", "--init", "--dry-run"]);
+    assert!(!res.status.success(), "must refuse file at templates/");
+    assert!(String::from_utf8_lossy(&res.stderr).contains("not a directory"));
+    fs::remove_file(env.config_dir.join("templates")).unwrap();
+
+    // Symlinked config.toml
+    symlink(&ext_file, env.config_dir.join("config.toml")).unwrap();
+    let res = env.run(&["central", "--init", "--dry-run"]);
+    assert!(!res.status.success(), "must refuse symlinked config.toml");
+    assert!(String::from_utf8_lossy(&res.stderr).contains("symlink"));
+    fs::remove_file(env.config_dir.join("config.toml")).unwrap();
+
+    // Directory at config.toml
+    fs::create_dir(env.config_dir.join("config.toml")).unwrap();
+    let res = env.run(&["central", "--init", "--dry-run"]);
+    assert!(
+        !res.status.success(),
+        "must refuse directory at config.toml"
+    );
+    assert!(String::from_utf8_lossy(&res.stderr).contains("not a regular file"));
+    fs::remove_dir(env.config_dir.join("config.toml")).unwrap();
+
+    // Directory at templates/worker.md
+    fs::create_dir_all(env.config_dir.join("templates/worker.md")).unwrap();
+    let res = env.run(&["central", "--init", "--dry-run"]);
+    assert!(
+        !res.status.success(),
+        "must refuse directory at templates/worker.md"
+    );
+    assert!(String::from_utf8_lossy(&res.stderr).contains("not a regular file"));
+    fs::remove_dir_all(env.config_dir.join("templates")).unwrap();
+
+    // Directory at ORCHESTRATOR.md
+    fs::create_dir(env.config_dir.join("ORCHESTRATOR.md")).unwrap();
+    let res = env.run(&["central", "--init", "--dry-run"]);
+    assert!(
+        !res.status.success(),
+        "must refuse directory at ORCHESTRATOR.md"
+    );
+    assert!(String::from_utf8_lossy(&res.stderr).contains("not a regular file"));
+    fs::remove_dir(env.config_dir.join("ORCHESTRATOR.md")).unwrap();
+
+    // Symlink at ORCHESTRATOR.md
+    symlink(&ext_file, env.config_dir.join("ORCHESTRATOR.md")).unwrap();
+    let res = env.run(&["central", "--init", "--dry-run"]);
+    assert!(
+        !res.status.success(),
+        "must refuse symlinked ORCHESTRATOR.md"
+    );
+    assert!(String::from_utf8_lossy(&res.stderr).contains("symlink"));
+    fs::remove_file(env.config_dir.join("ORCHESTRATOR.md")).unwrap();
+
+    // Invalid TOML in config.toml when ORCHESTRATOR.md is missing
+    fs::write(env.config_dir.join("config.toml"), "[central\nbroken =").unwrap();
+    let res = env.run(&["central", "--init", "--dry-run"]);
+    assert!(!res.status.success(), "must refuse broken config.toml");
+    assert!(String::from_utf8_lossy(&res.stderr).contains("config.toml"));
+    assert!(!env.config_dir.join("ORCHESTRATOR.md").exists());
 }
 
 #[test]

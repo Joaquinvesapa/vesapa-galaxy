@@ -354,6 +354,74 @@ pub fn init_brain(paths: &Paths, force: bool) -> Result<BrainInitResult> {
     })
 }
 
+/// Validates every path that `init_brain` would create or touch, without writing anything.
+pub fn check_init_targets(paths: &Paths) -> Result<()> {
+    match fs::symlink_metadata(&paths.config_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!(
+                    "refusing to use symlinked config directory: {}",
+                    paths.config_dir.display()
+                );
+            }
+            if !meta.is_dir() {
+                bail!(
+                    "config path exists and is not a directory: {}",
+                    paths.config_dir.display()
+                );
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!(
+                    "failed to inspect config directory {}",
+                    paths.config_dir.display()
+                )
+            });
+        }
+    }
+
+    for (dir, label) in [
+        (paths.projects_dir(), "projects"),
+        (paths.templates_dir(), "templates"),
+    ] {
+        match fs::symlink_metadata(&dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    bail!(
+                        "refusing to use symlinked {label} directory: {}",
+                        dir.display()
+                    );
+                }
+                if !meta.is_dir() {
+                    bail!(
+                        "{label} path exists and is not a directory: {}",
+                        dir.display()
+                    );
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!("failed to inspect {label} directory {}", dir.display())
+                });
+            }
+        }
+    }
+
+    for path in [
+        paths.config_file(),
+        paths.orchestrator_md(),
+        paths.templates_dir().join("worker.md"),
+        paths.templates_dir().join("sub-orchestrator.md"),
+    ] {
+        validate_managed_target(&path)?;
+    }
+
+    Ok(())
+}
+
 /// Scaffolds `projects/<name>.{md,learnings.md,open.md}` in the brain.
 pub fn add_project(
     paths: &Paths,
