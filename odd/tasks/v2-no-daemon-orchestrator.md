@@ -1,4 +1,7 @@
 # vesapa-galaxy v2: No-Daemon Orchestrator of Orchestrators (Claude + hc + agy)
+
+Status: **done** (2026-12-21). T0 to T6 are built; T7, which was optional, was dropped by the user.
+
 Branch: `main` (archived v1 at tag `v1-daemon-archive` @ `7240759`) | Delivery: phased work-unit commits on feature branches / main per user direction, no push/PR without approval
 
 ## Specs
@@ -20,7 +23,7 @@ Branch: `main` (archived v1 at tag `v1-daemon-archive` @ `7240759`) | Delivery: 
 - [x] **T4** (S2, S3, S6) — Implement `vesapa-galaxy spawn` (git worktree `orq/<slug>`, `runs/<slug>/tmp/`, `worker` & `sub-orchestrator` prompt templates, account selection, `hc run --bg` with `--label` metadata, auto-confirm `agy` trust prompt) + tests. Commit `13cd3d5`.
 - [x] **T5** (S2, S3, S6) — Implement `vesapa-galaxy ls | status | read | send | close` (querying `hc ls --json` labels, dirty-worktree guard, `tmp/` symlink-safe pruning, idempotent `learnings.md` append to `<config_dir>/projects/<repo>.learnings.md`, `hc kill`/`rm` + worktree removal, branch preservation) + tests + independent verification (`S2`/`S3`/`S6`: `met`). Commits `67931f2`, `2cb8f1d`.
 - [x] **T6** (S1, S2, S3, S4) — Implement `vesapa-galaxy brain init | add-project | status` and `vesapa-galaxy central` (`~/.config/vesapa-galaxy/ORCHESTRATOR.md`, `projects/*.md`, `*.learnings.md`, `*.open.md`, launching native Claude Code Opus 5.5 in `herdr-app` / `--here`) + tests + independent verification (`S1`–`S4`: `met`). Commits `0993d10`, `c807168`.
-- [ ] **T7** (S2, S6, Optional Phase 4) — Lightweight `herdr-app` status dashboard mod (reads `vesapa-galaxy ls --json` + `accounts usage --json`, triggers `terminal.peek` / `terminal.keep` / `close`, no custom chat UI).
+- **T7** (S2, S6, Optional Phase 4) — **Dropped** (user decision, 2026-12-21), not built: lightweight `herdr-app` status dashboard mod (reads `vesapa-galaxy ls --json` + `accounts usage --json`, triggers `terminal.peek` / `terminal.keep` / `close`, no custom chat UI).
 
 ## Log
 
