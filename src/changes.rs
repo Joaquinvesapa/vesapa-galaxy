@@ -147,6 +147,9 @@ pub(crate) fn inspect(
                 side.add(&path, &skip_marks(&path, text));
             }
         }
+        if manifest || is_automation(&path) && !is_ci(&path) {
+            changes.runner.get_or_insert_with(|| path.clone());
+        }
         if status != 'D' && !is_test {
             changes.other_files.push(path.clone());
         }
@@ -155,15 +158,6 @@ pub(crate) fn inspect(
         }
         changes.files.push(path);
     }
-    changes.runner = changes
-        .findings
-        .iter()
-        .find(|finding| match finding.kind {
-            FindingKind::NewDependency => true,
-            FindingKind::AutomationChange => !is_ci(&finding.path),
-            _ => false,
-        })
-        .map(|finding| finding.path.clone());
     // Compared across files, so that moving a test to another file is not losing it
     let [old_tests, new_tests] = &tests;
     let [old_skips, new_skips] = &skips;
@@ -320,8 +314,25 @@ fn is_automation(path: &str) -> bool {
         || path == ".cargo/config.toml"
         || matches!(
             file_name(path),
-            "Makefile" | "makefile" | "justfile" | "Taskfile.yml" | "tox.ini" | "pytest.ini"
+            "Makefile"
+                | "makefile"
+                | "GNUmakefile"
+                | "Rakefile"
+                | "justfile"
+                | "Taskfile.yml"
+                | "tox.ini"
+                | "pytest.ini"
         )
+}
+
+/// A program that others call, so a command may use it without naming it.
+pub(crate) fn is_script(path: &str) -> bool {
+    matches!(extension(path), "sh" | "bash" | "zsh" | "fish" | "ps1")
+        || path
+            .split('/')
+            .rev()
+            .skip(1)
+            .any(|part| matches!(part, "scripts" | "script" | "bin" | "tools"))
 }
 
 fn is_ci(path: &str) -> bool {
@@ -648,7 +659,7 @@ fn skip_marks(path: &str, text: &str) -> Vec<String> {
             "pytestmark",
         ],
         "go" => &["t.Skip", "s.T().Skip", "suite.T().Skip"],
-        "cs" => &["[Ignore", "[Explicit", "Assert.Ignore("],
+        "cs" => &["Assert.Ignore("],
         "dart" => &["@Skip"],
         "java" | "kt" => &["@Disabled", "@Ignore"],
         "php" => &["$this->markTestSkipped"],
@@ -663,12 +674,17 @@ fn skip_marks(path: &str, text: &str) -> Vec<String> {
             // `[Test, Ignore("x")]`, `[Fact(Skip = "x")]`
             "cs" => {
                 line.starts_with('[')
-                    && ["Ignore", "Skip ", "Skip="]
-                        .iter()
-                        .any(|m| line.contains(m))
+                    && (line.contains("Skip =")
+                        || line.contains("Skip=")
+                        || line
+                            .split(|c: char| !c.is_alphanumeric())
+                            .any(|word| matches!(word, "Ignore" | "Explicit")))
             }
-            // `}, skip: true);`
-            "dart" => line.contains("skip:"),
+            // `}, skip: true);` or its reason, and not `fetch(skip: 10)`
+            "dart" => line.split("skip:").skip(1).any(|value| {
+                let value = value.trim_start();
+                value.starts_with("true") || value.starts_with(['\'', '"'])
+            }),
             _ => false,
         } || is_javascript(path)
             && ["it", "test", "describe", "suite", "context"]
@@ -785,7 +801,13 @@ mod tests {
         ] {
             assert_eq!(skip_marks(path, text).len(), 1, "{path}: {text}");
         }
-        assert!(skip_marks("A.cs", "var x = items.Skip(1);").is_empty());
+        for (path, text) in [
+            ("A.cs", "var x = items.Skip(1);"),
+            ("A.cs", "[TestCase(StringComparison.OrdinalIgnoreCase)]"),
+            ("a.dart", "repo.fetch(skip: 10, take: 5);"),
+        ] {
+            assert!(skip_marks(path, text).is_empty(), "{path}: {text}");
+        }
     }
 
     #[test]

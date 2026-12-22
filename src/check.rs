@@ -346,6 +346,11 @@ impl Runner<'_> {
         for run in commands {
             let why = if let Some(file) = other_files.iter().find(|file| names_file(run, file)) {
                 format!("it uses {file}, which changed and is not recognized as a test")
+            } else if let Some(file) = other_files
+                .iter()
+                .find(|file| changes::is_script(file) && !names_test(run))
+            {
+                format!("{file} changed too, and it may be what runs the tests")
             } else if !runs_tests(run) {
                 "it is not recognized as a command that runs tests".to_string()
             } else {
@@ -441,9 +446,14 @@ fn runs_tests(command: &str) -> bool {
                             | "ctest"
                     )
                 )
-                || word.contains(['/', '.']) && changes::is_test_path(word)
         })
-    })
+    }) || names_test(command)
+}
+
+fn names_test(command: &str) -> bool {
+    words(command)
+        .flatten()
+        .any(|word| word.contains(['/', '.']) && changes::is_test_path(word))
 }
 
 /// A copy of the repository for one check at a time. It is a clone and not a worktree, so a

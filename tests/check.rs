@@ -810,47 +810,72 @@ fn test_submodules_of_the_setup_work_and_start_clean() {
 }
 
 #[test]
-fn test_command_that_the_branch_adds_is_not_tried_on_the_old_code() {
-    let env = Env::new(
-        CONFIG,
-        &contract()
-            .replace("sh tests/session.sh", "make test")
-            .replace("\"tests/\"", "\"tests/\", \"Makefile\""),
-    );
-    // Not the real one, which may not be installed
-    let bin = env.root.path().join("bin");
-    fs::create_dir_all(&bin).unwrap();
-    let made = Command::new("sh")
-        .args(["-c", "printf '#!/bin/sh\\ntest -f Makefile || exit 2\\nsh tests/session.sh\\n' > \"$1\" && chmod 755 \"$1\"", "sh"])
-        .arg(bin.join("make"))
-        .status()
-        .unwrap();
-    assert!(made.success());
-    env.work(&[
-        ("Makefile", Some("test:\n\tsh tests/session.sh\n")),
-        ("tests/session.sh", Some("true\n")),
-    ]);
-    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
-    let out = env
-        .command(&["check", "kid", "--task-ref", "login-flow", "--json"])
-        .env("PATH", path)
-        .output()
-        .unwrap();
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(item(&report, "C1")["status"], "needs-review", "{report:#}");
-    env.ok(
-        &[
-            "task",
-            "approve",
-            "login-flow",
-            "--run",
-            "kid",
-            "--accept",
-            "E1",
-            "--quote",
-            "dale",
-        ],
-        true,
-    );
-    assert_eq!(env.status()["state"], "needs-review");
+fn test_change_in_what_runs_the_tests_needs_a_review() {
+    // Each stand-in fails without what the branch adds, like the real program
+    for (run, file, text) in [
+        ("make test", "Makefile", "test:\n"),
+        ("make test", "GNUmakefile", "test:\n"),
+        ("npm test", "scripts/v.sh", "true\n"),
+        (
+            "npm run test:day",
+            "package.json",
+            "{\"scripts\":{\"test:day\":\"x\"}}",
+        ),
+        (
+            "cargo test --features day",
+            "Cargo.toml",
+            "[features]\nday = []\n",
+        ),
+    ] {
+        let env = Env::new(
+            CONFIG,
+            &contract()
+                .replace("sh tests/session.sh", run)
+                .replace("\"tests/\"", &format!("\"tests/\", \"{file}\"")),
+        );
+        let bin = env.root.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        // Written by another process, so that no test of this one keeps it open
+        let made = Command::new("sh")
+            .args([
+                "-c",
+                "printf '%s\\n' '#!/bin/sh' \"test -f $2\" > \"$1\" && chmod 755 \"$1\"",
+                "sh",
+            ])
+            .arg(bin.join(run.split(' ').next().unwrap()))
+            .arg(file)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        env.work(&[(file, Some(text)), ("tests/session.sh", Some("true\n"))]);
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        let out = env
+            .command(&["check", "kid", "--task-ref", "login-flow", "--json"])
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            item(&report, "C1")["status"],
+            "needs-review",
+            "{run}: {report:#}"
+        );
+        if !findings(&report).is_empty() {
+            env.ok(
+                &[
+                    "task",
+                    "approve",
+                    "login-flow",
+                    "--run",
+                    "kid",
+                    "--accept",
+                    "E1",
+                    "--quote",
+                    "dale",
+                ],
+                true,
+            );
+        }
+        assert_eq!(env.status()["state"], "needs-review", "{run}");
+    }
 }
