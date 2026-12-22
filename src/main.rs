@@ -5,10 +5,12 @@ use std::process::ExitCode;
 use vesapa_galaxy::accounts;
 use vesapa_galaxy::brain::{self, BrainAddProjectArgs, BrainInitArgs, BrainStatusArgs};
 use vesapa_galaxy::central::{self, CentralArgs};
+use vesapa_galaxy::check::{self, CheckArgs};
 use vesapa_galaxy::hc::HcClient;
 use vesapa_galaxy::lifecycle::{self, CloseArgs, LsArgs, ReadArgs, SendArgs, StatusArgs};
 use vesapa_galaxy::map::{self, MapArgs};
 use vesapa_galaxy::paths::Paths;
+use vesapa_galaxy::proof::{self, ProofState};
 use vesapa_galaxy::spawn::{self, SpawnArgs};
 use vesapa_galaxy::tasks::{self, TaskAction, TaskOutput};
 
@@ -62,6 +64,8 @@ enum Commands {
         #[command(subcommand)]
         action: TaskAction,
     },
+    /// Prove what a run did: run its criteria on its commit, in a clean copy (code 0 only if proven)
+    Check(CheckArgs),
     /// Open the live orchestration map window (or print state with `--json`)
     Map(Box<MapArgs>),
 }
@@ -169,6 +173,7 @@ fn run() -> Result<ExitCode> {
             handle_task(&paths, action)?;
             Ok(ExitCode::SUCCESS)
         }
+        Commands::Check(args) => handle_check(&paths, args),
         Commands::Map(args) => {
             handle_map(&paths, *args)?;
             Ok(ExitCode::SUCCESS)
@@ -301,6 +306,19 @@ fn handle_task(paths: &Paths, action: TaskAction) -> Result<()> {
             Ok(())
         }
     }
+}
+
+fn handle_check(paths: &Paths, args: CheckArgs) -> Result<ExitCode> {
+    let report = check::check_run(paths, &args)?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print!("{}", proof::format_proof(&report));
+    }
+    Ok(match report.state {
+        ProofState::Proven => ExitCode::SUCCESS,
+        _ => ExitCode::FAILURE,
+    })
 }
 
 fn handle_map(paths: &Paths, args: MapArgs) -> Result<()> {

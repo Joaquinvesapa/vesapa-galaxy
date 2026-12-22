@@ -1,6 +1,6 @@
 # Task log, proof and landing for vesapa-galaxy
 
-Status: **approved** (2026-12-22), P1 done on `feat/task-log`. Written against `f713ac5`.
+Status: **approved** (2026-12-22), P1 and P2 done on `feat/task-log`. Written against `f713ac5`.
 
 ## Goal
 
@@ -136,7 +136,7 @@ Built with today's process. The block is turned on only at the end, all at once.
 
 - [x] **P1. Log.** New `src/tasks.rs`: format, `task` commands, approval, commits, archive. Files: `src/main.rs`, `src/paths.rs`, `tests/tasks.rs`.
   Done when a log survives closing its worktree, and a file with a mistake is refused with the line.
-- [ ] **P2. Proof.** New `src/check.rs`. Files: `src/worktree.rs`, `tests/check.rs`.
+- [x] **P2. Proof.** New `src/check.rs`, `src/proof.rs`, `src/changes.rs`. Files: `src/tasks.rs`, `tests/check.rs`.
   Done when a false "tests pass" report, an extra file and a useless test are each detected.
 - [ ] **P3. Worker and verifier.** `--task-ref`, generated prompts, permission rules, verdict, comparison, two rounds. Files: `src/spawn.rs`, `src/lifecycle.rs`, `src/guard.rs`.
   Done when a verifier that edits code gets its verdict voided, with `claude` and with `agy`.
@@ -173,3 +173,10 @@ part of option 20A and was not answered separately).
 - **D1**, how the user approves: in the chat, and Central records the quote. The alternative, a command typed by the user, was not chosen. Known limit: an
   agent that is not a run can write a quote that is not true, so the quote stays visible in the log.
 - **L2** (2026-12-22, P1 done): `task new`, `approve`, `status` and `done`. They keep the log and do not prove anything yet. `galaxy/config.toml` moves to P2, its first use.
+- **L3** (2026-12-22, approval to start P2): "Bien si mandale nomas".
+- **D2**, one approval for each thing: extra files and other findings get an ID (`E1`), and `task approve --run <run> --accept E1` records the quote. The approval of a file
+  lasts for that run; the one of a `human` criterion, only for the commit that the user saw.
+- **D3**, what stays between checks: only the patterns in `keep`. Reusing every ignored file would be faster, but something old could make a test pass.
+- **D4**, the copy is a clone without remotes instead of a worktree, so that a command cannot move the branches of the user.
+- **Known limits of P2**: a failure on the old code may be a compilation error, which does not prove that the test is good. Central can change `galaxy/config.toml` with a
+  commit and nobody asks the user; it stays in the history. Tests are recognized by their usual names.

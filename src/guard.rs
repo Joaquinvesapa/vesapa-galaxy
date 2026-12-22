@@ -151,6 +151,18 @@ pub(crate) fn lock_file(path: &Path) -> Result<File> {
     Ok(file)
 }
 
+/// `None` when somebody else has the lock on `path`.
+pub(crate) fn try_lock_file(path: &Path) -> Result<Option<File>> {
+    let file = open_lock_file(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(err)) => {
+            Err(err).with_context(|| format!("failed to lock {}", path.display()))
+        }
+    }
+}
+
 /// The lock of one run. `close` holds it exclusively; `spawn` holds its parent's (shared, so a
 /// leader may spawn several children at once) and the new run's own.
 pub(crate) struct RunLock {

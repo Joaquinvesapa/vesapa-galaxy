@@ -6,6 +6,7 @@
 use crate::guard::{self, Caller};
 use crate::hc::HcClient;
 use crate::paths::{Paths, validate_slug};
+use crate::proof::{self, Accepted, ItemStatus, ProjectConfig, Proof, ProofReport, ProofState};
 use crate::spawn::{ensure_private_dir, resolve_repo, utc_now_rfc3339, write_file_atomic_0600};
 use crate::worktree::{canonical, git_stdout};
 use anyhow::{Context, Result, bail};
@@ -70,6 +71,12 @@ pub struct TaskApproveArgs {
     /// The user's approval, in their own words
     #[arg(long)]
     pub quote: Option<String>,
+    /// Approve something that the last check of this run left waiting for the user
+    #[arg(long, requires = "accept")]
+    pub run: Option<String>,
+    /// What the user approves of that check, such as `E1` or `C3` (repeatable)
+    #[arg(long, requires = "run")]
+    pub accept: Vec<String>,
     /// Output structured JSON
     #[arg(long)]
     pub json: bool,
@@ -174,10 +181,13 @@ pub struct Contract {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Approval {
+pub(crate) struct Approval {
     approved_at: String,
     quote: Option<String>,
-    contract: Contract,
+    pub(crate) contract: Contract,
+    /// Extra files and other things of a check.
+    #[serde(default)]
+    accepted: Vec<Accepted>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -191,7 +201,7 @@ pub enum TaskState {
 }
 
 impl TaskState {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Draft => "draft",
             Self::Approved => "approved",
@@ -212,24 +222,29 @@ pub struct TaskOutput {
     pub commit: Option<String>,
     #[serde(flatten)]
     pub contract: Contract,
+    /// What was proven by each run, for an open task.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub proofs: Vec<ProofReport>,
 }
 
 /// Where the logs of one repository are.
-struct TaskRepo {
+pub(crate) struct TaskRepo {
     root: PathBuf,
-    /// `<data_dir>/tasks/<repo>-<hash of its path>`
+    /// `<repo>-<hash of its path>`
+    key: String,
+    /// `<data_dir>/tasks/<key>`
     state_dir: PathBuf,
     private_dir: PathBuf,
 }
 
-struct FoundLog {
+pub(crate) struct FoundLog {
     file: PathBuf,
-    private: bool,
+    pub(crate) private: bool,
     archived: bool,
 }
 
 impl TaskRepo {
-    fn resolve(paths: &Paths, repo: &Path) -> Result<Self> {
+    pub(crate) fn resolve(paths: &Paths, repo: &Path) -> Result<Self> {
         let ctx = resolve_repo(repo)?;
         if ctx.repo_root == ctx.source_root && ctx.is_linked_worktree() {
             bail!(
@@ -243,6 +258,7 @@ impl TaskRepo {
             root,
             state_dir: paths.tasks_state_dir().join(&key),
             private_dir: paths.private_tasks_dir().join(&key),
+            key,
         })
     }
 
@@ -264,7 +280,7 @@ impl TaskRepo {
     }
 
     /// Only one command at a time writes the logs of a repository.
-    fn lock(&self, paths: &Paths) -> Result<File> {
+    pub(crate) fn lock(&self, paths: &Paths) -> Result<File> {
         fs::create_dir_all(&paths.data_dir)
             .with_context(|| format!("failed to create {}", paths.data_dir.display()))?;
         ensure_private_dir(&paths.tasks_state_dir())?;
@@ -289,7 +305,7 @@ impl TaskRepo {
         Ok(None)
     }
 
-    fn find_open(&self, name: &str) -> Result<FoundLog> {
+    pub(crate) fn find_open(&self, name: &str) -> Result<FoundLog> {
         validate_slug(name)?;
         match self.find(name)? {
             Some(found) if !found.archived => Ok(found),
@@ -301,7 +317,7 @@ impl TaskRepo {
         }
     }
 
-    fn approval(&self, name: &str) -> Result<Option<Approval>> {
+    pub(crate) fn approval(&self, name: &str) -> Result<Option<Approval>> {
         let file = self.approval_file(name);
         if !exists_without_links(&self.state_dir, &file)? {
             return Ok(None);
@@ -320,7 +336,7 @@ impl TaskRepo {
         })
     }
 
-    fn output(&self, found: &FoundLog, commit: Option<String>) -> Result<TaskOutput> {
+    pub(crate) fn output(&self, found: &FoundLog, commit: Option<String>) -> Result<TaskOutput> {
         let contract = read_log(&found.file)?.1;
         let state = if found.archived {
             TaskState::Archived
@@ -332,8 +348,120 @@ impl TaskRepo {
             file: found.file.clone(),
             private: found.private,
             commit,
+            proofs: if found.archived {
+                Vec::new()
+            } else {
+                self.reports(&contract.task, found.private)?
+            },
             contract,
         })
+    }
+
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub(crate) fn key(&self) -> &str {
+        &self.key
+    }
+
+    pub(crate) fn config_name(&self, private: bool) -> String {
+        if private {
+            self.private_dir.join("config.toml").display().to_string()
+        } else {
+            "galaxy/config.toml".to_string()
+        }
+    }
+
+    /// How the project is checked. In the repository only what is committed counts, so that a
+    /// change of the rules is always in its history.
+    pub(crate) fn config(&self, private: bool) -> Result<Option<ProjectConfig>> {
+        let name = self.config_name(private);
+        let text = if private {
+            let file = self.private_dir.join("config.toml");
+            if !exists_without_links(&self.private_dir, &file)? {
+                return Ok(None);
+            }
+            fs::read_to_string(&file).with_context(|| format!("failed to read {name}"))?
+        } else {
+            let listed = git_stdout(&self.root, &["ls-tree", "-z", "--full-tree", "HEAD", &name])?;
+            if listed.is_empty() {
+                return Ok(None);
+            }
+            let raw = git_stdout(&self.root, &["cat-file", "blob", &format!("HEAD:{name}")])?;
+            String::from_utf8(raw).with_context(|| format!("{name} is not UTF-8"))?
+        };
+        ProjectConfig::parse(&name, &text).map(Some)
+    }
+
+    pub(crate) fn proofs_dir(&self, task: &str) -> PathBuf {
+        self.state_dir.join(task)
+    }
+
+    pub(crate) fn proof_dir(&self, task: &str, run: &str) -> PathBuf {
+        self.proofs_dir(task).join(run)
+    }
+
+    pub(crate) fn proof(&self, task: &str, run: &str) -> Result<Option<Proof>> {
+        let file = proof::proof_file(&self.proof_dir(task, run));
+        if !exists_without_links(&self.state_dir, &file)? {
+            return Ok(None);
+        }
+        let raw = fs::read(&file).with_context(|| format!("failed to read {}", file.display()))?;
+        serde_json::from_slice(&raw)
+            .map(Some)
+            .with_context(|| format!("failed to parse {}", file.display()))
+    }
+
+    pub(crate) fn save_proof(&self, task: &str, proof: &Proof) -> Result<()> {
+        write_file_atomic_0600(
+            &proof::proof_file(&self.proof_dir(task, &proof.run)),
+            &serde_json::to_vec_pretty(proof)?,
+        )
+    }
+
+    /// What `proof` is worth now, or `None` if the task has no approved criteria.
+    pub(crate) fn report(
+        &self,
+        task: &str,
+        proof: &Proof,
+        private: bool,
+    ) -> Result<Option<ProofReport>> {
+        let Some(approval) = self.approval(task)? else {
+            return Ok(None);
+        };
+        let branch = format!("refs/heads/{}", proof.branch);
+        // A branch that is gone was landed or thrown away: it has no newer commits
+        let commit = crate::worktree::resolve_commit(&self.root, &branch).ok();
+        Ok(Some(proof::evaluate(
+            &approval.contract,
+            &approval.accepted,
+            self.config(private)?.as_ref(),
+            commit.as_deref(),
+            proof,
+        )))
+    }
+
+    fn reports(&self, task: &str, private: bool) -> Result<Vec<ProofReport>> {
+        let folder = self.proofs_dir(task);
+        if !exists_without_links(&self.state_dir, &folder)? {
+            return Ok(Vec::new());
+        }
+        let mut reports = Vec::new();
+        for entry in
+            fs::read_dir(&folder).with_context(|| format!("failed to read {}", folder.display()))?
+        {
+            let entry = entry.with_context(|| format!("failed to read {}", folder.display()))?;
+            let name = entry.file_name();
+            let Some(run) = name.to_str().filter(|name| validate_slug(name).is_ok()) else {
+                continue;
+            };
+            if let Some(proof) = self.proof(task, run)? {
+                reports.extend(self.report(task, &proof, private)?);
+            }
+        }
+        reports.sort_by(|a, b| a.checked_at.cmp(&b.checked_at));
+        Ok(reports)
     }
 
     fn check_can_commit(&self) -> Result<()> {
@@ -415,6 +543,12 @@ pub fn new_task(paths: &Paths, args: &TaskNewArgs) -> Result<TaskOutput> {
         }
         _ => {}
     }
+    match fs::remove_dir_all(repo.proofs_dir(&args.name)) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => {
+            return Err(err).context("failed to remove an old proof");
+        }
+        _ => {}
+    }
     write_log(&file, &text)?;
     repo.output(
         &FoundLog {
@@ -440,6 +574,21 @@ pub fn approve_task(paths: &Paths, args: &TaskApproveArgs) -> Result<TaskOutput>
         .map(one_line)
         .filter(|quote| !quote.is_empty());
     let previous = repo.approval(&args.name)?;
+    if let Some(run) = &args.run {
+        let quote = quote.with_context(|| {
+            format!("what a check left waiting needs the user's answer: pass it with --quote (task '{}')", args.name)
+        })?;
+        return accept_items(
+            &repo,
+            &found,
+            &text,
+            &contract,
+            previous,
+            run,
+            &args.accept,
+            quote,
+        );
+    }
     let mut entry = match &previous {
         None => {
             if quote.is_none() && (contract.size != TaskSize::Small || !contract.risk.is_empty()) {
@@ -472,30 +621,115 @@ pub fn approve_task(paths: &Paths, args: &TaskApproveArgs) -> Result<TaskOutput>
         approved_at: utc_now_rfc3339(),
         quote,
         contract,
+        accepted: previous.map(|p| p.accepted).unwrap_or_default(),
     };
-    let updated = add_log_entry(&text, &approval.approved_at, &entry);
+    let message = format!("docs(galaxy): approve the criteria of {}", args.name);
+    let when = approval.approved_at.clone();
+    save_approval(&repo, &found, &text, &approval, (&when, &entry), &message)
+}
 
+/// Writes `entry` in the log, commits it and saves `approval`.
+fn save_approval(
+    repo: &TaskRepo,
+    found: &FoundLog,
+    text: &str,
+    approval: &Approval,
+    (when, entry): (&str, &str),
+    message: &str,
+) -> Result<TaskOutput> {
+    let updated = add_log_entry(text, when, entry);
     let commit = if found.private {
         write_log(&found.file, &updated)?;
         None
     } else {
         repo.check_can_commit()?;
         write_log(&found.file, &updated)?;
-        let message = format!("docs(galaxy): approve the criteria of {}", args.name);
-        match repo.commit(&[&found.file], &message) {
+        match repo.commit(&[&found.file], message) {
             Ok(commit) => Some(commit),
             Err(err) => {
-                write_log(&found.file, &text)?;
-                return Err(err).context("the task was not approved");
+                write_log(&found.file, text)?;
+                return Err(err).context("nothing was approved");
             }
         }
     };
     write_file_atomic_0600(
-        &repo.approval_file(&args.name),
-        &serde_json::to_vec_pretty(&approval)?,
+        &repo.approval_file(&approval.contract.task),
+        &serde_json::to_vec_pretty(approval)?,
     )
     .context("the log was written but its approval was not saved; approve it again")?;
-    repo.output(&found, commit)
+    repo.output(found, commit)
+}
+
+/// Approves `ids`, which the last check of `run` left waiting for the user.
+#[allow(clippy::too_many_arguments)]
+fn accept_items(
+    repo: &TaskRepo,
+    found: &FoundLog,
+    text: &str,
+    contract: &Contract,
+    approval: Option<Approval>,
+    run: &str,
+    ids: &[String],
+    quote: String,
+) -> Result<TaskOutput> {
+    let task = &contract.task;
+    let mut approval = approval
+        .filter(|approval| approval.contract == *contract)
+        .with_context(|| format!("approve the criteria of '{task}' first, without --run"))?;
+    validate_slug(run)?;
+    let proof = repo
+        .proof(task, run)?
+        .with_context(|| format!("run '{run}' has no check for '{task}'"))?;
+    let report = repo
+        .report(task, &proof, found.private)?
+        .context("the task has no approval")?;
+    if report.state == ProofState::Expired {
+        bail!(
+            "the check of '{run}' expired, so the user has not seen the current result: run `vesapa-galaxy check {run} --task-ref {task}` again"
+        );
+    }
+    let when = utc_now_rfc3339();
+    let mut accepted = Vec::new();
+    for id in ids {
+        let item = report
+            .items
+            .iter()
+            .find(|item| item.id == *id && item.status == ItemStatus::WaitsForUser)
+            .with_context(|| {
+                format!("'{id}' is not waiting for the user in the check of '{run}'")
+            })?;
+        accepted.push(format!("{id} {}", one_line(&item.text)));
+        let finding = id
+            .strip_prefix('E')
+            .and_then(|number| number.parse::<usize>().ok())
+            .and_then(|number| proof.findings.get(number.checked_sub(1)?));
+        approval.accepted.push(match finding {
+            Some(finding) => Accepted::Finding {
+                run: run.to_string(),
+                finding: finding.clone(),
+                quote: quote.clone(),
+                accepted_at: when.clone(),
+            },
+            None => Accepted::Criterion {
+                criterion: contract
+                    .criteria
+                    .iter()
+                    .find(|criterion| criterion.id == *id)
+                    .with_context(|| format!("'{id}' is not a criterion of '{task}'"))?
+                    .clone(),
+                commit: proof.commit.clone(),
+                quote: quote.clone(),
+                accepted_at: when.clone(),
+            },
+        });
+    }
+    let entry = format!(
+        "accepted in run `{run}`, commit `{}`: {}. User: \"{quote}\"",
+        proof::short(&proof.commit),
+        accepted.join("; ")
+    );
+    let message = format!("docs(galaxy): record what was accepted in {task}");
+    save_approval(repo, found, text, &approval, (&when, &entry), &message)
 }
 
 pub fn task_status(paths: &Paths, args: &TaskStatusArgs) -> Result<Vec<TaskOutput>> {
@@ -565,10 +799,11 @@ pub fn finish_task(paths: &Paths, args: &TaskDoneArgs) -> Result<TaskOutput> {
     if !found.private {
         repo.check_can_commit()?;
     }
+    let reports = repo.reports(&args.name, found.private)?;
     let updated = add_log_entry(
-        &text,
+        &fill_proof(&text, &proof::render_section(&reports)),
         &utc_now_rfc3339(),
-        "archived. Nothing here was proven by vesapa-galaxy",
+        &describe_end(&contract, &reports),
     );
     write_log(&target.file, &updated)?;
     fs::remove_file(&found.file)
@@ -612,6 +847,9 @@ pub fn format_task(output: &TaskOutput) -> String {
     for slice in &contract.slices {
         let _ = writeln!(out, "  {}  covers {}", slice.id, slice.covers.join(", "));
     }
+    for report in &output.proofs {
+        let _ = write!(out, "\n{}", proof::format_proof(report));
+    }
     out
 }
 
@@ -633,7 +871,7 @@ pub fn format_task_table(outputs: &[TaskOutput]) -> String {
 }
 
 /// Runs do their part of a task; its log belongs to Central and the user.
-fn refuse_runs(hc_bin: &str, action: &str) -> Result<()> {
+pub(crate) fn refuse_runs(hc_bin: &str, action: &str) -> Result<()> {
     if let Caller::Run(run) = guard::resolve_caller(&HcClient::new(hc_bin.to_string()))? {
         bail!(
             "refusing to {action}: this terminal is the run '{}', and only Central or the user may do it",
@@ -815,8 +1053,10 @@ fn is_numbered(id: &str, letter: char) -> bool {
     })
 }
 
-fn is_inside_repo(path: &str) -> bool {
+/// Also for patterns such as `src/**/*.rs`. Git gives a meaning to `:` at the start.
+pub(crate) fn is_inside_repo(path: &str) -> bool {
     !path.trim().is_empty()
+        && !path.starts_with(':')
         && Path::new(path)
             .components()
             .all(|part| matches!(part, Component::Normal(_)))
@@ -948,8 +1188,49 @@ fn add_log_entry(text: &str, when: &str, entry: &str) -> String {
     format!("{before}\n{entries}{gap}- **L{number}** ({when}): {entry}\n{after}")
 }
 
+/// Writes `section` as the whole `## Proof`, which only this program writes.
+fn fill_proof(text: &str, section: &str) -> String {
+    let heading = "\n## Proof\n";
+    if section.is_empty() {
+        return text.to_string();
+    }
+    match text.find(heading) {
+        Some(start) => {
+            let (before, rest) = text.split_at(start + heading.len());
+            let end = rest.find("\n## ").unwrap_or(rest.len());
+            format!("{before}\n{section}{}", &rest[end..])
+        }
+        None => format!("{}\n{heading}\n{section}", text.trim_end()),
+    }
+}
+
+/// What the end of a log says about its criteria.
+fn describe_end(contract: &Contract, reports: &[ProofReport]) -> String {
+    let proven = |id: &str| {
+        reports
+            .iter()
+            .filter(|report| !matches!(report.state, ProofState::Failed | ProofState::Expired))
+            .flat_map(|report| &report.items)
+            .any(|item| item.id == id && item.status == ItemStatus::Passed)
+    };
+    let (yes, no): (Vec<&str>, Vec<&str>) = contract
+        .criteria
+        .iter()
+        .map(|criterion| criterion.id.as_str())
+        .partition(|id| proven(id));
+    match (yes.is_empty(), no.is_empty()) {
+        (true, _) => "archived. Nothing here was proven by vesapa-galaxy".to_string(),
+        (false, true) => format!("archived. Passed in vesapa-galaxy: {}", yes.join(", ")),
+        (false, false) => format!(
+            "archived. Passed in vesapa-galaxy: {}. Not proven: {}",
+            yes.join(", "),
+            no.join(", ")
+        ),
+    }
+}
+
 /// FNV-1a, because the hashes of the standard library may change between versions.
-fn fnv1a(path: &Path) -> u64 {
+pub(crate) fn fnv1a(path: &Path) -> u64 {
     use std::os::unix::ffi::OsStrExt;
     path.as_os_str()
         .as_bytes()
@@ -983,7 +1264,7 @@ mod tests {
         for good in ["src/a.rs", "docs"] {
             assert!(is_inside_repo(good), "{good}");
         }
-        for bad in ["", "/etc/passwd", "../x", "a/../../x"] {
+        for bad in ["", "/etc/passwd", "../x", "a/../../x", ":!src"] {
             assert!(!is_inside_repo(bad), "{bad}");
         }
     }

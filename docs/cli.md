@@ -16,6 +16,7 @@ The examples use invented names. In the JSON outputs, the paths are shortened: `
 | [`send`](#send) | Sends a message to a run |
 | [`close`](#close) | Ends a run and cleans up |
 | [`task`](#task) | Keeps the log of a request: `new`, `approve`, `status`, `done` |
+| [`check`](#check) | Proves what a run did, on its commit and in a clean copy |
 | [`map`](#map) | Opens the live map |
 | [`accounts`](#accounts) | Manages `agy` accounts: `add`, `list`, `usage`, `remove` |
 
@@ -434,7 +435,7 @@ Closed 'login-flow' at 2026-12-17T19:32:51Z
 Keeps the log of a request in its repository, in `galaxy/tasks/<name>.md`: what was asked, what has to be true, and what was decided. It always
 uses the main checkout, also when it is called from a worktree, so closing a worktree cannot lose it. Runs may only use `status`.
 
-This part only keeps the log. It does not run the commands of the criteria, and it does not stop a merge.
+This part only keeps the log. [`check`](#check) runs the commands of the criteria. Nothing stops a merge yet.
 
 ```sh
 vesapa-galaxy task new login-flow --size medium --risk security --request "I want the session to expire every day"
@@ -458,6 +459,7 @@ vesapa-galaxy task done login-flow
 | `--size <size>` | `new`: `small` (default), `medium` or `large` |
 | `--risk <text>` | `new`: a risk of the task. Can be repeated |
 | `--private` | `new`: keeps the log in `~/.config/vesapa-galaxy/tasks/`, for repositories that are not yours. It is not committed |
+| `--run <slug> --accept <id>` | `approve`: approves what the last check of that run left waiting for the user, such as `E1` or `C3`. `--accept` can be repeated. Needs `--quote` |
 | `--quote <text>` | `approve`: the answer of the user. Required for medium, large or risky tasks, and for any change after the first approval |
 | `--json` | JSON output. In `status`, a list |
 | `--hc-bin <bin>` | `new`, `approve` and `done`: another program for `hc` |
@@ -467,6 +469,64 @@ below the criteria can change at any time. Each commit takes only the log, on th
 
 `vesapa-galaxy` cannot know if a quote is true: Central writes it. It stays in the log, where you can read it. **Do not write secrets in a log**: it is
 committed with the project.
+
+`task status <NAME>` also shows what was proven by each run, and if it is still valid. `task done` writes it in the section `## Proof`.
+
+## check
+
+Proves what a run did. It takes the last commit of its branch, puts it in a clean copy of the repository, runs the criteria of the task there, and looks at
+what changed. What the worker says in its report does not count, and neither do its uncommitted files. Runs may not use it.
+
+```sh
+vesapa-galaxy check login-flow --task-ref login-flow        # the whole task
+vesapa-galaxy check login-flow --task-ref login-flow#T1     # one slice of it
+vesapa-galaxy task approve login-flow --run login-flow --accept E1 --quote "Yes, keep that file"
+```
+
+| Option | Meaning |
+|---|---|
+| `--task-ref <task>[#<slice>]` | The approved task that the run works on, or one of its slices. Required |
+| `--json` | JSON output |
+| `--hc-bin <bin>` | Another program for `hc` |
+
+It ends with code 0 only if everything is proven. The other states end with code 1, also when nothing failed:
+
+| State | Meaning |
+|---|---|
+| `proven` | All its criteria and the checks of the project passed, and nothing waits |
+| `failed` | A command failed, a new test proves nothing, or the run changed `galaxy/` |
+| `expired` | There are newer commits, or the criteria or the configuration changed. Run it again: what is still valid is not repeated |
+| `waits for user` | A `human` criterion, or something found in the changes |
+| `needs review` | A `review` criterion, a risk, or a test that could not be tried on the old code. There is no command to record a review yet |
+
+**What waits for the user:** files that no slice names, new dependencies, removed or skipped tests, and changes in CI or in the scripts of `package.json`. The
+approval of a file is for that run, and stays in later commits. The approval of a `human` criterion is only for the commit that the user saw.
+
+**The new tests on the old code.** With `fails_before = true`, the new test files are put on the code from before the change, and the command has to fail there. If
+it passes, the test would pass without the work, and the criterion fails. The tests have to be in files of their own: for tests inside a file with code, as in many Rust
+projects, it says `needs review`. A failure there may also be a compilation error, so it does not prove that the test is good.
+
+**Unsteady commands.** A command that failed on a commit has to pass twice in a row on that same commit.
+
+### galaxy/config.toml
+
+A project joins by having this file, committed in the main checkout. For a `--private` task it is `config.toml` in the folder of the private logs of that repository.
+
+```toml
+setup = "npm ci"                  # optional: once, before the commands
+time_limit_minutes = 30           # for each command
+keep = ["node_modules/"]          # ignored files that stay between checks, to go faster
+risky_paths = ["src/auth/"]       # a change here needs a verifier
+
+[[checks]]                        # for every task
+name = "tests"
+run = "npm test"
+```
+
+`keep` uses the patterns of `.gitignore`. Paths in `risky_paths` and in the `files` of a slice can be a file, a folder or a pattern such as `src/**/*.ts`.
+**Keep only what the tools rebuild by themselves**, such as `target/`: something old that stays could make a test pass.
+
+The commands run with `sh`, as you, with your permissions. They are not in a sandbox.
 
 ## map
 

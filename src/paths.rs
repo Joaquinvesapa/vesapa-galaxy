@@ -95,6 +95,11 @@ impl Paths {
         self.data_dir.join("tasks")
     }
 
+    /// A copy of each repository, where `check` runs its commands.
+    pub fn checks_dir(&self) -> PathBuf {
+        self.data_dir.join("checks")
+    }
+
     /// Logs of tasks that are not kept in their repository.
     pub fn private_tasks_dir(&self) -> PathBuf {
         self.config_dir.join("tasks")

@@ -15,6 +15,7 @@ Every file of `src/`: what it owns, how it works inside, what it refuses, who us
 - [spawn.rs](#spawnrs)
 - [lifecycle.rs](#lifecyclers)
 - [tasks.rs](#tasksrs)
+- [check.rs, proof.rs and changes.rs](#checkrs-proofrs-and-changesrs)
 - [The map](#the-map)
 
 ## Who calls whom
@@ -26,6 +27,9 @@ flowchart TB
     spawn["spawn.rs"]
     life["lifecycle.rs"]
     tasks["tasks.rs"]
+    check["check.rs"]
+    proof["proof.rs"]
+    changes["changes.rs"]
     map["map/"]
     accounts["accounts.rs"]
     brain["brain.rs"]
@@ -37,6 +41,7 @@ flowchart TB
     main --> spawn
     main --> life
     main --> tasks
+    main --> check
     main --> map
     main --> accounts
     main --> brain
@@ -49,12 +54,19 @@ flowchart TB
     life --> worktree
     tasks --> guard
     tasks --> worktree
+    tasks --> proof
+    check --> tasks
+    check --> proof
+    check --> changes
+    check --> guard
+    check --> worktree
+    changes --> worktree
     guard --> hc
     map --> hc
 ```
 
 To keep it readable, the diagram leaves out some arrows: everyone uses `paths.rs`; `spawn.rs` and `lifecycle.rs` also use `hc.rs` directly; and
-`lifecycle.rs`, `guard.rs`, `brain.rs`, `tasks.rs` and `map/` take a few shared types and helpers from `spawn.rs`, such as `RunMeta`.
+`lifecycle.rs`, `guard.rs`, `brain.rs`, `tasks.rs`, `check.rs` and `map/` take a few shared types and helpers from `spawn.rs`, such as `RunMeta`.
 
 Some rules hold in every file:
 
@@ -249,7 +261,23 @@ file never counts as an approval. If a repository is moved, its open tasks are d
 
 **Refuses** runs, except to look; symbolic links; a medium, large or risky task, or a change of an approved one, without the words of the user; and to commit without a branch.
 
-**Used by** `main.rs`. **Tests:** in the same file and `tests/tasks.rs`.
+**Used by** `main.rs` and `check.rs`. **Tests:** in the same file and `tests/tasks.rs`.
+
+## check.rs, proof.rs and changes.rs
+
+**Own** the proof of what a run did.
+
+- `check.rs` runs things. `Checkout` is the copy of the repository in `checks/<repository>/` of the state folder, for one check at a time. `Runner` runs a command there and `run_command` limits its time.
+- `changes.rs` compares two commits and lists what the user has to see, as `Finding`. It knows the usual names of tests, dependency files and CI.
+- `proof.rs` has `ProjectConfig` (`galaxy/config.toml`), `Proof` (the facts that a check saves) and `evaluate`, which says what those facts are worth now.
+
+**How it works.** A `Proof` has no verdict. `evaluate` works it out each time from the criteria approved now, the configuration and the last commit of the branch, so a change expires only what
+depends on it. The copy is a clone without remotes, and not a worktree, so a command run in it cannot move your branches. Each command runs in its own process group, with a small watcher that ends the
+group at the time limit, when the command ends, and if `vesapa-galaxy` itself dies.
+
+**Refuse** runs, verifiers, runs on another machine, tasks that are not approved, and projects without configuration.
+
+**Used by** `main.rs`, and `proof.rs` also by `tasks.rs`. **Tests:** in the same files and `tests/check.rs`.
 
 ## The map
 
