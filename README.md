@@ -187,11 +187,14 @@ src/                 the program
   main.rs            commands and options
   spawn.rs           starting a run, and undoing it when it fails
   lifecycle.rs       ls, status, read, send, close
+  tasks.rs, check.rs, proof.rs, changes.rs, review.rs, land.rs
+                     logs of requests, their proof, and merging what is proven
   guard.rs           who may touch what, the tree of runs, locks
   worktree.rs        what spawn and close ask Git
   hc.rs              the only place that talks to hc
   accounts.rs        isolated agy accounts and quota
   brain.rs           config.toml and the Markdown notes
+  notes.rs           the local Git history of the notes
   central.rs         starting Central
   paths.rs           folders and valid names
   map/               state, names, local server, opening windows

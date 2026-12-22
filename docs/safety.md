@@ -44,6 +44,7 @@ Each command finds out who is calling. `hc` gives every program in its terminals
 | `read`, `status` | Any run | Itself, and the runs below it |
 | `send`, `close` | Any run | Only the runs below it, not itself |
 | `spawn` | Anything | Only a leader. Only workers. Only in its own repository. `--task-file` only from its own folder |
+| `task new`, `task approve`, `task done`, `check`, `land` | Anything | Refused. `task status` is not restricted |
 | `ls`, `map`, `brain`, `accounts`, `central` | Anything | Not restricted |
 
 "Below it" means the runs that it started, the ones those started, and so on.
@@ -189,7 +190,9 @@ those commands to check that they work.
 - a verifier for a run that does not exist, or belongs to another repository;
 - Claude Code in a repository that it does not trust yet;
 - a repository without commits, or a starting point that is not a commit;
-- a `config.toml` with mistakes or unknown keys.
+- a `config.toml` with mistakes or unknown keys;
+- in a project with `galaxy/config.toml`, a run without `--task-ref`, or with a task that is not approved;
+- a verifier of a task whose check is missing, expired or failed, or that failed too many times.
 
 ## Verifiers
 
@@ -198,11 +201,38 @@ request and what has to be true, starts from the same commits, and gives a verdi
 
 It is told not to fix anything. If it fixed things, nobody would be checking its changes.
 
-Two limits:
+**In a task with a log**, that is not left to its good will:
 
-- **It is an instruction, not a wall.** A verifier has its own worktree and could edit it. Its branch is separate, so nothing arrives at the reviewed
-  branch by itself.
-- **The verdict does not block anything.** `close` does not look for a `PASS`. Central or you decide.
+1. The rules of the agent deny it to edit the repository, its own worktree and the one of the run it judges, and to use `git commit`, `push`, `merge`, `rebase` and `cherry-pick`. It can write in the folder of its
+   run, where it keeps a copy to try things.
+2. Before it starts, the program records the commit, the files and the branch of both worktrees. It compares them when it reads the verdict, and again when the verifier is closed (then, only what belongs to the
+   verifier). **If something changed, the verdict is void**, for good: what it approved does not count. Its serious findings still do, and
+   so does a failure that was read before the change, so that voiding a verdict never opens the way.
+
+The second one is the real guard. The first one only stops most attempts: an agent can still write with a command of the shell.
+
+Limits:
+
+- A verifier that edits something and leaves it as it was is not noticed. Its verdict could be about the edited code.
+- Uncommitted edits in the worktree of the judged run are not noticed if that run is closed before the verdict is read, nor inside another repository that is not tracked there. They are not part of what is proven.
+- The main checkout is not compared, because you may be working there. Neither are other branches.
+- Without a task, it is only an instruction, as it always was.
+- `close` does not look for a verdict or for proof.
+
+## Landing
+
+[`land`](cli.md#land) refuses, with the branch and the files of the main checkout as they were:
+
+- a run without a check, or with one that is not `proven` or is of another commit;
+- a run that is a verifier, or that works on another machine;
+- a merge with conflicts, or that fails a check;
+- a main checkout that is not on a branch, or with a merge, a cherry-pick or a revert half done;
+- a merge that would write over a file that is not committed, also an ignored one;
+- when the branch, the run, the criteria or the configuration changed while the checks ran.
+
+If Git fails while it writes the files, the branch does not move, but some files may stay changed. `land` gives the command that undoes them.
+
+It does not stop somebody who uses `git merge`: agents run as you. `task status` lists what got in that way.
 
 ## Files and credentials
 
@@ -210,6 +240,7 @@ Two limits:
 - Symbolic links are refused, not followed, in the folder of the brain, the runs, the accounts, the locks, the reports and the notes.
   A lock file or a file of notes that is replaced by a link while it is being opened is refused too: a new file is created only if
   nothing is there, and an existing one must still be the same file once it is open.
+- The history of the notes takes only notes and settings, never a `token` or a lock, and is never pushed.
 - Isolated accounts have links to your `.ssh` and `.gitconfig`. Nothing is copied. `accounts remove` deletes the links, not what they point to.
 - `accounts remove` refuses if there is a saved login or conversations, unless you pass `--force`.
 - A prompt is visible to other programs of your user: it is in `prompt.md`, and also in the arguments of the process. **Do not write

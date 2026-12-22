@@ -1,6 +1,6 @@
 # Noted bugs, second batch: the map server, a dry run that writes, and issue 10
 
-Status: **done** (2026-12-21), merged and installed. Left: the push and the answer to issue 10, with the user's word. Approved with D1 and D2 as proposed.
+Status: **done** (2026-12-21), merged, installed and pushed (CI green). Issue 10 is answered and closed.
 
 ## Goal
 

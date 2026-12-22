@@ -17,7 +17,7 @@ You need:
 
 - **Linux.** The program reads `/proc` and uses Unix permissions and signals.
 - **Rust 1.89 or newer**, with `rustfmt` and `clippy`. The code uses edition 2024 and the file locks of the standard library.
-- **Git**, because the tests create real repositories.
+- **Git** 2.38 or newer, because the tests create real repositories.
 - **Node**, for the tests of the map and for the stand-in of `hc` in `tests/guards.rs`.
 - **Chromium**, only for the layout check of the map.
 
@@ -58,9 +58,14 @@ Most tests run the real program from outside, as a user would, with invented fol
 | `tests/cli_smoke.rs` | Help, version and options |
 | `tests/accounts.rs` | Isolated accounts, links, quota |
 | `tests/brain_central.rs` | The brain, `config.toml`, starting Central |
+| `tests/notes.rs` | The history of the notes, and that the instructions name real commands |
 | `tests/spawn.rs` | Starting runs, prompts, permissions, undoing |
 | `tests/lifecycle.rs` | `ls`, `status`, `read`, `send` and `close` |
 | `tests/guards.rs` | Every way of losing work that was found, one test for each |
+| `tests/tasks.rs` | The logs of requests, with real commits |
+| `tests/check.rs` | Proof: false reports, useless tests, extra files, with real commits and commands |
+| `tests/review.rs` | Instructions from a log, verdicts, void ones, rounds |
+| `tests/land.rs` | Merging what is proven, and leaving everything alone when it cannot |
 | `tests/map.rs` | The server of the map, with real connections |
 | `web/map/galaxy.test.mjs` | The page: texts, errands, routes and layout |
 
@@ -189,7 +194,11 @@ The folder `odd/tasks/` has one file for each big piece of work. It is written b
 | [odd/tasks/review-issues-3-11.md](../odd/tasks/review-issues-3-11.md) | The fixes for issues 3 to 11, from an outside review |
 | [odd/tasks/noted-bugs-1.md](../odd/tasks/noted-bugs-1.md) | Wrong reports, foreign worktrees and empty review ranges |
 | [odd/tasks/noted-bugs-2.md](../odd/tasks/noted-bugs-2.md) | The map server, a dry run that writes, and the rest of issue 10 |
+| [odd/tasks/task-log-and-verification.md](../odd/tasks/task-log-and-verification.md) | Logs of requests, proof and landing |
 
 They are a record of their moment, so some details have changed since then. For how things are today, read the code and these documents.
 
 `AGENTS.md` has the short version for agents that work in this repository: what it is, the commands and the conventions.
+
+The runs of `vesapa-galaxy` in this repository also need a [log and proof](cli.md#galaxyconfigtoml): [`galaxy/config.toml`](../galaxy/config.toml) has the checks and the paths that need a verifier, and the
+logs are in `galaxy/`. This is for the owner's runs. A pull request does not need one.

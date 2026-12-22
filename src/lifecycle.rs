@@ -4,6 +4,7 @@ use crate::guard::{
 };
 use crate::hc::{HcClient, HcTerminalDetail, HcTerminalStatus, HcTerminalSummary, is_not_found};
 use crate::paths::{Paths, validate_slug};
+use crate::review;
 use crate::spawn::{RoleKind, RunMeta, create_dir, utc_now_rfc3339, write_file_atomic_0600};
 use crate::worktree::{self, WorktreeEntry, quote};
 use anyhow::{Context, Result, bail};
@@ -192,6 +193,9 @@ pub struct CloseResult {
     pub kept_repositories: Vec<PathBuf>,
     pub hc_killed: bool,
     pub hc_removed: bool,
+    /// What a verifier of a task left: `given`, `fail`, `void: ...` or `none: ...`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<String>,
     pub worktree_removed: bool,
     pub worktree_kept: bool,
     pub branch: String,
@@ -836,6 +840,7 @@ pub fn close_run(paths: &Paths, hc: &HcClient, args: &CloseArgs) -> Result<Close
             kept_repositories: Vec::new(),
             hc_killed: false,
             hc_removed: false,
+            verdict: None,
             worktree_removed: false,
             worktree_kept: args.keep_worktree,
             branch,
@@ -928,6 +933,18 @@ pub fn close_run(paths: &Paths, hc: &HcClient, args: &CloseArgs) -> Result<Close
 
     // 5. Stop and remove hc terminal
     let (hc_killed, hc_removed) = stop_and_remove_hc(hc, hc_detail.as_ref())?;
+
+    // The verdict counts only if the worktree is as it was, so it is read before that goes
+    let verdict = match meta.as_ref().filter(|m| m.closed_at.is_none()) {
+        Some(meta) => review::collect_closing(paths, meta).unwrap_or_else(|err| {
+            eprintln!(
+                "warning: the verdict of '{}' was not read: {err:#}",
+                args.slug
+            );
+            None
+        }),
+        None => None,
+    };
 
     // 6. The agent lived until the kill: look at its worktree again, with the same checks, before
     // removing it (removing a worktree also deletes its reflog). Without `closed_at`, another
@@ -1048,6 +1065,7 @@ pub fn close_run(paths: &Paths, hc: &HcClient, args: &CloseArgs) -> Result<Close
         kept_repositories: pruned.repositories,
         hc_killed,
         hc_removed,
+        verdict,
         worktree_removed,
         worktree_kept: args.keep_worktree,
         branch,
@@ -1088,6 +1106,9 @@ pub fn format_close_summary(res: &CloseResult) -> String {
         "  hc:        killed={}, removed={}",
         res.hc_killed, res.hc_removed
     );
+    if let Some(verdict) = &res.verdict {
+        let _ = writeln!(out, "  verdict:   {verdict}");
+    }
     let wt_state = if res.worktree_kept {
         "kept (--keep-worktree)"
     } else if res.worktree_removed {

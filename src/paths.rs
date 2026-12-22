@@ -44,10 +44,15 @@ impl Paths {
                 .join("vesapa-galaxy"),
         };
 
+        // Agents start in their own worktree, where a relative path would be another one
+        let absolute = |path: PathBuf| {
+            std::path::absolute(&path)
+                .with_context(|| format!("failed to find the folder {}", path.display()))
+        };
         Ok(Self {
             real_home,
-            config_dir,
-            data_dir,
+            config_dir: absolute(config_dir)?,
+            data_dir: absolute(data_dir)?,
         })
     }
 
@@ -88,6 +93,21 @@ impl Paths {
     /// Lock files live outside `runs/<slug>/` so that they outlast the run they protect.
     pub fn locks_dir(&self) -> PathBuf {
         self.data_dir.join("locks")
+    }
+
+    /// What was approved for each task, by repository.
+    pub fn tasks_state_dir(&self) -> PathBuf {
+        self.data_dir.join("tasks")
+    }
+
+    /// A copy of each repository, where `check` runs its commands.
+    pub fn checks_dir(&self) -> PathBuf {
+        self.data_dir.join("checks")
+    }
+
+    /// Logs of tasks that are not kept in their repository.
+    pub fn private_tasks_dir(&self) -> PathBuf {
+        self.config_dir.join("tasks")
     }
 
     pub fn map_server_file(&self) -> PathBuf {

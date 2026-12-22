@@ -1,10 +1,17 @@
 pub mod accounts;
 pub mod brain;
 pub mod central;
+pub mod changes;
+pub mod check;
 mod guard;
 pub mod hc;
+pub mod land;
 pub mod lifecycle;
 pub mod map;
+pub mod notes;
 pub mod paths;
+pub mod proof;
+mod review;
 pub mod spawn;
+pub mod tasks;
 mod worktree;

@@ -7,7 +7,7 @@ The examples use invented names. In the JSON outputs, the paths are shortened: `
 
 | Command | What it does |
 |---|---|
-| [`brain`](#brain) | Creates and inspects the notes: `init`, `add-project`, `status` |
+| [`brain`](#brain) | Creates, inspects and saves the notes: `init`, `add-project`, `status`, `save` |
 | [`central`](#central) | Starts Central |
 | [`spawn`](#spawn) | Starts a worker, a leader or a verifier |
 | [`ls`](#ls) | Lists the runs |
@@ -15,6 +15,9 @@ The examples use invented names. In the JSON outputs, the paths are shortened: `
 | [`read`](#read) | Prints the report, the learnings or the screen of a run |
 | [`send`](#send) | Sends a message to a run |
 | [`close`](#close) | Ends a run and cleans up |
+| [`task`](#task) | Keeps the log of a request: `new`, `approve`, `status`, `done` |
+| [`check`](#check) | Proves what a run did, on its commit and in a clean copy |
+| [`land`](#land) | Merges a proven run, if the merge passes the checks too |
 | [`map`](#map) | Opens the live map |
 | [`accounts`](#accounts) | Manages `agy` accounts: `add`, `list`, `usage`, `remove` |
 
@@ -46,7 +49,7 @@ vesapa-galaxy brain init
 
 | Option | Meaning |
 |---|---|
-| `--force` | Overwrites `config.toml`, `ORCHESTRATOR.md` and the templates with the built-in ones. Your changes to them are lost. The notes of the projects are not touched |
+| `--force` | Overwrites `config.toml`, `ORCHESTRATOR.md` and the templates with the built-in ones. Your changes to them stay only in the [history](#brain-save). The notes of the projects are not touched |
 | `--json` | Output: `config_dir`, `created` and `skipped`, the last two as lists of paths |
 
 ### brain add-project
@@ -74,13 +77,13 @@ Shows which files there are, their size, and what is pending.
 $ vesapa-galaxy brain status
 Brain: /brain
   config.toml:              present
-  ORCHESTRATOR.md:          present (4985 bytes, ~1247 tokens)
+  ORCHESTRATOR.md:          present (10685 bytes, ~2672 tokens)
   templates/worker.md:      present
   templates/sub-orch...md:  present
-  Central cache footprint:  ~1354 tokens (ORCHESTRATOR.md + main projects/*.md)
+  Central cache footprint:  ~2779 tokens (ORCHESTRATOR.md + main projects/*.md)
 
 PROJECT    MAIN.MD  MAIN_BYTES  EST_TOKENS  LEARNINGS  OPEN_ITEMS
-atlas-api  yes             426         107          0           0
+atlas-api  yes             427         107          0           0
 ```
 
 The tokens are an estimate: one for every four characters. Learnings are counted by their `##` titles, and open items by their lines that start with `- `.
@@ -92,15 +95,15 @@ With `--json`:
   "config_dir": "/brain",
   "has_config_toml": true,
   "has_orchestrator_md": true,
-  "orchestrator_bytes": 4985,
-  "orchestrator_est_tokens": 1247,
+  "orchestrator_bytes": 10685,
+  "orchestrator_est_tokens": 2672,
   "has_worker_template": true,
   "has_sub_orchestrator_template": true,
   "projects": [
     {
       "name": "atlas-api",
       "has_main_md": true,
-      "main_bytes": 426,
+      "main_bytes": 427,
       "main_est_tokens": 107,
       "learnings_entries": 0,
       "learnings_bytes": 206,
@@ -108,9 +111,31 @@ With `--json`:
       "open_bytes": 192
     }
   ],
-  "total_est_tokens": 1354
+  "total_est_tokens": 2779
 }
 ```
+
+### brain save
+
+Commits what changed in the notes to a Git repository in the folder of the brain. It is only on your computer: **nothing is pushed**.
+
+```sh
+vesapa-galaxy brain save -m "The port of atlas-api"
+git -C ~/.config/vesapa-galaxy log --stat        # look back
+```
+
+| Option | Meaning |
+|---|---|
+| `-m`, `--message <text>` | What changed. Default: `Update the notes` |
+| `--json` | Output: `config_dir`, `commit` (`null` if nothing had changed) and `files` |
+
+The first time, it creates the repository. These commands also save, so what you or Central edited by hand is not left out for long: `brain init`, `brain add-project`, `central`, `close` with
+learnings, and those that write a `--private` log. If the history has a problem, they only give a warning.
+
+- **It takes** the `.md` files of any folder, `config.toml`, and the settings of the private logs. **It takes nothing else**, such as an old `token` or a lock. A file that you add with `git add` and commit by hand is yours to keep up to date.
+- The commits are not signed, and have the name `vesapa-galaxy`, not yours.
+- If the folder is inside a larger repository, it does nothing there: commit the notes in that one.
+- The folder of the brain is not a project: `spawn` and `task` refuse it.
 
 ## central
 
@@ -166,13 +191,17 @@ vesapa-galaxy spawn --name csv-import --repo ~/work/paper-trail --runtime claude
 # A verifier
 vesapa-galaxy spawn --name login-flow-check --repo ~/work/atlas-api --reviews login-flow \
   --task "Verify: tests pass, sessions expire after one day."
+
+# The same, in a project with task logs: the instructions come from the log
+vesapa-galaxy spawn --name login-flow --repo ~/work/atlas-api --task-ref login-flow#T1
+vesapa-galaxy spawn --name login-flow-check --repo ~/work/atlas-api --reviews login-flow
 ```
 
 | Option | Meaning |
 |---|---|
 | `--name <slug>` | Required. Name of the run: 1 to 32 lowercase letters, digits, `-` or `_`, starting with a letter or a digit |
 | `--repo <path>` | Required. The repository, a folder inside it, or one of its worktrees |
-| `--task <text>` | The task. Either this or `--task-file` is required |
+| `--task <text>` | The task. Either this or `--task-file` is required, except with `--task-ref`, where it only adds notes for a worker |
 | `--task-file <path>` | File with the task |
 | `--runtime <agy or claude>` | Which agent. Default: `[defaults].runtime` |
 | `--role <worker or sub-orchestrator>` | Worker or leader. Default: `[defaults].role` |
@@ -182,6 +211,7 @@ vesapa-galaxy spawn --name login-flow-check --repo ~/work/atlas-api --reviews lo
 | `--mode <mode>` | Permission mode, such as `accept-edits`, `auto` or `plan`. For Claude Code, `accept-edits` is translated to its own name |
 | `--base-ref <ref>` | Where the branch starts. Default: the commit that `--repo` is on, or the branch of the reviewed run |
 | `--reviews <slug>` | Makes it the verifier of that run. Only for workers |
+| `--task-ref <task>[#<slice>]` | The approved [task](#task) it works on, or one of its slices. Required in projects with `galaxy/config.toml`, except for the children of a leader, which cannot use it. For a verifier, the default is the task of the run it judges |
 | `--worktree-dir <dir>` | Another folder for the worktree. Default: `<repository>/.orq/<slug>` |
 | `--on <machine>` | Runs the terminal on another machine of `hc`. The worktree and the folder of the run are still created on this one |
 | `--no-notify` | `hc` does not write its own notices in the terminal of the parent |
@@ -233,6 +263,9 @@ With `--json`, the content of `meta.json` plus `auto_trusted`. The fields are ex
   "auto_trusted": true
 }
 ```
+
+**With `--task-ref`**, the prompt has the request, the criteria of that part, the expected files, what is out of scope, the decisions and how the work will be proven. `meta.json` also gets
+`task_ref`. It cannot be combined with `--on`. For a verifier, see [Verdicts](#verdicts).
 
 **Claude Code and trust.** If Claude Code has never been opened in the repository, `spawn` refuses. Run `claude` there once, accept the question, exit, and spawn again.
 
@@ -427,6 +460,174 @@ Closed 'login-flow' at 2026-12-17T19:32:51Z
 ```
 
 `kept_repositories` lists the Git repositories found in `tmp/`, which are left whole.
+
+## task
+
+Keeps the log of a request in its repository, in `galaxy/tasks/<name>.md`: what was asked, what has to be true, and what was decided. It always
+uses the main checkout, also when it is called from a worktree, so closing a worktree cannot lose it. Runs may only use `status`.
+
+This part only keeps the log. [`check`](#check) runs the commands of the criteria, and [`land`](#land) merges what is proven.
+
+```sh
+vesapa-galaxy task new login-flow --size medium --risk security --request "I want the session to expire every day"
+# write the criteria and the slices at the top of the file, then:
+vesapa-galaxy task approve login-flow --quote "Go ahead"
+vesapa-galaxy task status
+vesapa-galaxy task done login-flow
+```
+
+| Command | What it does |
+|---|---|
+| `task new <NAME>` | Writes the file, without committing it. The top has commented examples of a criterion and a slice |
+| `task approve <NAME>` | Checks the file, freezes its criteria and commits it |
+| `task status [NAME]` | Lists the open logs, or shows one, also archived |
+| `task done <NAME>` | Moves an approved log to `galaxy/archive/` and commits it |
+
+| Option | Meaning |
+|---|---|
+| `--repo <dir>` | Repository, or any of its worktrees. Default: the current folder |
+| `--request <text>` | `new`: the request, in the words of the user. Required |
+| `--size <size>` | `new`: `small` (default), `medium` or `large` |
+| `--risk <text>` | `new`: a risk of the task. Can be repeated |
+| `--private` | `new`: keeps the log in `~/.config/vesapa-galaxy/tasks/`, for repositories that are not yours. It is only in the [history of the notes](#brain-save) |
+| `--run <slug> --accept <id>` | `approve`: approves what the last check of that run left waiting for the user, such as `E1`, `C3`, `V1` or `R1`. `--accept` can be repeated. Needs `--quote` |
+| `--quote <text>` | `approve`: the answer of the user. Required for medium, large or risky tasks, and for any change after the first approval |
+| `--json` | JSON output. In `status`, an object with `tasks` and `unproven` |
+| `--hc-bin <bin>` | `new`, `approve` and `done`: another program for `hc` |
+
+A task is `draft` until it is approved, `approved`, `changed` if its criteria, slices, size or risks are not the approved ones, or `archived`. The text
+below the criteria can change at any time. Each commit takes only the log, on the current branch of the main checkout. If it fails, the log stays as it was.
+
+`vesapa-galaxy` cannot know if a quote is true: Central writes it. It stays in the log, where you can read it. **Do not write secrets in a log**: it is
+committed with the project.
+
+`task status <NAME>` also shows what was proven by each run, if it is still valid, and what landed. `task done` writes it in the section `## Proof`.
+
+**What reached the branch without proof.** `task status` also lists the commits in the branch of the main checkout that `land` did not put there: a merge by hand, a commit of yours, or a change of
+`galaxy/config.toml`. It looks from the commit that added that file. It leaves out the commits of the logs, and what is already in a remote branch that this repository knows, because every push is approved by the user. It is only a
+warning. A `git pull` that makes a merge appears too, because nobody checked that merge. A rebase after landing gives the commits another number, so they appear in the list.
+
+## check
+
+Proves what a run did. It takes the last commit of its branch, puts it in a clean copy of the repository, runs the criteria of the task there, and looks at
+what changed. What the worker says in its report does not count, and neither do its uncommitted files. Runs may not use it.
+
+```sh
+vesapa-galaxy check login-flow                              # the task it was started for
+vesapa-galaxy check old-run --task-ref login-flow#T1        # a run that was started without one
+vesapa-galaxy task approve login-flow --run login-flow --accept E1 --quote "Yes, keep that file"
+```
+
+| Option | Meaning |
+|---|---|
+| `--task-ref <task>[#<slice>]` | The approved task that the run works on, or one of its slices. Only needed if it was started without one |
+| `--json` | JSON output |
+| `--hc-bin <bin>` | Another program for `hc` |
+
+It ends with code 0 only if everything is proven. The other states end with code 1, also when nothing failed:
+
+| State | Meaning |
+|---|---|
+| `proven` | All its criteria and the checks of the project passed, and nothing waits |
+| `failed` | A command failed, a verifier failed a criterion, a new test proves nothing, or the run changed `galaxy/` |
+| `expired` | There are newer commits, or the criteria or the configuration changed. Run it again: what is still valid is not repeated |
+| `waits for user` | A `human` criterion, something found in the changes, a serious finding of a verifier, or another round |
+| `needs review` | A `review` criterion, a risk, a verifier that has not answered, or a test that could not be tried on the old code. Start a verifier with `spawn --reviews` |
+
+**What waits for the user:** files that no slice names, new dependencies, removed, renamed or skipped tests, and changes in CI, in a `Makefile` or in the scripts of `package.json`. The
+approval of a file is for that run, and stays in later commits. The approval of a `human` criterion is only for the commit that the user saw.
+
+**The new tests on the old code.** With `fails_before = true`, the new test files are put on the code from before the change, and the command has to fail there. If
+it passes, the test would pass without the work, and the criterion fails. The tests have to be in files of their own. If the change also has tests inside files with code, as in many Rust
+projects, and the command is not a `cargo test` that names its files (`cargo test --test session`), or the command does not look like one that runs tests, or it uses a changed file that does not look like a test, or the change
+touches a dependency file, a `Makefile` or a script that may run the tests, it says `needs review`. A failure there may also be a compilation error, so it does not prove that the test is good.
+
+**Between commands.** Each one starts with the files of the commit and a new `.git`. What the setup and the earlier commands built stays until the next check, so a command can use what
+another one built.
+
+Removed and skipped tests are recognized by their usual forms in Rust, Python, JavaScript, TypeScript, Go, Java, Kotlin, Ruby, PHP, C# and Dart. In other languages only a deleted test file is
+noticed.
+
+**Unsteady commands.** A command that failed on a commit has to pass twice in a row on that same commit.
+
+### Verdicts
+
+A verifier of a run with a task starts from the commit that was checked, once that check has not failed. It gets the request, what is out of scope and the criteria, except the `human` ones. It gets
+nothing else: `--task`, `--task-file` and `--base-ref` are refused, and it is told not to read the report of the worker. It writes `verdict.json` in its folder:
+
+```json
+{
+  "commit": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+  "criteria": [
+    { "id": "C1", "result": "pass", "evidence": "tests/session.rs:12 covers both sides of the limit" }
+  ],
+  "findings": [{ "severity": "other", "text": "The name of the function is vague" }]
+}
+```
+
+`result` is `pass`, `fail` or `not-checked`, and `severity` is `security`, `data-loss` or `other`. A verdict that leaves out a criterion, adds one or has no evidence cannot be used, and the verifier can
+correct it while it is open. `check` reads the verdicts, and so does `close` for a verifier that ends. Once read, a verdict does not change.
+
+**Run `check` before you send a failed work back to its worker.** Until the verdict is read, a change in the worktree or the branch of the worker voids it.
+
+- **It is void if something changed while the verifier worked:** the files, the commit or the branch of its worktree or of the run it judges. New files count, and ignored ones do not. See [safety.md](safety.md#verifiers).
+- **It is about one commit and the exact text of each criterion.** A failure stays for that commit, whatever another verifier says.
+- **With a risk**, every criterion for a verifier has to pass. So each slice of such a task needs one that is not `human`, and `task approve` asks for it.
+- **While a verifier has not answered**, its run is not `proven`, even if another one approved it. Close it if it is not needed.
+- **Rounds.** After three commits that a verifier failed (the first one and two corrections), `R1` waits for the user, and no other verifier starts until they approve another round.
+- **Findings.** `other` is only noted. `security` and `data-loss` wait for the user as `V1`, `V2`..., also in later commits.
+
+### galaxy/config.toml
+
+A project joins by having this file, committed in the main checkout. From then on, `spawn` asks for `--task-ref`. For a `--private` task it is `config.toml` in the folder of the private logs of that repository.
+
+```toml
+setup = "npm ci"                  # optional: once, before the commands
+time_limit_minutes = 30           # for each command
+keep = ["node_modules/"]          # ignored files that stay between checks, to go faster
+risky_paths = ["src/auth/"]       # a change here needs a verifier
+
+[[checks]]                        # for every task
+name = "tests"
+run = "npm test"
+```
+
+`keep` uses the patterns of `.gitignore`. Paths in `risky_paths` and in the `files` of a slice can be a file, a folder or a pattern such as `src/**/*.ts`.
+**Keep only what the tools rebuild by themselves**, such as `target/`: something old that stays could make a test pass.
+
+The commands run with `sh`, as you, with your permissions. They are not in a sandbox.
+
+## land
+
+Merges the branch of a run in the branch of the main checkout, and only if it is proven. Runs may not use it, and there is no option to skip a proof.
+
+```sh
+vesapa-galaxy land login-flow
+```
+
+1. It needs a `proven` check of the last commit of the run. It reads the verdicts that are ready, but does not repeat the check.
+2. It makes the merge as a commit that is in no branch, without touching your files. If there is a conflict, it says in which files, and nothing changes.
+3. It runs the commands of the criteria and of the project **on that merge**, in the clean copy that `check` uses. Two changes that are fine apart can break each other.
+4. If they pass, it moves the branch to that exact commit, and writes and commits the log. If they fail, the branch stays where it was.
+
+| Option | Meaning |
+|---|---|
+| `--task-ref <task>[#<slice>]` | Only needed if the run was started without a task |
+| `--json` | JSON output |
+| `--hc-bin <bin>` | Another program for `hc` |
+
+It ends with code 0 only if the run landed. **It never pushes.** It uses the branch that is checked out in the main checkout, whatever its name, and says which one it is.
+
+- **Your uncommitted files stay as they are**, staged or not. If the merge needs to write one of them, also one that Git ignores, it refuses. Move it and run `land` again: the checks that passed are not repeated.
+- **If something moves while the checks run**, such as the branch, the run or the criteria, nothing is merged. Run it again.
+- **A command that failed on a merge of the same work** has to pass twice in a row the next time. The `setup` does not: it only prepares the copy.
+- **Ctrl+C while the branch moves** ends `land`, but Git finishes. Run `land` again to write the log. If Git itself is killed there, the branch does not move, but some files may stay changed: undo them with Git.
+- **If Git fails halfway**, for example because of a filter, a folder without permission or a lock of the branch, the branch does not move, but some files may be written already. `land` does not undo them alone: it says which command does.
+- **Git has no terminal while the branch moves**, so a filter or a `post-merge` hook that asks something there fails instead of waiting. What they say is in the notes.
+- **If only the log could not be written**, for example because of a hook or Ctrl+C, the merge stays. Run `land` again to write it.
+- Your merge strategy (`pull.twohead`, `mergeOptions`) is not used. With `commit.gpgSign`, the merge is signed. The hooks `pre-merge-commit` and `commit-msg` do not run for it; `post-merge` and the ones of the commit of the log do.
+
+It needs Git 2.38 or newer.
 
 ## map
 

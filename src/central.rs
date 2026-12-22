@@ -1,5 +1,6 @@
 use crate::brain::{self, BrainStatus};
 use crate::hc::{env_timeout_ms, output_with_deadline};
+use crate::notes;
 use crate::paths::Paths;
 use anyhow::{Context, Result, bail};
 use clap::Args;
@@ -220,6 +221,9 @@ pub fn run_central(paths: &Paths, args: &CentralArgs) -> Result<CentralLaunchRes
             exit_code: None,
         });
     }
+
+    // Whatever was edited by hand since the last time
+    notes::save_or_warn(paths, "Before starting Central");
 
     if args.here {
         return launch_here(claude_bin, plan);

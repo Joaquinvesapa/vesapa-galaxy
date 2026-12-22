@@ -1,7 +1,9 @@
 use crate::accounts;
 use crate::guard::{self, Caller, RunLock, RunTree, Tie};
 use crate::hc::{HcClient, HcRunSpec, is_not_found};
+use crate::notes;
 use crate::paths::{Paths, validate_slug};
+use crate::review::{self, Assignment, Limits};
 use crate::worktree::{self, dirty_count, main_checkout, resolve_commit, rev_parse_path};
 use anyhow::{Context, Result, bail};
 use clap::{Args, ValueEnum};
@@ -23,11 +25,14 @@ pub(crate) const DEFAULT_WORKER_TEMPLATE: &str = r#"You are a scoped **worker** 
 
 Rules:
 - Follow only the assigned task. Do not expand scope or perform unrelated refactors.
+- The files a task names are the expected ones, not a fence. If the fix needs another file, stop and tell your parent what and why; never work around it.
+- Test what the user really runs. When the task gives a command and its expected result, run it with your build and compare: a different result is a finding to report, never a success.
 - Do NOT launch subagents, nested orchestrators, or other workers.
 - Never touch the main repository checkout. Confine all code edits to your assigned worktree and branch.
 - Write any temporary or scratch files inside your assigned `tmp/` directory (shared build and package caches stay in their standard system locations).
 - Never `git push`, open a PR, or merge unless the task explicitly authorizes it.
 - Before finishing, write a concise structured final report to your assigned `report.md` path.
+- Your report is not proof. Say what you did not do or could not check. If your task comes from a log ("You work on ..."), follow its "How it is proven": commit all your work on your branch, and leave `galaxy/` alone.
 - If you discover reusable codebase gotchas, conventions, or automation ideas, record them in your assigned `learnings.md` path.
 - When finished or blocked, notify your parent terminal using the exact command in the "Parent terminal" line of "Execution Environment & Paths" below. Do NOT use `$HC_TERMINAL_ID`, which refers to your own child terminal.
 "#;
@@ -54,6 +59,11 @@ Delegating to `vesapa-galaxy` workers:
 - To have a child's work verified, spawn another worker with `--reviews <child-slug>`: it starts from that child's branch. Give it the request and the acceptance criteria, not the child's reasoning.
 - Review each child's report and diff, then merge its `orq/<child-slug>` branch into your own assigned branch inside your assigned worktree.
 - Close every child with `vesapa-galaxy close <child-slug>` before finishing and notifying your parent; open children, live terminals you started with `hc run`, and other git checkouts inside your worktree block your parent from closing your run. If a close is refused, follow the commands in its message. `close` keeps the `orq/<child-slug>` branches: leave them, and list them in your report so that Central can delete them.
+
+If your task comes from a log ("You work on ..."):
+- Your branch is proven as a whole, with what you merged from your children, after you finish. Its criteria, its expected files and "How it is proven" are for all of it, so put what each child needs from them in its task.
+- Do not write logs, do not change `galaxy/`, and do not use `check`, `land` or `--task-ref`: they are for Central.
+- If you or a child need a file that is not expected, a new dependency or another criterion, say it in your report: only the user can approve it.
 "#;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
@@ -138,6 +148,11 @@ pub struct SpawnArgs {
     #[arg(long)]
     pub reviews: Option<String>,
 
+    /// Task it works on, or one slice of it (`login-flow` or `login-flow#T1`): its instructions
+    /// come from the log. With `--reviews`, the default is the task of that run
+    #[arg(long)]
+    pub task_ref: Option<String>,
+
     /// Override worktree directory path (default: <repo_root>/.orq/<slug>)
     #[arg(long)]
     pub worktree_dir: Option<PathBuf>,
@@ -146,11 +161,12 @@ pub struct SpawnArgs {
     #[arg(long)]
     pub on: Option<String>,
 
-    /// Inline task text (mutually exclusive with --task-file)
+    /// Inline task text (mutually exclusive with --task-file); with --task-ref, notes to add
     #[arg(long)]
     pub task: Option<String>,
 
-    /// Path to a file containing the task text (mutually exclusive with --task)
+    /// Path to a file containing the task text (mutually exclusive with --task); with --task-ref,
+    /// notes to add
     #[arg(long)]
     pub task_file: Option<PathBuf>,
 
@@ -211,6 +227,9 @@ pub struct RunMeta {
     pub closed_at: Option<String>,
     #[serde(default)]
     pub reviews: Option<String>,
+    /// The task it works on, or judges.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_ref: Option<String>,
     pub prompt_file: PathBuf,
     pub report_file: PathBuf,
     pub learnings_file: PathBuf,
@@ -231,16 +250,16 @@ pub struct SpawnOutput {
     pub auto_trusted: bool,
 }
 
-struct RepoContext {
-    repo_name: String,
-    repo_root: PathBuf,
-    source_root: PathBuf,
+pub(crate) struct RepoContext {
+    pub(crate) repo_name: String,
+    pub(crate) repo_root: PathBuf,
+    pub(crate) source_root: PathBuf,
     git_dir: PathBuf,
     git_common_dir: PathBuf,
 }
 
 impl RepoContext {
-    fn is_linked_worktree(&self) -> bool {
+    pub(crate) fn is_linked_worktree(&self) -> bool {
         self.git_dir != self.git_common_dir
     }
 }
@@ -425,7 +444,11 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
         }
         (Caller::User { .. }, file) => file.map(Path::to_path_buf),
     };
-    let task_text = resolve_task_text(args.task.as_deref(), task_file.as_deref())?;
+    let given_text = resolve_task_text(args.task.as_deref(), task_file.as_deref())?;
+    let without_text = "a task is required: pass --task <text> or --task-file <path>";
+    if given_text.is_none() && args.task_ref.is_none() && args.reviews.is_none() {
+        bail!(without_text);
+    }
 
     // Flags win over `[defaults]` in config.toml, which falls back to built-in defaults
     let defaults = crate::brain::load_config(paths)?.defaults;
@@ -446,6 +469,7 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
 
     // 3. Resolve target git repository
     let repo_ctx = resolve_repo(&args.repo)?;
+    notes::refuse_as_project(paths, &repo_ctx.repo_root)?;
     if let Caller::Run(run) = &caller {
         check_own_repository(paths, &repo_ctx, &run.slug)?;
         // Both locks below would be the same file, and it would wait for itself forever
@@ -460,6 +484,30 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
         None => None,
     };
 
+    let run_dir = paths.run_dir(&slug)?;
+    let assignment = match &caller {
+        Caller::Run(_) if args.task_ref.is_some() => bail!(
+            "--task-ref is for Central and the user: the work of the children of a leader is proven as part of the leader's own"
+        ),
+        Caller::Run(_) => None,
+        Caller::User { .. } => review::assign(
+            paths,
+            &repo_ctx.repo_root,
+            &args,
+            given_text.as_deref(),
+            reviewed_run.as_ref(),
+            &run_dir,
+        )?,
+    };
+    let (task_text, task_ref, review_plan) = match assignment {
+        Some(Assignment {
+            task_ref,
+            text,
+            review,
+        }) => (text, Some(task_ref), review),
+        None => (given_text.context(without_text)?, None, None),
+    };
+
     // Refuse local `claude` spawns in repositories Claude Code does not trust yet, before
     // mutating git, run directories, or starting anything via `hc`.
     if runtime == RuntimeKind::Claude && args.on.is_none() {
@@ -468,7 +516,6 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
 
     // 4. Hold the new run's lock and its parent's until the child is on record, so that neither a
     // second `spawn` of this slug nor a `close` of the parent can miss it.
-    let run_dir = paths.run_dir(&slug)?;
     let Some(_own_lock) = RunLock::try_exclusive(paths, &slug)? else {
         bail!("another command is spawning or closing '{slug}' right now; try again when it ends");
     };
@@ -557,9 +604,19 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
         }
     };
 
-    let review_commit_range = reviewed_run
-        .as_ref()
-        .map(|target| resolve_review_commit_range(&repo_ctx, &base_commit, target));
+    let review_commit_range = match (&review_plan, &reviewed_run) {
+        (Some(plan), _) if plan.commit != base_commit => {
+            bail!("the branch of the reviewed run has just moved: check it again")
+        }
+        (Some(plan), _) => Some(ReviewCommitRange::Range(format!(
+            "{}..{}",
+            short_commit(&plan.base),
+            short_commit(&plan.commit)
+        ))),
+        (None, target) => target
+            .as_ref()
+            .map(|target| resolve_review_commit_range(&repo_ctx, &base_commit, target)),
+    };
 
     if repo_ctx.is_linked_worktree()
         && let Ok(dirty) = dirty_count(source)
@@ -633,6 +690,7 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
                 slug: &target.slug,
                 branch: &target.branch,
                 commit_range,
+                gives_verdict: review_plan.is_some(),
             });
 
     let prompt_text = render_prompt(&PromptContext {
@@ -654,6 +712,23 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
     write_file_atomic_0600(&prompt_file, prompt_text.as_bytes())
         .map_err(|err| rollback.fail(err))?;
 
+    let target_and_plan = reviewed_run.as_ref().zip(review_plan.as_ref());
+    let limits = target_and_plan.map(|(target, _)| {
+        Limits::new(
+            &run_dir,
+            &repo_ctx.repo_root,
+            &[&canonical_worktree, &target.worktree],
+        )
+    });
+    // How everything is before it starts, and nothing of an earlier run with this name
+    let before = target_and_plan
+        .map(|(target, plan)| {
+            remove_if_there(&review::verdict_file(&run_dir))?;
+            plan.snapshot(&canonical_worktree, &branch, target)
+        })
+        .transpose()
+        .map_err(|err| rollback.fail(err))?;
+
     // 8. Build child command argv and call hc.run_bg
     let agy_settings = match resolved_account.as_deref() {
         // With `--on` the account settings live on the other machine, so they can't be merged here
@@ -665,6 +740,7 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
                 .as_deref()
                 .filter(|id| guard::is_agent_terminal(hc, id)),
             role,
+            limits.as_ref(),
         ),
         _ => None,
     };
@@ -673,6 +749,7 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
         &args,
         runtime,
         agy_settings.as_deref(),
+        limits.as_ref(),
         resolved_account.as_deref(),
         &agy_env_vars,
         agy_bin,
@@ -750,16 +827,26 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
         created_at: utc_now_rfc3339(),
         closed_at: None,
         reviews: reviewed_run.map(|r| r.slug),
+        task_ref,
         prompt_file,
         report_file,
         learnings_file,
         tmp_dir,
     };
 
+    // Before the metadata: a record without its run is ignored
+    let reviews_lock = review_plan
+        .as_ref()
+        .zip(before)
+        .map(|(plan, before)| plan.start(paths, &meta, before))
+        .transpose()
+        .map_err(|err| rollback.fail(err))?;
     let meta_bytes = serde_json::to_vec_pretty(&meta).context("failed to serialize run metadata");
     meta_bytes
         .and_then(|bytes| write_file_atomic_0600(&meta_file, &bytes))
         .map_err(|err| rollback.fail(err))?;
+
+    drop(reviews_lock);
 
     // Child is live and metadata is durably persisted; disarm rollback.
     rollback.disarm();
@@ -796,6 +883,9 @@ pub fn format_spawn_summary(output: &SpawnOutput) -> String {
     if let Some(reviews) = m.reviews.as_deref() {
         let _ = writeln!(out, "  reviews:   {reviews}");
     }
+    if let Some(task_ref) = m.task_ref.as_deref() {
+        let _ = writeln!(out, "  task:      {task_ref}");
+    }
     let _ = writeln!(
         out,
         "  repo:      {} ({})",
@@ -822,15 +912,15 @@ pub fn format_spawn_summary(output: &SpawnOutput) -> String {
     out
 }
 
-fn resolve_task_text(task: Option<&str>, task_file: Option<&Path>) -> Result<String> {
+fn resolve_task_text(task: Option<&str>, task_file: Option<&Path>) -> Result<Option<String>> {
     match (task, task_file) {
         (Some(_), Some(_)) => bail!("specify either --task or --task-file, not both"),
-        (None, None) => bail!("a task is required: pass --task <text> or --task-file <path>"),
+        (None, None) => Ok(None),
         (Some(inline), None) => {
             if inline.trim().is_empty() {
                 bail!("--task cannot be empty");
             }
-            Ok(inline.to_string())
+            Ok(Some(inline.to_string()))
         }
         (None, Some(path)) => {
             let content = fs::read_to_string(path)
@@ -838,12 +928,21 @@ fn resolve_task_text(task: Option<&str>, task_file: Option<&Path>) -> Result<Str
             if content.trim().is_empty() {
                 bail!("--task-file {} is empty", path.display());
             }
-            Ok(content)
+            Ok(Some(content))
         }
     }
 }
 
-fn resolve_repo(repo: &Path) -> Result<RepoContext> {
+fn remove_if_there(file: &Path) -> Result<()> {
+    match fs::remove_file(file) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => {
+            Err(err).with_context(|| format!("failed to remove {}", file.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
+pub(crate) fn resolve_repo(repo: &Path) -> Result<RepoContext> {
     if !repo.exists() {
         bail!("repository path does not exist: {}", repo.display());
     }
@@ -1703,6 +1802,8 @@ struct ReviewContext<'a> {
     slug: &'a str,
     branch: &'a str,
     commit_range: &'a ReviewCommitRange,
+    /// Its task says how to answer.
+    gives_verdict: bool,
 }
 
 struct PromptContext<'a> {
@@ -1767,14 +1868,21 @@ fn render_prompt(ctx: &PromptContext<'_>) -> String {
                 );
             }
         }
-        let _ = writeln!(
-            out,
-            "- Do not fix issues or edit tracked files; inspect, run checks, and write only your report (and scratch files in your assigned `tmp/`)."
-        );
-        let _ = writeln!(
-            out,
-            "- Start your final report with a clear verdict (`PASS` or `FAIL`) followed by concrete evidence."
-        );
+        if review.gives_verdict {
+            let _ = writeln!(
+                out,
+                "- Only the verdict file described above counts. Your report can be one line."
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "- Do not fix issues or edit tracked files; inspect, run checks, and write only your report (and scratch files in your assigned `tmp/`)."
+            );
+            let _ = writeln!(
+                out,
+                "- Start your final report with a clear verdict (`PASS` or `FAIL`) followed by concrete evidence."
+            );
+        }
     }
     let _ = writeln!(out);
     let _ = writeln!(out, "## Role Rules ({})", ctx.role.as_str());
@@ -1859,6 +1967,7 @@ fn agy_settings_for_child(
     slug: &str,
     parent: Option<&str>,
     role: RoleKind,
+    limits: Option<&Limits>,
 ) -> Option<String> {
     if validate_slug(slug).is_err() {
         return None;
@@ -1891,6 +2000,9 @@ fn agy_settings_for_child(
         );
     }
 
+    let (more, deny) = limits.map(Limits::agy).unwrap_or_default();
+    extra_rules.extend(more);
+
     if extra_rules.is_empty() {
         return None;
     }
@@ -1921,16 +2033,20 @@ fn agy_settings_for_child(
         None | Some(Value::Null) => json!({}),
         Some(value) => value,
     };
-    let allow = permissions
-        .as_object_mut()?
-        .entry("allow")
-        .or_insert_with(|| json!([]));
-    if allow.is_null() {
-        *allow = json!([]);
-    }
-    let allow_arr = allow.as_array_mut()?;
-    for rule in extra_rules {
-        allow_arr.push(json!(rule));
+    for (kind, rules) in [("allow", extra_rules), ("deny", deny)] {
+        if rules.is_empty() {
+            continue;
+        }
+        let known = permissions
+            .as_object_mut()?
+            .entry(kind)
+            .or_insert_with(|| json!([]));
+        if known.is_null() {
+            *known = json!([]);
+        }
+        known
+            .as_array_mut()?
+            .extend(rules.into_iter().map(Value::from));
     }
 
     Some(json!({ "permissions": permissions }).to_string())
@@ -1942,6 +2058,7 @@ fn build_child_argv(
     args: &SpawnArgs,
     runtime: RuntimeKind,
     agy_settings: Option<&str>,
+    limits: Option<&Limits>,
     resolved_account: Option<&str>,
     agy_env_vars: &[(String, String)],
     agy_bin: &str,
@@ -1999,6 +2116,13 @@ fn build_child_argv(
                 "--name".to_string(),
                 args.name.clone(),
             ];
+            if let Some(limits) = limits {
+                // `--add-dir` takes every value up to the next option
+                argv.push("--add-dir".to_string());
+                argv.push(limits.run_dir.to_string_lossy().into_owned());
+                argv.push("--settings".to_string());
+                argv.push(limits.claude());
+            }
             if let Some(model) = args.model.as_deref() {
                 argv.push("--model".to_string());
                 argv.push(model.to_string());
@@ -2139,7 +2263,7 @@ mod tests {
         let send_rule = format!("command(regex:^hc send t74 {MESSAGE}$)");
         let progress_rule = r#"command(regex:^hc label child-1 progress=[0-9]{1,2}/[0-9]{1,2}$)"#;
         let settings = |parent: &str| {
-            agy_settings_for_child(home, "child-1", Some(parent), RoleKind::Worker)
+            agy_settings_for_child(home, "child-1", Some(parent), RoleKind::Worker, None)
                 .map(|s| serde_json::from_str::<Value>(&s).unwrap())
         };
 
@@ -2149,13 +2273,13 @@ mod tests {
             Some(json!({"permissions": {"allow": [send_rule, progress_rule]}}))
         );
         assert_eq!(
-            agy_settings_for_child(home, "child-1", None, RoleKind::Worker)
+            agy_settings_for_child(home, "child-1", None, RoleKind::Worker, None)
                 .map(|s| serde_json::from_str::<Value>(&s).unwrap()),
             Some(json!({"permissions": {"allow": [progress_rule]}}))
         );
         // Invalid slug fails safe
         assert_eq!(
-            agy_settings_for_child(home, "bad|.*", Some("t74"), RoleKind::Worker),
+            agy_settings_for_child(home, "bad|.*", Some("t74"), RoleKind::Worker, None),
             None
         );
 
@@ -2185,7 +2309,8 @@ mod tests {
 
         // Sub-orchestrator carries saved rules + progress rule + leader rules even without a parent terminal
         let lead_no_parent: Value = serde_json::from_str(
-            &agy_settings_for_child(home, "child-1", None, RoleKind::SubOrchestrator).unwrap(),
+            &agy_settings_for_child(home, "child-1", None, RoleKind::SubOrchestrator, None)
+                .unwrap(),
         )
         .unwrap();
         let lead_allow = lead_no_parent["permissions"]["allow"].as_array().unwrap();
@@ -2206,7 +2331,13 @@ mod tests {
             fs::write(&file, raw).unwrap();
             assert_eq!(settings("t74"), None, "content: {raw}");
             assert_eq!(
-                agy_settings_for_child(home, "child-1", Some("t74"), RoleKind::SubOrchestrator),
+                agy_settings_for_child(
+                    home,
+                    "child-1",
+                    Some("t74"),
+                    RoleKind::SubOrchestrator,
+                    None
+                ),
                 None,
                 "leader must also fail safe on unreadable settings: {raw}"
             );
@@ -2221,6 +2352,7 @@ mod tests {
             "my-lead",
             Some("t74"),
             RoleKind::SubOrchestrator,
+            None,
         )
         .unwrap();
         let parsed: Value = serde_json::from_str(&raw_settings).unwrap();

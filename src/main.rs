@@ -5,11 +5,16 @@ use std::process::ExitCode;
 use vesapa_galaxy::accounts;
 use vesapa_galaxy::brain::{self, BrainAddProjectArgs, BrainInitArgs, BrainStatusArgs};
 use vesapa_galaxy::central::{self, CentralArgs};
+use vesapa_galaxy::check::{self, CheckArgs};
 use vesapa_galaxy::hc::HcClient;
+use vesapa_galaxy::land::{self, LandArgs};
 use vesapa_galaxy::lifecycle::{self, CloseArgs, LsArgs, ReadArgs, SendArgs, StatusArgs};
 use vesapa_galaxy::map::{self, MapArgs};
+use vesapa_galaxy::notes::{self, BrainSaveArgs};
 use vesapa_galaxy::paths::Paths;
+use vesapa_galaxy::proof::{self, ProofState};
 use vesapa_galaxy::spawn::{self, SpawnArgs};
+use vesapa_galaxy::tasks::{self, TaskAction, TaskOutput};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -56,6 +61,15 @@ enum Commands {
     Send(SendArgs),
     /// Capture learnings, prune tmp, stop hc terminal, and clean up worktree
     Close(CloseArgs),
+    /// Manage the log of a request: what was asked, its criteria and what was approved
+    Task {
+        #[command(subcommand)]
+        action: TaskAction,
+    },
+    /// Prove what a run did: run its criteria on its commit, in a clean copy (code 0 only if proven)
+    Check(CheckArgs),
+    /// Merge a proven run in the branch of the main checkout, if the merge passes the checks too
+    Land(LandArgs),
     /// Open the live orchestration map window (or print state with `--json`)
     Map(Box<MapArgs>),
 }
@@ -109,6 +123,8 @@ enum BrainAction {
     AddProject(BrainAddProjectArgs),
     /// Show brain projects, estimated token sizes, and pending learnings
     Status(BrainStatusArgs),
+    /// Commit what changed in the notes to their local Git history (never pushed)
+    Save(BrainSaveArgs),
 }
 
 fn main() -> ExitCode {
@@ -159,6 +175,12 @@ fn run() -> Result<ExitCode> {
             handle_close(&paths, args)?;
             Ok(ExitCode::SUCCESS)
         }
+        Commands::Task { action } => {
+            handle_task(&paths, action)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Check(args) => handle_check(&paths, args),
+        Commands::Land(args) => handle_land(&paths, args),
         Commands::Map(args) => {
             handle_map(&paths, *args)?;
             Ok(ExitCode::SUCCESS)
@@ -169,7 +191,12 @@ fn run() -> Result<ExitCode> {
 fn handle_brain(paths: &Paths, action: BrainAction) -> Result<()> {
     match action {
         BrainAction::Init(args) => {
+            if args.force {
+                // What --force overwrites stays in the history
+                notes::save_or_warn(paths, "Before `brain init --force`");
+            }
             let result = brain::init_brain(paths, args.force)?;
+            notes::save_or_warn(paths, "Create the notes");
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&result)?);
             } else {
@@ -178,11 +205,24 @@ fn handle_brain(paths: &Paths, action: BrainAction) -> Result<()> {
             Ok(())
         }
         BrainAction::AddProject(args) => {
+            if args.force {
+                notes::save_or_warn(paths, "Before `brain add-project --force`");
+            }
             let result = brain::add_project(paths, &args.name, args.repo.as_deref(), args.force)?;
+            notes::save_or_warn(paths, &format!("Add project {}", args.name));
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&result)?);
             } else {
                 print!("{}", brain::format_add_project_result(&result));
+            }
+            Ok(())
+        }
+        BrainAction::Save(args) => {
+            let saved = notes::save(paths, &args.message)?;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&saved)?);
+            } else {
+                print!("{}", notes::format_saved(&saved));
             }
             Ok(())
         }
@@ -256,12 +296,73 @@ fn handle_close(paths: &Paths, args: CloseArgs) -> Result<()> {
     let json = args.json;
     let hc = HcClient::new(args.hc_bin.clone());
     let result = lifecycle::close_run(paths, &hc, &args)?;
+    if result.learnings_captured {
+        notes::save_or_warn(paths, &format!("Learnings of {}", args.slug));
+    }
     if json {
         println!("{}", serde_json::to_string_pretty(&result)?);
     } else {
         print!("{}", lifecycle::format_close_summary(&result));
     }
     Ok(())
+}
+
+fn handle_task(paths: &Paths, action: TaskAction) -> Result<()> {
+    let print = |output: TaskOutput, json: bool| -> Result<()> {
+        if output.private {
+            notes::save_or_warn(paths, &format!("Log of {}", output.contract.task));
+        }
+        if json {
+            println!("{}", serde_json::to_string_pretty(&output)?);
+        } else {
+            print!("{}", tasks::format_task(&output));
+        }
+        Ok(())
+    };
+    match action {
+        TaskAction::New(args) => print(tasks::new_task(paths, &args)?, args.json),
+        TaskAction::Approve(args) => print(tasks::approve_task(paths, &args)?, args.json),
+        TaskAction::Done(args) => print(tasks::finish_task(paths, &args)?, args.json),
+        TaskAction::Status(args) => {
+            let status = tasks::task_status(paths, &args)?;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&status)?);
+            } else {
+                print!("{}", tasks::format_status(&status, args.name.is_some()));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn handle_check(paths: &Paths, args: CheckArgs) -> Result<ExitCode> {
+    let report = check::check_run(paths, &args)?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print!("{}", proof::format_proof(&report));
+    }
+    Ok(match report.state {
+        ProofState::Proven => ExitCode::SUCCESS,
+        _ => ExitCode::FAILURE,
+    })
+}
+
+fn handle_land(paths: &Paths, args: LandArgs) -> Result<ExitCode> {
+    let report = land::land_run(paths, &args)?;
+    if report.landed && paths.private_tasks_dir().is_dir() {
+        notes::save_or_warn(paths, &format!("Log of {}", report.task));
+    }
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print!("{}", land::format_landing(&report));
+    }
+    Ok(if report.landed {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
 }
 
 fn handle_map(paths: &Paths, args: MapArgs) -> Result<()> {
