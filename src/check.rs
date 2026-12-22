@@ -231,6 +231,7 @@ pub fn check_run(paths: &Paths, args: &CheckArgs) -> Result<ProofReport> {
             &changes.test_files,
             changes.inline_tests,
             &changes.other_files,
+            changes.runner.as_deref(),
         )?);
     }
     save(&proof)?;
@@ -300,6 +301,7 @@ impl Runner<'_> {
 
     /// Runs `commands` on the code from before the change, with the new tests put on it. A test
     /// that passes there would also pass if nothing had been done.
+    #[allow(clippy::too_many_arguments)]
     fn try_on_old_code(
         &self,
         commands: &[String],
@@ -307,6 +309,7 @@ impl Runner<'_> {
         test_files: &[String],
         inline_tests: bool,
         other_files: &[String],
+        runner: Option<&str>,
     ) -> Result<Vec<OldResult>> {
         let unknown = |run: &String, detail: &str, output: Option<PathBuf>| OldResult {
             run: run.clone(),
@@ -314,8 +317,13 @@ impl Runner<'_> {
             detail: detail.to_string(),
             output,
         };
+        let changed_runner = runner.map(|file| {
+            format!("{file} changed too, so the command may fail there only because of what is missing in it")
+        });
         let why = if test_files.is_empty() {
             "the change has no test in a file of its own"
+        } else if let Some(why) = &changed_runner {
+            why
         } else if inline_tests {
             // Without them the command may fail there only because they are missing
             "some new tests are in files that also have code, so they cannot be put there apart"

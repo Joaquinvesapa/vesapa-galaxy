@@ -504,10 +504,14 @@ approval of a file is for that run, and stays in later commits. The approval of 
 
 **The new tests on the old code.** With `fails_before = true`, the new test files are put on the code from before the change, and the command has to fail there. If
 it passes, the test would pass without the work, and the criterion fails. The tests have to be in files of their own. If the change also has tests inside files with code, as in many Rust
-projects, or the command does not look like one that runs tests, or it uses a changed file that does not look like a test, it says `needs review`. A failure there may also be a compilation error, so it does not prove that the test is good.
+projects, or the command does not look like one that runs tests, or it uses a changed file that does not look like a test, or the change
+adds dependencies or touches the scripts that run the tests, it says `needs review`. A failure there may also be a compilation error, so it does not prove that the test is good.
 
 **Between commands.** Each one starts with the files of the commit and a new `.git`. What the setup and the earlier commands built stays until the next check, so a command can use what
 another one built.
+
+Removed and skipped tests are recognized by their usual forms in Rust, Python, JavaScript, TypeScript, Go, Java, Kotlin, Ruby, PHP, C# and Dart. In other languages only a deleted test file is
+noticed.
 
 **Unsteady commands.** A command that failed on a commit has to pass twice in a row on that same commit.
 

@@ -69,6 +69,9 @@ pub(crate) struct Changes {
     pub inline_tests: bool,
     /// New and changed files that are not recognized as tests.
     pub other_files: Vec<String>,
+    /// A changed file that decides how the tests run, or with what: on the old code, a command may
+    /// fail only because its script, its target or its program is not there.
+    pub runner: Option<String>,
     pub findings: Vec<Finding>,
 }
 
@@ -152,6 +155,15 @@ pub(crate) fn inspect(
         }
         changes.files.push(path);
     }
+    changes.runner = changes
+        .findings
+        .iter()
+        .find(|finding| match finding.kind {
+            FindingKind::NewDependency => true,
+            FindingKind::AutomationChange => !is_ci(&finding.path),
+            _ => false,
+        })
+        .map(|finding| finding.path.clone());
     // Compared across files, so that moving a test to another file is not losing it
     let [old_tests, new_tests] = &tests;
     let [old_skips, new_skips] = &skips;
@@ -274,7 +286,7 @@ fn extension(path: &str) -> &str {
 fn is_code(path: &str) -> bool {
     matches!(
         extension(path),
-        "rs" | "py" | "go" | "java" | "kt" | "rb" | "php"
+        "rs" | "py" | "go" | "java" | "kt" | "rb" | "php" | "cs" | "dart"
     ) || is_javascript(path)
 }
 
@@ -304,6 +316,15 @@ pub(crate) fn is_test_path(path: &str) -> bool {
 }
 
 fn is_automation(path: &str) -> bool {
+    is_ci(path)
+        || path == ".cargo/config.toml"
+        || matches!(
+            file_name(path),
+            "Makefile" | "makefile" | "justfile" | "Taskfile.yml" | "tox.ini" | "pytest.ini"
+        )
+}
+
+fn is_ci(path: &str) -> bool {
     [
         ".github/workflows/",
         ".github/actions/",
@@ -319,11 +340,6 @@ fn is_automation(path: &str) -> bool {
                 | "Jenkinsfile"
                 | "azure-pipelines.yml"
                 | "bitbucket-pipelines.yml"
-                | ".cargo/config.toml"
-        )
-        || matches!(
-            file_name(path),
-            "Makefile" | "makefile" | "justfile" | "Taskfile.yml" | "tox.ini" | "pytest.ini"
         )
 }
 
@@ -545,7 +561,11 @@ fn tests_by_line(path: &str, text: &str) -> Vec<(usize, String)> {
                 };
                 rest.find('(').filter(|_| marked).and_then(|_| {
                     marked = false;
-                    called_name(rest)
+                    // fun `session expires`() {
+                    match rest.split_once("fun `") {
+                        Some((_, name)) => name.split('`').next(),
+                        None => called_name(rest),
+                    }
                 })
             }
             "py" => line
@@ -553,17 +573,50 @@ fn tests_by_line(path: &str, text: &str) -> Vec<(usize, String)> {
                 .unwrap_or(line)
                 .strip_prefix("def test")
                 .and_then(|_| called_name(line)),
+            "cs" => {
+                // `[Test] public void One() {`, `[Fact(Skip = "x")]`, `[Test, Order(1)]`
+                let (marks, rest) = match line.strip_prefix('[') {
+                    Some(_) => line.rsplit_once(']').unwrap_or((line, "")),
+                    None => ("", line),
+                };
+                marked |= marks.split(|c: char| !c.is_alphanumeric()).any(|word| {
+                    matches!(
+                        word,
+                        "Test"
+                            | "TestCase"
+                            | "TestCaseSource"
+                            | "Fact"
+                            | "Theory"
+                            | "TestMethod"
+                            | "DataTestMethod"
+                    )
+                });
+                rest.find('(').filter(|_| marked).and_then(|_| {
+                    marked = false;
+                    called_name(rest)
+                })
+            }
+            // Also the methods of a suite: `func (s *Suite) TestOne() {`
             "go" => line
-                .strip_prefix("func Test")
-                .and_then(|_| called_name(line)),
+                .strip_prefix("func ")
+                .map(|rest| match rest.strip_prefix('(') {
+                    Some(rest) => rest.split_once(')').map_or("", |(_, rest)| rest).trim(),
+                    None => rest,
+                })
+                .filter(|rest| rest.starts_with("Test"))
+                .and_then(called_name),
             "php" => called_name(line).filter(|name| {
                 line.contains(&format!("function {name}")) && name.starts_with("test")
             }),
-            "rb" => ["it ", "test ", "specify "]
-                .iter()
-                .any(|start| line.starts_with(start))
-                .then(|| quoted(line))
-                .flatten(),
+            "rb" => match line.strip_prefix("def test_") {
+                // Often without parentheses
+                Some(_) => line["def ".len()..].split(['(', ' ', ';']).next(),
+                None => ["it ", "it(", "test ", "test(", "specify "]
+                    .iter()
+                    .any(|start| line.starts_with(start))
+                    .then(|| quoted(line))
+                    .flatten(),
+            },
             _ => is_javascript_test(line).then(|| quoted(line)).flatten(),
         };
         names.extend(name.map(|name| (number, name.to_string())));
@@ -572,10 +625,12 @@ fn tests_by_line(path: &str, text: &str) -> Vec<(usize, String)> {
 }
 
 fn is_javascript_test(line: &str) -> bool {
-    ["it", "test", "xit", "xtest", "fit"].iter().any(|word| {
-        line.strip_prefix(word)
-            .is_some_and(|rest| rest.starts_with('(') || rest.starts_with('.'))
-    })
+    ["it", "test", "testWidgets", "xit", "xtest", "fit"]
+        .iter()
+        .any(|word| {
+            line.strip_prefix(word)
+                .is_some_and(|rest| rest.starts_with('(') || rest.starts_with('.'))
+        })
 }
 
 /// The lines of `text` that leave tests out, or run only some, with the test they are for: moving
@@ -587,11 +642,14 @@ fn skip_marks(path: &str, text: &str) -> Vec<String> {
             "@pytest.mark.skip",
             "@pytest.mark.xfail",
             "@unittest.skip",
+            "@skip",
             "pytest.skip(",
             "self.skipTest(",
             "pytestmark",
         ],
-        "go" => &["t.Skip"],
+        "go" => &["t.Skip", "s.T().Skip", "suite.T().Skip"],
+        "cs" => &["[Ignore", "[Explicit", "Assert.Ignore("],
+        "dart" => &["@Skip"],
         "java" | "kt" => &["@Disabled", "@Ignore"],
         "php" => &["$this->markTestSkipped"],
         "rb" => &["skip", "xit ", "pending"],
@@ -601,7 +659,18 @@ fn skip_marks(path: &str, text: &str) -> Vec<String> {
         starts.iter().any(|start| {
             // `#[test] #[ignore] fn one() {}`
             line.starts_with(start) || line.starts_with(['#', '@']) && line.contains(start)
-        }) || is_javascript(path)
+        }) || match extension(path) {
+            // `[Test, Ignore("x")]`, `[Fact(Skip = "x")]`
+            "cs" => {
+                line.starts_with('[')
+                    && ["Ignore", "Skip ", "Skip="]
+                        .iter()
+                        .any(|m| line.contains(m))
+            }
+            // `}, skip: true);`
+            "dart" => line.contains("skip:"),
+            _ => false,
+        } || is_javascript(path)
             && ["it", "test", "describe", "suite", "context"]
                 .iter()
                 .any(|word| {
@@ -619,7 +688,7 @@ fn skip_marks(path: &str, text: &str) -> Vec<String> {
         .filter(|(_, line)| is_marked(line))
         .map(|(number, line)| {
             // `#[ignore]` and `@Disabled` go before their test, and `t.Skip()` inside
-            let test = if line.starts_with(['#', '@']) {
+            let test = if line.starts_with(['#', '@', '[']) {
                 tests.iter().find(|(at, _)| *at >= number)
             } else {
                 tests.iter().rev().find(|(at, _)| *at <= number)
@@ -664,6 +733,31 @@ mod tests {
                 "@Test\n@Tag(\"x\")\nvoid one() {\nvoid helper() {\n@Test(timeout = 5) void two() {",
                 vec!["one", "two"],
             ),
+            (
+                "a.kt",
+                "@Test\nfun `session (new) expires`() {\n@Test fun two() {\nfun helper() {",
+                vec!["session (new) expires", "two"],
+            ),
+            (
+                "a.rb",
+                "def test_one\ndef test_two(x)\ndef helper\nit 'works' do",
+                vec!["test_one", "test_two", "works"],
+            ),
+            (
+                "s.go",
+                "func (s *Suite) TestOne() {\nfunc (s *Suite) helper() {",
+                vec!["TestOne"],
+            ),
+            (
+                "A.cs",
+                "[Test]\npublic void One() {\n[Fact(Skip = \"x\")] public async Task Two() {\n[TestCase(1)]\n[TestCase(2)]\npublic void Three(int[] x) {\nvoid Helper() {",
+                vec!["One", "Two", "Three"],
+            ),
+            (
+                "a.dart",
+                "test('one', () {\ntestWidgets(\"two\", (t) async {\ntester(3);",
+                vec!["one", "two"],
+            ),
         ] {
             assert_eq!(test_names(path, text), names, "{path}");
         }
@@ -678,6 +772,20 @@ mod tests {
             skip_marks("A.java", "@Test @Disabled void one() {}").len(),
             1
         );
+    }
+
+    #[test]
+    fn test_skips_in_each_language() {
+        for (path, text) in [
+            ("a.py", "@skip(\"x\")\ndef test_one():"),
+            ("a.go", "func (s *Suite) TestOne() {\n  s.T().Skip()"),
+            ("A.cs", "[Test, Ignore(\"x\")]\npublic void test_one() {"),
+            ("A.cs", "[Fact(Skip = \"x\")]\npublic void One() {"),
+            ("a.dart", "test('one', () {\n}, skip: true);"),
+        ] {
+            assert_eq!(skip_marks(path, text).len(), 1, "{path}: {text}");
+        }
+        assert!(skip_marks("A.cs", "var x = items.Skip(1);").is_empty());
     }
 
     #[test]
