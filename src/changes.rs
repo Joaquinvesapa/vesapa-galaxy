@@ -67,8 +67,8 @@ pub(crate) struct Changes {
     pub test_files: Vec<String>,
     /// There are new tests in files that are not only tests, so they cannot be tried apart.
     pub inline_tests: bool,
-    /// New files that are not recognized as tests.
-    pub new_files: Vec<String>,
+    /// New and changed files that are not recognized as tests.
+    pub other_files: Vec<String>,
     pub findings: Vec<Finding>,
 }
 
@@ -144,8 +144,8 @@ pub(crate) fn inspect(
                 side.add(&path, &skip_marks(&path, text));
             }
         }
-        if status == 'A' && !is_test {
-            changes.new_files.push(path.clone());
+        if status != 'D' && !is_test {
+            changes.other_files.push(path.clone());
         }
         if is_test && status != 'D' {
             changes.test_files.push(path.clone());
@@ -285,7 +285,7 @@ fn is_javascript(path: &str) -> bool {
     )
 }
 
-fn is_test_path(path: &str) -> bool {
+pub(crate) fn is_test_path(path: &str) -> bool {
     let name = file_name(path);
     let stem = name.split('.').next().unwrap_or(name);
     let folder = path.strip_suffix(name).unwrap_or_default();
@@ -482,6 +482,26 @@ fn quoted(line: &str) -> Option<&str> {
     line[start + 1..].split(quote).next()
 }
 
+/// The lines of `text`, without their indent and empty where they are only a comment: a test that
+/// is commented out is gone.
+fn code_lines<'a>(path: &str, text: &'a str) -> Vec<&'a str> {
+    let slashes = !matches!(extension(path), "py" | "rb");
+    let mut in_block = false;
+    text.lines()
+        .map(str::trim)
+        .map(|line| {
+            if !slashes {
+                return line;
+            }
+            if in_block || line.starts_with("/*") {
+                in_block = !line.contains("*/");
+                return "";
+            }
+            if line.starts_with("//") { "" } else { line }
+        })
+        .collect()
+}
+
 /// The names of the tests that `text` declares.
 fn test_names(path: &str, text: &str) -> Vec<String> {
     let lines = tests_by_line(path, text);
@@ -493,16 +513,17 @@ fn tests_by_line(path: &str, text: &str) -> Vec<(usize, String)> {
     let mut names = Vec::new();
     // After `#[test]` or `@Test`, also in the same line, the next function is a test
     let mut marked = false;
-    for (number, line) in text.lines().map(str::trim).enumerate() {
+    for (number, line) in code_lines(path, text).into_iter().enumerate() {
         let name = match extension(path) {
             "rs" => {
-                marked |= line.split("#[").skip(1).any(|attribute| {
-                    let attribute = attribute.split(['(', ']']).next().unwrap_or_default();
-                    matches!(
-                        attribute.rsplit("::").next().map(str::trim),
-                        Some("test" | "rstest" | "test_case")
-                    )
-                });
+                marked |= line.starts_with("#[")
+                    && line.split("#[").skip(1).any(|attribute| {
+                        let attribute = attribute.split(['(', ']']).next().unwrap_or_default();
+                        matches!(
+                            attribute.rsplit("::").next().map(str::trim),
+                            Some("test" | "rstest" | "test_case")
+                        )
+                    });
                 line.find("fn ").filter(|_| marked).and_then(|at| {
                     marked = false;
                     called_name(&line[at..])
@@ -577,21 +598,23 @@ fn skip_marks(path: &str, text: &str) -> Vec<String> {
         _ => &["xit(", "xtest(", "xdescribe(", "fit(", "fdescribe("],
     };
     let is_marked = |line: &str| {
-        starts.iter().any(|start| line.starts_with(start))
-            || is_javascript(path)
-                && ["it", "test", "describe", "suite", "context"]
-                    .iter()
-                    .any(|word| {
-                        line.strip_prefix(word).is_some_and(|rest| {
-                            [".skip", ".only", ".todo", ".fixme"]
-                                .iter()
-                                .any(|mark| rest.starts_with(mark))
-                        })
+        starts.iter().any(|start| {
+            // `#[test] #[ignore] fn one() {}`
+            line.starts_with(start) || line.starts_with(['#', '@']) && line.contains(start)
+        }) || is_javascript(path)
+            && ["it", "test", "describe", "suite", "context"]
+                .iter()
+                .any(|word| {
+                    line.strip_prefix(word).is_some_and(|rest| {
+                        [".skip", ".only", ".todo", ".fixme"]
+                            .iter()
+                            .any(|mark| rest.starts_with(mark))
                     })
+                })
     };
     let tests = tests_by_line(path, text);
-    text.lines()
-        .map(str::trim)
+    code_lines(path, text)
+        .into_iter()
         .enumerate()
         .filter(|(_, line)| is_marked(line))
         .map(|(number, line)| {
@@ -644,6 +667,17 @@ mod tests {
         ] {
             assert_eq!(test_names(path, text), names, "{path}");
         }
+    }
+
+    #[test]
+    fn test_comments_and_marks_in_one_line() {
+        let text = "// #[test]\n// fn one() {}\n/*\n#[test]\nfn two() {}\n*/\n#[test] #[ignore] fn three() {}\n";
+        assert_eq!(test_names("a.rs", text), ["three"]);
+        assert_eq!(skip_marks("a.rs", text).len(), 1);
+        assert_eq!(
+            skip_marks("A.java", "@Test @Disabled void one() {}").len(),
+            1
+        );
     }
 
     #[test]

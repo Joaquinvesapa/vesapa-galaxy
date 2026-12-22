@@ -183,3 +183,5 @@ part of option 20A and was not answered separately).
 - **L4** (2026-12-22, independent verification of P2, round 1): six of seven points failed, each with a reproduction. Fixed, with a test for each: marks left in `.git` between
   checks, hard links to the objects of the user, processes that leave their group, a slice without criteria, moved skip marks, renamed test files, removed scripts, replaced
   dependencies, and tests that cannot be tried apart from the code.
+- **L5** (2026-12-22, round 2): V4, V5 and V6 pass. Fixed: deleted files that stayed in a kept folder, submodules, tests in comments, marks in one line, and commands that are not
+  clearly tests, which now need a review.

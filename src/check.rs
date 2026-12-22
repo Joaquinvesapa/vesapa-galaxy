@@ -5,7 +5,7 @@ use crate::changes::{self, Expected};
 use crate::guard;
 use crate::paths::{Paths, validate_slug};
 use crate::proof::{CommandResult, OldOutcome, OldResult, Proof, ProofReport, covered};
-use crate::spawn::{ensure_private_dir, utc_now_rfc3339};
+use crate::spawn::{ensure_private_dir, utc_now_rfc3339, write_file_atomic_0600};
 use crate::tasks::{Slice, TaskRepo, TaskState, fnv1a, refuse_runs};
 use crate::worktree::{self, git_stdout, resolve_commit};
 use anyhow::{Context, Result, bail};
@@ -13,6 +13,7 @@ use clap::Args;
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write as _};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -229,7 +230,7 @@ pub fn check_run(paths: &Paths, args: &CheckArgs) -> Result<ProofReport> {
             &proof,
             &changes.test_files,
             changes.inline_tests,
-            &changes.new_files,
+            &changes.other_files,
         )?);
     }
     save(&proof)?;
@@ -305,7 +306,7 @@ impl Runner<'_> {
         proof: &Proof,
         test_files: &[String],
         inline_tests: bool,
-        new_files: &[String],
+        other_files: &[String],
     ) -> Result<Vec<OldResult>> {
         let unknown = |run: &String, detail: &str, output: Option<PathBuf>| OldResult {
             run: run.clone(),
@@ -335,8 +336,14 @@ impl Runner<'_> {
         }
         let mut results = Vec::new();
         for run in commands {
-            if let Some(file) = new_files.iter().find(|file| names_file(run, file)) {
-                let why = format!("it uses {file}, which is new and is not recognized as a test");
+            let why = if let Some(file) = other_files.iter().find(|file| names_file(run, file)) {
+                format!("it uses {file}, which changed and is not recognized as a test")
+            } else if !runs_tests(run) {
+                "it is not recognized as a command that runs tests".to_string()
+            } else {
+                String::new()
+            };
+            if !why.is_empty() {
                 results.push(unknown(run, &why, None));
                 continue;
             }
@@ -371,10 +378,64 @@ impl Runner<'_> {
     }
 }
 
-/// Whether `command` names `file`, as a path or as a Python module.
+/// The words of each simple command of `command`, without quotes. A look at it, not a shell.
+fn words(command: &str) -> impl Iterator<Item = Vec<&str>> {
+    command
+        .split([';', '&', '|', '(', ')', '`', '\n'])
+        .map(|simple| {
+            simple
+                .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '=' | '<' | '>'))
+                .filter(|word| !word.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .filter(|words| !words.is_empty())
+}
+
+/// Whether `command` names `file`: by its path, by the end of it (after a `cd`), or as a Python
+/// module.
 fn names_file(command: &str, file: &str) -> bool {
-    let module = file.rsplit_once('.').map_or(file, |(path, _)| path);
-    command.contains(file) || module.contains('/') && command.contains(&module.replace('/', "."))
+    let is_end = |end: &str| {
+        file.strip_suffix(end)
+            .is_some_and(|before| before.is_empty() || before.ends_with('/'))
+    };
+    words(command).any(|words| {
+        words.iter().enumerate().any(|(at, word)| {
+            let path = word.trim_start_matches("../").trim_start_matches("./");
+            is_end(path)
+                || at > 0 && words[at - 1] == "-m" && {
+                    let module = word.replace('.', "/");
+                    is_end(&format!("{module}.py")) || is_end(&format!("{module}/__main__.py"))
+                }
+        })
+    })
+}
+
+/// Whether `command` uses a known program for tests or names a test. For anything else, failing
+/// on the old code may only mean that something it needs is not there.
+fn runs_tests(command: &str) -> bool {
+    words(command).any(|words| {
+        words.iter().enumerate().any(|(at, word)| {
+            // As the first word, `test` is the one of the shell
+            matches!(*word, "test" | "tests" | "--test") && at > 0
+                || word.starts_with("test:")
+                || matches!(
+                    word.rsplit('/').next(),
+                    Some(
+                        "pytest"
+                            | "unittest"
+                            | "nextest"
+                            | "jest"
+                            | "vitest"
+                            | "mocha"
+                            | "playwright"
+                            | "rspec"
+                            | "phpunit"
+                            | "ctest"
+                    )
+                )
+                || word.contains(['/', '.']) && changes::is_test_path(word)
+        })
+    })
 }
 
 /// A copy of the repository for one check at a time. It is a clone and not a worktree, so a
@@ -385,6 +446,8 @@ struct Checkout {
     dir: PathBuf,
     /// The repository of the user.
     root: PathBuf,
+    /// The commits whose files are in `dir`, one in each line.
+    placed: PathBuf,
     _lock: File,
 }
 
@@ -403,6 +466,7 @@ impl Checkout {
         Ok(Self {
             dir,
             root: root.to_path_buf(),
+            placed: folder.join("placed"),
             _lock: lock,
         })
     }
@@ -434,19 +498,37 @@ impl Checkout {
         self.git(&all)
     }
 
+    /// Whether `commit` can still be read.
+    fn has(&self, commit: &str) -> bool {
+        self.git_here(&["cat-file", "-e", &format!("{commit}^{{commit}}")])
+            .is_ok()
+    }
+
+    /// The folders of the submodules of the commit that is placed.
+    fn submodules(&self) -> Result<Vec<PathBuf>> {
+        let index = git_stdout(&self.dir, &["ls-files", "--stage", "-z"])?;
+        Ok(index
+            .split(|&b| b == 0)
+            .filter(|entry| entry.starts_with(b"160000 "))
+            .filter_map(|entry| entry.splitn(2, |&b| b == b'\t').nth(1))
+            .map(|path| self.dir.join(OsStr::from_bytes(path)))
+            .collect())
+    }
+
     /// Makes a new `.git`: the marks, tags and settings that a command left in the last one could
     /// change what the next one sees.
-    fn renew_git_dir(&self) -> Result<()> {
+    /// With `keep_modules`, the submodules that the setup brought stay usable.
+    fn renew_git_dir(&self, keep_modules: bool) -> Result<()> {
         let part = self.dir.with_extension("part");
-        for old in [&part, &self.dir.join(".git")] {
-            let removed = match fs::symlink_metadata(old) {
-                Ok(meta) if meta.is_dir() => fs::remove_dir_all(old),
-                Ok(_) => fs::remove_file(old),
-                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-                Err(err) => Err(err),
-            };
-            removed.with_context(|| format!("failed to delete {}", old.display()))?;
+        let git_dir = self.dir.join(".git");
+        let modules = self.dir.with_extension("modules");
+        remove_any(&part)?;
+        remove_any(&modules)?;
+        if keep_modules && git_dir.join("modules").is_dir() {
+            fs::rename(git_dir.join("modules"), &modules)
+                .with_context(|| format!("failed to move the modules of {}", git_dir.display()))?;
         }
+        remove_any(&git_dir)?;
         self.git(&[
             OsStr::new("clone"),
             OsStr::new("--quiet"),
@@ -457,8 +539,12 @@ impl Checkout {
             self.root.as_os_str(),
             part.as_os_str(),
         ])?;
-        fs::rename(part.join(".git"), self.dir.join(".git"))
-            .with_context(|| format!("failed to create {}/.git", self.dir.display()))?;
+        fs::rename(part.join(".git"), &git_dir)
+            .with_context(|| format!("failed to create {}", git_dir.display()))?;
+        if modules.is_dir() {
+            fs::rename(&modules, git_dir.join("modules"))
+                .with_context(|| format!("failed to create {}/modules", git_dir.display()))?;
+        }
         fs::remove_dir(&part).with_context(|| format!("failed to delete {}", part.display()))?;
         self.git_here(&["remote", "remove", "user"])
     }
@@ -472,17 +558,46 @@ impl Checkout {
         on_top: Option<(&str, &[String])>,
         clean: Option<&[String]>,
     ) -> Result<()> {
-        self.renew_git_dir()?;
-        // Compares what is there by its content first, so that a file that did not change keeps
-        // its date and is not built again
-        self.git_here(&["update-ref", "--no-deref", "HEAD", commit])?;
-        self.git_here(&["read-tree", commit])?;
-        let _ = self.git_here(&["update-index", "-q", "--refresh"]);
-        self.git_here(&["reset", "--quiet", "--hard", commit])?;
+        self.renew_git_dir(clean.is_none())?;
+        let before = fs::read_to_string(&self.placed).unwrap_or_default();
+        let mut now = vec![commit];
+        now.extend(on_top.map(|(from, _)| from));
+        let write =
+            |commits: &[&str]| write_file_atomic_0600(&self.placed, commits.join("\n").as_bytes());
+        // Both, in case this is cut short
+        write(
+            &before
+                .lines()
+                .chain(now.iter().copied())
+                .collect::<Vec<_>>(),
+        )?;
+
+        // A tracked file that is not in `commit` has to go, also from a folder that is kept. Git
+        // only removes what is in its index, so the index starts with what was placed before
+        let mut all_known = true;
+        for old in before.lines().chain([commit]) {
+            if !self.has(old) {
+                all_known = false;
+                continue;
+            }
+            self.git_here(&["read-tree", old])?;
+            // A file with the same content keeps its date, so it is not built again
+            let _ = self.git_here(&["update-index", "-q", "--refresh"]);
+            self.git_here(&["reset", "--quiet", "--hard", commit])?;
+        }
         self.git_here(&["checkout", "--quiet", "--detach", commit])?;
+        if clean.is_some() {
+            // `git clean` does not look inside them
+            for folder in self.submodules()? {
+                remove_any(&folder)?;
+                fs::create_dir_all(&folder)
+                    .with_context(|| format!("failed to create {}", folder.display()))?;
+            }
+        }
         if let Some(keep) = clean {
             let mut args = vec!["clean", "-ffdxq"];
-            for pattern in keep {
+            // Something of an unknown commit may be in the folders to keep
+            for pattern in keep.iter().filter(|_| all_known) {
                 args.extend(["-e", pattern]);
             }
             self.git_here(&args)?;
@@ -492,8 +607,19 @@ impl Checkout {
             args.extend(files.iter().map(String::as_str));
             self.git_here(&args)?;
         }
-        Ok(())
+        write(&now)
     }
+}
+
+/// Deletes a file, a link or a whole folder, if it is there.
+fn remove_any(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => fs::remove_dir_all(path),
+        Ok(_) => fs::remove_file(path),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+    .with_context(|| format!("failed to delete {}", path.display()))
 }
 
 /// The variables that tell a program which repository or terminal it was called from.
@@ -653,8 +779,32 @@ mod tests {
 
     #[test]
     fn test_files_named_by_a_command() {
-        assert!(names_file("python3 verify/session.py", "verify/session.py"));
-        assert!(names_file("python3 -m verify.session", "verify/session.py"));
+        for (command, file) in [
+            ("python3 verify/session.py", "verify/session.py"),
+            ("cd verify && python3 ./session.py", "verify/session.py"),
+            ("python3 -m verify.session", "verify/session.py"),
+            ("python3 -m session_check", "session_check.py"),
+        ] {
+            assert!(names_file(command, file), "{command}");
+        }
         assert!(!names_file("cargo test session", "src/session.rs"));
+        assert!(!names_file("sh a.sh", "extra.sh"));
+    }
+
+    #[test]
+    fn test_commands_that_run_tests() {
+        for command in [
+            "cargo test session",
+            "npm run test:unit",
+            "cd web && npx vitest run",
+            "node --test web/a.test.mjs",
+            "sh ./tests/session.sh",
+            "python3 -m unittest calc",
+        ] {
+            assert!(runs_tests(command), "{command}");
+        }
+        for command in ["test -f a", "true; test -f a", "npm run verify", "sh go.sh"] {
+            assert!(!runs_tests(command), "{command}");
+        }
     }
 }

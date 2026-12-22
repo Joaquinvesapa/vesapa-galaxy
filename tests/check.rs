@@ -663,8 +663,18 @@ fn test_tests_that_cannot_be_tried_apart_need_a_review() {
     for (run, files) in [
         // Missing on the old code, so the command fails there whatever the test does
         (
-            "grep -q test_new calc.py",
-            vec![("calc.py", Some("def test_new():\n    pass\n"))],
+            "python3 -m unittest calc.T.test_new",
+            vec![(
+                "calc.py",
+                Some(
+                    "import unittest\nclass T(unittest.TestCase):\n    def test_new(self):\n        pass\n",
+                ),
+            )],
+        ),
+        // It was there before, so on the old code its old content runs
+        (
+            "cd verify && sh old.sh",
+            vec![("verify/old.sh", Some("true\n"))],
         ),
         (
             "sh verify/session.sh",
@@ -677,6 +687,11 @@ fn test_tests_that_cannot_be_tried_apart_need_a_review() {
                 .replace("sh tests/session.sh", run)
                 .replace("\"tests/\"", "\"tests/\", \"calc.py\", \"verify/\""),
         );
+        fs::create_dir_all(env.repo.join("verify")).unwrap();
+        fs::write(env.repo.join("verify/old.sh"), "false\n").unwrap();
+        env.git(&["add", "verify"]);
+        env.git(&["commit", "-q", "-m", "more"]);
+        env.git_in(&env.worktree(), &["merge", "-q", "main"]);
         env.work(&files);
         env.work(&[("tests/other.txt", Some("x\n"))]);
         let report = env.check();
@@ -731,4 +746,65 @@ fn test_slice_without_criteria_is_refused() {
         env.ok(&["task", "approve", "login-flow", "--quote", "x"], false)
             .contains("'T2' covers no criterion")
     );
+}
+
+#[test]
+fn test_deleted_file_does_not_stay_in_a_folder_that_is_kept() {
+    let env = Env::new(
+        "keep = [\"gen/\"]\n",
+        &contract()
+            .replace("sh tests/session.sh", "test -f gen/data && touch gen/built")
+            .replace("fails_before = true", "")
+            .replace("\"tests/\"", "\"gen/\""),
+    );
+    env.work(&[("gen/data", Some("x\n"))]);
+    assert_eq!(env.check()["state"], "proven");
+    env.work(&[("gen/data", None), ("app.sh", Some("session=day\n"))]);
+    assert_eq!(env.check()["state"], "failed");
+    let copies = env.root.path().join("state/checks");
+    let copy = fs::read_dir(copies)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert!(copy.join("checkout/gen/built").exists());
+}
+
+#[test]
+fn test_submodules_of_the_setup_work_and_start_clean() {
+    let env = Env::new(
+        "setup = \"git -c protocol.file.allow=always submodule update --init -q\"\n",
+        &contract()
+            .replace(
+                "sh tests/session.sh",
+                "git -C lib rev-parse HEAD && test -f lib/code && { test -f lib/left || { touch lib/left; exit 1; }; }",
+            )
+            .replace("fails_before = true", ""),
+    );
+    let lib = env.root.path().join("lib");
+    fs::create_dir_all(&lib).unwrap();
+    env.git_in(&lib, &["init", "-q", "-b", "main"]);
+    fs::write(lib.join("code"), "x\n").unwrap();
+    env.git_in(&lib, &["add", "."]);
+    let who = ["-c", "user.name=T", "-c", "user.email=t@example.com"];
+    env.git_in(&lib, &[&who[..], &["commit", "-q", "-m", "lib"]].concat());
+    env.git(&[
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "--quiet",
+        "add",
+        lib.to_str().unwrap(),
+        "lib",
+    ]);
+    env.git(&["commit", "-q", "-m", "lib"]);
+    env.git_in(&env.worktree(), &["merge", "-q", "main"]);
+    for text in ["one\n", "two\n"] {
+        env.work(&[("tests/other.txt", Some(text))]);
+        let report = env.check();
+        let result = item(&report, "C1");
+        // It gets to the end, and what the last check left is not there
+        assert_eq!(result["note"], "ended with code 1", "{report:#}");
+    }
 }
