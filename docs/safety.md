@@ -227,6 +227,8 @@ Details in [map.md](map.md#the-local-server).
   testing.
 - The worktree of a run whose `meta.json` cannot be read at all and whose terminal has ended, if a run without `meta.json` was started in
   it and is closed. Nothing is left that says whose worktree it is. `close` only warns about the unreadable file.
+- A worktree that its run moved with `git worktree move`, or an extra one that it made inside its own. No `meta.json` records them, so
+  closing a run without `meta.json` that was started there can remove them.
 - Commits made on a detached `HEAD` and then left behind by going back to a branch. Only the record of that worktree had them.
 
 **Cases that refuse or wait more than needed**
