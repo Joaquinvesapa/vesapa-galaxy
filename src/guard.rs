@@ -341,6 +341,7 @@ struct Link {
     repo_root: Option<PathBuf>,
     worktree: Option<PathBuf>,
     branch: Option<String>,
+    created_at: Option<String>,
     closed: bool,
 }
 
@@ -369,6 +370,7 @@ impl Link {
             repo_root: text("repo_root").map(PathBuf::from),
             worktree: text("worktree").map(PathBuf::from),
             branch: text("branch"),
+            created_at: text("created_at"),
             closed: text("closed_at").is_some(),
         }
     }
@@ -489,6 +491,11 @@ impl RunTree {
     /// The branch of a run, if its metadata says so.
     pub(crate) fn branch_of(&self, slug: &str) -> Option<&str> {
         self.links.get(slug)?.branch.as_deref()
+    }
+
+    /// When a run was spawned, if its metadata says so.
+    pub(crate) fn created_at(&self, slug: &str) -> Option<&str> {
+        self.links.get(slug)?.created_at.as_deref()
     }
 
     /// Runs on disk that are not closed.

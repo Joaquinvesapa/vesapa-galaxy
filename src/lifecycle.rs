@@ -2,7 +2,7 @@ use crate::guard::{
     self, Access, RunLock, RunTree, Tie, check_access, get_terminal, load_run_meta, open_no_follow,
     run_terminal, set_aside_command,
 };
-use crate::hc::{HcClient, HcTerminalDetail, HcTerminalStatus, is_not_found};
+use crate::hc::{HcClient, HcTerminalDetail, HcTerminalStatus, HcTerminalSummary, is_not_found};
 use crate::paths::{Paths, validate_slug};
 use crate::spawn::{RoleKind, RunMeta, create_dir, utc_now_rfc3339, write_file_atomic_0600};
 use crate::worktree::{self, WorktreeEntry, quote};
@@ -883,7 +883,7 @@ pub fn close_run(paths: &Paths, hc: &HcClient, args: &CloseArgs) -> Result<Close
         check_what_labels_name(args, hc_detail.as_ref(), worktree.as_deref(), &branch)?;
     }
     if let Some(git) = git.as_ref() {
-        let owners = other_owner_blockers(&tree, &args.slug, meta.is_none(), git);
+        let owners = other_owner_blockers(paths, &tree, &args.slug, meta.as_ref(), git);
         // What is inside the worktree of another run is not for this one to clean
         if owners.is_empty() {
             nested_checkout_blockers(&tree, &args.slug, git, &mut blockers).with_context(|| {
@@ -899,7 +899,12 @@ pub fn close_run(paths: &Paths, hc: &HcClient, args: &CloseArgs) -> Result<Close
         bail!(refusal(&args.slug, &blockers));
     }
 
-    check_branch_owner(args, &tree, repo_root.as_deref(), &branch)?;
+    if let Some(run) = other_branch_owner(args, &tree, repo_root.as_deref(), &branch) {
+        bail!(
+            "refusing to close '{}' with --delete-branch: branch '{branch}' belongs to run '{run}' (its meta.json records it); close without --delete-branch",
+            args.slug
+        );
+    }
 
     // 3. Everything git would refuse after the terminal is gone, checked BEFORE any mutation
     if let Some(git) = git.as_ref() {
@@ -928,13 +933,16 @@ pub fn close_run(paths: &Paths, hc: &HcClient, args: &CloseArgs) -> Result<Close
     // removing it (removing a worktree also deletes its reflog). Without `closed_at`, another
     // close goes on from here.
     let worktrees_lock = RunLock::worktrees(paths)?;
-    let by_hand = || {
+    let by_hand = |first: &str, force: bool, branch_owner: Option<&str>| {
         if meta.is_none() {
             finish_by_hand(
                 &args.slug,
                 worktree.as_deref(),
                 repo_root.as_deref(),
                 &branch,
+                first,
+                force,
+                branch_owner,
             )
         } else {
             String::new()
@@ -942,20 +950,36 @@ pub fn close_run(paths: &Paths, hc: &HcClient, args: &CloseArgs) -> Result<Close
     };
     let git = match git {
         Some(git) => {
-            let tree = RunTree::load(paths, hc).with_context(|| {
-                format!(
-                    "'{}' is not closed: its terminal was ended, but its worktree and branch were not touched, because it cannot be checked whether another run uses that worktree; make sure that none does{}",
+            let tree = match RunTree::load(paths, hc) {
+                Ok(tree) => tree,
+                // Nothing is left to remove, so it does not matter who else is there
+                Err(_)
+                    if git.worktree_is_gone() && !(args.delete_branch && repo_root.is_some()) =>
+                {
+                    tree
+                }
+                Err(err) => {
+                    return Err(err.context(format!(
+                        "'{}' is not closed: its terminal was ended, but its worktree and branch were not touched, because it cannot be checked whether another run uses that worktree{}",
+                        args.slug,
+                        by_hand("make sure that no other run uses it", args.force, None)
+                    )));
+                }
+            };
+            // If git fails here, `recheck_worktree` says so
+            let now = GitState::load(worktree.as_deref(), repo_root.as_deref()).unwrap_or(git);
+            recheck_owners(paths, &tree, &args.slug, meta.as_ref(), &now)?;
+            if let Some(run) = other_branch_owner(args, &tree, repo_root.as_deref(), &branch) {
+                bail!(
+                    "'{}' is not closed: its terminal was ended, but its worktree and branch were not touched, because branch '{branch}' belongs to run '{run}' (its meta.json records it){}",
                     args.slug,
-                    by_hand()
-                )
-            })?;
-            recheck_owners(&tree, &args.slug, meta.is_none(), &git)?;
-            check_branch_owner(args, &tree, repo_root.as_deref(), &branch).with_context(|| {
-                format!(
-                    "'{}' is not closed: its terminal was ended, but its worktree and branch were not touched",
-                    args.slug
-                )
-            })?;
+                    if meta.is_some() {
+                        "; close without --delete-branch".to_string()
+                    } else {
+                        by_hand("save any work left in it", args.force, Some(run))
+                    }
+                );
+            }
             let now = recheck_worktree(
                 args,
                 &tree,
@@ -967,7 +991,7 @@ pub fn close_run(paths: &Paths, hc: &HcClient, args: &CloseArgs) -> Result<Close
                 format!(
                     "'{}' is not closed: its worktree changed while its terminal stopped; its terminal was ended, but its worktree and branch were not touched{}",
                     args.slug,
-                    by_hand()
+                    by_hand("save its work as said below", false, None)
                 )
             })?;
             Some(now)
@@ -1393,29 +1417,37 @@ fn check_what_labels_name(
 }
 
 /// Without `meta.json`, `close` found the run only through its terminal, which is gone now. The
-/// worktree is the one it was started in ([`started_in`]); a branch that is not the run's own is
-/// left alone.
+/// worktree is the one it was started in ([`started_in`]); a branch that is not the run's own, or
+/// that `branch_owner` records, is left alone. `first` is what to do before removing anything.
 fn finish_by_hand(
     slug: &str,
     worktree: Option<&Path>,
     repo_root: Option<&Path>,
     branch: &str,
+    first: &str,
+    force: bool,
+    branch_owner: Option<&str>,
 ) -> String {
     let lead = format!(
-        "; '{slug}' has no meta.json and its terminal is gone, so `close` cannot find it again: save its work as said below, then"
+        "; '{slug}' has no meta.json and its terminal is gone, so `close` cannot find it again: {first}, then"
     );
-    if !is_own_branch(slug, branch) {
-        let left = format!(
+    let force = if force { " --force" } else { "" };
+    let left = if !is_own_branch(slug, branch) {
+        Some(format!(
             "; the label of its terminal names branch '{branch}', not 'orq/{slug}', so that branch is left alone"
-        );
+        ))
+    } else {
+        branch_owner.map(|run| format!("; leave branch '{branch}' to run '{run}'"))
+    };
+    if let Some(left) = left {
         return match (worktree, repo_root) {
             (Some(wt), Some(rr)) => format!(
-                "{lead} remove its worktree with `git -C {} worktree remove {}`{left}",
+                "{lead} remove its worktree with `git -C {} worktree remove{force} {}`{left}",
                 quote(rr),
                 quote(wt)
             ),
             (Some(wt), None) => format!(
-                "{lead} remove its worktree {} with `git worktree remove`{left}",
+                "{lead} remove its worktree {} with `git worktree remove{force}`{left}",
                 wt.display()
             ),
             _ => format!("{lead} check its worktree and branch by hand{left}"),
@@ -1423,13 +1455,13 @@ fn finish_by_hand(
     }
     match (worktree, repo_root) {
         (Some(wt), Some(rr)) => format!(
-            "{lead} remove its worktree and branch with `git -C {rr} worktree remove {wt} && git -C {rr} branch -d {branch}`",
+            "{lead} remove its worktree and branch with `git -C {rr} worktree remove{force} {wt} && git -C {rr} branch -d {branch}`",
             rr = quote(rr),
             wt = quote(wt),
             branch = quote(Path::new(branch)),
         ),
         (Some(wt), None) => format!(
-            "{lead} remove its worktree {} with `git worktree remove` and its branch '{branch}' with `git branch -d`",
+            "{lead} remove its worktree {} with `git worktree remove{force}` and its branch '{branch}' with `git branch -d`",
             wt.display()
         ),
         _ => format!("{lead} delete its branch '{branch}' with `git branch -d`"),
@@ -1440,10 +1472,17 @@ fn finish_by_hand(
 /// `--keep-worktree`, never by `--force`): open runs that record it and, only if `slug` has no
 /// metadata, live runs started in it. With metadata a terminal does not count: anybody can open
 /// one there, and it would keep the owner from closing.
+///
+/// A record may be old: its worktree was removed by hand and its folder given to `slug`. So it does
+/// not count if the worktree is on the branch that `slug` records, the other run records another
+/// one, and that run is not the newer of the two: `spawn` only takes a folder that does not exist,
+/// so the last run spawned there made it. The branch alone is not enough, since the new run may
+/// have switched to the branch of the old one.
 fn other_owner_blockers(
+    paths: &Paths,
     tree: &RunTree,
     slug: &str,
-    without_meta: bool,
+    meta: Option<&RunMeta>,
     git: &GitState,
 ) -> Vec<CloseBlocker> {
     let GitState::Worktree { path, all, .. } = git else {
@@ -1463,8 +1502,32 @@ fn other_owner_blockers(
             .max_by_key(|(_, root)| root.components().count())
     };
     // Never the main checkout: `check_worktree_removable` refuses, and says why
-    let Some((_, own)) = holder(path).filter(|(i, _)| *i != 0) else {
+    let Some((position, own)) = holder(path).filter(|(i, _)| *i != 0) else {
         return Vec::new();
+    };
+    let is_old_record = |run: &str| {
+        meta.is_some_and(|m| {
+            all[position].branch.as_ref() == Some(&m.branch)
+                && tree.branch_of(run).is_some_and(|branch| branch != m.branch)
+                && tree
+                    .created_at(run)
+                    .is_some_and(|date| date <= m.created_at.as_str())
+        })
+    };
+    // The way out if the record is old after all
+    let free_first = |run: &str| {
+        let is_live = |t: &HcTerminalSummary| guard::is_live(t) && t.name == run;
+        if !tree.open_runs().any(|r| r == run) || tree.terminals.iter().any(is_live) {
+            return String::new();
+        }
+        let command = if tree.broken.contains_key(run) {
+            set_aside_command(paths, run)
+        } else {
+            format!("vesapa-galaxy close {run} --keep-worktree")
+        };
+        format!(
+            "; or, if it is the worktree of '{slug}' and not of '{run}', which has no live terminal, run `{command}` first and close '{slug}' again"
+        )
     };
 
     let mut owners: Vec<(String, String)> = tree
@@ -1473,10 +1536,11 @@ fn other_owner_blockers(
         .filter(|run| {
             tree.worktree_of(run)
                 .is_some_and(|wt| worktree::canonical(wt) == *own)
+                && !is_old_record(run)
         })
         .map(|run| (run.to_string(), "its meta.json records it".to_string()))
         .collect();
-    if without_meta {
+    if meta.is_none() {
         for term in &tree.terminals {
             if guard::is_live(term)
                 && tree.is_galaxy(term)
@@ -1508,45 +1572,46 @@ fn other_owner_blockers(
                 }
             ),
             action: format!(
-                "run `vesapa-galaxy close {slug} --keep-worktree` to close only '{slug}' and leave the worktree there"
+                "run `vesapa-galaxy close {slug} --keep-worktree` to close only '{slug}' and leave the worktree there{}",
+                free_first(&run)
             ),
         })
         .collect()
 }
 
-/// Refuses `--delete-branch` for the branch that another open run records, even with `--force`. Git
-/// itself only keeps a branch that is checked out.
-fn check_branch_owner(
+/// With `--delete-branch`, the other open run that records the branch, which `--force` does not
+/// delete either. Git itself only keeps a branch that is checked out.
+fn other_branch_owner<'a>(
     args: &CloseArgs,
-    tree: &RunTree,
+    tree: &'a RunTree,
     repo_root: Option<&Path>,
     branch: &str,
-) -> Result<()> {
-    let slug = &args.slug;
+) -> Option<&'a str> {
     let is_owner = |run: &&str| {
-        *run != slug.as_str()
+        *run != args.slug.as_str()
             && tree.branch_of(run) == Some(branch)
             && !repo_root
                 .zip(tree.repo_of(run))
                 .is_some_and(|(own, other)| worktree::are_different_repositories(own, other))
     };
-    if args.delete_branch
-        && let Some(run) = tree.open_runs().find(is_owner)
-    {
-        bail!(
-            "refusing to close '{slug}' with --delete-branch: branch '{branch}' belongs to run '{run}' (its meta.json records it); close without --delete-branch"
-        );
-    }
-    Ok(())
+    tree.open_runs()
+        .filter(|_| args.delete_branch)
+        .find(is_owner)
 }
 
 /// [`other_owner_blockers`] again after the kill, on the runs there are now.
-fn recheck_owners(tree: &RunTree, slug: &str, without_meta: bool, git: &GitState) -> Result<()> {
-    let owners = other_owner_blockers(tree, slug, without_meta, git);
+fn recheck_owners(
+    paths: &Paths,
+    tree: &RunTree,
+    slug: &str,
+    meta: Option<&RunMeta>,
+    git: &GitState,
+) -> Result<()> {
+    let owners = other_owner_blockers(paths, tree, slug, meta, git);
     if owners.is_empty() {
         return Ok(());
     }
-    if without_meta {
+    if meta.is_none() {
         // `close` cannot find it again, and there is nothing left to do by hand
         let details: Vec<&str> = owners.iter().map(|b| b.detail.as_str()).collect();
         bail!(

@@ -104,7 +104,8 @@ appeared meanwhile, such as a commit on a detached `HEAD`, `close` stops there a
 handled), but the worktree and the branch were not touched and the run is not marked closed, so running `close` again goes on once it is settled.
 A run without `meta.json` (for example, after setting a damaged one aside) is found only through its terminal, so `close` cannot find it again
 after that: the message then ends with the commands that remove its worktree and branch by hand, to run once its work is saved. If what
-appeared is another run that owns the worktree, there are no such commands: the worktree is left to that run.
+appeared is another run that owns the worktree, there are no such commands: the worktree is left to that run. If that run owns only the
+branch, the command removes the worktree and leaves the branch.
 
 ### The work of others
 
@@ -128,6 +129,12 @@ The submodules of the worktree itself are not "another repository".
 
 A run that has a `meta.json` is not stopped by a terminal started in its worktree: anybody can open one there, and it would keep the
 owner from closing. Closed runs that recorded the same worktree do not count.
+
+An old record does not count either. It is left when a worktree made with `--worktree-dir` is removed by hand, its run is never closed, and
+another run gets the same folder. `close` takes the run it is closing as the owner if it has a `meta.json`, the worktree is on the branch
+recorded there, the other run records another branch, and the other run was not created later (`spawn` never takes a folder that exists).
+If any of that is missing, for example on a detached `HEAD`, it refuses. When the other run has no live terminal, the message also says how
+to free the worktree: close that run first with `--keep-worktree`, or set its `meta.json` aside if it is damaged.
 
 ### The work of the run itself
 

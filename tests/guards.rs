@@ -1822,6 +1822,125 @@ fn test_close_does_not_delete_the_branch_that_another_open_run_records() {
     assert!(env.has_branch("orq/other") && !kid.worktree.exists());
 }
 
+impl Env {
+    /// `a` ended without `close`, its worktree was removed by hand, and `b` was given its folder.
+    fn reuse_worktree_dir(&self) -> (Run, Run) {
+        let dir = self.path("wt");
+        let dir = dir.to_str().unwrap();
+        let a = self.spawn(None, "a", &["--worktree-dir", dir]);
+        self.drop_terminal(&a.address);
+        self.git(&self.repo, &["worktree", "remove", dir]);
+        let b = self.spawn(None, "b", &["--worktree-dir", dir]);
+        // Well apart: dates only have seconds
+        self.edit_meta("a", |m| {
+            m.insert("created_at".into(), json!("2026-01-01T00:00:00Z"));
+        });
+        (a, b)
+    }
+}
+
+/// An old record of a folder that was used again does not keep its new owner from closing.
+#[test]
+fn test_close_works_for_the_owner_of_a_reused_worktree_dir() {
+    let env = Env::new();
+    let (_, b) = env.reuse_worktree_dir();
+    let err = env.refused(&["close", "a", "--force"]);
+    assert!(err.contains("run 'b'"), "{err}");
+    assert!(b.worktree.is_dir() && env.is_live(&b.address));
+    env.ok(&["close", "b"]);
+    assert!(env.is_closed("b") && !b.worktree.exists());
+    env.ok(&["close", "a"]);
+}
+
+/// The branch alone does not make an owner: the new one may be working on the old branch.
+#[test]
+fn test_close_of_a_stale_run_leaves_a_reused_worktree_on_its_old_branch() {
+    let env = Env::new();
+    let (_, b) = env.reuse_worktree_dir();
+    env.git(&b.worktree, &["switch", "-q", "orq/a"]);
+    let err = env.refused(&["close", "a", "--force"]);
+    assert!(err.contains("run 'b'"), "{err}");
+    assert!(b.worktree.is_dir() && !env.is_closed("a"));
+    env.shell(&advice(&err, "close a --keep-worktree"));
+    env.ok(&["close", "b"]);
+    assert!(!b.worktree.exists());
+}
+
+/// When git does not say whose worktree it is, the message gives the way out.
+#[test]
+fn test_close_of_a_reused_worktree_dir_on_a_detached_head_says_the_way_out() {
+    for broken in [false, true] {
+        let env = Env::new();
+        let (_, b) = env.reuse_worktree_dir();
+        env.git(&b.worktree, &["checkout", "-q", "--detach"]);
+        if broken {
+            env.edit_meta("a", |m| {
+                m.remove("runtime");
+            });
+        }
+        let err = env.refused(&["close", "b"]);
+        assert!(err.contains("run 'a'"), "{err}");
+        let way_out = if broken {
+            "meta.json.broken"
+        } else {
+            "close a --keep-worktree"
+        };
+        env.shell(&advice(&err, way_out));
+        assert!(b.worktree.is_dir() && env.is_live(&b.address));
+        env.ok(&["close", "b"]);
+        assert!(!b.worktree.exists());
+    }
+}
+
+/// Without `meta.json` there is no second `close`: what is left is done by hand, without the
+/// branch of the other run.
+#[test]
+fn test_close_without_metadata_leaves_a_branch_recorded_after_the_kill() {
+    let env = Env::new();
+    let ghost = env.spawn(None, "ghost", &[]);
+    env.spawn(None, "other", &[]);
+    env.set_meta_aside("ghost");
+    let new = env.path("other-new.json");
+    let mut meta = env.meta("other");
+    meta["branch"] = json!("orq/ghost");
+    fs::write(&new, meta.to_string()).unwrap();
+    let to = env.meta_path("other");
+    env.behave(
+        "exec-kill",
+        &format!("mv '{}' '{}'", new.display(), to.display()),
+    );
+    let err = env.refused(&["close", "ghost", "--delete-branch"]);
+    assert!(err.contains("run 'other'"), "{err}");
+    assert!(!err.contains("without --delete-branch"), "{err}");
+    assert!(!err.contains("branch -d"), "{err}");
+    assert!(ghost.worktree.is_dir());
+    env.shell(&advice(&err, "worktree remove"));
+    assert!(!ghost.worktree.exists() && env.has_branch("orq/ghost"));
+}
+
+/// `hc` fails after the kill: the advice fits what is left to do.
+#[test]
+fn test_close_without_metadata_gives_advice_that_fits_when_hc_fails_after_the_kill() {
+    let env = Env::new();
+    let run = env.spawn(None, "kid", &[]);
+    fs::write(run.worktree.join("new.txt"), "x").unwrap();
+    env.set_meta_aside("kid");
+    env.behave("exec-kill", "echo broken > \"$STUB_DIR/err-ls\"");
+    let err = env.refused(&["close", "kid", "--force"]);
+    assert!(!err.contains("as said below"), "{err}");
+    env.shell(&advice(&err, "worktree remove"));
+    assert!(!run.worktree.exists());
+
+    // Nothing is left to remove, so nobody else can own it
+    fs::remove_file(env.stub.join("err-ls")).unwrap();
+    let run = env.spawn(None, "gone", &[]);
+    let wt = run.worktree.to_str().unwrap();
+    env.git(&env.repo, &["worktree", "remove", wt]);
+    env.set_meta_aside("gone");
+    env.ok(&["close", "gone"]);
+    assert!(!env.is_live(&run.address));
+}
+
 /// `hc` stops answering after the kill: who else uses the worktree is not known, so it stays.
 #[test]
 fn test_close_keeps_the_worktree_when_owners_cannot_be_checked_after_the_kill() {
