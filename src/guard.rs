@@ -339,6 +339,8 @@ struct Link {
     parent: Parent,
     address: Option<String>,
     repo_root: Option<PathBuf>,
+    worktree: Option<PathBuf>,
+    branch: Option<String>,
     closed: bool,
 }
 
@@ -365,6 +367,8 @@ impl Link {
             parent,
             address: text("hc_address"),
             repo_root: text("repo_root").map(PathBuf::from),
+            worktree: text("worktree").map(PathBuf::from),
+            branch: text("branch"),
             closed: text("closed_at").is_some(),
         }
     }
@@ -475,6 +479,16 @@ impl RunTree {
     /// The repository of a run, if its metadata says so.
     pub(crate) fn repo_of(&self, slug: &str) -> Option<&Path> {
         self.links.get(slug)?.repo_root.as_deref()
+    }
+
+    /// The worktree of a run, if its metadata says so.
+    pub(crate) fn worktree_of(&self, slug: &str) -> Option<&Path> {
+        self.links.get(slug)?.worktree.as_deref()
+    }
+
+    /// The branch of a run, if its metadata says so.
+    pub(crate) fn branch_of(&self, slug: &str) -> Option<&str> {
+        self.links.get(slug)?.branch.as_deref()
     }
 
     /// Runs on disk that are not closed.

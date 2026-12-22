@@ -1617,6 +1617,226 @@ fn test_without_metadata_finishing_by_hand_leaves_a_relabeled_branch_alone() {
     assert!(!run.worktree.exists() && env.has_branch("develop"));
 }
 
+/// A terminal that calls itself a run, without `meta.json`, started in `cwd`.
+fn ghost_terminal(address: &str, name: &str, parent: &str, cwd: &Path) -> Value {
+    let mut term = new_terminal(address, parent);
+    term["name"] = json!(name);
+    term["labels"] = json!({"galaxy": "1"});
+    term["cwd"] = json!(cwd);
+    term
+}
+
+/// The worktree of a run belongs to it, whatever other terminal was started there.
+#[test]
+fn test_close_leaves_the_worktree_that_another_open_run_records() {
+    let env = Env::new();
+    let evil = env.spawn(None, "evil", &[]);
+    let victim = env.spawn(None, "victim", &[]);
+    let kept = victim.worktree.join("ignored/data.db");
+    fs::create_dir(victim.worktree.join("ignored")).unwrap();
+    fs::write(&kept, "only here").unwrap();
+    env.add_terminal(ghost_terminal(
+        "t90",
+        "ghost",
+        &evil.address,
+        &victim.worktree,
+    ));
+    let untouched = || {
+        assert!(kept.is_file() && env.has_branch("orq/victim"));
+        assert!(env.is_live(&victim.address) && !env.is_closed("victim"));
+    };
+
+    let user = None;
+    let worker = Some(evil.address.as_str());
+    for (caller, flags) in [
+        (user, &[][..]),
+        (worker, &[]),
+        (user, &["--force"]),
+        (worker, &["--force"]),
+        (user, &["--delete-branch", "--force"]),
+    ] {
+        let args = [&["close", "ghost"], flags].concat();
+        let err = refused(env.run_as(caller, &args), &format!("{caller:?} {args:?}"));
+        assert!(err.contains("run 'victim'"), "{err}");
+        assert!(err.contains("close ghost --keep-worktree"), "{err}");
+        assert!(env.is_live("t90"));
+        untouched();
+    }
+    // Nor is its branch deleted when a label names it
+    env.relabel("t90", "branch", "orq/victim");
+    env.refused(&["close", "ghost", "--delete-branch", "--force"]);
+    assert!(env.is_live("t90"));
+    untouched();
+
+    // From a subfolder, and by another path to the same folder
+    let link = env.path("link");
+    symlink(&victim.worktree, &link).unwrap();
+    for cwd in [victim.worktree.join("ignored"), link] {
+        env.add_terminal(ghost_terminal("t90", "ghost", &evil.address, &cwd));
+        let err = env.refused(&["close", "ghost", "--force"]);
+        assert!(err.contains("run 'victim'"), "{err}");
+        assert!(env.is_live("t90"));
+        untouched();
+    }
+
+    // The advice ends only that terminal
+    let err = env.refused(&["close", "ghost"]);
+    env.shell(&advice(&err, "--keep-worktree"));
+    assert!(!env.is_live("t90") && env.is_live(&evil.address));
+    untouched();
+}
+
+/// A terminal that anybody can open does not stop the owner from closing.
+#[test]
+fn test_close_of_the_owner_ignores_a_terminal_started_in_its_worktree() {
+    let env = Env::new();
+    let evil = env.spawn(None, "evil", &[]);
+    let victim = env.spawn(None, "victim", &[]);
+    env.add_terminal(ghost_terminal(
+        "t90",
+        "ghost",
+        &evil.address,
+        &victim.worktree,
+    ));
+    env.ok(&["close", "victim"]);
+    assert!(env.is_closed("victim") && !victim.worktree.exists());
+    assert!(env.is_live("t90"));
+}
+
+/// Two `meta.json` with one worktree: only an open run counts, even if the rest of its file is
+/// incomplete.
+#[test]
+fn test_close_with_metadata_leaves_the_worktree_of_another_open_run() {
+    let env = Env::new();
+    let kid = env.spawn(None, "kid", &[]);
+    let other = env.spawn(None, "other", &[]);
+    env.edit_meta("kid", |m| {
+        m.insert("worktree".into(), json!(other.worktree));
+    });
+    env.edit_meta("other", |m| {
+        m.remove("runtime");
+    });
+    let err = env.refused(&["close", "kid", "--force"]);
+    assert!(err.contains("run 'other'"), "{err}");
+    assert!(env.is_live(&kid.address) && other.worktree.is_dir());
+
+    env.edit_meta("other", |m| {
+        m.insert("closed_at".into(), json!("2026-01-01T00:00:00Z"));
+    });
+    env.ok(&["close", "kid"]);
+    assert!(env.is_closed("kid") && !other.worktree.exists());
+}
+
+/// The metadata of the owner is missing or unreadable: its live terminal speaks for it.
+#[test]
+fn test_without_metadata_a_live_terminal_of_another_run_keeps_the_worktree() {
+    let env = Env::new();
+    let victim = env.spawn(None, "victim", &[]);
+    let sub = victim.worktree.join("ignored");
+    fs::create_dir(&sub).unwrap();
+    let mut ghost = ghost_terminal("t90", "ghost", "", &victim.worktree);
+    ghost["labels"]["role"] = json!("worker");
+    env.add_terminal(ghost.clone());
+
+    fs::write(env.meta_path("victim"), "{ not json").unwrap();
+    let err = env.refused(&["close", "ghost", "--force"]);
+    assert!(err.contains("run 'victim'"), "{err}");
+    assert!(err.contains(&victim.address), "{err}");
+    assert!(env.is_live("t90") && sub.is_dir());
+
+    // Two runs without metadata in one folder, also if one started in a subfolder: neither takes
+    // it from the other, and closing one with the advice frees the other
+    env.set_meta_aside("victim");
+    ghost["cwd"] = json!(sub);
+    env.add_terminal(ghost);
+    let err = env.refused(&["close", "victim", "--force"]);
+    assert!(err.contains("run 'ghost'"), "{err}");
+    let err = env.refused(&["close", "ghost", "--force"]);
+    assert!(err.contains("run 'victim'"), "{err}");
+    assert!(env.is_live("t90") && env.is_live(&victim.address) && sub.is_dir());
+    env.shell(&advice(&err, "--keep-worktree"));
+    assert!(!env.is_live("t90") && sub.is_dir());
+    env.ok(&["close", "victim"]);
+    assert!(!victim.worktree.exists());
+}
+
+/// The owner shows up while the terminal stops: close looks again, and does not say to remove by
+/// hand what belongs to it.
+#[test]
+fn test_close_looks_for_another_owner_again_after_the_kill() {
+    let env = Env::new();
+    let victim = env.spawn(None, "victim", &[]);
+    let aside = env.path("victim-meta-aside.json");
+    let term = env.stub.join(format!("terms/{}.json", victim.address));
+    let term_aside = env.path("victim-term-aside.json");
+    let back = |from: &Path, to: &Path| {
+        let line = format!("mv '{}' '{}'", from.display(), to.display());
+        env.behave("exec-kill", &line);
+    };
+
+    // By its metadata, and then by its terminal
+    env.set_meta_aside("victim");
+    fs::rename(&term, &term_aside).unwrap();
+    for (from, to) in [(&aside, &env.meta_path("victim")), (&term_aside, &term)] {
+        env.add_terminal(ghost_terminal("t90", "ghost", "", &victim.worktree));
+        back(from, to);
+        let err = env.refused(&["close", "ghost", "--force"]);
+        assert!(err.contains("run 'victim'"), "{err}");
+        assert!(err.contains("its terminal was ended"), "{err}");
+        assert!(!err.contains("worktree remove"), "{err}");
+        assert!(!env.is_live("t90") && victim.worktree.is_dir());
+        if from == &aside {
+            env.set_meta_aside("victim");
+        }
+    }
+
+    // A run with metadata can still be closed as the message says
+    let kid = env.spawn(None, "kid", &[]);
+    env.edit_meta("kid", |m| {
+        m.insert("worktree".into(), json!(victim.worktree));
+    });
+    back(&aside, &env.meta_path("victim"));
+    let err = env.refused(&["close", "kid", "--force"]);
+    assert!(err.contains("run 'victim'"), "{err}");
+    assert!(!env.is_closed("kid") && !env.is_live(&kid.address));
+    fs::remove_file(env.stub.join("exec-kill")).unwrap();
+    env.shell(&advice(&err, "--keep-worktree"));
+    assert!(env.is_closed("kid") && victim.worktree.is_dir());
+}
+
+/// Git keeps a branch that is checked out, but not that of a run on a detached `HEAD`.
+#[test]
+fn test_close_does_not_delete_the_branch_that_another_open_run_records() {
+    let env = Env::new();
+    let kid = env.spawn(None, "kid", &[]);
+    let other = env.spawn(None, "other", &[]);
+    env.git(&other.worktree, &["checkout", "-q", "--detach"]);
+    env.edit_meta("kid", |m| {
+        m.insert("branch".into(), json!("orq/other"));
+    });
+    let err = env.refused(&["close", "kid", "--delete-branch", "--force"]);
+    assert!(err.contains("run 'other'"), "{err}");
+    assert!(env.has_branch("orq/other") && env.is_live(&kid.address));
+    assert!(kid.worktree.is_dir());
+    env.ok(&["close", "kid"]);
+    assert!(env.has_branch("orq/other") && !kid.worktree.exists());
+}
+
+/// `hc` stops answering after the kill: who else uses the worktree is not known, so it stays.
+#[test]
+fn test_close_keeps_the_worktree_when_owners_cannot_be_checked_after_the_kill() {
+    let env = Env::new();
+    let run = env.spawn(None, "kid", &[]);
+    env.set_meta_aside("kid");
+    env.behave("exec-kill", "echo broken > \"$STUB_DIR/err-ls\"");
+    let err = env.refused(&["close", "kid", "--force"]);
+    assert!(err.contains("another run uses that worktree"), "{err}");
+    assert!(err.contains("cannot find it again"), "{err}");
+    assert!(!env.is_live(&run.address) && run.worktree.is_dir());
+    env.shell(&advice(&err, "worktree remove"));
+    assert!(!run.worktree.exists());
+}
+
 #[test]
 fn test_n2_commits_of_unfinished_operations_are_saved() {
     let env = Env::new();

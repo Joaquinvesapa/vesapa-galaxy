@@ -103,7 +103,8 @@ The agent works until its terminal ends, so the checks on the worktree run once 
 appeared meanwhile, such as a commit on a detached `HEAD`, `close` stops there and says what: the terminal was ended (and the learnings and `tmp/`
 handled), but the worktree and the branch were not touched and the run is not marked closed, so running `close` again goes on once it is settled.
 A run without `meta.json` (for example, after setting a damaged one aside) is found only through its terminal, so `close` cannot find it again
-after that: the message then ends with the commands that remove its worktree and branch by hand, to run once its work is saved.
+after that: the message then ends with the commands that remove its worktree and branch by hand, to run once its work is saved. If what
+appeared is another run that owns the worktree, there are no such commands: the worktree is left to that run.
 
 ### The work of others
 
@@ -114,6 +115,9 @@ after that: the message then ends with the commands that remove its worktree and
 | A child that is still open | Its work may not be merged | Review it and close it first |
 | A live terminal started by the run | It would end too | Check it, then `hc kill` and `hc rm` |
 | A child with unreadable metadata | It cannot know if it is finished | Repair the file, or set it aside with the given command |
+| The worktree is recorded in the `meta.json` of another open run | It is the worktree of that run | Close with `--keep-worktree`, which ends only this run |
+| Only if this run has no `meta.json`: a live run was started in the worktree, or in a subfolder | The same. It covers an owner whose own `meta.json` is missing or unreadable | The same |
+| With `--delete-branch`: the branch is recorded in the `meta.json` of another open run | It is the branch of that run | Close without `--delete-branch` |
 | Another worktree of the repository inside | Removing the outer folder would delete it | Save its commits, then close that run or remove that worktree |
 | Another repository inside, even in an ignored folder | It may have commits that exist nowhere else | Move it out with the given command |
 | Something in an `.orq/` folder inside | It may be the work of children | Move it out or delete it |
@@ -121,6 +125,9 @@ after that: the message then ends with the commands that remove its worktree and
 | A parent folder that does not let the worktree go | The same | Close with `--keep-worktree` |
 
 The submodules of the worktree itself are not "another repository".
+
+A run that has a `meta.json` is not stopped by a terminal started in its worktree: anybody can open one there, and it would keep the
+owner from closing. Closed runs that recorded the same worktree do not count.
 
 ### The work of the run itself
 
@@ -146,6 +153,8 @@ A run whose `meta.json` was set aside is known only by its terminal, and any age
 - The worktree is the folder the terminal was started in (`cwd` in `hc get`). `hc` keeps it as `hc run --cwd` gave it, whatever the
   agent does later: a `cd` shows only in `foreground.cwd`. The repository is the one that worktree belongs to. The `worktree` label
   never chooses either: if it names another folder, `close` says so and goes on with the starting folder.
+- That folder may be the worktree of another run, since a terminal can be started anywhere. Then `close` refuses, as the table above
+  says. If two runs without `meta.json` were started in one worktree, close one with `--keep-worktree`, and then the other.
 - `--delete-branch` deletes only the branch `orq/<slug>` of that repository. If the `branch` label names another one, `close` refuses
   `--delete-branch`.
 
@@ -209,6 +218,8 @@ Details in [map.md](map.md#the-local-server).
 
 - Plain files that Git ignores are deleted with the worktree, as `git worktree remove` does. Examples: a local `.env`, or a small database made for
   testing.
+- The worktree of a run whose `meta.json` cannot be read at all and whose terminal has ended, if a run without `meta.json` was started in
+  it and is closed. Nothing is left that says whose worktree it is. `close` only warns about the unreadable file.
 - Commits made on a detached `HEAD` and then left behind by going back to a branch. Only the record of that worktree had them.
 
 **Cases that refuse or wait more than needed**
