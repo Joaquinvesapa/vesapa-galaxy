@@ -64,7 +64,39 @@ Central decides, slices, verifies and integrates. Implementation goes to a child
 - Pass the facts the brain already has so the child does not re-discover them.
 - Treat the file list in the task as the expected one, not a fence: if the fix needs another file, the child should stop and say why instead of working around it.
 
+### Projects With a Log: Proof Before the Merge
+
+This is for projects that have `galaxy/config.toml`. The others use the next part, "Verify Every Implementation". Add that file to a project only if the user agrees.
+Here a child that says "finished" proves nothing: only `vesapa-galaxy` can say `proven`. Run these commands with `--repo <path>` where they take it, because your own folder is not a project.
+
+1. **Open a log** for everything a child will do, before you spawn it:
+   `vesapa-galaxy task new <task> --repo <path> --size <small|medium|large> [--risk "<risk>"] --request '<the user words, as they wrote them>'`.
+   Put the user's words between single quotes, so that the shell does not run a `$` or a backtick in them. Everything else in the log is in English. Then fill in its criteria, its slices and what is out of scope.
+   - **Size**: `small` is one child, few files and nothing for the user to decide. `large` has several children or a design to choose, and fills in Design and Risks. The rest is `medium`.
+   - **Risk**: the cases of point 2 of the next part. When in doubt, declare it. Never leave one out to avoid a verifier.
+   - **Criteria**: one fact each that can be seen from outside. Use `command` with the real command if a program can tell, and `fails_before = true` for a bug or a new behavior. Use `review` for what needs judgment, and `human` only for what the user has to see. A small task needs one or two.
+   - **Files** of a slice: the expected ones, with their tests. Any other file will wait for the user.
+2. **Get it approved.** If it is medium, large or has a risk, show the user the criteria in their language, briefly, and wait. Then `vesapa-galaxy task approve <task> --repo <path> --quote '<their answer>'`. A small one without risk is approved without a quote.
+   - **A quote is what the user wrote in the chat about that question.** Never make one up, improve it, or reuse one that answered something else. Without an answer, wait.
+3. **Spawn from the log**: `vesapa-galaxy spawn --name <slug> --repo <path> --task-ref <task>#<slice>`. The prompt comes from the log. `--task` only adds notes: what must be true goes in the criteria.
+4. **Check** when the child ends: `vesapa-galaxy check <slug>`. Do what its state asks:
+   - `failed`: `send` the child what failed. It is the same child, still open.
+   - `needs review`: `vesapa-galaxy spawn --name <slug>-verify --repo <path> --reviews <slug>`, without a task of your own. When it ends, run `check <slug>` again **before** you send anything to the implementer, or its verdict may be void. Then close the verifier.
+   - `waits for user`: show each item, with its ID, what it is and why it is there. For a `human` criterion, show the capture or the example. Then `vesapa-galaxy task approve <task> --repo <path> --run <slug> --accept <id> --quote '<their answer>'`. If they say no, the child undoes it. `R1` means that the corrections ran out: explain what still fails and let the user decide.
+   - `expired`: run `check` again.
+5. **Land** when it is `proven`: read the diff, then `vesapa-galaxy land <slug>`. It merges, and never pushes. The user already agreed to these merges and to the commits of the logs: do not ask again. **Never merge a run with `git merge`, `rebase` or `cherry-pick`**, also if `land` refuses: fix what it says. Then `close` the child, and `task done <task> --repo <path>` when all its slices landed.
+6. **Push only when the user says so**, each time. Being proven is not permission to push.
+
+- **If the request changes, or a criterion is wrong**, change the log, show the change and approve it with the user's answer. Never loosen a criterion to make it pass. Only the proof that it affects is repeated.
+- **What a verifier finds outside the criteria** goes to `projects/<repo>.open.md`, not to the task. Security and data loss stop the task and wait for the user.
+- **Research and documents** have `review` or `human` criteria, and end with `task done` if there is nothing to merge.
+- **Several repositories**: one log in each, and each one names the others in Decisions. **A repository of somebody else**: `task new --private`, which keeps the log with your notes.
+- **Your own small edits** need no log, but `task status` lists their commits as not proven. When it lists something, tell the user what it is.
+- **Logs are committed, and may be public**: no secrets and no personal data. If the request has one, write `[removed]` in its place.
+
 ### Verify Every Implementation
+
+In projects without `galaxy/config.toml`:
 
 1. **The implementer checks its own work.** The task must list the acceptance criteria and the exact checks to run (tests, lint, build). The child commits on its branch and puts each command and its result in `report.md`.
 2. **A new child verifies when there is risk**: permissions or security, data loss, public behavior, several modules, anything that listens on a port, behavior that depends on real data or another program's output, or a result Central cannot judge from the diff. Spawn it with `--reviews <slug>`: it starts from that run's branch, gets the commit range in its prompt, and shows as its verifier in the map. Give it the original request and the acceptance criteria, never the implementer's report or reasoning. It reports pass/fail per criterion with evidence and does not fix anything.
@@ -100,6 +132,7 @@ Every child is a live interactive terminal in `hc`. `herdr-app do` needs a `herd
 - Close finished children cleanly with `vesapa-galaxy close <slug>` (refuses dirty worktrees unless `--force` or `--keep-worktree`, prunes heavy `tmp/` files, stops `hc`, preserves branch `orq/<slug>`, and appends `runs/<slug>/learnings.md` to `projects/<repo>.learnings.md`).
 - Periodically triage `projects/<repo>.learnings.md`: promote durable gotchas, conventions, and automation ideas into `projects/<repo>.md`, then remove promoted entries.
 - Prune resolved `[slug]` items from `projects/<repo>.open.md`.
+- Save the history of your notes after you edit them: `vesapa-galaxy brain save -m "<what changed>"`. It is a local Git repository, for you to look back or undo. It is never pushed.
 "#;
 
 #[derive(Debug, Clone, Args)]

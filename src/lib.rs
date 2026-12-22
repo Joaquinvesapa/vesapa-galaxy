@@ -8,6 +8,7 @@ pub mod hc;
 pub mod land;
 pub mod lifecycle;
 pub mod map;
+pub mod notes;
 pub mod paths;
 pub mod proof;
 mod review;

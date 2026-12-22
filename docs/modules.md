@@ -11,6 +11,7 @@ Every file of `src/`: what it owns, how it works inside, what it refuses, who us
 - [guard.rs](#guardrs)
 - [accounts.rs](#accountsrs)
 - [brain.rs](#brainrs)
+- [notes.rs](#notesrs)
 - [central.rs](#centralrs)
 - [spawn.rs](#spawnrs)
 - [lifecycle.rs](#lifecyclers)
@@ -37,6 +38,7 @@ flowchart TB
     map["map/"]
     accounts["accounts.rs"]
     brain["brain.rs"]
+    notes["notes.rs"]
     guard["guard.rs"]
     worktree["worktree.rs"]
     hc["hc.rs"]
@@ -50,7 +52,13 @@ flowchart TB
     main --> map
     main --> accounts
     main --> brain
+    main --> notes
     central --> brain
+    central --> notes
+    spawn --> notes
+    tasks --> notes
+    notes --> guard
+    notes --> worktree
     spawn --> accounts
     spawn --> brain
     spawn --> guard
@@ -207,6 +215,21 @@ fails and there is no token, its folder is deleted.
 **Refuses** unknown keys in `config.toml`, so a typing mistake is noticed, and symbolic links.
 
 **Used by** `main.rs`, `central.rs` and `spawn.rs`. **Tests:** in the same file, and `tests/brain_central.rs`.
+
+## notes.rs
+
+**Owns** the local Git history of the brain.
+
+- `save`: commits what changed. The first time, it creates the repository.
+- `save_or_warn`: the same for the commands that write notes on the way to something else. A problem is only a warning.
+- `refuse_as_project`: with a history, that folder looks like a project to Git, and it is not one.
+
+**How it works.** It asks Git which files changed among those of a short list of patterns, `KEPT`, and commits exactly those, under a lock and with a time limit for each command. A list of what gets in is safer than a list of what stays out: a private
+file that nobody thought of stays out alone. It ignores `GIT_DIR` and the like, so a call from a hook cannot write in another repository.
+
+**Refuses** a `.git` that is a symbolic link, and a folder inside a larger repository.
+
+**Used by** `main.rs`, `central.rs`, `spawn.rs` and `tasks.rs`. **Tests:** `tests/notes.rs`, which also checks that every command named in the instructions exists.
 
 ## central.rs
 

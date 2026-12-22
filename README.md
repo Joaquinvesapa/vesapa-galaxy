@@ -194,6 +194,7 @@ src/                 the program
   hc.rs              the only place that talks to hc
   accounts.rs        isolated agy accounts and quota
   brain.rs           config.toml and the Markdown notes
+  notes.rs           the local Git history of the notes
   central.rs         starting Central
   paths.rs           folders and valid names
   map/               state, names, local server, opening windows

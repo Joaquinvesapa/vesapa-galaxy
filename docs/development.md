@@ -58,6 +58,7 @@ Most tests run the real program from outside, as a user would, with invented fol
 | `tests/cli_smoke.rs` | Help, version and options |
 | `tests/accounts.rs` | Isolated accounts, links, quota |
 | `tests/brain_central.rs` | The brain, `config.toml`, starting Central |
+| `tests/notes.rs` | The history of the notes, and that the instructions name real commands |
 | `tests/spawn.rs` | Starting runs, prompts, permissions, undoing |
 | `tests/lifecycle.rs` | `ls`, `status`, `read`, `send` and `close` |
 | `tests/guards.rs` | Every way of losing work that was found, one test for each |

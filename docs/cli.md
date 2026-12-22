@@ -7,7 +7,7 @@ The examples use invented names. In the JSON outputs, the paths are shortened: `
 
 | Command | What it does |
 |---|---|
-| [`brain`](#brain) | Creates and inspects the notes: `init`, `add-project`, `status` |
+| [`brain`](#brain) | Creates, inspects and saves the notes: `init`, `add-project`, `status`, `save` |
 | [`central`](#central) | Starts Central |
 | [`spawn`](#spawn) | Starts a worker, a leader or a verifier |
 | [`ls`](#ls) | Lists the runs |
@@ -49,7 +49,7 @@ vesapa-galaxy brain init
 
 | Option | Meaning |
 |---|---|
-| `--force` | Overwrites `config.toml`, `ORCHESTRATOR.md` and the templates with the built-in ones. Your changes to them are lost. The notes of the projects are not touched |
+| `--force` | Overwrites `config.toml`, `ORCHESTRATOR.md` and the templates with the built-in ones. Your changes to them stay only in the [history](#brain-save). The notes of the projects are not touched |
 | `--json` | Output: `config_dir`, `created` and `skipped`, the last two as lists of paths |
 
 ### brain add-project
@@ -77,13 +77,13 @@ Shows which files there are, their size, and what is pending.
 $ vesapa-galaxy brain status
 Brain: /brain
   config.toml:              present
-  ORCHESTRATOR.md:          present (4985 bytes, ~1247 tokens)
+  ORCHESTRATOR.md:          present (10685 bytes, ~2672 tokens)
   templates/worker.md:      present
   templates/sub-orch...md:  present
-  Central cache footprint:  ~1354 tokens (ORCHESTRATOR.md + main projects/*.md)
+  Central cache footprint:  ~2779 tokens (ORCHESTRATOR.md + main projects/*.md)
 
 PROJECT    MAIN.MD  MAIN_BYTES  EST_TOKENS  LEARNINGS  OPEN_ITEMS
-atlas-api  yes             426         107          0           0
+atlas-api  yes             427         107          0           0
 ```
 
 The tokens are an estimate: one for every four characters. Learnings are counted by their `##` titles, and open items by their lines that start with `- `.
@@ -95,15 +95,15 @@ With `--json`:
   "config_dir": "/brain",
   "has_config_toml": true,
   "has_orchestrator_md": true,
-  "orchestrator_bytes": 4985,
-  "orchestrator_est_tokens": 1247,
+  "orchestrator_bytes": 10685,
+  "orchestrator_est_tokens": 2672,
   "has_worker_template": true,
   "has_sub_orchestrator_template": true,
   "projects": [
     {
       "name": "atlas-api",
       "has_main_md": true,
-      "main_bytes": 426,
+      "main_bytes": 427,
       "main_est_tokens": 107,
       "learnings_entries": 0,
       "learnings_bytes": 206,
@@ -111,9 +111,31 @@ With `--json`:
       "open_bytes": 192
     }
   ],
-  "total_est_tokens": 1354
+  "total_est_tokens": 2779
 }
 ```
+
+### brain save
+
+Commits what changed in the notes to a Git repository in the folder of the brain. It is only on your computer: **nothing is pushed**.
+
+```sh
+vesapa-galaxy brain save -m "The port of atlas-api"
+git -C ~/.config/vesapa-galaxy log --stat        # look back
+```
+
+| Option | Meaning |
+|---|---|
+| `-m`, `--message <text>` | What changed. Default: `Update the notes` |
+| `--json` | Output: `config_dir`, `commit` (`null` if nothing had changed) and `files` |
+
+The first time, it creates the repository. These commands also save, so what you or Central edited by hand is not left out for long: `brain init`, `brain add-project`, `central`, `close` with
+learnings, and those that write a `--private` log. If the history has a problem, they only give a warning.
+
+- **It takes** the `.md` files of any folder, `config.toml`, and the settings of the private logs. **It takes nothing else**, such as an old `token` or a lock. A file that you add with `git add` and commit by hand is yours to keep up to date.
+- The commits are not signed, and have the name `vesapa-galaxy`, not yours.
+- If the folder is inside a larger repository, it does nothing there: commit the notes in that one.
+- The folder of the brain is not a project: `spawn` and `task` refuse it.
 
 ## central
 
@@ -467,7 +489,7 @@ vesapa-galaxy task done login-flow
 | `--request <text>` | `new`: the request, in the words of the user. Required |
 | `--size <size>` | `new`: `small` (default), `medium` or `large` |
 | `--risk <text>` | `new`: a risk of the task. Can be repeated |
-| `--private` | `new`: keeps the log in `~/.config/vesapa-galaxy/tasks/`, for repositories that are not yours. It is not committed |
+| `--private` | `new`: keeps the log in `~/.config/vesapa-galaxy/tasks/`, for repositories that are not yours. It is only in the [history of the notes](#brain-save) |
 | `--run <slug> --accept <id>` | `approve`: approves what the last check of that run left waiting for the user, such as `E1`, `C3`, `V1` or `R1`. `--accept` can be repeated. Needs `--quote` |
 | `--quote <text>` | `approve`: the answer of the user. Required for medium, large or risky tasks, and for any change after the first approval |
 | `--json` | JSON output. In `status`, an object with `tasks` and `unproven` |

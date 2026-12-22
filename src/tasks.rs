@@ -5,6 +5,7 @@
 
 use crate::guard::{self, Caller};
 use crate::hc::HcClient;
+use crate::notes;
 use crate::paths::{Paths, validate_slug};
 use crate::proof::{self, Accepted, ItemStatus, ProjectConfig, Proof, ProofReport, ProofState};
 use crate::review::{self, Approved, ROUNDS_ID, Review};
@@ -277,6 +278,7 @@ pub(crate) struct FoundLog {
 impl TaskRepo {
     pub(crate) fn resolve(paths: &Paths, repo: &Path) -> Result<Self> {
         let ctx = resolve_repo(repo)?;
+        notes::refuse_as_project(paths, &ctx.repo_root)?;
         if ctx.repo_root == ctx.source_root && ctx.is_linked_worktree() {
             bail!(
                 "{} has no main checkout to keep its logs in",

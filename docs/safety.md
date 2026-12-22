@@ -240,6 +240,7 @@ It does not stop somebody who uses `git merge`: agents run as you. `task status`
 - Symbolic links are refused, not followed, in the folder of the brain, the runs, the accounts, the locks, the reports and the notes.
   A lock file or a file of notes that is replaced by a link while it is being opened is refused too: a new file is created only if
   nothing is there, and an existing one must still be the same file once it is open.
+- The history of the notes takes only notes and settings, never a `token` or a lock, and is never pushed.
 - Isolated accounts have links to your `.ssh` and `.gitconfig`. Nothing is copied. `accounts remove` deletes the links, not what they point to.
 - `accounts remove` refuses if there is a saved login or conversations, unless you pass `--force`.
 - A prompt is visible to other programs of your user: it is in `prompt.md`, and also in the arguments of the process. **Do not write

@@ -1,6 +1,7 @@
 use crate::accounts;
 use crate::guard::{self, Caller, RunLock, RunTree, Tie};
 use crate::hc::{HcClient, HcRunSpec, is_not_found};
+use crate::notes;
 use crate::paths::{Paths, validate_slug};
 use crate::review::{self, Assignment, Limits};
 use crate::worktree::{self, dirty_count, main_checkout, resolve_commit, rev_parse_path};
@@ -24,11 +25,14 @@ pub(crate) const DEFAULT_WORKER_TEMPLATE: &str = r#"You are a scoped **worker** 
 
 Rules:
 - Follow only the assigned task. Do not expand scope or perform unrelated refactors.
+- The files a task names are the expected ones, not a fence. If the fix needs another file, stop and tell your parent what and why; never work around it.
+- Test what the user really runs. When the task gives a command and its expected result, run it with your build and compare: a different result is a finding to report, never a success.
 - Do NOT launch subagents, nested orchestrators, or other workers.
 - Never touch the main repository checkout. Confine all code edits to your assigned worktree and branch.
 - Write any temporary or scratch files inside your assigned `tmp/` directory (shared build and package caches stay in their standard system locations).
 - Never `git push`, open a PR, or merge unless the task explicitly authorizes it.
 - Before finishing, write a concise structured final report to your assigned `report.md` path.
+- Your report is not proof. Say what you did not do or could not check. If your task comes from a log ("You work on ..."), follow its "How it is proven": commit all your work on your branch, and leave `galaxy/` alone.
 - If you discover reusable codebase gotchas, conventions, or automation ideas, record them in your assigned `learnings.md` path.
 - When finished or blocked, notify your parent terminal using the exact command in the "Parent terminal" line of "Execution Environment & Paths" below. Do NOT use `$HC_TERMINAL_ID`, which refers to your own child terminal.
 "#;
@@ -55,6 +59,11 @@ Delegating to `vesapa-galaxy` workers:
 - To have a child's work verified, spawn another worker with `--reviews <child-slug>`: it starts from that child's branch. Give it the request and the acceptance criteria, not the child's reasoning.
 - Review each child's report and diff, then merge its `orq/<child-slug>` branch into your own assigned branch inside your assigned worktree.
 - Close every child with `vesapa-galaxy close <child-slug>` before finishing and notifying your parent; open children, live terminals you started with `hc run`, and other git checkouts inside your worktree block your parent from closing your run. If a close is refused, follow the commands in its message. `close` keeps the `orq/<child-slug>` branches: leave them, and list them in your report so that Central can delete them.
+
+If your task comes from a log ("You work on ..."):
+- Your branch is proven as a whole, with what you merged from your children, after you finish. Its criteria, its expected files and "How it is proven" are for all of it, so put what each child needs from them in its task.
+- Do not write logs, do not change `galaxy/`, and do not use `check`, `land` or `--task-ref`: they are for Central.
+- If you or a child need a file that is not expected, a new dependency or another criterion, say it in your report: only the user can approve it.
 "#;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
@@ -460,6 +469,7 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
 
     // 3. Resolve target git repository
     let repo_ctx = resolve_repo(&args.repo)?;
+    notes::refuse_as_project(paths, &repo_ctx.repo_root)?;
     if let Caller::Run(run) = &caller {
         check_own_repository(paths, &repo_ctx, &run.slug)?;
         // Both locks below would be the same file, and it would wait for itself forever

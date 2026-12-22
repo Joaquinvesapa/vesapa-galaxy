@@ -220,6 +220,7 @@ Once everything is checked, it works in this order:
 
 1. **Learnings.** The text of `learnings.md` is added to `projects/atlas-api.learnings.md` in the brain, with the date and the slug. The file is
    renamed to `learnings.captured.md`, so closing again does not add it twice.
+   The inbox is then saved in the [history of the notes](cli.md#brain-save).
 2. **`tmp/`.** Binary files and files over 64 KiB are deleted, along with symbolic links (never what they point to). Small text files stay.
    So does `tmp/.keep`, whether it is a file or a folder, and any Git repository in there, whole.
 3. **Terminal.** It is stopped and removed from `hc`.

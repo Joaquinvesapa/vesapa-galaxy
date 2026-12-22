@@ -59,7 +59,7 @@ Two words used everywhere:
 
 ### The brain: `~/.config/vesapa-galaxy/`
 
-Portable and readable. It can live in a private Git repository, but the folder itself cannot be a symbolic link.
+Portable and readable. It has its own local Git history, made by [`brain save`](cli.md#brain-save). It can also live inside a private repository of yours, and then that is its history. The folder itself cannot be a symbolic link.
 
 ```text
 ~/.config/vesapa-galaxy/
@@ -75,7 +75,7 @@ Portable and readable. It can live in a private Git repository, but the folder i
 ```
 
 `brain init` writes copies of the built-in templates. From then on the copies win: a new version of the program does not change
-them. `config.toml` is described in [cli.md](cli.md#configtoml).
+them. To get the new texts, compare your copies with those of a `brain init` in an empty `--config-dir`. `config.toml` is described in [cli.md](cli.md#configtoml).
 
 ### Runtime state: `~/.local/share/vesapa-galaxy/`
 

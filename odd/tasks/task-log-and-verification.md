@@ -1,6 +1,6 @@
 # Task log, proof and landing for vesapa-galaxy
 
-Status: **approved** (2026-12-22), P1 to P4 done on `feat/task-log`. Written against `f713ac5`.
+Status: **approved** (2026-12-22), P1 to P5 done on `feat/task-log`. Written against `f713ac5`.
 
 ## Goal
 
@@ -142,7 +142,7 @@ Built with today's process. The block is turned on only at the end, all at once.
   Done when a verifier that edits code gets its verdict voided, with `claude` and with `agy`.
 - [x] **P4. Landing.** New `src/land.rs`, `tests/land.rs`.
   Done when a merge that breaks the tests leaves `main` on the same commit.
-- [ ] **P5. Central.** Built-in instructions and templates, the user's own copies in `~/.config/vesapa-galaxy` (backup first), and local git for the notes,
+- [x] **P5. Central.** Built-in instructions and templates, the user's own copies in `~/.config/vesapa-galaxy` (backup first), and local git for the notes,
   leaving out `token`, locks and temporary files. Files: `src/brain.rs`, `docs/`.
 - [ ] **P6. Rehearsal and switch-on.** Run `check` on old `orq/*` branches, fix false alarms, do one full test task in a scratch repository, install, add
   `galaxy/config.toml` to vesapa-galaxy.
@@ -221,3 +221,12 @@ part of option 20A and was not answered separately).
   listed; a failure of Git halfway said "nothing was merged" without saying that files had changed; and two breaks that no test noticed. These last fixes had no third independent round.
 - **Known limits, round 2**: if Git fails halfway, `land` gives the command that undoes what it wrote, but does not run it, because it cannot be sure that the user did not write there meanwhile; and Git
   has no terminal while the branch moves, so a filter that asks something there fails.
+- **L15** (2026-12-22, approval to start P5): "Perfecto entonces vamos a seguir con la fase 5 nomas".
+- **D11**, the instructions apply only to projects with `galaxy/config.toml`. So the copies of the user could change before the new version is installed, and the other projects work as before.
+- **D12**, the history of the notes takes a list of what gets in (`.md` files, `config.toml` and the settings of private logs), not a list of what stays out: a private file that nobody thought of stays out alone.
+  `brain save` is for Central after it edits notes, and the commands that write or read them save too. A problem with the history never stops them.
+- **D13**, with a history the folder of the notes looks like a repository, and Central works from there. `spawn` and `task` refuse it as a project.
+- **L16** (2026-12-22, P5 done): instructions and templates, `brain save`, documents, and the copies of the user, which only gained text. A test checks that each command and option named in the instructions exists.
+  Seven deliberate breaks were noticed by the tests. It had no independent verifier, as planned.
+- **Left for P6**: no real Central has followed these instructions yet, so the test task has to be done by one. Until the install, the notes are saved only by hand. After it, remove from the user's
+  `ORCHESTRATOR.md` the sentence about versions without `brain save`.
