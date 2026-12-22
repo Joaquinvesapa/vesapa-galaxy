@@ -67,6 +67,8 @@ pub(crate) struct Changes {
     pub test_files: Vec<String>,
     /// There are new tests in files that are not only tests, so they cannot be tried apart.
     pub inline_tests: bool,
+    /// New files that are not recognized as tests.
+    pub new_files: Vec<String>,
     pub findings: Vec<Finding>,
 }
 
@@ -121,25 +123,29 @@ pub(crate) fn inspect(
             if !added.is_empty() {
                 add(FindingKind::NewDependency, added);
             }
-            let changed = join_new(&scripts(&path, &old), &scripts(&path, &new));
+            let changed = changed_scripts(&scripts(&path, &old), &scripts(&path, &new));
             if !changed.is_empty() {
                 add(FindingKind::AutomationChange, changed);
             }
         }
+        if status == 'D' && is_test {
+            // Also when its tests are in another file now: a new name may be one that nobody runs
+            add(FindingKind::RemovedTest, "the whole file".to_string());
+        }
         if code {
             let names = [test_names(&path, &old), test_names(&path, &new)];
-            if status == 'D' && is_test && names[0].is_empty() {
-                add(FindingKind::RemovedTest, "the whole file".to_string());
-            }
             changes.inline_tests |= !is_test && names[1].iter().any(|n| !names[0].contains(n));
-            for (side, names) in tests.iter_mut().zip(&names) {
-                side.add(&path, names);
+            if !(status == 'D' && is_test) {
+                for (side, names) in tests.iter_mut().zip(&names) {
+                    side.add(&path, names);
+                }
             }
             for (side, text) in skips.iter_mut().zip([&old, &new]) {
                 side.add(&path, &skip_marks(&path, text));
             }
-        } else if status == 'D' && is_test {
-            add(FindingKind::RemovedTest, "the whole file".to_string());
+        }
+        if status == 'A' && !is_test {
+            changes.new_files.push(path.clone());
         }
         if is_test && status != 'D' {
             changes.test_files.push(path.clone());
@@ -207,6 +213,7 @@ fn changed_files(root: &Path, base: &str, commit: &str) -> Result<Vec<(char, Str
             "diff-tree",
             "-r",
             "--no-renames",
+            "--ignore-submodules=none",
             "--name-status",
             "-z",
             base,
@@ -232,6 +239,7 @@ fn matching(root: &Path, base: &str, commit: &str, patterns: &[&str]) -> Result<
         "diff-tree",
         "-r",
         "--no-renames",
+        "--ignore-submodules=none",
         "--name-only",
         "-z",
         base,
@@ -311,6 +319,11 @@ fn is_automation(path: &str) -> bool {
                 | "Jenkinsfile"
                 | "azure-pipelines.yml"
                 | "bitbucket-pipelines.yml"
+                | ".cargo/config.toml"
+        )
+        || matches!(
+            file_name(path),
+            "Makefile" | "makefile" | "justfile" | "Taskfile.yml" | "tox.ini" | "pytest.ini"
         )
 }
 
@@ -329,6 +342,14 @@ fn is_manifest(path: &str) -> bool {
             | "build.gradle.kts"
             | "pubspec.yaml"
             | "mix.exs"
+            | "Pipfile"
+            | "setup.py"
+            | "setup.cfg"
+            | "environment.yml"
+            | "Package.swift"
+            | "deno.json"
+            | "libs.versions.toml"
+            | "pnpm-workspace.yaml"
     ) || name.starts_with("requirements") && name.ends_with(".txt")
         || name.ends_with(".csproj")
 }
@@ -362,6 +383,15 @@ fn dependencies(path: &str, text: &str) -> BTreeSet<String> {
                         });
                     }
                 }
+                for table in [
+                    &manifest["overrides"],
+                    &manifest["resolutions"],
+                    &manifest["pnpm"]["overrides"],
+                ] {
+                    for (name, version) in table.as_object().into_iter().flatten() {
+                        found.insert(format!("{name} replaced by {version}"));
+                    }
+                }
                 return found;
             }
         }
@@ -381,6 +411,12 @@ fn cargo_dependencies(table: &toml::Table, found: &mut BTreeSet<String>) {
         let Some(inner) = value.as_table() else {
             continue;
         };
+        if key == "patch" || key == "replace" {
+            for (name, value) in inner {
+                found.insert(format!("{name} replaced by {value}"));
+            }
+            continue;
+        }
         if !key.ends_with("dependencies") {
             // `[workspace.dependencies]`, `[target.'cfg(unix)'.dependencies]`
             cargo_dependencies(inner, found);
@@ -399,17 +435,29 @@ fn cargo_dependencies(table: &toml::Table, found: &mut BTreeSet<String>) {
 }
 
 /// `npm test` runs whatever is written here.
-fn scripts(path: &str, text: &str) -> BTreeSet<String> {
+fn scripts(path: &str, text: &str) -> BTreeMap<String, String> {
     if file_name(path) != "package.json" {
-        return BTreeSet::new();
+        return BTreeMap::new();
     }
     serde_json::from_str::<serde_json::Value>(text)
         .ok()
         .and_then(|manifest| manifest["scripts"].as_object().cloned())
         .into_iter()
         .flatten()
-        .map(|(name, run)| format!("{name}: {}", run.as_str().unwrap_or_default()))
+        .map(|(name, run)| (name, run.as_str().unwrap_or_default().to_string()))
         .collect()
+}
+
+fn changed_scripts(old: &BTreeMap<String, String>, new: &BTreeMap<String, String>) -> String {
+    let changed = new
+        .iter()
+        .filter(|(name, run)| old.get(*name) != Some(run))
+        .map(|(name, run)| format!("{name}: {run}"));
+    let removed = old
+        .keys()
+        .filter(|name| !new.contains_key(*name))
+        .map(|name| format!("{name} removed"));
+    changed.chain(removed).collect::<Vec<_>>().join(", ")
 }
 
 fn join_new(old: &BTreeSet<String>, new: &BTreeSet<String>) -> String {
@@ -436,36 +484,48 @@ fn quoted(line: &str) -> Option<&str> {
 
 /// The names of the tests that `text` declares.
 fn test_names(path: &str, text: &str) -> Vec<String> {
+    let lines = tests_by_line(path, text);
+    lines.into_iter().map(|(_, name)| name).collect()
+}
+
+/// The tests that `text` declares, with the number of their line.
+fn tests_by_line(path: &str, text: &str) -> Vec<(usize, String)> {
     let mut names = Vec::new();
-    // After `#[test]` or `@Test`, the next function is a test
+    // After `#[test]` or `@Test`, also in the same line, the next function is a test
     let mut marked = false;
-    for line in text.lines().map(str::trim) {
+    for (number, line) in text.lines().map(str::trim).enumerate() {
         let name = match extension(path) {
             "rs" => {
-                if let Some(attribute) = line.strip_prefix("#[") {
+                marked |= line.split("#[").skip(1).any(|attribute| {
                     let attribute = attribute.split(['(', ']']).next().unwrap_or_default();
-                    marked |= matches!(
-                        attribute.rsplit("::").next(),
+                    matches!(
+                        attribute.rsplit("::").next().map(str::trim),
                         Some("test" | "rstest" | "test_case")
-                    );
-                    None
-                } else if marked && line.contains("fn ") {
+                    )
+                });
+                line.find("fn ").filter(|_| marked).and_then(|at| {
                     marked = false;
-                    called_name(line)
-                } else {
-                    None
-                }
+                    called_name(&line[at..])
+                })
             }
             "java" | "kt" => {
-                if line.starts_with("@Test") || line.starts_with("@ParameterizedTest") {
-                    marked = true;
-                    None
-                } else if marked && !line.starts_with('@') && line.contains('(') {
+                let rest = ["@Test", "@ParameterizedTest"]
+                    .iter()
+                    .find_map(|mark| line.strip_prefix(mark));
+                marked |= rest.is_some();
+                // `@Test(timeout = 5) void one() {`
+                let rest = match rest {
+                    Some(rest) if rest.starts_with('(') => {
+                        rest.split_once(')').map_or("", |(_, rest)| rest)
+                    }
+                    Some(rest) => rest,
+                    None if line.starts_with('@') => "",
+                    None => line,
+                };
+                rest.find('(').filter(|_| marked).and_then(|_| {
                     marked = false;
-                    called_name(line)
-                } else {
-                    None
-                }
+                    called_name(rest)
+                })
             }
             "py" => line
                 .strip_prefix("async ")
@@ -485,7 +545,7 @@ fn test_names(path: &str, text: &str) -> Vec<String> {
                 .flatten(),
             _ => is_javascript_test(line).then(|| quoted(line)).flatten(),
         };
-        names.extend(name.map(str::to_string));
+        names.extend(name.map(|name| (number, name.to_string())));
     }
     names
 }
@@ -497,7 +557,8 @@ fn is_javascript_test(line: &str) -> bool {
     })
 }
 
-/// The lines of `text` that leave tests out, or run only some.
+/// The lines of `text` that leave tests out, or run only some, with the test they are for: moving
+/// a mark to another test skips another test.
 fn skip_marks(path: &str, text: &str) -> Vec<String> {
     let starts: &[&str] = match extension(path) {
         "rs" => &["#[ignore"],
@@ -528,10 +589,23 @@ fn skip_marks(path: &str, text: &str) -> Vec<String> {
                         })
                     })
     };
+    let tests = tests_by_line(path, text);
     text.lines()
         .map(str::trim)
-        .filter(|line| is_marked(line))
-        .map(str::to_string)
+        .enumerate()
+        .filter(|(_, line)| is_marked(line))
+        .map(|(number, line)| {
+            // `#[ignore]` and `@Disabled` go before their test, and `t.Skip()` inside
+            let test = if line.starts_with(['#', '@']) {
+                tests.iter().find(|(at, _)| *at >= number)
+            } else {
+                tests.iter().rev().find(|(at, _)| *at <= number)
+            };
+            match test {
+                Some((_, name)) if !line.contains(name) => format!("{line} in {name}"),
+                _ => line.to_string(),
+            }
+        })
         .collect()
 }
 
@@ -544,8 +618,8 @@ mod tests {
         for (path, text, names) in [
             (
                 "a.rs",
-                "#[cfg(test)]\nmod tests {\n#[test]\n#[ignore]\nfn one() {}\n#[tokio::test]\nasync fn two() {}\nfn helper() {}",
-                vec!["one", "two"],
+                "#[cfg(test)]\nmod tests {\n#[test]\n#[ignore]\nfn one() {}\n#[tokio::test]\nasync fn two() {}\nfn helper() {}\n#[test] fn three() {}",
+                vec!["one", "two", "three"],
             ),
             (
                 "a.py",
@@ -564,8 +638,8 @@ mod tests {
             ),
             (
                 "A.java",
-                "@Test\n@Tag(\"x\")\nvoid one() {\nvoid helper() {",
-                vec!["one"],
+                "@Test\n@Tag(\"x\")\nvoid one() {\nvoid helper() {\n@Test(timeout = 5) void two() {",
+                vec!["one", "two"],
             ),
         ] {
             assert_eq!(test_names(path, text), names, "{path}");
@@ -614,6 +688,18 @@ mod tests {
                 r#"{"dependencies":{"a":"2"},"devDependencies":{"b":"1"}}"#
             ),
             "b"
+        );
+        assert_eq!(
+            new(
+                "Cargo.toml",
+                old,
+                &format!("{old}[patch.crates-io]\nserde = {{ path = \"x\" }}\n")
+            ),
+            "crates-io replaced by { serde = { path = \"x\" } }"
+        );
+        assert_eq!(
+            new("Pipfile", "", "[packages]\nleft = \"*\"\n"),
+            "[packages], left = \"*\""
         );
         assert_eq!(new("requirements.txt", "a==1\n", "a==1\n# c\nb\n"), "b");
     }

@@ -1037,6 +1037,9 @@ fn check_complete(file: &Path, text: &str, contract: &Contract) -> Result<()> {
     {
         bail!("{name}: no slice covers criterion '{}'", orphan.id);
     }
+    if let Some(empty) = contract.slices.iter().find(|s| s.covers.is_empty()) {
+        bail!("{name}: slice '{}' covers no criterion", empty.id);
+    }
     let (_, body) = split_log(file, text)?;
     let request = body
         .split_once("## Request\n")

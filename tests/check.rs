@@ -346,7 +346,7 @@ fn test_quiet_changes_are_shown() {
     .unwrap();
     fs::write(
         env.repo.join("package.json"),
-        "{\"scripts\":{\"test\":\"run\"}}",
+        "{\"scripts\":{\"test\":\"run\",\"pretest\":\"lint\"}}",
     )
     .unwrap();
     env.git(&["add", "."]);
@@ -372,10 +372,10 @@ fn test_quiet_changes_are_shown() {
         found,
         [
             "change in what runs the checks: .github/workflows/ci.yml",
-            "change in what runs the checks: package.json (test: true)",
+            "change in what runs the checks: package.json (test: true, pretest removed)",
             "new dependency: package.json (left)",
             "removed test: tests/test_a.py (test_one)",
-            "skipped test: tests/test_a.py (@pytest.mark.skip)",
+            "skipped test: tests/test_a.py (@pytest.mark.skip in test_two)",
         ]
     );
 }
@@ -595,4 +595,140 @@ fn test_end_of_a_task_says_what_was_proven() {
         "{log}"
     );
     assert!(!log.contains("/state/"), "{log}");
+}
+
+#[test]
+fn test_nothing_that_a_command_left_helps_the_next_check() {
+    let env = Env::new(
+        CONFIG,
+        &contract()
+            .replace(
+                "sh tests/session.sh",
+                "git tag | grep -q left || grep -q day app.sh || { git tag left; git update-index --skip-worktree app.sh; echo session=day > app.sh; exit 1; }",
+            )
+            .replace("fails_before = true", ""),
+    );
+    for text in ["one\n", "two\n"] {
+        env.work(&[("tests/other.txt", Some(text))]);
+        assert_eq!(item(&env.check(), "C1")["status"], "failed");
+    }
+    // Neither does it on the same commit, when it runs twice
+    assert_eq!(item(&env.check(), "C1")["status"], "failed");
+}
+
+#[test]
+fn test_copy_does_not_share_files_with_the_repository() {
+    use std::os::unix::fs::MetadataExt;
+    let env = Env::new(CONFIG, &contract());
+    env.good_work();
+    env.check();
+    let mut folders = vec![env.repo.join(".git/objects")];
+    let mut objects = 0;
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(folder).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                folders.push(entry.path());
+            } else {
+                objects += 1;
+                assert_eq!(entry.metadata().unwrap().nlink(), 1, "{entry:?}");
+            }
+        }
+    }
+    assert!(objects > 0);
+}
+
+#[test]
+fn test_file_that_did_not_change_is_not_written_again() {
+    let env = Env::new(CONFIG, &contract());
+    env.good_work();
+    env.check();
+    let copies = env.root.path().join("state/checks");
+    let copy = fs::read_dir(copies)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let file = copy.join("checkout/.gitignore");
+    let date = || fs::metadata(&file).unwrap().modified().unwrap();
+    let before = date();
+    env.work(&[("app.sh", Some("session=day \n"))]);
+    env.check();
+    assert_eq!(date(), before);
+}
+
+#[test]
+fn test_tests_that_cannot_be_tried_apart_need_a_review() {
+    for (run, files) in [
+        // Missing on the old code, so the command fails there whatever the test does
+        (
+            "grep -q test_new calc.py",
+            vec![("calc.py", Some("def test_new():\n    pass\n"))],
+        ),
+        (
+            "sh verify/session.sh",
+            vec![("verify/session.sh", Some("true\n"))],
+        ),
+    ] {
+        let env = Env::new(
+            CONFIG,
+            &contract()
+                .replace("sh tests/session.sh", run)
+                .replace("\"tests/\"", "\"tests/\", \"calc.py\", \"verify/\""),
+        );
+        env.work(&files);
+        env.work(&[("tests/other.txt", Some("x\n"))]);
+        let report = env.check();
+        assert_eq!(report["state"], "needs-review", "{report:#}");
+        assert_eq!(item(&report, "C1")["status"], "needs-review");
+    }
+}
+
+#[test]
+fn test_moved_marks_and_renamed_tests_are_shown() {
+    let env = Env::new(CONFIG, &contract());
+    fs::create_dir_all(env.repo.join("tests")).unwrap();
+    let skip = "@pytest.mark.skip\n";
+    let [one, two] = ["def test_one():\n    pass\n", "def test_two():\n    pass\n"];
+    fs::write(
+        env.repo.join("tests/test_a.py"),
+        format!("{skip}{one}{two}"),
+    )
+    .unwrap();
+    fs::write(
+        env.repo.join("tests/test_b.py"),
+        "def test_b():\n    pass\n",
+    )
+    .unwrap();
+    env.git(&["add", "."]);
+    env.git(&["commit", "-q", "-m", "more"]);
+    env.git_in(&env.worktree(), &["merge", "-q", "main"]);
+    env.good_work();
+    env.work(&[
+        ("tests/test_a.py", Some(&format!("{one}{skip}{two}"))),
+        ("tests/test_b.py", None),
+        ("tests/old_b.py", Some("def test_b():\n    pass\n")),
+    ]);
+    assert_eq!(
+        findings(&env.check()),
+        [
+            "removed test: tests/test_b.py (the whole file)",
+            "skipped test: tests/test_a.py (@pytest.mark.skip in test_two)",
+        ]
+    );
+}
+
+#[test]
+fn test_slice_without_criteria_is_refused() {
+    let env = Env::new(CONFIG, &contract());
+    env.good_work();
+    env.edit_log(
+        SLICE,
+        &format!("{SLICE}\n[[slices]]\nid = \"T2\"\ncovers = []\n"),
+    );
+    assert!(
+        env.ok(&["task", "approve", "login-flow", "--quote", "x"], false)
+            .contains("'T2' covers no criterion")
+    );
 }

@@ -180,3 +180,6 @@ part of option 20A and was not answered separately).
 - **D4**, the copy is a clone without remotes instead of a worktree, so that a command cannot move the branches of the user.
 - **Known limits of P2**: a failure on the old code may be a compilation error, which does not prove that the test is good. Central can change `galaxy/config.toml` with a
   commit and nobody asks the user; it stays in the history. Tests are recognized by their usual names.
+- **L4** (2026-12-22, independent verification of P2, round 1): six of seven points failed, each with a reproduction. Fixed, with a test for each: marks left in `.git` between
+  checks, hard links to the objects of the user, processes that leave their group, a slice without criteria, moved skip marks, renamed test files, removed scripts, replaced
+  dependencies, and tests that cannot be tried apart from the code.

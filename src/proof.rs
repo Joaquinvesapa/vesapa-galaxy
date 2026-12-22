@@ -310,7 +310,10 @@ pub(crate) fn evaluate(
         ProofState::Expired
     } else if has(ItemStatus::WaitsForUser) {
         ProofState::WaitsForUser
-    } else if has(ItemStatus::NeedsReview) || !risks.is_empty() {
+    } else if has(ItemStatus::NeedsReview)
+        || !risks.is_empty()
+        || covered(contract, &proof.slices).next().is_none()
+    {
         ProofState::NeedsReview
     } else {
         ProofState::Proven

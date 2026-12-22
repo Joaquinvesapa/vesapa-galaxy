@@ -499,12 +499,15 @@ It ends with code 0 only if everything is proven. The other states end with code
 | `waits for user` | A `human` criterion, or something found in the changes |
 | `needs review` | A `review` criterion, a risk, or a test that could not be tried on the old code. There is no command to record a review yet |
 
-**What waits for the user:** files that no slice names, new dependencies, removed or skipped tests, and changes in CI or in the scripts of `package.json`. The
+**What waits for the user:** files that no slice names, new dependencies, removed, renamed or skipped tests, and changes in CI, in a `Makefile` or in the scripts of `package.json`. The
 approval of a file is for that run, and stays in later commits. The approval of a `human` criterion is only for the commit that the user saw.
 
 **The new tests on the old code.** With `fails_before = true`, the new test files are put on the code from before the change, and the command has to fail there. If
-it passes, the test would pass without the work, and the criterion fails. The tests have to be in files of their own: for tests inside a file with code, as in many Rust
-projects, it says `needs review`. A failure there may also be a compilation error, so it does not prove that the test is good.
+it passes, the test would pass without the work, and the criterion fails. The tests have to be in files of their own. If the change also has tests inside files with code, as in many Rust
+projects, or the command uses a new file that does not look like a test, it says `needs review`. A failure there may also be a compilation error, so it does not prove that the test is good.
+
+**Between commands.** Each one starts with the files of the commit and a new `.git`. What the setup and the earlier commands built stays until the next check, so a command can use what
+another one built.
 
 **Unsteady commands.** A command that failed on a commit has to pass twice in a row on that same commit.
 

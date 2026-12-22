@@ -272,8 +272,9 @@ file never counts as an approval. If a repository is moved, its open tasks are d
 - `proof.rs` has `ProjectConfig` (`galaxy/config.toml`), `Proof` (the facts that a check saves) and `evaluate`, which says what those facts are worth now.
 
 **How it works.** A `Proof` has no verdict. `evaluate` works it out each time from the criteria approved now, the configuration and the last commit of the branch, so a change expires only what
-depends on it. The copy is a clone without remotes, and not a worktree, so a command run in it cannot move your branches. Each command runs in its own process group, with a small watcher that ends the
-group at the time limit, when the command ends, and if `vesapa-galaxy` itself dies.
+depends on it. The copy is a clone without remotes, and not a worktree, so a command run in it cannot move your branches. Its `.git` is made again before each command, and reads the objects of your repository without
+hard links to them. Each command has a mark in its environment, and a small watcher, which is a program apart, ends every process with that mark: at the time limit, when the command ends, and if
+`vesapa-galaxy` itself dies. Without `/proc`, as in macOS, it ends only the process group.
 
 **Refuse** runs, verifiers, runs on another machine, tasks that are not approved, and projects without configuration.
 

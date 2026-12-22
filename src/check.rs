@@ -17,7 +17,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Args)]
 pub struct CheckArgs {
@@ -69,6 +69,12 @@ pub fn check_run(paths: &Paths, args: &CheckArgs) -> Result<ProofReport> {
     if slices.is_empty() {
         bail!("task '{task}' has no slice '{}'", slice.unwrap_or_default());
     }
+    if covered(&contract, &slices).next().is_none() {
+        bail!(
+            "cannot check against '{}': it covers no criterion",
+            args.task_ref
+        );
+    }
     let config = repo.config(found.private)?.with_context(|| {
         format!(
             "{} is missing: it says how the project is checked{}",
@@ -109,7 +115,7 @@ pub fn check_run(paths: &Paths, args: &CheckArgs) -> Result<ProofReport> {
     )?;
 
     let folder = repo.proof_dir(task, slug);
-    let checkout = Checkout::lock(paths, repo.key())?;
+    let checkout = Checkout::lock(paths, repo.key(), repo.root())?;
     let previous = {
         let _lock = repo.lock(paths)?;
         ensure_private_dir(&repo.proofs_dir(task))?;
@@ -179,7 +185,6 @@ pub fn check_run(paths: &Paths, args: &CheckArgs) -> Result<ProofReport> {
     let pending: Vec<&String> = commands.iter().filter(|run| !passed(&proof, run)).collect();
     let mut can_run = true;
     if !pending.is_empty() {
-        checkout.fetch(repo.root(), &branch, &proof.commit)?;
         checkout.place(&proof.commit, None, Some(&runner.keep))?;
         proof.setup = runner.setup("setup")?;
         can_run = proof.setup.as_ref().is_none_or(|setup| setup.passed);
@@ -221,11 +226,10 @@ pub fn check_run(paths: &Paths, args: &CheckArgs) -> Result<ProofReport> {
         proof.old_code.retain(|old| !pending.contains(&old.run));
         proof.old_code.extend(runner.try_on_old_code(
             &pending,
-            repo.root(),
-            &branch,
             &proof,
             &changes.test_files,
             changes.inline_tests,
+            &changes.new_files,
         )?);
     }
     save(&proof)?;
@@ -298,11 +302,10 @@ impl Runner<'_> {
     fn try_on_old_code(
         &self,
         commands: &[String],
-        root: &Path,
-        branch: &str,
         proof: &Proof,
         test_files: &[String],
         inline_tests: bool,
+        new_files: &[String],
     ) -> Result<Vec<OldResult>> {
         let unknown = |run: &String, detail: &str, output: Option<PathBuf>| OldResult {
             run: run.clone(),
@@ -310,11 +313,17 @@ impl Runner<'_> {
             detail: detail.to_string(),
             output,
         };
-        if test_files.is_empty() {
-            let why = "the change has no test in a file of its own";
+        let why = if test_files.is_empty() {
+            "the change has no test in a file of its own"
+        } else if inline_tests {
+            // Without them the command may fail there only because they are missing
+            "some new tests are in files that also have code, so they cannot be put there apart"
+        } else {
+            ""
+        };
+        if !why.is_empty() {
             return Ok(commands.iter().map(|run| unknown(run, why, None)).collect());
         }
-        self.checkout.fetch(root, branch, &proof.commit)?;
         let tests = Some((proof.commit.as_str(), test_files));
         self.checkout.place(&proof.base, tests, Some(&self.keep))?;
         if let Some(setup) = self.setup("old-setup")?.filter(|setup| !setup.passed) {
@@ -326,24 +335,26 @@ impl Runner<'_> {
         }
         let mut results = Vec::new();
         for run in commands {
+            if let Some(file) = new_files.iter().find(|file| names_file(run, file)) {
+                let why = format!("it uses {file}, which is new and is not recognized as a test");
+                results.push(unknown(run, &why, None));
+                continue;
+            }
             self.checkout.place(&proof.base, tests, None)?;
             let ended = self.run(run, "old", false)?;
             let output = Some(ended.output);
-            results.push(if ended.passed && inline_tests {
-                unknown(
-                    run,
-                    "it passes there, but some new tests are in files that also have code, and those were left out",
-                    output,
-                )
-            } else if ended.passed {
+            results.push(if ended.passed {
                 OldResult {
                     run: run.clone(),
                     outcome: OldOutcome::Passes,
-                    detail: "its test also passes on the old code, so it proves nothing".to_string(),
+                    detail: "its test also passes on the old code, so it proves nothing"
+                        .to_string(),
                     output,
                 }
-            } else if matches!(ended.detail.as_str(), "ended with code 126" | "ended with code 127")
-                || !ended.detail.starts_with("ended")
+            } else if matches!(
+                ended.detail.as_str(),
+                "ended with code 126" | "ended with code 127"
+            ) || !ended.detail.starts_with("ended")
             {
                 // It could not start or did not end: that says nothing about the test
                 unknown(run, &format!("it {}", ended.detail), output)
@@ -360,15 +371,25 @@ impl Runner<'_> {
     }
 }
 
-/// A copy of the repository for one check at a time. It is a clone without remotes and not a
-/// worktree, so a command run in it cannot move the branches of the user.
+/// Whether `command` names `file`, as a path or as a Python module.
+fn names_file(command: &str, file: &str) -> bool {
+    let module = file.rsplit_once('.').map_or(file, |(path, _)| path);
+    command.contains(file) || module.contains('/') && command.contains(&module.replace('/', "."))
+}
+
+/// A copy of the repository for one check at a time. It is a clone and not a worktree, so a
+/// command run in it cannot move the branches of the user. The clone reads the objects of the
+/// user's repository from where they are: hard links to them, as `git clone` makes, would let a
+/// `chmod -R` in here reach them.
 struct Checkout {
     dir: PathBuf,
+    /// The repository of the user.
+    root: PathBuf,
     _lock: File,
 }
 
 impl Checkout {
-    fn lock(paths: &Paths, key: &str) -> Result<Self> {
+    fn lock(paths: &Paths, key: &str, root: &Path) -> Result<Self> {
         let folder = paths.checks_dir().join(key);
         fs::create_dir_all(&paths.data_dir)
             .with_context(|| format!("failed to create {}", paths.data_dir.display()))?;
@@ -377,8 +398,11 @@ impl Checkout {
         let lock = guard::try_lock_file(&folder.join(".lock"))?.with_context(|| {
             format!("another check of {key} is running: try again when it ends")
         })?;
+        let dir = folder.join("checkout");
+        ensure_private_dir(&dir)?;
         Ok(Self {
-            dir: folder.join("checkout"),
+            dir,
+            root: root.to_path_buf(),
             _lock: lock,
         })
     }
@@ -410,40 +434,33 @@ impl Checkout {
         self.git(&all)
     }
 
-    /// Brings `commit`, which is in `branch` of the repository at `root`.
-    fn fetch(&self, root: &Path, branch: &str, commit: &str) -> Result<()> {
-        if fs::symlink_metadata(&self.dir).is_err() {
-            // Cloned apart and renamed, so that a clone that is cut short is not used
-            let part = self.dir.with_extension("part");
-            if part.exists() {
-                fs::remove_dir_all(&part)
-                    .with_context(|| format!("failed to delete {}", part.display()))?;
-            }
-            self.git(&[
-                OsStr::new("clone"),
-                OsStr::new("--quiet"),
-                OsStr::new("--no-checkout"),
-                OsStr::new("--origin=user"),
-                root.as_os_str(),
-                part.as_os_str(),
-            ])?;
-            fs::rename(&part, &self.dir)
-                .with_context(|| format!("failed to create {}", self.dir.display()))?;
-            self.git_here(&["remote", "remove", "user"])?;
-        }
-        if !worktree::has_own_git_dir(&self.dir) {
-            bail!("{} is damaged: delete it and try again", self.dir.display());
+    /// Makes a new `.git`: the marks, tags and settings that a command left in the last one could
+    /// change what the next one sees.
+    fn renew_git_dir(&self) -> Result<()> {
+        let part = self.dir.with_extension("part");
+        for old in [&part, &self.dir.join(".git")] {
+            let removed = match fs::symlink_metadata(old) {
+                Ok(meta) if meta.is_dir() => fs::remove_dir_all(old),
+                Ok(_) => fs::remove_file(old),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(err) => Err(err),
+            };
+            removed.with_context(|| format!("failed to delete {}", old.display()))?;
         }
         self.git(&[
-            OsStr::new("-C"),
-            self.dir.as_os_str(),
-            OsStr::new("fetch"),
+            OsStr::new("clone"),
             OsStr::new("--quiet"),
-            root.as_os_str(),
-            OsStr::new(&format!("+{branch}:refs/galaxy/run")),
+            OsStr::new("--shared"),
+            OsStr::new("--no-checkout"),
+            OsStr::new("--template="),
+            OsStr::new("--origin=user"),
+            self.root.as_os_str(),
+            part.as_os_str(),
         ])?;
-        self.git_here(&["cat-file", "-e", &format!("{commit}^{{commit}}")])
-            .context("the branch changed during the check")
+        fs::rename(part.join(".git"), self.dir.join(".git"))
+            .with_context(|| format!("failed to create {}/.git", self.dir.display()))?;
+        fs::remove_dir(&part).with_context(|| format!("failed to delete {}", part.display()))?;
+        self.git_here(&["remote", "remove", "user"])
     }
 
     /// Leaves the tracked files as they are in `commit`, with the files of another commit on top.
@@ -455,10 +472,14 @@ impl Checkout {
         on_top: Option<(&str, &[String])>,
         clean: Option<&[String]>,
     ) -> Result<()> {
-        // Left by a git that was killed; nobody else uses this copy
-        let _ = fs::remove_file(self.dir.join(".git/index.lock"));
-        self.git_here(&["reset", "--quiet", "--hard"])?;
-        self.git_here(&["checkout", "--quiet", "--force", "--detach", commit])?;
+        self.renew_git_dir()?;
+        // Compares what is there by its content first, so that a file that did not change keeps
+        // its date and is not built again
+        self.git_here(&["update-ref", "--no-deref", "HEAD", commit])?;
+        self.git_here(&["read-tree", commit])?;
+        let _ = self.git_here(&["update-index", "-q", "--refresh"]);
+        self.git_here(&["reset", "--quiet", "--hard", commit])?;
+        self.git_here(&["checkout", "--quiet", "--detach", commit])?;
         if let Some(keep) = clean {
             let mut args = vec!["clean", "-ffdxq"];
             for pattern in keep {
@@ -497,51 +518,79 @@ struct Ended {
     seconds: u64,
 }
 
-/// `$1` runs in a process group with a watcher that ends the whole group when the other side of
-/// its input closes: at the time limit, when the command ends leaving something behind, and also
-/// if this program dies.
-const WATCHED: &str = r#"exec 3<&0
-( (cat <&3; kill -KILL 0) >/dev/null 2>&1 & )
-exec sh -c "$1" 3<&- </dev/null"#;
+/// Every process of a command has it, with a different value for each command.
+const MARK: &str = "VESAPA_GALAXY_CHECK";
+
+/// Waits until its input closes, and then ends the process group it was told and every process
+/// with the mark `$1`: `timeout` and `setsid` leave the group. It is a program apart, so that it
+/// also works if this one is killed. Where there is no `/proc`, only the group ends.
+const WATCHER: &str = r#"read -r group
+cat >/dev/null
+while :; do
+    kill -KILL "-$group"
+    marked=$(grep -lzxF -e "$1" /proc/[0-9]*/environ) || true
+    [ -n "$marked" ] || break
+    for file in $marked; do
+        pid=${file#/proc/}
+        kill -KILL "${pid%/environ}"
+    done
+    sleep 0.05
+done"#;
 
 fn run_command(dir: &Path, command: &str, limit: Duration, output: &File) -> Result<Ended> {
     let clone = || output.try_clone().context("failed to share an output file");
-    let mut shell = Command::new("sh");
-    forget_caller(&mut shell);
-    let start = Instant::now();
-    let mut child = shell
-        .args(["-c", WATCHED, "sh", command])
-        .current_dir(dir)
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |time| time.as_nanos());
+    let mark = format!("{}-{nanos}", std::process::id());
+    let mut watcher = Command::new("sh")
+        .args(["-c", WATCHER, "sh", &format!("{MARK}={mark}")])
+        // It must outlive a check that runs this one inside
+        .env_remove(MARK)
         .stdin(Stdio::piped())
-        .stdout(clone()?)
-        .stderr(clone()?)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .process_group(0)
         .spawn()
         .context("failed to run sh")?;
-    let leash = child.stdin.take();
-    let mut timed_out = false;
-    let status = loop {
-        if let Some(status) = child
-            .try_wait()
-            .with_context(|| format!("failed to wait for `{command}`"))?
-        {
-            break status;
+    let mut leash = watcher.stdin.take().context("a watcher has no input")?;
+
+    let mut shell = Command::new("sh");
+    forget_caller(&mut shell);
+    let start = Instant::now();
+    let ended = (|| {
+        let mut child = shell
+            .args(["-c", command])
+            .env(MARK, &mark)
+            .current_dir(dir)
+            .stdin(Stdio::null())
+            .stdout(clone()?)
+            .stderr(clone()?)
+            .process_group(0)
+            .spawn()
+            .context("failed to run sh")?;
+        writeln!(leash, "{}", child.id()).context("failed to talk to the watcher")?;
+        let failed = || format!("failed to wait for `{command}`");
+        loop {
+            if let Some(status) = child.try_wait().with_context(failed)? {
+                return Ok((status.code(), false));
+            }
+            if start.elapsed() >= limit {
+                child.kill().with_context(failed)?;
+                child.wait().with_context(failed)?;
+                return Ok((None, true));
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
-        if start.elapsed() >= limit {
-            timed_out = true;
-            break {
-                drop(leash);
-                child
-                    .wait()
-                    .with_context(|| format!("failed to wait for `{command}`"))?
-            };
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    };
-    Ok(Ended {
-        code: status.code().filter(|_| !timed_out),
+    })();
+    let seconds = start.elapsed().as_secs();
+    // The next command starts when nothing of this one is left
+    drop(leash);
+    watcher.wait().context("failed to wait for the watcher")?;
+    ended.map(|(code, timed_out)| Ended {
+        code,
         timed_out,
-        seconds: start.elapsed().as_secs(),
+        seconds,
     })
 }
 
@@ -576,17 +625,36 @@ mod tests {
 
     #[test]
     fn test_nothing_stays_alive_after_the_end_or_the_limit() {
-        for (command, limit, timed_out) in [
-            ("sleep 60 & echo $!", 20_000, false),
-            ("sleep 60 & echo $!; wait", 500, true),
-        ] {
-            let (ended, output) = run(command, Duration::from_millis(limit));
-            assert_eq!(ended.timed_out, timed_out, "{command}");
-            let start = Instant::now();
-            while is_alive(output.trim()) {
-                assert!(start.elapsed() < Duration::from_secs(10), "{command}");
-                std::thread::sleep(Duration::from_millis(20));
+        std::thread::scope(|scope| {
+            for (command, limit, timed_out) in [
+                ("sleep 60 & echo $!", 20_000, false),
+                ("setsid sleep 60 & echo $!; sleep 0.3", 20_000, false),
+                ("sleep 60 & echo $!; wait", 500, true),
+                (
+                    "timeout 50 sh -c 'echo $$; exec sleep 60'; echo end",
+                    500,
+                    true,
+                ),
+                (
+                    "trap '' TERM; echo $$; kill 0; sleep 60; sleep 60",
+                    500,
+                    true,
+                ),
+            ] {
+                scope.spawn(move || {
+                    let (ended, output) = run(command, Duration::from_millis(limit));
+                    assert_eq!(ended.timed_out, timed_out, "{command}");
+                    assert!(ended.seconds < 20, "{command}");
+                    assert!(!is_alive(output.trim()), "{command}: {output}");
+                });
             }
-        }
+        });
+    }
+
+    #[test]
+    fn test_files_named_by_a_command() {
+        assert!(names_file("python3 verify/session.py", "verify/session.py"));
+        assert!(names_file("python3 -m verify.session", "verify/session.py"));
+        assert!(!names_file("cargo test session", "src/session.rs"));
     }
 }
