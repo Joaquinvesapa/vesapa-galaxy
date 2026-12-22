@@ -167,6 +167,9 @@ prompt is never read, shown or written in an error. Messages from agents lose th
 
 **Central** is a live terminal that runs Claude Code in the folder of the brain and is not a run.
 
+The **leader** of a worker is the run in `parent_run` of its `meta.json`, while that run is open, also when the terminal of the leader is gone. A worker
+belongs to the Central that its own chain of terminals reaches. If it reaches none, it takes the one of its leader, or of the leader of its leader.
+
 ### The last order
 
 Under the star there is the last thing you asked Central. `hc` does not know it, so `src/map/order.rs` looks in the files of Claude Code:
@@ -338,6 +341,6 @@ How to run them is in [development.md](development.md#checks).
 - The texts are only in Spanish.
 - It shows one Central. If there are several, the first one.
 - Workers on other machines do not appear.
-- A worker is linked to its leader through the live terminals of `hc`. If the terminal of the leader is gone, its workers hang from the planet, although `close` still knows whose they are.
+- Metadata from before `parent_run`, or a run without metadata, links a worker to its leader only through the terminals of `hc`. If the terminal of the leader is gone, that worker hangs from the planet.
 - The fonts are not included. If IBM Plex is not installed, the page uses the ones of the system.
 - It can open terminals, but not send messages or close workers. That is on purpose.

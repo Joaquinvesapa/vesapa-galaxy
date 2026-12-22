@@ -2097,3 +2097,89 @@ fn test_map_server_without_file_descriptors_does_not_spin_and_recovers() {
     let (resp, _) = exchange_token_for_cookie(port, record["token"].as_str().unwrap());
     assert!(resp.starts_with("HTTP/1.1 302 "), "{resp}");
 }
+
+/// Writes the `meta.json` of a run of `atlas-api`, with `fields` over the usual ones.
+fn write_run(tmp: &Path, slug: &str, fields: Value) -> PathBuf {
+    let run = tmp.join("data/runs").join(slug);
+    fs::create_dir_all(&run).unwrap();
+    let mut meta = serde_json::json!({
+        "slug": slug,
+        "repo_name": "atlas-api",
+        "repo_root": "/work/atlas-api",
+        "worktree": format!("/work/atlas-api/.orq/{slug}"),
+        "branch": format!("orq/{slug}"),
+        "runtime": "agy",
+        "role": "worker",
+        "account": "default",
+        "model": null,
+        "effort": null,
+        "mode": null,
+        "hc_address": "t999",
+        "hc_name": slug,
+        "machine": null,
+        "parent_terminal": null,
+        "parent_run": null,
+        "created_at": "2026-12-17T08:00:00Z",
+        "closed_at": null,
+        "prompt_file": run.join("prompt.md"),
+        "report_file": run.join("report.md"),
+        "learnings_file": run.join("learnings.md"),
+        "tmp_dir": run.join("tmp")
+    });
+    for (key, value) in fields.as_object().unwrap() {
+        meta[key] = value.clone();
+    }
+    fs::write(run.join("meta.json"), meta.to_string()).unwrap();
+    run
+}
+
+#[test]
+fn test_map_json_keeps_a_worker_with_its_leader_after_the_leader_terminal_is_removed() {
+    let tmp = TempDir::new().unwrap();
+    fs::create_dir_all(tmp.path().join("config")).unwrap();
+    let brain = fs::canonicalize(tmp.path().join("config")).unwrap();
+    write_run(
+        tmp.path(),
+        "lead",
+        serde_json::json!({"role": "sub-orchestrator", "hc_address": "t2", "parent_terminal": "t1"}),
+    );
+    write_run(
+        tmp.path(),
+        "kid",
+        serde_json::json!({"hc_address": "t3", "parent_terminal": "t2", "parent_run": "lead"}),
+    );
+    let terminal = |address: &str, slug: &str, parent: &str| {
+        serde_json::json!({"address": address, "name": slug, "parent": parent, "state": "live", "turn": 1,
+            "labels": {"galaxy": "1", "slug": slug, "repo": "atlas-api"},
+            "status": {"app": "antigravity", "state": "working"}})
+    };
+    let central = serde_json::json!({"address": "t1", "name": null, "parent": null, "cwd": brain, "labels": null,
+        "state": "live", "turn": 3, "status": {"app": "claude-code", "state": "idle"}});
+    let lead = terminal("t2", "lead", "t1");
+    let kid = terminal("t3", "kid", "t2");
+
+    for (name, terminals) in [
+        ("stub-hc-before", vec![&central, &lead, &kid]),
+        ("stub-hc-after", vec![&central, &kid]),
+    ] {
+        let snapshot = serde_json::json!({"seq": 1, "terminals": terminals});
+        let hc = write_executable(
+            tmp.path(),
+            name,
+            &format!("#!/usr/bin/env sh\nprintf '%s\\n' '{snapshot}'\nexec sleep 60\n"),
+        );
+        let out = run_map_json(tmp.path(), &hc);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let map: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let kid = &map["workers"][0];
+        let lead = &map["workers"][1];
+        assert_eq!(kid["slug"], "kid");
+        assert_eq!(lead["central"], "t1", "{name}");
+        assert_eq!(kid["parent"], "lead", "{name}");
+        assert_eq!(kid["central"], lead["central"], "{name}");
+    }
+}

@@ -379,8 +379,14 @@ pub fn build_map_state(input: &MapInput) -> MapState {
                     None
                 }
             });
-        let parent = parent_addr
-            .and_then(|addr| worker_slug_by_addr.get(addr).copied())
+        let parent = match meta.and_then(|m| m.parent_run.as_ref()) {
+            Some(run) => run
+                .as_deref()
+                .filter(|run| active.iter().any(|(slug, _, _)| slug == run)),
+            // Metadata older than `parent_run`, or none: only the address of the parent is left.
+            None => parent_addr.and_then(|addr| worker_slug_by_addr.get(addr).copied()),
+        };
+        let parent = parent
             .filter(|&p_slug| p_slug != slug.as_str())
             .map(str::to_string);
         let reviews = meta
@@ -434,6 +440,7 @@ pub fn build_map_state(input: &MapInput) -> MapState {
         });
     }
     workers.sort_by(|a, b| a.slug.cmp(&b.slug));
+    inherit_centrals(&mut workers);
 
     closed_with_ts.sort_by(|(ts_a, a), (ts_b, b)| {
         Reverse(*ts_a)
@@ -587,6 +594,29 @@ fn resolve_central(
     }
 
     None
+}
+
+/// Gives each worker that reaches no Central through its terminals the one of its nearest leader
+/// that has it.
+fn inherit_centrals(workers: &mut [WorkerEntry]) {
+    let known: HashMap<String, (Option<String>, Option<String>)> = workers
+        .iter()
+        .map(|w| (w.slug.clone(), (w.parent.clone(), w.central.clone())))
+        .collect();
+    for worker in workers.iter_mut().filter(|w| w.central.is_none()) {
+        let mut visited: HashSet<&str> = HashSet::new();
+        let mut leader = worker.parent.as_deref();
+        while let Some(slug) = leader
+            && visited.insert(slug)
+            && let Some((parent, central)) = known.get(slug)
+        {
+            if central.is_some() {
+                worker.central.clone_from(central);
+                break;
+            }
+            leader = parent.as_deref();
+        }
+    }
 }
 
 fn sanitize_message(raw: &str) -> Option<String> {
@@ -1361,6 +1391,148 @@ mod tests {
 
         assert_eq!(by_slug["unattached"].parent, None);
         assert_eq!(by_slug["unattached"].central, None);
+    }
+
+    /// `(slug, parent_run, parent_terminal)` of a `meta.json`.
+    type Run<'a> = (&'a str, Option<Option<&'a str>>, Option<&'a str>);
+
+    /// `(parent, central)` of each worker, from terminals `(address, slug, parent address)` and runs.
+    /// `t1` is a Central.
+    fn family_of(
+        terminals: &[(&str, &str, &str)],
+        runs: &[Run],
+    ) -> HashMap<String, (Option<String>, Option<String>)> {
+        let mut all = vec![make_central_terminal("t1", "/brain", "working")];
+        for (address, slug, parent) in terminals {
+            let mut term = make_galaxy_terminal(address, Some(slug), Some("live"), None, None);
+            term.parent = Some(parent.to_string());
+            all.push(term);
+        }
+        let disk_runs = runs
+            .iter()
+            .map(|(slug, parent_run, parent_terminal)| {
+                let mut meta = make_meta(slug, "atlas-api", "2026-12-17T10:00:00Z", None);
+                meta.parent_run = parent_run.map(|run| run.map(str::to_string));
+                meta.parent_terminal = parent_terminal.map(str::to_string);
+                DiskRun {
+                    slug: slug.to_string(),
+                    meta: Some(meta),
+                    has_report: false,
+                }
+            })
+            .collect();
+        let map = build_map_state(&MapInput {
+            now_unix_secs: NOW_SECS,
+            brain_dir: PathBuf::from("/brain"),
+            brain_projects: Vec::new(),
+            terminals: all,
+            disk_runs,
+            central_orders: BTreeMap::new(),
+        });
+        map.workers
+            .into_iter()
+            .map(|w| (w.slug, (w.parent, w.central)))
+            .collect()
+    }
+
+    fn tie(parent: Option<&str>, central: Option<&str>) -> (Option<String>, Option<String>) {
+        (parent.map(str::to_string), central.map(str::to_string))
+    }
+
+    #[test]
+    fn test_parent_run_keeps_a_worker_with_its_leader_without_the_leader_terminal() {
+        // The terminals of `lead` (t2) and `mid` (t3) are gone.
+        let by_slug = family_of(
+            &[("t4", "kid", "t3")],
+            &[
+                ("lead", Some(None), Some("t1")),
+                ("mid", Some(Some("lead")), Some("t2")),
+                ("kid", Some(Some("mid")), Some("t3")),
+            ],
+        );
+        assert_eq!(by_slug["lead"], tie(None, Some("t1")));
+        assert_eq!(by_slug["mid"], tie(Some("lead"), Some("t1")));
+        assert_eq!(by_slug["kid"], tie(Some("mid"), Some("t1")));
+    }
+
+    #[test]
+    fn test_parent_run_wins_over_the_terminal_address_and_null_means_no_leader() {
+        let by_slug = family_of(
+            &[
+                ("t2", "lead", "t1"),
+                ("t3", "other", "t9"),
+                ("t4", "moved", "t3"),
+                ("t5", "alone", "t2"),
+                ("t6", "lost", "t2"),
+                ("t7", "older", "t2"),
+                ("t8", "no-meta", "t2"),
+                ("t10", "selfish", "t2"),
+            ],
+            &[
+                ("lead", Some(None), None),
+                ("other", Some(None), None),
+                ("moved", Some(Some("lead")), None),
+                ("alone", Some(None), None),
+                ("lost", Some(Some("closed-run")), None),
+                ("older", None, None),
+                ("selfish", Some(Some("selfish")), None),
+            ],
+        );
+        // The address says `other`, which reaches no Central, so it takes the one of `lead`.
+        assert_eq!(by_slug["moved"], tie(Some("lead"), Some("t1")));
+        assert_eq!(by_slug["alone"], tie(None, Some("t1")));
+        assert_eq!(by_slug["lost"], tie(None, Some("t1")));
+        assert_eq!(by_slug["older"], tie(Some("lead"), Some("t1")));
+        assert_eq!(by_slug["no-meta"], tie(Some("lead"), Some("t1")));
+        assert_eq!(by_slug["selfish"], tie(None, Some("t1")));
+        assert_eq!(by_slug["other"], tie(None, None));
+    }
+
+    #[test]
+    fn test_parent_run_cycles_end_without_a_central() {
+        let by_slug = family_of(
+            &[("t4", "kid", "t9")],
+            &[
+                ("loop-a", Some(Some("loop-b")), None),
+                ("loop-b", Some(Some("loop-a")), None),
+                ("kid", Some(Some("loop-a")), None),
+            ],
+        );
+        assert_eq!(by_slug["loop-a"], tie(Some("loop-b"), None));
+        assert_eq!(by_slug["loop-b"], tie(Some("loop-a"), None));
+        assert_eq!(by_slug["kid"], tie(Some("loop-a"), None));
+    }
+
+    #[test]
+    fn test_a_central_that_a_worker_reaches_by_itself_wins() {
+        let mut second = make_central_terminal("t20", "/brain", "idle");
+        second.parent = None;
+        let mut kid = make_galaxy_terminal("t4", Some("kid"), Some("live"), None, None);
+        kid.parent = Some("t20".to_string());
+        let mut meta = make_meta("kid", "atlas-api", "2026-12-17T10:00:00Z", None);
+        meta.parent_run = Some(Some("lead".to_string()));
+        let mut lead = make_galaxy_terminal("t2", Some("lead"), Some("live"), None, None);
+        lead.parent = Some("t1".to_string());
+        let map = build_map_state(&MapInput {
+            now_unix_secs: NOW_SECS,
+            brain_dir: PathBuf::from("/brain"),
+            brain_projects: Vec::new(),
+            terminals: vec![
+                make_central_terminal("t1", "/brain", "working"),
+                second,
+                lead,
+                kid,
+            ],
+            disk_runs: vec![DiskRun {
+                slug: "kid".to_string(),
+                meta: Some(meta),
+                has_report: false,
+            }],
+            central_orders: BTreeMap::new(),
+        });
+        let kid = map.workers.iter().find(|w| w.slug == "kid").unwrap();
+        assert_eq!(kid.parent.as_deref(), Some("lead"));
+        assert_eq!(kid.central.as_deref(), Some("t20"));
     }
 
     #[test]
