@@ -15,6 +15,7 @@ The examples use invented names. In the JSON outputs, the paths are shortened: `
 | [`read`](#read) | Prints the report, the learnings or the screen of a run |
 | [`send`](#send) | Sends a message to a run |
 | [`close`](#close) | Ends a run and cleans up |
+| [`task`](#task) | Keeps the log of a request: `new`, `approve`, `status`, `done` |
 | [`map`](#map) | Opens the live map |
 | [`accounts`](#accounts) | Manages `agy` accounts: `add`, `list`, `usage`, `remove` |
 
@@ -427,6 +428,45 @@ Closed 'login-flow' at 2026-12-17T19:32:51Z
 ```
 
 `kept_repositories` lists the Git repositories found in `tmp/`, which are left whole.
+
+## task
+
+Keeps the log of a request in its repository, in `galaxy/tasks/<name>.md`: what was asked, what has to be true, and what was decided. It always
+uses the main checkout, also when it is called from a worktree, so closing a worktree cannot lose it. Runs may only use `status`.
+
+This part only keeps the log. It does not run the commands of the criteria, and it does not stop a merge.
+
+```sh
+vesapa-galaxy task new login-flow --size medium --risk security --request "I want the session to expire every day"
+# write the criteria and the slices at the top of the file, then:
+vesapa-galaxy task approve login-flow --quote "Go ahead"
+vesapa-galaxy task status
+vesapa-galaxy task done login-flow
+```
+
+| Command | What it does |
+|---|---|
+| `task new <NAME>` | Writes the file, without committing it. The top has commented examples of a criterion and a slice |
+| `task approve <NAME>` | Checks the file, freezes its criteria and commits it |
+| `task status [NAME]` | Lists the open logs, or shows one, also archived |
+| `task done <NAME>` | Moves an approved log to `galaxy/archive/` and commits it |
+
+| Option | Meaning |
+|---|---|
+| `--repo <dir>` | Repository, or any of its worktrees. Default: the current folder |
+| `--request <text>` | `new`: the request, in the words of the user. Required |
+| `--size <size>` | `new`: `small` (default), `medium` or `large` |
+| `--risk <text>` | `new`: a risk of the task. Can be repeated |
+| `--private` | `new`: keeps the log in `~/.config/vesapa-galaxy/tasks/`, for repositories that are not yours. It is not committed |
+| `--quote <text>` | `approve`: the answer of the user. Required for medium, large or risky tasks, and for any change after the first approval |
+| `--json` | JSON output. In `status`, a list |
+| `--hc-bin <bin>` | `new`, `approve` and `done`: another program for `hc` |
+
+A task is `draft` until it is approved, `approved`, `changed` if its criteria, slices, size or risks are not the approved ones, or `archived`. The text
+below the criteria can change at any time. Each commit takes only the log, on the current branch of the main checkout. If it fails, the log stays as it was.
+
+`vesapa-galaxy` cannot know if a quote is true: Central writes it. It stays in the log, where you can read it. **Do not write secrets in a log**: it is
+committed with the project.
 
 ## map
 

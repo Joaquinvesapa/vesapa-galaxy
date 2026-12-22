@@ -7,4 +7,5 @@ pub mod lifecycle;
 pub mod map;
 pub mod paths;
 pub mod spawn;
+pub mod tasks;
 mod worktree;

@@ -1,0 +1,990 @@
+//! The log of a request (`galaxy/tasks/<task>.md`): what was asked, what has to be true, and what
+//! was decided. It is read and written only in the main checkout, so closing a worktree cannot
+//! lose it, and the criteria that were approved are kept outside the repository, so that an edit
+//! of the log cannot pass for an approval.
+
+use crate::guard::{self, Caller};
+use crate::hc::HcClient;
+use crate::paths::{Paths, validate_slug};
+use crate::spawn::{ensure_private_dir, resolve_repo, utc_now_rfc3339, write_file_atomic_0600};
+use crate::worktree::{canonical, git_stdout};
+use anyhow::{Context, Result, bail};
+use clap::{Args, Subcommand, ValueEnum};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::fmt::Write as _;
+use std::fs::{self, File};
+use std::io;
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+
+const FENCE: &str = "+++";
+const LOG_HEADING: &str = "## Log";
+
+#[derive(Debug, Subcommand)]
+pub enum TaskAction {
+    /// Write a new log, still without criteria
+    New(TaskNewArgs),
+    /// Freeze the criteria of a log and commit it
+    Approve(TaskApproveArgs),
+    /// List the open logs, or show one
+    Status(TaskStatusArgs),
+    /// Archive the log of a finished task
+    Done(TaskDoneArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct TaskNewArgs {
+    /// Task name ([a-z0-9-_], 1..=32 chars, starting with a-z or 0-9)
+    pub name: String,
+    /// Repository of the task (any of its worktrees)
+    #[arg(long, default_value = ".")]
+    pub repo: PathBuf,
+    /// Size of the task: medium and large ones need the user's approval
+    #[arg(long, value_enum, default_value_t)]
+    pub size: TaskSize,
+    /// A risk of the task, such as `security` (repeatable); any risk needs the user's approval
+    #[arg(long = "risk")]
+    pub risks: Vec<String>,
+    /// The request, in the user's own words
+    #[arg(long)]
+    pub request: String,
+    /// Keep the log with the notes of Central instead of in the repository
+    #[arg(long)]
+    pub private: bool,
+    /// Output structured JSON
+    #[arg(long)]
+    pub json: bool,
+    /// Path or command name for `herdr-core` (`hc`) binary
+    #[arg(long, env = "VESAPA_GALAXY_HC_BIN", default_value = "hc")]
+    pub hc_bin: String,
+}
+
+#[derive(Debug, Args)]
+pub struct TaskApproveArgs {
+    /// Task name
+    pub name: String,
+    /// Repository of the task (any of its worktrees)
+    #[arg(long, default_value = ".")]
+    pub repo: PathBuf,
+    /// The user's approval, in their own words
+    #[arg(long)]
+    pub quote: Option<String>,
+    /// Output structured JSON
+    #[arg(long)]
+    pub json: bool,
+    /// Path or command name for `herdr-core` (`hc`) binary
+    #[arg(long, env = "VESAPA_GALAXY_HC_BIN", default_value = "hc")]
+    pub hc_bin: String,
+}
+
+#[derive(Debug, Args)]
+pub struct TaskStatusArgs {
+    /// Task name; without it, every open log
+    pub name: Option<String>,
+    /// Repository of the task (any of its worktrees)
+    #[arg(long, default_value = ".")]
+    pub repo: PathBuf,
+    /// Output structured JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct TaskDoneArgs {
+    /// Task name
+    pub name: String,
+    /// Repository of the task (any of its worktrees)
+    #[arg(long, default_value = ".")]
+    pub repo: PathBuf,
+    /// Output structured JSON
+    #[arg(long)]
+    pub json: bool,
+    /// Path or command name for `herdr-core` (`hc`) binary
+    #[arg(long, env = "VESAPA_GALAXY_HC_BIN", default_value = "hc")]
+    pub hc_bin: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TaskSize {
+    #[default]
+    Small,
+    Medium,
+    Large,
+}
+
+impl TaskSize {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Small => "small",
+            Self::Medium => "medium",
+            Self::Large => "large",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CriterionKind {
+    /// A command that has to end with code 0.
+    Command,
+    /// Another agent judges it.
+    Review,
+    /// Only the user can judge it.
+    Human,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Criterion {
+    pub id: String,
+    pub text: String,
+    pub kind: CriterionKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<String>,
+    /// Its new test has to fail on the code from before the change.
+    #[serde(default)]
+    pub fails_before: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Slice {
+    pub id: String,
+    pub covers: Vec<String>,
+    /// Files the worker is expected to change.
+    #[serde(default)]
+    pub files: Vec<String>,
+}
+
+/// The part of a log that the program reads, between two `+++` lines.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Contract {
+    pub task: String,
+    pub size: TaskSize,
+    #[serde(default)]
+    pub risk: Vec<String>,
+    #[serde(default)]
+    pub criteria: Vec<Criterion>,
+    #[serde(default)]
+    pub slices: Vec<Slice>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Approval {
+    approved_at: String,
+    quote: Option<String>,
+    contract: Contract,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TaskState {
+    Draft,
+    Approved,
+    /// Its criteria are not the approved ones any more.
+    Changed,
+    Archived,
+}
+
+impl TaskState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Draft => "draft",
+            Self::Approved => "approved",
+            Self::Changed => "changed",
+            Self::Archived => "archived",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TaskOutput {
+    pub state: TaskState,
+    pub file: PathBuf,
+    /// Kept with the notes of Central, and not committed.
+    pub private: bool,
+    /// Commit made by this command.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    #[serde(flatten)]
+    pub contract: Contract,
+}
+
+/// Where the logs of one repository are.
+struct TaskRepo {
+    root: PathBuf,
+    /// `<data_dir>/tasks/<repo>-<hash of its path>`
+    state_dir: PathBuf,
+    private_dir: PathBuf,
+}
+
+struct FoundLog {
+    file: PathBuf,
+    private: bool,
+    archived: bool,
+}
+
+impl TaskRepo {
+    fn resolve(paths: &Paths, repo: &Path) -> Result<Self> {
+        let ctx = resolve_repo(repo)?;
+        if ctx.repo_root == ctx.source_root && ctx.is_linked_worktree() {
+            bail!(
+                "{} has no main checkout to keep its logs in",
+                ctx.repo_root.display()
+            );
+        }
+        let root = canonical(&ctx.repo_root);
+        let key = format!("{}-{:016x}", ctx.repo_name, fnv1a(&root));
+        Ok(Self {
+            root,
+            state_dir: paths.tasks_state_dir().join(&key),
+            private_dir: paths.private_tasks_dir().join(&key),
+        })
+    }
+
+    fn base(&self, private: bool) -> PathBuf {
+        if private {
+            self.private_dir.clone()
+        } else {
+            self.root.join("galaxy")
+        }
+    }
+
+    fn file(&self, name: &str, private: bool, archived: bool) -> PathBuf {
+        let folder = if archived { "archive" } else { "tasks" };
+        self.base(private).join(folder).join(format!("{name}.md"))
+    }
+
+    fn approval_file(&self, name: &str) -> PathBuf {
+        self.state_dir.join(format!("{name}.json"))
+    }
+
+    /// Only one command at a time writes the logs of a repository.
+    fn lock(&self, paths: &Paths) -> Result<File> {
+        fs::create_dir_all(&paths.data_dir)
+            .with_context(|| format!("failed to create {}", paths.data_dir.display()))?;
+        ensure_private_dir(&paths.tasks_state_dir())?;
+        ensure_private_dir(&self.state_dir)?;
+        // No task name starts with a dot
+        guard::lock_file(&self.state_dir.join(".lock"))
+    }
+
+    fn find(&self, name: &str) -> Result<Option<FoundLog>> {
+        for archived in [false, true] {
+            for private in [false, true] {
+                let file = self.file(name, private, archived);
+                if exists_without_links(&self.base(private), &file)? {
+                    return Ok(Some(FoundLog {
+                        file,
+                        private,
+                        archived,
+                    }));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn find_open(&self, name: &str) -> Result<FoundLog> {
+        validate_slug(name)?;
+        match self.find(name)? {
+            Some(found) if !found.archived => Ok(found),
+            Some(found) => bail!("task '{name}' is archived: {}", found.file.display()),
+            None => bail!(
+                "task '{name}' not found: {} does not exist",
+                self.file(name, false, false).display()
+            ),
+        }
+    }
+
+    fn approval(&self, name: &str) -> Result<Option<Approval>> {
+        let file = self.approval_file(name);
+        if !exists_without_links(&self.state_dir, &file)? {
+            return Ok(None);
+        }
+        let raw = fs::read(&file).with_context(|| format!("failed to read {}", file.display()))?;
+        serde_json::from_slice(&raw)
+            .map(Some)
+            .with_context(|| format!("failed to parse {}", file.display()))
+    }
+
+    fn state(&self, contract: &Contract) -> Result<TaskState> {
+        Ok(match self.approval(&contract.task)? {
+            None => TaskState::Draft,
+            Some(approval) if approval.contract == *contract => TaskState::Approved,
+            Some(_) => TaskState::Changed,
+        })
+    }
+
+    fn output(&self, found: &FoundLog, commit: Option<String>) -> Result<TaskOutput> {
+        let contract = read_log(&found.file)?.1;
+        let state = if found.archived {
+            TaskState::Archived
+        } else {
+            self.state(&contract)?
+        };
+        Ok(TaskOutput {
+            state,
+            file: found.file.clone(),
+            private: found.private,
+            commit,
+            contract,
+        })
+    }
+
+    fn check_can_commit(&self) -> Result<()> {
+        git_stdout(&self.root, &["symbolic-ref", "--quiet", "HEAD"])
+            .map(drop)
+            .with_context(|| {
+                format!(
+                    "refusing to commit the log: {} is not on a branch",
+                    self.root.display()
+                )
+            })
+    }
+
+    /// Commits only `files`, whatever else is staged or changed. No time limit: hooks and
+    /// signing may wait for the user. A failure leaves nothing of `files` staged.
+    fn commit(&self, files: &[&Path], message: &str) -> Result<String> {
+        let git = |args: &[&str]| -> Result<()> {
+            let output = Command::new("git")
+                .arg("-C")
+                .arg(&self.root)
+                .arg("--literal-pathspecs")
+                .args(args)
+                .arg("--")
+                .args(files)
+                .output()
+                .with_context(|| format!("failed to run `git {}`", args.join(" ")))?;
+            if !output.status.success() {
+                bail!(
+                    "`git {}` failed in {}: {}{}",
+                    args.join(" "),
+                    self.root.display(),
+                    String::from_utf8_lossy(&output.stderr).trim(),
+                    String::from_utf8_lossy(&output.stdout).trim()
+                );
+            }
+            Ok(())
+        };
+        if let Err(err) =
+            git(&["add", "--all"]).and_then(|()| git(&["commit", "--quiet", "-m", message]))
+        {
+            let _ = git(&["reset", "--quiet"]);
+            return Err(err);
+        }
+        crate::worktree::resolve_commit(&self.root, "HEAD")
+    }
+}
+
+pub fn new_task(paths: &Paths, args: &TaskNewArgs) -> Result<TaskOutput> {
+    validate_slug(&args.name)?;
+    refuse_runs(&args.hc_bin, "write a log")?;
+    let request = args.request.trim();
+    if request.is_empty() {
+        bail!("--request is empty: write what the user asked for, in their own words");
+    }
+    let contract = Contract {
+        task: args.name.clone(),
+        size: args.size,
+        risk: args.risks.clone(),
+        criteria: Vec::new(),
+        slices: Vec::new(),
+    };
+    let text = render_new_log(&contract, request)?;
+    let repo = TaskRepo::resolve(paths, &args.repo)?;
+    let file = repo.file(&args.name, args.private, false);
+    parse_log(&file, &text)?;
+
+    let _lock = repo.lock(paths)?;
+    if let Some(found) = repo.find(&args.name)? {
+        bail!(
+            "task '{}' already exists: {}; choose another name",
+            args.name,
+            found.file.display()
+        );
+    }
+    // Of an earlier log with this name, deleted by hand
+    match fs::remove_file(repo.approval_file(&args.name)) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => {
+            return Err(err).context("failed to remove an old approval");
+        }
+        _ => {}
+    }
+    write_log(&file, &text)?;
+    repo.output(
+        &FoundLog {
+            file,
+            private: args.private,
+            archived: false,
+        },
+        None,
+    )
+}
+
+pub fn approve_task(paths: &Paths, args: &TaskApproveArgs) -> Result<TaskOutput> {
+    refuse_runs(&args.hc_bin, "approve a task")?;
+    let repo = TaskRepo::resolve(paths, &args.repo)?;
+    let _lock = repo.lock(paths)?;
+    let found = repo.find_open(&args.name)?;
+    let (text, contract) = read_log(&found.file)?;
+    check_complete(&found.file, &text, &contract)?;
+
+    let quote = args
+        .quote
+        .as_deref()
+        .map(one_line)
+        .filter(|quote| !quote.is_empty());
+    let previous = repo.approval(&args.name)?;
+    let mut entry = match &previous {
+        None => {
+            if quote.is_none() && (contract.size != TaskSize::Small || !contract.risk.is_empty()) {
+                bail!(
+                    "task '{}' needs the user's approval ({}): show them the criteria and pass their answer with --quote",
+                    args.name,
+                    describe_weight(&contract)
+                );
+            }
+            format!("criteria approved ({})", describe_weight(&contract))
+        }
+        Some(previous) if previous.contract == contract => {
+            bail!("task '{}' is already approved as it is", args.name)
+        }
+        Some(previous) => {
+            let changes = describe_changes(&previous.contract, &contract);
+            if quote.is_none() {
+                bail!(
+                    "task '{}' changed after it was approved ({changes}): show the user the change and pass their answer with --quote",
+                    args.name
+                );
+            }
+            format!("change approved: {changes}")
+        }
+    };
+    if let Some(quote) = &quote {
+        let _ = write!(entry, ". User: \"{quote}\"");
+    }
+    let approval = Approval {
+        approved_at: utc_now_rfc3339(),
+        quote,
+        contract,
+    };
+    let updated = add_log_entry(&text, &approval.approved_at, &entry);
+
+    let commit = if found.private {
+        write_log(&found.file, &updated)?;
+        None
+    } else {
+        repo.check_can_commit()?;
+        write_log(&found.file, &updated)?;
+        let message = format!("docs(galaxy): approve the criteria of {}", args.name);
+        match repo.commit(&[&found.file], &message) {
+            Ok(commit) => Some(commit),
+            Err(err) => {
+                write_log(&found.file, &text)?;
+                return Err(err).context("the task was not approved");
+            }
+        }
+    };
+    write_file_atomic_0600(
+        &repo.approval_file(&args.name),
+        &serde_json::to_vec_pretty(&approval)?,
+    )
+    .context("the log was written but its approval was not saved; approve it again")?;
+    repo.output(&found, commit)
+}
+
+pub fn task_status(paths: &Paths, args: &TaskStatusArgs) -> Result<Vec<TaskOutput>> {
+    let repo = TaskRepo::resolve(paths, &args.repo)?;
+    if let Some(name) = &args.name {
+        validate_slug(name)?;
+        let found = repo.find(name)?.with_context(|| {
+            format!(
+                "task '{name}' not found: {} does not exist",
+                repo.file(name, false, false).display()
+            )
+        })?;
+        return Ok(vec![repo.output(&found, None)?]);
+    }
+
+    let mut outputs = Vec::new();
+    for private in [false, true] {
+        let folder = repo.base(private).join("tasks");
+        if !exists_without_links(&repo.base(private), &folder)? {
+            continue;
+        }
+        let entries = fs::read_dir(&folder)
+            .with_context(|| format!("failed to read {}", folder.display()))?;
+        for entry in entries {
+            let file = entry
+                .with_context(|| format!("failed to read {}", folder.display()))?
+                .path();
+            let is_log = file.extension().is_some_and(|ext| ext == "md")
+                && file
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .is_some_and(|stem| validate_slug(stem).is_ok());
+            if is_log && exists_without_links(&folder, &file)? {
+                let found = FoundLog {
+                    file,
+                    private,
+                    archived: false,
+                };
+                outputs.push(repo.output(&found, None)?);
+            }
+        }
+    }
+    outputs.sort_by(|a, b| a.contract.task.cmp(&b.contract.task));
+    Ok(outputs)
+}
+
+pub fn finish_task(paths: &Paths, args: &TaskDoneArgs) -> Result<TaskOutput> {
+    refuse_runs(&args.hc_bin, "archive a task")?;
+    let repo = TaskRepo::resolve(paths, &args.repo)?;
+    let _lock = repo.lock(paths)?;
+    let found = repo.find_open(&args.name)?;
+    let (text, contract) = read_log(&found.file)?;
+    match repo.state(&contract)? {
+        TaskState::Approved => {}
+        state => bail!(
+            "refusing to archive '{}': it is {}, not approved; run `vesapa-galaxy task approve {}` first",
+            args.name,
+            state.as_str(),
+            args.name
+        ),
+    }
+    let target = FoundLog {
+        file: repo.file(&args.name, found.private, true),
+        private: found.private,
+        archived: true,
+    };
+    if !found.private {
+        repo.check_can_commit()?;
+    }
+    let updated = add_log_entry(
+        &text,
+        &utc_now_rfc3339(),
+        "archived. Nothing here was proven by vesapa-galaxy",
+    );
+    write_log(&target.file, &updated)?;
+    fs::remove_file(&found.file)
+        .with_context(|| format!("failed to remove {}", found.file.display()))?;
+    let commit = if found.private {
+        None
+    } else {
+        let message = format!("docs(galaxy): archive {}", args.name);
+        match repo.commit(&[&found.file, &target.file], &message) {
+            Ok(commit) => Some(commit),
+            Err(err) => {
+                write_log(&found.file, &text)?;
+                let _ = fs::remove_file(&target.file);
+                return Err(err).context("the task was not archived");
+            }
+        }
+    };
+    repo.output(&target, commit)
+}
+
+pub fn format_task(output: &TaskOutput) -> String {
+    let contract = &output.contract;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{}  {}  ({})",
+        contract.task,
+        output.state.as_str(),
+        describe_weight(contract)
+    );
+    let _ = writeln!(out, "  file:    {}", output.file.display());
+    if let Some(commit) = &output.commit {
+        let _ = writeln!(out, "  commit:  {commit}");
+    }
+    for criterion in &contract.criteria {
+        let _ = writeln!(out, "  {}  {}", criterion.id, criterion.text);
+        if let Some(run) = &criterion.run {
+            let _ = writeln!(out, "      $ {run}");
+        }
+    }
+    for slice in &contract.slices {
+        let _ = writeln!(out, "  {}  covers {}", slice.id, slice.covers.join(", "));
+    }
+    out
+}
+
+pub fn format_task_table(outputs: &[TaskOutput]) -> String {
+    if outputs.is_empty() {
+        return "No open tasks\n".to_string();
+    }
+    let mut out = format!("{:<32}  {:<8}  WEIGHT\n", "TASK", "STATE");
+    for output in outputs {
+        let _ = writeln!(
+            out,
+            "{:<32}  {:<8}  {}",
+            output.contract.task,
+            output.state.as_str(),
+            describe_weight(&output.contract)
+        );
+    }
+    out
+}
+
+/// Runs do their part of a task; its log belongs to Central and the user.
+fn refuse_runs(hc_bin: &str, action: &str) -> Result<()> {
+    if let Caller::Run(run) = guard::resolve_caller(&HcClient::new(hc_bin.to_string()))? {
+        bail!(
+            "refusing to {action}: this terminal is the run '{}', and only Central or the user may do it",
+            run.slug
+        );
+    }
+    Ok(())
+}
+
+/// Whether `path` exists, refusing a symbolic link in it or in any folder from `base` down.
+fn exists_without_links(base: &Path, path: &Path) -> Result<bool> {
+    let below: Vec<&Path> = path
+        .ancestors()
+        .take_while(|part| part.starts_with(base))
+        .collect();
+    for part in below.into_iter().rev() {
+        match fs::symlink_metadata(part) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                bail!("refusing to use a symbolic link: {}", part.display())
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => {
+                return Err(err).with_context(|| format!("failed to inspect {}", part.display()));
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Its callers have already looked for links with `find`.
+fn write_log(file: &Path, text: &str) -> Result<()> {
+    let folder = file.parent().context("a log needs a folder")?;
+    if let Some(base) = folder.parent() {
+        exists_without_links(base, folder)?;
+    }
+    fs::create_dir_all(folder).with_context(|| format!("failed to create {}", folder.display()))?;
+    // Written apart and renamed, so nobody reads half a log
+    let part = folder.join(format!(".log.tmp.{}", std::process::id()));
+    fs::write(&part, text)
+        .and_then(|()| fs::rename(&part, file))
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&part);
+        })
+        .with_context(|| format!("failed to write {}", file.display()))
+}
+
+fn read_log(file: &Path) -> Result<(String, Contract)> {
+    let text =
+        fs::read_to_string(file).with_context(|| format!("failed to read {}", file.display()))?;
+    let contract = parse_log(file, &text)?;
+    Ok((text, contract))
+}
+
+/// Splits a log in its contract and its Markdown.
+fn split_log<'a>(file: &Path, text: &'a str) -> Result<(&'a str, &'a str)> {
+    text.strip_prefix("+++\n")
+        .and_then(|rest| rest.split_once("\n+++\n"))
+        .with_context(|| {
+            format!(
+                "{}: line 1: a log starts with its criteria between two `{FENCE}` lines",
+                file.display()
+            )
+        })
+}
+
+fn parse_log(file: &Path, text: &str) -> Result<Contract> {
+    let (front, _) = split_log(file, text)?;
+    // The empty line stands for the first fence, so that the line of an error is that of the file
+    let contract: Contract = toml::from_str(&format!("\n{front}"))
+        .with_context(|| format!("failed to read the criteria of {}", file.display()))?;
+    // Points to the last line that has `value`: with a repeated one, that is the wrong one
+    let refuse = |value: &str, problem: String| -> anyhow::Error {
+        let line = front
+            .lines()
+            .enumerate()
+            .filter(|(_, line)| line.contains(&format!("\"{value}\"")))
+            .last()
+            .map_or(1, |(index, _)| index + 2);
+        anyhow::anyhow!("{}: line {line}: {problem}", file.display())
+    };
+
+    if file.file_stem().and_then(|stem| stem.to_str()) != Some(contract.task.as_str()) {
+        return Err(refuse(
+            &contract.task,
+            format!(
+                "task '{}' does not match the name of the file",
+                contract.task
+            ),
+        ));
+    }
+    if contract.risk.iter().any(|risk| one_line(risk).is_empty()) {
+        return Err(refuse("", "a risk is empty".to_string()));
+    }
+    let mut criteria = HashSet::new();
+    for criterion in &contract.criteria {
+        let id = &criterion.id;
+        if !is_numbered(id, 'C') {
+            return Err(refuse(id, format!("criterion '{id}' is not C1, C2...")));
+        }
+        if !criteria.insert(id.as_str()) {
+            return Err(refuse(id, format!("criterion '{id}' is repeated")));
+        }
+        if criterion.text.trim().is_empty() {
+            return Err(refuse(id, format!("criterion '{id}' has no text")));
+        }
+        let has_command = criterion
+            .run
+            .as_deref()
+            .is_some_and(|r| !r.trim().is_empty());
+        if criterion.kind == CriterionKind::Command && !has_command {
+            return Err(refuse(
+                id,
+                format!("criterion '{id}' needs a command in `run`"),
+            ));
+        }
+        if criterion.kind != CriterionKind::Command
+            && (criterion.run.is_some() || criterion.fails_before)
+        {
+            return Err(refuse(
+                id,
+                format!(
+                    "criterion '{id}' has `run` or `fails_before`, which are only for kind = \"command\""
+                ),
+            ));
+        }
+    }
+    let mut slices = HashSet::new();
+    for slice in &contract.slices {
+        let id = &slice.id;
+        if !is_numbered(id, 'T') {
+            return Err(refuse(id, format!("slice '{id}' is not T1, T2...")));
+        }
+        if !slices.insert(id.as_str()) {
+            return Err(refuse(id, format!("slice '{id}' is repeated")));
+        }
+        if let Some(unknown) = slice.covers.iter().find(|c| !criteria.contains(c.as_str())) {
+            return Err(refuse(
+                unknown,
+                format!("slice '{id}' covers '{unknown}', which is not a criterion"),
+            ));
+        }
+        if let Some(bad) = slice.files.iter().find(|file| !is_inside_repo(file)) {
+            return Err(refuse(
+                bad,
+                format!("slice '{id}' names '{bad}', which is not a path inside the repository"),
+            ));
+        }
+    }
+    Ok(contract)
+}
+
+/// What a log needs before anybody works on it.
+fn check_complete(file: &Path, text: &str, contract: &Contract) -> Result<()> {
+    let name = file.display();
+    if contract.criteria.is_empty() {
+        bail!("{name}: it has no criteria yet");
+    }
+    if let Some(orphan) = contract
+        .criteria
+        .iter()
+        .find(|c| !contract.slices.iter().any(|s| s.covers.contains(&c.id)))
+    {
+        bail!("{name}: no slice covers criterion '{}'", orphan.id);
+    }
+    let (_, body) = split_log(file, text)?;
+    let request = body
+        .split_once("## Request\n")
+        .map(|(_, rest)| rest.split("\n## ").next().unwrap_or_default());
+    if request.is_none_or(|request| request.trim().is_empty()) {
+        bail!("{name}: the section `## Request` is missing or empty");
+    }
+    Ok(())
+}
+
+fn is_numbered(id: &str, letter: char) -> bool {
+    id.strip_prefix(letter).is_some_and(|number| {
+        !number.is_empty() && number.len() <= 3 && number.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
+fn is_inside_repo(path: &str) -> bool {
+    !path.trim().is_empty()
+        && Path::new(path)
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+}
+
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn describe_weight(contract: &Contract) -> String {
+    if contract.risk.is_empty() {
+        contract.size.as_str().to_string()
+    } else {
+        format!(
+            "{}, risk: {}",
+            contract.size.as_str(),
+            contract.risk.join(", ")
+        )
+    }
+}
+
+fn describe_changes(old: &Contract, new: &Contract) -> String {
+    fn compare<T: PartialEq>(old: &[T], new: &[T], id: fn(&T) -> &str, out: &mut Vec<String>) {
+        for item in new {
+            match old.iter().find(|other| id(other) == id(item)) {
+                None => out.push(format!("{} added", id(item))),
+                Some(other) if other != item => out.push(format!("{} changed", id(item))),
+                Some(_) => {}
+            }
+        }
+        for item in old {
+            if !new.iter().any(|other| id(other) == id(item)) {
+                out.push(format!("{} removed", id(item)));
+            }
+        }
+    }
+    let mut changes = Vec::new();
+    if old.size != new.size || old.risk != new.risk {
+        changes.push(format!(
+            "{} -> {}",
+            describe_weight(old),
+            describe_weight(new)
+        ));
+    }
+    compare(&old.criteria, &new.criteria, |c| &c.id, &mut changes);
+    compare(&old.slices, &new.slices, |s| &s.id, &mut changes);
+    if changes.is_empty() {
+        changes.push("order".to_string());
+    }
+    changes.join(", ")
+}
+
+fn render_new_log(contract: &Contract, request: &str) -> Result<String> {
+    #[derive(Serialize)]
+    struct Head<'a> {
+        task: &'a str,
+        size: TaskSize,
+        risk: &'a [String],
+    }
+    let head = toml::to_string(&Head {
+        task: &contract.task,
+        size: contract.size,
+        risk: &contract.risk,
+    })
+    .context("failed to write the head of the log")?;
+    let quoted: Vec<String> = request
+        .lines()
+        .map(|line| format!("> {line}").trim_end().to_string())
+        .collect();
+    let large = if contract.size == TaskSize::Large {
+        "## Design\n\n## Risks\n\n"
+    } else {
+        ""
+    };
+    Ok(format!(
+        r#"{FENCE}
+{head}
+# kind: "command" (needs `run`), "review" (another agent judges it) or "human" (the user does).
+# fails_before = true: its new test has to fail on the old code.
+# [[criteria]]
+# id = "C1"
+# text = "The session expires after 24 hours"
+# kind = "command"
+# run = "cargo test session"
+
+# [[slices]]
+# id = "T1"
+# covers = ["C1"]
+# files = ["src/session.rs"]
+{FENCE}
+# {task}
+
+## Request
+
+{request}
+
+## Out of scope
+
+{large}## Proof
+
+## Decisions
+
+{LOG_HEADING}
+"#,
+        task = contract.task,
+        request = quoted.join("\n"),
+    ))
+}
+
+/// Adds a numbered entry at the end of `## Log`, which is created if it is missing.
+fn add_log_entry(text: &str, when: &str, entry: &str) -> String {
+    let heading = format!("\n{LOG_HEADING}\n");
+    let (before, log, after) = match text.rfind(&heading) {
+        Some(start) => {
+            let (before, rest) = text.split_at(start + heading.len());
+            let end = rest.find("\n## ").unwrap_or(rest.len());
+            (before.to_string(), &rest[..end], &rest[end..])
+        }
+        None => (format!("{}\n{heading}", text.trim_end()), "", ""),
+    };
+    let number = log
+        .lines()
+        .filter_map(|line| line.strip_prefix("- **L")?.split_once("**")?.0.parse().ok())
+        .max()
+        .unwrap_or(0u32)
+        + 1;
+    let entries = log.trim();
+    let gap = if entries.is_empty() { "" } else { "\n" };
+    format!("{before}\n{entries}{gap}- **L{number}** ({when}): {entry}\n{after}")
+}
+
+/// FNV-1a, because the hashes of the standard library may change between versions.
+fn fnv1a(path: &Path) -> u64 {
+    use std::os::unix::ffi::OsStrExt;
+    path.as_os_str()
+        .as_bytes()
+        .iter()
+        .fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+            (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_log_entries_are_numbered_and_stay_in_their_section() {
+        let text = "x\n\n## Log\n\n## Later\n\nkept\n";
+        let one = add_log_entry(text, "now", "first");
+        let two = add_log_entry(&one, "now", "second");
+        assert_eq!(
+            two,
+            "x\n\n## Log\n\n- **L1** (now): first\n- **L2** (now): second\n\n## Later\n\nkept\n"
+        );
+        assert_eq!(
+            add_log_entry("x\n", "now", "first"),
+            "x\n\n## Log\n\n- **L1** (now): first\n"
+        );
+    }
+
+    #[test]
+    fn test_expected_files_stay_inside_the_repository() {
+        for good in ["src/a.rs", "docs"] {
+            assert!(is_inside_repo(good), "{good}");
+        }
+        for bad in ["", "/etc/passwd", "../x", "a/../../x"] {
+            assert!(!is_inside_repo(bad), "{bad}");
+        }
+    }
+}

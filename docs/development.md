@@ -61,6 +61,7 @@ Most tests run the real program from outside, as a user would, with invented fol
 | `tests/spawn.rs` | Starting runs, prompts, permissions, undoing |
 | `tests/lifecycle.rs` | `ls`, `status`, `read`, `send` and `close` |
 | `tests/guards.rs` | Every way of losing work that was found, one test for each |
+| `tests/tasks.rs` | The logs of requests, with real commits |
 | `tests/map.rs` | The server of the map, with real connections |
 | `web/map/galaxy.test.mjs` | The page: texts, errands, routes and layout |
 
@@ -189,6 +190,7 @@ The folder `odd/tasks/` has one file for each big piece of work. It is written b
 | [odd/tasks/review-issues-3-11.md](../odd/tasks/review-issues-3-11.md) | The fixes for issues 3 to 11, from an outside review |
 | [odd/tasks/noted-bugs-1.md](../odd/tasks/noted-bugs-1.md) | Wrong reports, foreign worktrees and empty review ranges |
 | [odd/tasks/noted-bugs-2.md](../odd/tasks/noted-bugs-2.md) | The map server, a dry run that writes, and the rest of issue 10 |
+| [odd/tasks/task-log-and-verification.md](../odd/tasks/task-log-and-verification.md) | Logs of requests, proof and landing |
 
 They are a record of their moment, so some details have changed since then. For how things are today, read the code and these documents.
 

@@ -231,16 +231,16 @@ pub struct SpawnOutput {
     pub auto_trusted: bool,
 }
 
-struct RepoContext {
-    repo_name: String,
-    repo_root: PathBuf,
-    source_root: PathBuf,
+pub(crate) struct RepoContext {
+    pub(crate) repo_name: String,
+    pub(crate) repo_root: PathBuf,
+    pub(crate) source_root: PathBuf,
     git_dir: PathBuf,
     git_common_dir: PathBuf,
 }
 
 impl RepoContext {
-    fn is_linked_worktree(&self) -> bool {
+    pub(crate) fn is_linked_worktree(&self) -> bool {
         self.git_dir != self.git_common_dir
     }
 }
@@ -843,7 +843,7 @@ fn resolve_task_text(task: Option<&str>, task_file: Option<&Path>) -> Result<Str
     }
 }
 
-fn resolve_repo(repo: &Path) -> Result<RepoContext> {
+pub(crate) fn resolve_repo(repo: &Path) -> Result<RepoContext> {
     if !repo.exists() {
         bail!("repository path does not exist: {}", repo.display());
     }

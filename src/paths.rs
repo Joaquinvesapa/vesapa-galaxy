@@ -90,6 +90,16 @@ impl Paths {
         self.data_dir.join("locks")
     }
 
+    /// What was approved for each task, by repository.
+    pub fn tasks_state_dir(&self) -> PathBuf {
+        self.data_dir.join("tasks")
+    }
+
+    /// Logs of tasks that are not kept in their repository.
+    pub fn private_tasks_dir(&self) -> PathBuf {
+        self.config_dir.join("tasks")
+    }
+
     pub fn map_server_file(&self) -> PathBuf {
         self.data_dir.join("map-server.json")
     }

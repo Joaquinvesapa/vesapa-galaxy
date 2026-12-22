@@ -10,6 +10,7 @@ use vesapa_galaxy::lifecycle::{self, CloseArgs, LsArgs, ReadArgs, SendArgs, Stat
 use vesapa_galaxy::map::{self, MapArgs};
 use vesapa_galaxy::paths::Paths;
 use vesapa_galaxy::spawn::{self, SpawnArgs};
+use vesapa_galaxy::tasks::{self, TaskAction, TaskOutput};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -56,6 +57,11 @@ enum Commands {
     Send(SendArgs),
     /// Capture learnings, prune tmp, stop hc terminal, and clean up worktree
     Close(CloseArgs),
+    /// Manage the log of a request: what was asked, its criteria and what was approved
+    Task {
+        #[command(subcommand)]
+        action: TaskAction,
+    },
     /// Open the live orchestration map window (or print state with `--json`)
     Map(Box<MapArgs>),
 }
@@ -157,6 +163,10 @@ fn run() -> Result<ExitCode> {
         }
         Commands::Close(args) => {
             handle_close(&paths, args)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Task { action } => {
+            handle_task(&paths, action)?;
             Ok(ExitCode::SUCCESS)
         }
         Commands::Map(args) => {
@@ -262,6 +272,35 @@ fn handle_close(paths: &Paths, args: CloseArgs) -> Result<()> {
         print!("{}", lifecycle::format_close_summary(&result));
     }
     Ok(())
+}
+
+fn handle_task(paths: &Paths, action: TaskAction) -> Result<()> {
+    let print = |output: TaskOutput, json: bool| -> Result<()> {
+        if json {
+            println!("{}", serde_json::to_string_pretty(&output)?);
+        } else {
+            print!("{}", tasks::format_task(&output));
+        }
+        Ok(())
+    };
+    match action {
+        TaskAction::New(args) => print(tasks::new_task(paths, &args)?, args.json),
+        TaskAction::Approve(args) => print(tasks::approve_task(paths, &args)?, args.json),
+        TaskAction::Done(args) => print(tasks::finish_task(paths, &args)?, args.json),
+        TaskAction::Status(args) => {
+            let outputs = tasks::task_status(paths, &args)?;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&outputs)?);
+            } else if args.name.is_some() {
+                outputs
+                    .iter()
+                    .for_each(|o| print!("{}", tasks::format_task(o)));
+            } else {
+                print!("{}", tasks::format_task_table(&outputs));
+            }
+            Ok(())
+        }
+    }
 }
 
 fn handle_map(paths: &Paths, args: MapArgs) -> Result<()> {

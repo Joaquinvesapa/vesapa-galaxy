@@ -1,0 +1,175 @@
+# Task log, proof and landing for vesapa-galaxy
+
+Status: **approved** (2026-12-22), P1 done on `feat/task-log`. Written against `f713ac5`.
+
+## Goal
+
+The worker says "finished"; only `vesapa-galaxy` can say "proven". Every request that uses a worker leaves a log in the project, and nothing
+reaches `main` through `vesapa-galaxy` without proof.
+
+## Decisions of the user (2026-12-21)
+
+| # | Topic | Decision |
+|---|---|---|
+| 1, 2 | Place | In each repository, fully committed |
+| 3 | Notes of Central | Local git, automatic commits |
+| 4 | When | Everything that uses a worker; very short for small work |
+| 5 | Sections | Request, criteria, out of scope, tasks, proof, decisions, log; large work adds design and risks |
+| 6 | Language | English. The request is quoted as it was written |
+| 7 | Seen before starting | Medium, large and risky work |
+| 8 | Request changes midway | Recorded; only the affected proof expires |
+| 9 | Finished logs | Archived, never deleted |
+| 10 | Several repositories | One log each, linked |
+| 11 | Verifier | Only when there is risk |
+| 12 | Verifier must not implement | Editing tools denied where possible; code compared before and after; if it changed, the verdict is void |
+| 13 | Verifier scope | Closed list of criteria |
+| 14 | Findings outside the list | Noted apart; only security or data loss stops the task and asks the user |
+| 15 | Verification fails | Back to the same worker, at most twice; then the user decides |
+| 16 | Files beyond the expected ones | Block until the user approves |
+| 17 | What cannot be tested by a program | Waits for the user's OK, with a capture or example |
+| 18 | Merge to `main` | Central, when everything is proven. Push is always approved by the user |
+| 19 | Skipping a proof | Nobody |
+| 20 | Rollout | All together, with the merge block included |
+
+## Design
+
+### Files
+
+```text
+<repo>/galaxy/config.toml            project checks, setup command, time limits, risky paths
+<repo>/galaxy/tasks/<task>.md        open logs
+<repo>/galaxy/archive/<task>.md      finished logs
+~/.local/share/vesapa-galaxy/tasks/  approved contract, full command output, verdicts (0700/0600, never committed)
+```
+
+- `vesapa-galaxy` reads and writes logs **only in the main checkout**. Closing or deleting a worktree cannot lose them.
+- A worker's branch that touches `galaxy/` fails its check.
+- A project joins by having `galaxy/config.toml`. Others work as today.
+- The top of the log is TOML between `+++` lines, read by the program (`toml` is already a dependency). The rest is Markdown.
+
+```markdown
++++
+task = "login-flow"
+size = "medium"
+risk = ["security"]
+
+[[criteria]]
+id = "C1"
+text = "The session expires after 24 hours"
+kind = "command"            # command | review | human
+run = "cargo test session"
+fails_before = true         # this test must fail on the old code
+
+[[slices]]
+id = "T1"
+covers = ["C1"]
+files = ["src/session.rs", "tests/session.rs"]
++++
+## Request
+## Out of scope
+## Proof          (written only by vesapa-galaxy)
+## Decisions
+## Log
+```
+
+### Commits without noise
+
+The log is committed on its own, by path, at three moments: criteria ready, landed, archived. Live states are in the private data folder and are
+shown by `task status`, so `main` does not become dirty on each change.
+
+### Commands
+
+| Command | What it does |
+|---|---|
+| `task new`, `task status`, `task done` | Create, show and archive a log |
+| `task approve` | Records the user's approval: criteria, extra files, a human criterion, or another round |
+| `spawn --task-ref login-flow#T1` | Builds the prompt from the log. Required for Central in projects that joined |
+| `check <run>` | Produces the proof |
+| `land <run>` | Merges, only with proof |
+
+### `check`
+
+1. Uses its own clean checkout of the exact commit, kept outside the repository and reused so that builds stay fast. Uncommitted files of the worker cannot help it pass.
+2. Runs the commands of the criteria and of the project, with time limits. Saves exit code, duration, commit and full output.
+3. Compares changed files with the expected ones. Extras, new dependencies, deleted or skipped tests and CI changes wait for the user.
+4. For criteria with `fails_before`, runs the new tests on the old code. If they pass there, the criterion fails. If tests cannot be
+   separated from the code (Rust tests in the same file), the result is "not checked" and the verifier has to cover it.
+5. A command that failed and then passes on the same commit needs two passes in a row, and the log says so.
+
+Proof belongs to one commit and one version of the contract. If either changes, the affected proof expires.
+
+### Verifier
+
+- Required if the log declares a risk or a changed file matches the risky paths. Central can add a risk, not remove one found by the program.
+- The prompt is generated: request, commit range, criteria with IDs, and nothing from the worker's report.
+- It answers in a fixed file: `pass`, `fail` or `not checked` with evidence for each ID, and findings apart. Unknown or missing IDs make it invalid.
+- Editing its worktree is denied through the agent's own permission rules. It can write only in its run folder, where it keeps its scratch tests.
+- `vesapa-galaxy` records commit, files and branches before it starts and compares them when it ends. Any change voids the verdict.
+
+### `land`
+
+1. Requires valid proof, approved extras, a verdict if there is risk, and the user's OK on human criteria.
+2. Merges in a separate checkout and runs the checks **on the result of the merge**.
+3. Only if they pass, moves `main` to that exact commit. A failure leaves `main` untouched.
+4. Never pushes.
+
+There is no `--force`. If a criterion turns out to be wrong, it is changed with the user's approval, the change is logged, and it is proven again.
+
+## Cases covered
+
+| Case | Behavior |
+|---|---|
+| Worktree closed or deleted by hand | Log and proof stay |
+| Two workers at once | Only `vesapa-galaxy` writes, under a lock |
+| `main` moves meanwhile | `land` checks the merged result |
+| User has unrelated uncommitted files | Untouched; `land` refuses only if they overlap |
+| Leader with its own workers | Their work is proven as part of the leader's branch; they do not write logs |
+| Research or documents | `review` and `human` criteria; `task done` instead of `land` |
+| Repository owned by others | Log goes to Central's notes, not to their repository |
+| Command that never ends | Time limit; counts as failed |
+| Runs from before this change | Keep working without a log |
+| Worker on another machine (`--on`) | `check` refuses and explains. Not supported in this version |
+
+## Building it
+
+Built with today's process. The block is turned on only at the end, all at once.
+
+- [x] **P1. Log.** New `src/tasks.rs`: format, `task` commands, approval, commits, archive. Files: `src/main.rs`, `src/paths.rs`, `tests/tasks.rs`.
+  Done when a log survives closing its worktree, and a file with a mistake is refused with the line.
+- [ ] **P2. Proof.** New `src/check.rs`. Files: `src/worktree.rs`, `tests/check.rs`.
+  Done when a false "tests pass" report, an extra file and a useless test are each detected.
+- [ ] **P3. Worker and verifier.** `--task-ref`, generated prompts, permission rules, verdict, comparison, two rounds. Files: `src/spawn.rs`, `src/lifecycle.rs`, `src/guard.rs`.
+  Done when a verifier that edits code gets its verdict voided, with `claude` and with `agy`.
+- [ ] **P4. Landing.** New `src/land.rs`, `tests/land.rs`.
+  Done when a merge that breaks the tests leaves `main` on the same commit.
+- [ ] **P5. Central.** Built-in instructions and templates, the user's own copies in `~/.config/vesapa-galaxy` (backup first), and local git for the notes,
+  leaving out `token`, locks and temporary files. Files: `src/brain.rs`, `docs/`.
+- [ ] **P6. Rehearsal and switch-on.** Run `check` on old `orq/*` branches, fix false alarms, do one full test task in a scratch repository, install, add
+  `galaxy/config.toml` to vesapa-galaxy.
+
+P1 goes first. P2 and P3 can overlap only if their files do not. P4 needs both. P2, P3 and P4 get an independent verifier: they touch permissions, git and
+the possibility of losing work.
+
+Checks for each phase: `cargo fmt --check`, `cargo clippy --all-targets --no-deps -- -D warnings`, `cargo test --no-fail-fast`,
+`node --test web/map/galaxy.test.mjs`.
+
+## Risks and limits
+
+- **Blocking from the first day.** A false alarm stops real work and nobody can skip it. P6 exists for this; correcting the contract is the way out.
+- **The repository is public.** Once pushed, logs are public, with the user's literal requests. Command output stays private, and logs must not contain secrets or personal data.
+- **It stops a confused agent, not a malicious one.** Agents run as the user and could use `git merge` directly. `task status` reports commits that reached `main` without proof.
+- **A badly written criterion gives a useless green.** That is why the user sees them first in medium, large and risky work.
+- **`agy` permission rules** for denying edits have not been tried yet. If they are not enough, the comparison before and after still voids the verdict.
+- Checks take machine time, twice: on the branch and on the merge.
+
+## Not included
+
+States in the map, lessons learned, mutation testing, and moving old ODD files. `vsp-agentic-workflow` is paused as a source of ideas (assumed: it was
+part of option 20A and was not answered separately).
+
+## Log
+
+- **L1** (2026-12-22, approval): "apruebo B".
+- **D1**, how the user approves: in the chat, and Central records the quote. The alternative, a command typed by the user, was not chosen. Known limit: an
+  agent that is not a run can write a quote that is not true, so the quote stays visible in the log.
+- **L2** (2026-12-22, P1 done): `task new`, `approve`, `status` and `done`. They keep the log and do not prove anything yet. `galaxy/config.toml` moves to P2, its first use.

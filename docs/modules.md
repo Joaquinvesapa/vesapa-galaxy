@@ -14,6 +14,7 @@ Every file of `src/`: what it owns, how it works inside, what it refuses, who us
 - [central.rs](#centralrs)
 - [spawn.rs](#spawnrs)
 - [lifecycle.rs](#lifecyclers)
+- [tasks.rs](#tasksrs)
 - [The map](#the-map)
 
 ## Who calls whom
@@ -24,6 +25,7 @@ flowchart TB
     central["central.rs"]
     spawn["spawn.rs"]
     life["lifecycle.rs"]
+    tasks["tasks.rs"]
     map["map/"]
     accounts["accounts.rs"]
     brain["brain.rs"]
@@ -34,6 +36,7 @@ flowchart TB
     main --> central
     main --> spawn
     main --> life
+    main --> tasks
     main --> map
     main --> accounts
     main --> brain
@@ -44,12 +47,14 @@ flowchart TB
     spawn --> worktree
     life --> guard
     life --> worktree
+    tasks --> guard
+    tasks --> worktree
     guard --> hc
     map --> hc
 ```
 
 To keep it readable, the diagram leaves out some arrows: everyone uses `paths.rs`; `spawn.rs` and `lifecycle.rs` also use `hc.rs` directly; and
-`lifecycle.rs`, `guard.rs`, `brain.rs` and `map/` take a few shared types and helpers from `spawn.rs`, such as `RunMeta`.
+`lifecycle.rs`, `guard.rs`, `brain.rs`, `tasks.rs` and `map/` take a few shared types and helpers from `spawn.rs`, such as `RunMeta`.
 
 Some rules hold in every file:
 
@@ -230,6 +235,21 @@ free, so that the advice works as written. Removing a terminal from `hc` is trie
 **Refuses** what is listed in [safety.md](safety.md#what-close-refuses).
 
 **Used by** `main.rs`. **Tests:** in the same file, `tests/lifecycle.rs`, and almost all of `tests/guards.rs`, which also runs the commands that the messages advise.
+
+## tasks.rs
+
+**Owns** the logs of requests, in `galaxy/tasks/` and `galaxy/archive/` of each repository.
+
+- `Contract`: the part of a log that the program reads, in TOML between two `+++` lines, with its `Criterion` and `Slice`. `parse_log` checks it and says the line of a mistake.
+- `TaskRepo`: where the logs of a repository are, and its lock. `commit` commits only the given files.
+- `new_task`, `approve_task`, `task_status` and `finish_task`: the four commands.
+
+**How it works.** `approve_task` saves a copy of the contract in `tasks/<repository>-<hash of its path>/` of the state folder, and the state of a task comes from comparing both. So an edit of the
+file never counts as an approval. If a repository is moved, its open tasks are drafts again.
+
+**Refuses** runs, except to look; symbolic links; a medium, large or risky task, or a change of an approved one, without the words of the user; and to commit without a branch.
+
+**Used by** `main.rs`. **Tests:** in the same file and `tests/tasks.rs`.
 
 ## The map
 

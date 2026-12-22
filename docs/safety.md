@@ -44,6 +44,7 @@ Each command finds out who is calling. `hc` gives every program in its terminals
 | `read`, `status` | Any run | Itself, and the runs below it |
 | `send`, `close` | Any run | Only the runs below it, not itself |
 | `spawn` | Anything | Only a leader. Only workers. Only in its own repository. `--task-file` only from its own folder |
+| `task new`, `task approve`, `task done` | Anything | Refused. `task status` is not restricted |
 | `ls`, `map`, `brain`, `accounts`, `central` | Anything | Not restricted |
 
 "Below it" means the runs that it started, the ones those started, and so on.
