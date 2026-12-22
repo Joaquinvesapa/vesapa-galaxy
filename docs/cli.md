@@ -600,7 +600,9 @@ It ends with code 0 only if the run landed. **It never pushes.** It uses the bra
 - **If something moves while the checks run**, such as the branch, the run or the criteria, nothing is merged. Run it again.
 - **A command that failed on a merge of the same work** has to pass twice in a row the next time. The `setup` does not: it only prepares the copy.
 - **Ctrl+C while the branch moves** ends `land`, but Git finishes. Run `land` again to write the log. If Git itself is killed there, the branch does not move, but some files may stay changed: undo them with Git.
-- **If only the log could not be written**, for example because of a hook, the merge stays and it says so. Run `land` again to write it.
+- **If Git fails halfway**, for example because of a filter, a folder without permission or a lock of the branch, the branch does not move, but some files may be written already. `land` does not undo them alone: it says which command does.
+- **Git has no terminal while the branch moves**, so a filter or a `post-merge` hook that asks something there fails instead of waiting. What they say is in the notes.
+- **If only the log could not be written**, for example because of a hook or Ctrl+C, the merge stays. Run `land` again to write it.
 - Your merge strategy (`pull.twohead`, `mergeOptions`) is not used. With `commit.gpgSign`, the merge is signed. The hooks `pre-merge-commit` and `commit-msg` do not run for it; `post-merge` and the ones of the commit of the log do.
 
 It needs Git 2.38 or newer.

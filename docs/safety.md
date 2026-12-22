@@ -230,6 +230,8 @@ Limits:
 - a merge that would write over a file that is not committed, also an ignored one;
 - when the branch, the run, the criteria or the configuration changed while the checks ran.
 
+If Git fails while it writes the files, the branch does not move, but some files may stay changed. `land` gives the command that undoes them.
+
 It does not stop somebody who uses `git merge`: agents run as you. `task status` lists what got in that way.
 
 ## Files and credentials

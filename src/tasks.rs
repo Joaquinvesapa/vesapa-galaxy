@@ -487,13 +487,15 @@ impl TaskRepo {
         let Some(joined) = touched.lines().last() else {
             return Ok(Vec::new());
         };
+        // Apart from the filter by path: together, Git leaves out a merge of a branch that was pushed
+        let not_pushed = list(&["HEAD", "--not", joined, "--remotes"])?;
+        let not_pushed: HashSet<&str> = not_pushed.lines().collect();
         let commits = list(&[
             "--no-commit-header",
             "--format=%H %s",
             "HEAD",
             "--not",
             joined,
-            "--remotes",
             "--",
             ".",
             ":(exclude)galaxy/tasks",
@@ -503,6 +505,7 @@ impl TaskRepo {
         Ok(commits
             .lines()
             .filter_map(|line| line.split_once(' '))
+            .filter(|(commit, _)| not_pushed.contains(commit))
             .filter(|(commit, _)| !landings.iter().any(|landing| landing.merge == *commit))
             .map(|(commit, subject)| UnprovenCommit {
                 commit: commit.to_string(),
@@ -523,16 +526,18 @@ impl TaskRepo {
             landing.branch,
             proof::short(&landing.merge)
         );
-        if text.contains(&entry) {
+        if !text.contains(&entry) {
+            let reports = self.reports(task, found.private)?;
+            let updated = add_log_entry(
+                &fill_proof(&text, &proof::render_section(&reports)),
+                &landing.landed_at,
+                &entry,
+            );
+            write_log(&found.file, &updated)?;
+        } else if !found.private && self.is_committed(&found.file, &entry)? {
             return Ok(None);
         }
-        let reports = self.reports(task, found.private)?;
-        let updated = add_log_entry(
-            &fill_proof(&text, &proof::render_section(&reports)),
-            &landing.landed_at,
-            &entry,
-        );
-        write_log(&found.file, &updated)?;
+        // With the entry but without its commit, the last time was cut short in between
         if found.private {
             return Ok(None);
         }
@@ -544,6 +549,13 @@ impl TaskRepo {
                 Err(err)
             }
         }
+    }
+
+    /// If the last commit has `file` with `text` in it.
+    fn is_committed(&self, file: &Path, text: &str) -> Result<bool> {
+        let name = file.strip_prefix(&self.root)?.display();
+        Ok(git_stdout(&self.root, &["show", &format!("HEAD:{name}")])
+            .is_ok_and(|out| String::from_utf8_lossy(&out).contains(text)))
     }
 
     pub(crate) fn proofs_dir(&self, task: &str) -> PathBuf {

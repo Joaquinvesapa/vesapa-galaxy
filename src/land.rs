@@ -10,15 +10,18 @@ use crate::proof::{
 use crate::review;
 use crate::spawn::{ensure_private_dir, utc_now_rfc3339, write_file_atomic_0600};
 use crate::tasks::{Landing, TaskRepo, refuse_runs};
-use crate::worktree::{git_stdout, resolve_commit, rev_parse_path};
+use crate::worktree::{git_stdout, quote, resolve_commit, rev_parse_path};
 use anyhow::{Context, Result, bail};
 use clap::Args;
 use serde::{Deserialize, Serialize};
+use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 #[derive(Debug, Args)]
@@ -168,12 +171,15 @@ pub fn land_run(paths: &Paths, args: &LandArgs) -> Result<LandReport> {
     };
     // Before moving, so that being cut short does not leave a merge that looks unproven
     repo.add_landing(&landing)?;
-    move_branch(
+    let said = move_branch(
         root,
         &report.branch,
         &report.merge,
         &folder.join("land-git.log"),
     )?;
+    if !said.is_empty() {
+        report.notes.push(format!("Git or a hook said: {said}"));
+    }
     report.landed = true;
     record(repo, &landing, &mut report);
     Ok(report)
@@ -370,11 +376,62 @@ fn merge_apart(subject: &Subject, onto: &str) -> Result<String> {
     Ok(String::from_utf8_lossy(&out).trim().to_string())
 }
 
-/// Moves the branch of the main checkout to `merge`. Git refuses, before touching anything, if a
-/// file that is not committed is in the way, also an ignored one.
-fn move_branch(root: &Path, branch: &str, merge: &str, said: &Path) -> Result<()> {
+/// The files that differ between two commits, each with whether `from` has it, and a mark that
+/// changes if somebody writes it.
+type Marks = Vec<(PathBuf, bool, Option<(u64, u64, i64, i64)>)>;
+
+fn mark_files(root: &Path, from: &str, to: &str) -> Result<Marks> {
+    let args = ["diff-tree", "-r", "-z", "--no-renames", "--name-status"];
+    let out = git_stdout(root, &[&args[..], &[from, to]].concat())?;
+    let mut parts = out.split(|byte| *byte == 0);
+    let mut marks = Vec::new();
+    while let (Some(status), Some(name)) = (parts.next(), parts.next()) {
+        let path = PathBuf::from(OsStr::from_bytes(name));
+        let mark = fs::symlink_metadata(root.join(&path))
+            .ok()
+            .map(|meta| (meta.ino(), meta.len(), meta.mtime(), meta.mtime_nsec()));
+        marks.push((path, status != b"A", mark));
+    }
+    Ok(marks)
+}
+
+/// How to undo what Git wrote before it stopped, or nothing if it wrote nothing. It is not undone
+/// here: nobody can tell for sure that the user did not write in those files meanwhile.
+fn describe_leftovers(root: &Path, before: &Marks, after: &Marks) -> Option<String> {
+    let changed: Vec<_> = before
+        .iter()
+        .zip(after)
+        .filter(|(before, after)| before.2 != after.2)
+        .map(|(_, after)| after)
+        .collect();
+    let names = |had: bool| -> String {
+        changed
+            .iter()
+            .filter(|(_, was_there, _)| *was_there == had)
+            .map(|(path, ..)| format!(" {}", quote(path)))
+            .collect()
+    };
+    let (old, new) = (names(true), names(false));
+    let mut commands = vec![format!("cd {}", quote(root))];
+    if !old.is_empty() {
+        commands.push(format!("git --literal-pathspecs checkout HEAD --{old}"));
+    }
+    if !new.is_empty() {
+        commands.push(format!(
+            "git --literal-pathspecs rm -q --cached --ignore-unmatch --{new}"
+        ));
+        commands.push(format!("rm -f --{new}"));
+    }
+    (!changed.is_empty()).then(|| commands.join(" && "))
+}
+
+/// Moves the branch of the main checkout to `merge`, and gives what Git and the hooks said. Git
+/// refuses, before touching anything, if a file that is not committed is in the way, also an
+/// ignored one.
+fn move_branch(root: &Path, branch: &str, merge: &str, said: &Path) -> Result<String> {
     const NOTHING: &str = "VESAPA_GALAXY_NOTHING";
     let before = resolve_commit(root, "HEAD")?;
+    let marks = mark_files(root, &before, merge)?;
     // A file and not a pipe: if this program dies, Git would die too when it writes to it
     write_file_atomic_0600(said, b"")?;
     let open = || {
@@ -383,8 +440,8 @@ fn move_branch(root: &Path, branch: &str, merge: &str, said: &Path) -> Result<()
             .open(said)
             .with_context(|| format!("failed to open {}", said.display()))
     };
-    Command::new("git")
-        .arg("-C")
+    let mut git = Command::new("git");
+    git.arg("-C")
         .arg(root)
         // Some strategies of the user, such as `ours`, would make another merge in spite of
         // `--ff-only`, and with other content
@@ -403,22 +460,28 @@ fn move_branch(root: &Path, branch: &str, merge: &str, said: &Path) -> Result<()
             merge,
         ])
         .stdin(Stdio::null())
-        // Ctrl+C ends this program, and not Git while it writes the files
-        .process_group(0)
         .stdout(open()?)
-        .stderr(open()?)
-        .status()
-        .context("failed to run `git merge`")?;
+        .stderr(open()?);
+    // Ctrl+C ends this program, and not Git while it writes the files. Only another group is not
+    // enough: a filter or a hook that reads the terminal would be stopped there for ever, and
+    // without a terminal it fails
+    // SAFETY: between fork and exec it only makes one call, which is async-signal-safe
+    unsafe {
+        git.pre_exec(|| match sys::setsid() {
+            -1 => Err(io::Error::last_os_error()),
+            _ => Ok(()),
+        });
+    }
+    git.status().context("failed to run `git merge`")?;
+    let said = fs::read(said).with_context(|| format!("failed to read {}", said.display()))?;
+    let said = String::from_utf8_lossy(&said).trim().to_string();
     // A hook of the user may have added commits after it, but not another merge on top of the old
     // place of the branch
     let not_before = format!("^{before}");
     let steps = git_stdout(root, &["rev-list", "--first-parent", "HEAD", &not_before])?;
     if String::from_utf8_lossy(&steps).lines().any(|c| c == merge) {
-        return Ok(());
+        return Ok(said);
     }
-    let said = fs::read(said).with_context(|| format!("failed to read {}", said.display()))?;
-    let said = String::from_utf8_lossy(&said);
-    let said = said.trim();
     let now = resolve_commit(root, "HEAD")?;
     if now != before {
         bail!(
@@ -428,11 +491,25 @@ fn move_branch(root: &Path, branch: &str, merge: &str, said: &Path) -> Result<()
             short(merge)
         );
     }
+    let after = mark_files(root, &before, merge)?;
+    if let Some(undo) = describe_leftovers(root, &marks, &after) {
+        bail!(
+            "nothing was merged: {} is still at {}, but Git had already written some files when it stopped: {said}\nSolve that, and undo those files with:\n  {undo}\nThen run `land` again: it does not repeat the checks",
+            root.display(),
+            short(&now)
+        );
+    }
     bail!(
         "nothing was merged: Git refused to update {}, which is still at {}: {said}\nThe checks are saved: once that is solved, `land` does not repeat them",
         root.display(),
         short(&now)
     );
+}
+
+mod sys {
+    unsafe extern "C" {
+        pub fn setsid() -> i32;
+    }
 }
 
 pub fn format_landing(report: &LandReport) -> String {

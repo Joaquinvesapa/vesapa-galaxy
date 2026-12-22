@@ -1,6 +1,6 @@
 # Task log, proof and landing for vesapa-galaxy
 
-Status: **approved** (2026-12-22), P1, P2 and P3 done on `feat/task-log`. Written against `f713ac5`.
+Status: **approved** (2026-12-22), P1 to P4 done on `feat/task-log`. Written against `f713ac5`.
 
 ## Goal
 
@@ -140,7 +140,7 @@ Built with today's process. The block is turned on only at the end, all at once.
   Done when a false "tests pass" report, an extra file and a useless test are each detected.
 - [x] **P3. Worker and verifier.** `--task-ref`, generated prompts, permission rules, verdict, comparison, two rounds. Files: `src/spawn.rs`, `src/lifecycle.rs`, `src/guard.rs`.
   Done when a verifier that edits code gets its verdict voided, with `claude` and with `agy`.
-- [ ] **P4. Landing.** New `src/land.rs`, `tests/land.rs`.
+- [x] **P4. Landing.** New `src/land.rs`, `tests/land.rs`.
   Done when a merge that breaks the tests leaves `main` on the same commit.
 - [ ] **P5. Central.** Built-in instructions and templates, the user's own copies in `~/.config/vesapa-galaxy` (backup first), and local git for the notes,
   leaving out `token`, locks and temporary files. Files: `src/brain.rs`, `docs/`.
@@ -216,3 +216,8 @@ part of option 20A and was not answered separately).
 - **L13** (2026-12-22, independent verification of P4, round 1): V1 and V6 pass. The rest failed, each with a reproduction. Fixed, with a test for each: a merge strategy in the settings of the user
   (`ours`, `subtree`) made Git merge again, so `land` said "landed" about something that nobody had checked; interrupting `land` while Git wrote the files left them half done; pushed commits in the list
   of unproven ones; a setting of `git log` that emptied that list; and two breaks of the code that no test noticed.
+- **L14** (2026-12-22, independent verification of P4, round 2, of `4c71598`): no merge without proof, no false "landed", no lost work and no push. Smaller failures, fixed with a test for each: a log whose
+  commit was interrupted was never committed; `land` waited for ever if a filter or a hook read the terminal, which came from the fix of round 1; a merge by hand of a branch that was already pushed was not
+  listed; a failure of Git halfway said "nothing was merged" without saying that files had changed; and two breaks that no test noticed. These last fixes had no third independent round.
+- **Known limits, round 2**: if Git fails halfway, `land` gives the command that undoes what it wrote, but does not run it, because it cannot be sure that the user did not write there meanwhile; and Git
+  has no terminal while the branch moves, so a filter that asks something there fails.

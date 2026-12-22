@@ -1,8 +1,9 @@
 use serde_json::{Value, json};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Child, Command, Output, Stdio};
 use tempfile::TempDir;
 
 const CONTRACT: &str = r#"
@@ -15,7 +16,7 @@ run = "grep -q day app.sh"
 [[slices]]
 id = "T1"
 covers = ["C1"]
-files = ["app.sh", "new.txt", "seen.tmp"]
+files = ["app.sh", "new.txt", "seen.tmp", "zeta.txt"]
 "#;
 
 struct Env {
@@ -196,6 +197,24 @@ impl Env {
             .map(|commit| commit["subject"].as_str().unwrap().to_string())
             .collect()
     }
+}
+
+fn wait(what: &str, is_done: impl Fn() -> bool) {
+    for _ in 0..400 {
+        if is_done() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!("it took too long: {what}");
+}
+
+/// Ends `child` and its group, as Ctrl+C in a terminal. That signal is ignored in some shells.
+fn interrupt(mut child: Child) {
+    let group = format!("-{}", child.id());
+    let killed = Command::new("kill").args(["-TERM", "--", &group]).status();
+    assert!(killed.unwrap().success());
+    assert!(!child.wait().unwrap().success());
 }
 
 fn item<'a>(report: &'a Value, id: &str) -> &'a Value {
@@ -516,7 +535,6 @@ fn test_merge_strategy_of_the_user_does_not_replace_what_was_checked() {
 
 #[test]
 fn test_interrupting_it_does_not_leave_half_a_merge() {
-    use std::os::unix::process::CommandExt;
     let env = Env::proven("true");
     let started = env.out("started");
     // Git writes the files slowly
@@ -528,32 +546,17 @@ fn test_interrupting_it_does_not_leave_half_a_merge() {
         "app.sh filter=slow\n",
     )
     .unwrap();
-    let mut child = env
+    let child = env
         .command(&["land", "kid"])
         .process_group(0)
         .spawn()
         .unwrap();
-    let wait = |what: &dyn Fn() -> bool| {
-        for _ in 0..400 {
-            if what() {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        panic!(
-            "it took too long: {}, {}",
-            env.git(&["log", "--oneline", "-3"]),
-            env.git(&["status", "--porcelain"])
-        );
-    };
-    wait(&|| started.exists());
-    // To the whole group, as Ctrl+C in a terminal. That signal is ignored in some shells
-    let group = format!("-{}", child.id());
-    let killed = Command::new("kill").args(["-TERM", "--", &group]).status();
-    assert!(killed.unwrap().success());
-    assert!(!child.wait().unwrap().success());
-    wait(&|| env.git(&["show", "main:app.sh"]) == "session=day");
-    wait(&|| !env.repo.join(".git/index.lock").exists());
+    wait("Git writes", || started.exists());
+    interrupt(child);
+    wait("the merge", || {
+        env.git(&["show", "main:app.sh"]) == "session=day"
+    });
+    wait("the lock", || !env.repo.join(".git/index.lock").exists());
     assert_eq!(env.git(&["status", "--porcelain"]), "");
     assert!(env.unproven().is_empty());
     assert_eq!(env.land()["log_commit"], env.main());
@@ -561,29 +564,31 @@ fn test_interrupting_it_does_not_leave_half_a_merge() {
 
 #[test]
 fn test_another_setup_runs_the_checks_again() {
-    let env = Env::with("echo x >> OUT/runs", true);
-    env.work("app.sh", "session=day\n");
-    env.ok(&["check", "kid"]);
-    let runs = || fs::read_to_string(env.out("runs")).unwrap().lines().count();
-    fs::write(env.repo.join("app.sh"), "session=mine\n").unwrap();
-    env.refused("Git refused to update");
-    assert_eq!(runs(), 2);
+    for setting in ["setup = \"true\"", "keep = [\"target\"]"] {
+        let env = Env::with("echo x >> OUT/runs", true);
+        env.work("app.sh", "session=day\n");
+        env.ok(&["check", "kid"]);
+        let runs = || fs::read_to_string(env.out("runs")).unwrap().lines().count();
+        fs::write(env.repo.join("app.sh"), "session=mine\n").unwrap();
+        env.refused("Git refused to update");
+        assert_eq!(runs(), 2);
 
-    let status = env.status();
-    let log = PathBuf::from(status["tasks"][0]["file"].as_str().unwrap());
-    let config = log.ancestors().nth(2).unwrap().join("config.toml");
-    let text = fs::read_to_string(&config).unwrap();
-    fs::write(&config, format!("setup = \"true\"\n{text}")).unwrap();
-    env.ok(&["check", "kid"]);
-    assert_eq!(runs(), 3);
-    env.git(&["checkout", "-q", "--", "app.sh"]);
-    assert_eq!(env.land()["landed"], true);
-    assert_eq!(runs(), 4);
-    // Nothing of a private log goes to the repository
-    assert_eq!(
-        env.git(&["log", "-1", "--format=%s"]),
-        "Merge branch 'orq/kid'"
-    );
+        let status = env.status();
+        let log = PathBuf::from(status["tasks"][0]["file"].as_str().unwrap());
+        let config = log.ancestors().nth(2).unwrap().join("config.toml");
+        let text = fs::read_to_string(&config).unwrap();
+        fs::write(&config, format!("{setting}\n{text}")).unwrap();
+        env.ok(&["check", "kid"]);
+        let before = runs();
+        env.git(&["checkout", "-q", "--", "app.sh"]);
+        assert_eq!(env.land()["landed"], true);
+        assert_eq!(runs(), before + 1, "{setting}");
+        // Nothing of a private log goes to the repository
+        assert_eq!(
+            env.git(&["log", "-1", "--format=%s"]),
+            "Merge branch 'orq/kid'"
+        );
+    }
 }
 
 #[test]
@@ -601,4 +606,126 @@ fn test_pushed_commits_are_not_listed_whatever_the_settings() {
     assert!(env.unproven().is_empty());
     env.git(&["checkout", "-q", "-b", "away"]);
     assert!(env.unproven().is_empty());
+}
+
+#[test]
+fn test_merge_by_hand_of_a_pushed_branch_is_listed() {
+    let env = Env::proven("true");
+    let remote = env.root.path().join("remote.git");
+    let remote = remote.to_str().unwrap();
+    env.git(&["init", "-q", "--bare", remote]);
+    env.git(&["remote", "add", "origin", remote]);
+    env.git(&["push", "-q", "origin", "orq/kid"]);
+    env.git(&["merge", "-q", "--no-ff", "-m", "by hand", "orq/kid"]);
+    assert_eq!(env.unproven(), ["by hand"]);
+    env.git(&["push", "-q", "origin", "main"]);
+    assert!(env.unproven().is_empty());
+}
+
+#[test]
+fn test_log_whose_commit_was_interrupted_is_committed_later() {
+    let env = Env::proven("true");
+    let started = env.out("started");
+    env.hook(
+        "pre-commit",
+        &format!("echo x > {}; sleep 2", started.display()),
+    );
+    let mut land = env.command(&["land", "kid"]);
+    let child = land.process_group(0).spawn().unwrap();
+    wait("the hook", || started.exists());
+    interrupt(child);
+    wait("the lock", || !env.repo.join(".git/index.lock").exists());
+    assert!(env.log().contains("landed run `kid`"));
+    assert_ne!(env.git(&["status", "--porcelain"]), "");
+
+    fs::remove_file(env.repo.join(".git/hooks/pre-commit")).unwrap();
+    assert_eq!(env.land()["log_commit"], env.main());
+    assert_eq!(env.git(&["status", "--porcelain"]), "");
+    assert_eq!(env.log().matches("landed run `kid`").count(), 1);
+    // Once is enough
+    assert!(env.land().get("log_commit").is_none());
+}
+
+#[test]
+fn test_hook_that_leaves_another_commit_is_not_a_landing() {
+    let env = Env::proven("true");
+    env.hook(
+        "post-merge",
+        "git reset -q --hard HEAD^1; git commit -q --allow-empty -m other",
+    );
+    let out = env.command(&["land", "kid"]).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(err.contains("not the merge that was checked"), "{err}");
+    assert!(!env.log().contains("landed"));
+}
+
+#[test]
+fn test_git_does_not_wait_for_a_terminal() {
+    let env = Env::proven("true");
+    // `script` gives it a terminal where nobody writes
+    env.hook("post-merge", "read answer < /dev/tty; echo asked >&2");
+    let land = env.command(&["land", "kid"]);
+    let mut line = land.get_program().to_str().unwrap().to_string();
+    for arg in land.get_args() {
+        line.push_str(&format!(" '{}'", arg.to_str().unwrap()));
+    }
+    let mut child = Command::new("script")
+        .args(["-qec", &line, "/dev/null"])
+        .env("HOME", env.root.path().join("home"))
+        .env_remove("HC_TERMINAL_ID")
+        .current_dir(&env.repo)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut end = None;
+    for _ in 0..400 {
+        end = child.try_wait().unwrap();
+        if end.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    if end.is_none() {
+        child.kill().unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(end.is_some_and(|end| end.success()), "{text}");
+    assert!(text.contains("Git or a hook said"), "{text}");
+    assert!(env.log().contains("landed run `kid`"));
+}
+
+#[test]
+fn test_what_git_wrote_before_it_failed_is_explained() {
+    for ignored in [false, true] {
+        let new = if ignored { "seen.tmp" } else { "new.txt" };
+        let env = Env::new("true");
+        env.work("app.sh", "session=day\n");
+        env.work(new, "theirs\n");
+        env.work("zeta.txt", "last\n");
+        env.ok(&["check", "kid"]);
+        env.git(&["config", "filter.bad.smudge", "exit 1"]);
+        env.git(&["config", "filter.bad.clean", "cat"]);
+        env.git(&["config", "filter.bad.required", "true"]);
+        let attributes = env.repo.join(".git/info/attributes");
+        fs::write(&attributes, "zeta.txt filter=bad\n").unwrap();
+        fs::write(env.repo.join("other.txt"), "mine\n").unwrap();
+        let main = env.main();
+        let out = env.command(&["land", "kid"]).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{out:?}");
+        assert_eq!(env.main(), main);
+        assert!(err.contains("had already written some files"), "{err}");
+
+        // What it says to do is enough
+        fs::remove_file(&attributes).unwrap();
+        let undo = err.lines().find(|line| line.starts_with("  cd ")).unwrap();
+        let undone = Command::new("sh").args(["-c", undo]).output().unwrap();
+        assert!(undone.status.success(), "{undone:?}");
+        assert_eq!(env.git(&["status", "--porcelain"]), "M other.txt");
+        assert!(!env.repo.join(new).exists());
+        assert_eq!(env.land()["landed"], true);
+    }
 }
