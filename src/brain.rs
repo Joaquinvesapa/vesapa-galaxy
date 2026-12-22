@@ -57,12 +57,19 @@ Central decides, slices, verifies and integrates. Implementation goes to a child
 - **Split by context, not by job title**: one child per group of related files, and it writes its own tests. Run children in parallel only when their files do not overlap.
 - These rules win over general advice about avoiding subagents: `vesapa-galaxy` children are not in-session subagents.
 
+### Write the Task From the Symptom
+
+- Reproduce the symptom first with the command the user really runs. Treat an issue's proposed fix as a hint, not the task.
+- Write "done when" as a real command and its expected output, not only "tests pass".
+- Pass the facts the brain already has so the child does not re-discover them.
+- Treat the file list in the task as the expected one, not a fence: if the fix needs another file, the child should stop and say why instead of working around it.
+
 ### Verify Every Implementation
 
 1. **The implementer checks its own work.** The task must list the acceptance criteria and the exact checks to run (tests, lint, build). The child commits on its branch and puts each command and its result in `report.md`.
-2. **A new child verifies when there is risk**: permissions or security, data loss, public behavior, several modules, or a result Central cannot judge from the diff. Spawn it with `--base-ref orq/<slug>` so it starts from the implementation. Give it the original request, the acceptance criteria and the base commit, but not the implementer's reasoning. It reports pass/fail per criterion with evidence and does not fix anything.
-3. **Fixes go back to the implementer** with `vesapa-galaxy send <slug>`, since it still has the context. Keep it open until verification passes.
-4. **Central reads the diff and both reports before merging.** For small, low-risk changes, steps 1 and 4 are enough.
+2. **A new child verifies when there is risk**: permissions or security, data loss, public behavior, several modules, anything that listens on a port, behavior that depends on real data or another program's output, or a result Central cannot judge from the diff. Spawn it with `--reviews <slug>`: it starts from that run's branch, gets the commit range in its prompt, and shows as its verifier in the map. Give it the original request and the acceptance criteria, never the implementer's report or reasoning. It reports pass/fail per criterion with evidence and does not fix anything.
+3. **Fixes go back to the implementer** with `vesapa-galaxy send <slug>`, since it still has the context. Keep it open until verification passes. A round that changes the rule itself goes back to the same verifier; a small fix only needs Central's review.
+4. **Central checks the diff, both reports, and the real commands before merging.** Run the task's real commands with the new binary, read-only against the user's real data. For small, low-risk changes, steps 1 and 4 are enough.
 
 ## 3. Delegate Surgical Slices via `vesapa-galaxy spawn`
 
@@ -83,8 +90,8 @@ Central decides, slices, verifies and integrates. Implementation goes to a child
 
 ## 5. Inspect & Interactive Handoff (`herdr-app` / `hc`)
 
-Every child is a live interactive terminal in `hc`:
-- Peek without disrupting: `herdr-app do terminal.peek '{"terminal":"<slug>"}'`
+Every child is a live interactive terminal in `hc`. `herdr-app do` needs a `herdr-app` window open on this machine; otherwise use `hc read <slug>` and `hc attach <slug>`.
+- Peek without disrupting: `herdr-app do terminal.peek '{"terminal":"<slug>"}'` (or `hc read <slug>`)
 - Take over interactively: `herdr-app do terminal.keep '{"terminal":"<slug>","place":"right"}'` (or `hc attach <slug>`)
 - Park back to background: `herdr-app do terminal.park '{"terminal":"<slug>"}'`
 
