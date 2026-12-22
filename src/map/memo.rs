@@ -13,10 +13,13 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-/// The version of a file as far as the map cares: replaced, written or grown changes it.
+/// The version of a file as far as the map cares: replaced, written or grown changes it. A program
+/// can set the modification time back, but not the time of the last change (`ctime`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Stamp {
     modified: Option<SystemTime>,
+    /// Seconds and nanoseconds.
+    changed: (i64, i64),
     len: u64,
     ino: u64,
 }
@@ -25,6 +28,7 @@ impl Stamp {
     pub fn of(meta: &Metadata) -> Self {
         Self {
             modified: meta.modified().ok(),
+            changed: (meta.ctime(), meta.ctime_nsec()),
             len: meta.len(),
             ino: meta.ino(),
         }

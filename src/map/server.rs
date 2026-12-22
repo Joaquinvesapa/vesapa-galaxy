@@ -16,6 +16,8 @@ use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -30,7 +32,12 @@ const MAX_CONNECTIONS: usize = 32;
 const STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_SSE_CONNECTIONS: usize = 16;
 const RESPONSE_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
-const REJECT_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
+/// The longest the accept loop sleeps, and so the latest it learns of a signal that came just
+/// before it went to sleep.
+const MAX_ACCEPT_WAIT: Duration = Duration::from_secs(1);
+/// Pause after an error of `accept` or `poll`, such as no file descriptors left, which can repeat
+/// at once for a long time.
+const ACCEPT_ERROR_PAUSE: Duration = Duration::from_millis(100);
 const STARTUP_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_HC_RETRY_BACKOFF: Duration = Duration::from_secs(15);
 /// The longest a refresh waits for `hc events` to be quiet.
@@ -40,11 +47,19 @@ static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 #[cfg(target_os = "linux")]
 mod sys {
-    use std::ffi::{c_int, c_ulong};
+    use std::ffi::{c_int, c_short, c_ulong};
 
     pub const SIGINT: c_int = 2;
     pub const SIGTERM: c_int = 15;
     pub const PR_SET_PDEATHSIG: c_int = 1;
+    pub const POLLIN: c_short = 1;
+
+    #[repr(C)]
+    pub struct PollFd {
+        pub fd: c_int,
+        pub events: c_short,
+        pub revents: c_short,
+    }
 
     unsafe extern "C" {
         pub fn signal(signum: c_int, handler: extern "C" fn(c_int)) -> usize;
@@ -57,6 +72,7 @@ mod sys {
         ) -> c_int;
         pub fn getppid() -> i32;
         pub fn kill(pid: c_int, sig: c_int) -> c_int;
+        pub fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
     }
 }
 
@@ -154,6 +170,7 @@ struct RefreshSignal {
 struct ServerContext {
     port: u16,
     token: String,
+    data_dir: PathBuf,
     herdr_app_bin: String,
     hyprctl_bin: String,
     request_timeout: Duration,
@@ -376,6 +393,7 @@ pub fn serve_map(paths: &Paths, args: &MapArgs) -> Result<()> {
     let ctx = Arc::new(ServerContext {
         port: actual_port,
         token: token.clone(),
+        data_dir: paths.data_dir.clone(),
         herdr_app_bin: args.herdr_app_bin.clone(),
         hyprctl_bin: args.hyprctl_bin.clone(),
         request_timeout: timings.request_timeout,
@@ -410,7 +428,7 @@ pub fn serve_map(paths: &Paths, args: &MapArgs) -> Result<()> {
         write_startup_error(&err_path, &format!("{err}"));
         return Err(err);
     }
-    let _record_guard = RuntimeFileGuard {
+    let record_guard = RuntimeFileGuard {
         path: record_path,
         pid: my_pid,
     };
@@ -455,16 +473,20 @@ pub fn serve_map(paths: &Paths, args: &MapArgs) -> Result<()> {
 
     // Main accept & lifecycle loop.
     loop {
-        if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
-            break;
-        }
-
-        if is_idle_for_good(
-            &ctx.shared.lock().unwrap_or_else(|e| e.into_inner()),
-            &timings,
-        ) {
-            break;
-        }
+        let wait = {
+            let mut st = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
+            let left = idle_time_left(&st, &timings);
+            if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) || left.is_some_and(|l| l.is_zero()) {
+                // Decided and closed under one lock: whoever learns that this server is ending
+                // finds the port free. Connections still in the queue of the kernel are reset, so
+                // a `vesapa-galaxy map` among them starts a new server.
+                st.shutdown = true;
+                drop(listener);
+                ctx.shared_cv.notify_all();
+                break;
+            }
+            left.unwrap_or(MAX_ACCEPT_WAIT).min(MAX_ACCEPT_WAIT)
+        };
 
         match listener.accept() {
             Ok((stream, _peer)) => {
@@ -483,20 +505,17 @@ pub fn serve_map(paths: &Paths, args: &MapArgs) -> Result<()> {
                 });
             }
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(25));
+                wait_for_connection(&listener, wait);
             }
-            Err(_) => {
-                thread::sleep(Duration::from_millis(25));
-            }
+            Err(_) => thread::sleep(ACCEPT_ERROR_PAUSE),
         }
     }
 
-    // Graceful shutdown: wake SSE clients, wake refresher, kill `hc events`, join background threads.
-    {
-        let mut st = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
-        st.shutdown = true;
-        ctx.shared_cv.notify_all();
-    }
+    // From here on a new server can take the port, so let go of the record now: the threads below
+    // may wait seconds for a slow `hc`, and by then the record can be the one of that server.
+    drop(record_guard);
+
+    // Graceful shutdown: wake refresher, kill `hc events`, join background threads.
     {
         let (ref lock, ref cv) = *refresh_pair;
         let mut sig = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -525,19 +544,46 @@ pub fn serve_map(paths: &Paths, args: &MapArgs) -> Result<()> {
     Ok(())
 }
 
-/// No window is connected and none is on its way. `last_disconnect` is also set by every token
-/// exchange (a new window, or the reuse check of `vesapa-galaxy map`), so a window that is about to
-/// connect always gets the whole idle time.
-fn is_idle_for_good(st: &SharedState, timings: &ServerTimings) -> bool {
+/// Sleeps until a connection waits in `listener`, a signal arrives, or `limit` is over.
+#[cfg(target_os = "linux")]
+fn wait_for_connection(listener: &TcpListener, limit: Duration) {
+    let mut fd = sys::PollFd {
+        fd: listener.as_raw_fd(),
+        events: sys::POLLIN,
+        revents: 0,
+    };
+    // Rounded up: 0 ms would spin through the last fraction of the wait.
+    let millis = i32::try_from(limit.as_millis() + 1).unwrap_or(i32::MAX);
+    // SAFETY: `fd` is one valid `pollfd`, and `listener` stays open during the call.
+    if unsafe { sys::poll(&mut fd, 1, millis) } < 0
+        && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted
+    {
+        thread::sleep(ACCEPT_ERROR_PAUSE);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn wait_for_connection(_listener: &TcpListener, _limit: Duration) {
+    thread::sleep(Duration::from_millis(25));
+}
+
+/// How long the server may still go without a window: `None` while one is connected, and zero when
+/// it has to end. `last_disconnect` is also set by every token exchange (a new window, or the reuse
+/// check of `vesapa-galaxy map`), so a window that is about to connect always gets the whole idle
+/// time.
+fn idle_time_left(st: &SharedState, timings: &ServerTimings) -> Option<Duration> {
     if st.active_clients > 0 {
-        return false;
+        return None;
     }
-    if st.ever_connected {
-        st.last_disconnect
-            .is_some_and(|t| t.elapsed() >= timings.idle_timeout)
+    let (since, limit) = if st.ever_connected {
+        (st.last_disconnect?, timings.idle_timeout)
     } else {
-        st.last_disconnect.unwrap_or(st.started_at).elapsed() >= timings.startup_timeout
-    }
+        (
+            st.last_disconnect.unwrap_or(st.started_at),
+            timings.startup_timeout,
+        )
+    };
+    Some(limit.saturating_sub(since.elapsed()))
 }
 
 fn run_hc_events_supervisor(
@@ -748,7 +794,14 @@ fn run_state_refresher(
             break;
         }
 
-        match collect_map_state_cached(paths, hc, timings.hc_snapshot_timeout, &mut cache) {
+        let collected =
+            collect_map_state_cached(paths, hc, timings.hc_snapshot_timeout, &mut cache);
+        // Another server may own the file of names by now.
+        if is_shutdown(&ctx) {
+            break;
+        }
+
+        match collected {
             Ok(mut new_state) => {
                 names.apply(&mut new_state);
                 let Ok(new_json) = serde_json::to_string(&new_state) else {
@@ -816,15 +869,20 @@ fn wait_for_quiet(lock: &Mutex<RefreshSignal>, cv: &Condvar, debounce: Duration)
     sig.shutdown
 }
 
+/// Runs on the thread that accepts connections, so it is one write that never waits: a client that
+/// does not take it at once loses the answer.
 fn reject_connection_limit(mut stream: TcpStream) {
-    let _ = stream.set_write_timeout(Some(REJECT_WRITE_TIMEOUT));
+    let mut answer = Vec::new();
     let _ = write_plain_error(
-        &mut stream,
+        &mut answer,
         503,
         "Service Unavailable",
         &[],
         "too many concurrent connections\n",
     );
+    if stream.set_nonblocking(true).is_ok() {
+        let _ = stream.write(&answer);
+    }
 }
 
 fn handle_connection(mut stream: TcpStream, ctx: &Arc<ServerContext>) {
@@ -897,6 +955,10 @@ fn handle_connection(mut stream: TcpStream, ctx: &Arc<ServerContext>) {
             {
                 // A window is on its way: give it the whole idle time to connect its stream.
                 let mut st = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
+                if st.shutdown {
+                    // No answer: `vesapa-galaxy map` must not reuse a server that is ending.
+                    return;
+                }
                 if st.active_clients == 0 {
                     st.last_disconnect = Some(Instant::now());
                 }
@@ -1209,7 +1271,7 @@ fn handle_open(stream: &mut TcpStream, req: &HttpRequest, ctx: &Arc<ServerContex
         }
     };
 
-    match open_worker_terminal(&ctx.herdr_app_bin, &ctx.hyprctl_bin, &addr) {
+    match open_worker_terminal(&ctx.data_dir, &ctx.herdr_app_bin, &ctx.hyprctl_bin, &addr) {
         Ok(()) => {
             let _ = write_json(stream, 200, "OK", r#"{"ok":true}"#);
         }
@@ -1453,4 +1515,26 @@ fn probe_server(port: u16, token: &str) -> bool {
     head.starts_with("HTTP/1.1 302 ")
         && head.contains(&format!("Set-Cookie: {}=", cookie_name(port)))
         && head.contains("Location: /")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_reject_connection_limit_never_waits_for_a_client_that_does_not_read() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        // Fill the buffers of both ends, so that one more byte would have to wait.
+        stream.set_nonblocking(true).unwrap();
+        while stream.write(&[b'x'; 65536]).is_ok() {}
+        while stream.write(b"x").is_ok() {}
+        stream.set_nonblocking(false).unwrap();
+
+        let started = Instant::now();
+        reject_connection_limit(stream);
+        let took = started.elapsed();
+        assert!(took < Duration::from_millis(50), "waited {took:?}");
+    }
 }

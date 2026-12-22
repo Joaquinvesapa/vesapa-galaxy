@@ -1892,3 +1892,398 @@ exec sleep 60
         "a burst of 15 lines in 750 ms gave {refreshes} refreshes"
     );
 }
+
+#[test]
+fn test_map_starts_at_once_on_the_same_port_while_the_old_server_waits_for_a_slow_hc() {
+    let tmp = TempDir::new().unwrap();
+    let slow = tmp.path().join("slow");
+    let hc = write_executable(
+        tmp.path(),
+        "stub-hc-slow",
+        &format!(
+            "#!/usr/bin/env sh\n[ -e '{}' ] && sleep 3\nprintf '%s\\n' '{{\"seq\":1,\"terminals\":[]}}'\nexec sleep 60\n",
+            slow.display()
+        ),
+    );
+    let (port, old_pid, _token) = start_server(
+        tmp.path(),
+        &hc,
+        &[
+            ("VESAPA_GALAXY_MAP_STARTUP_MS", "2000"),
+            ("VESAPA_GALAXY_MAP_POLL_MS", "200"),
+        ],
+    );
+    let _old = PidCleanupGuard { pid: old_pid };
+    fs::write(&slow, "").unwrap();
+    // Its idle time is over, and its last refresh still waits for `hc`.
+    thread::sleep(Duration::from_millis(2300));
+    fs::remove_file(&slow).unwrap();
+    assert!(proc_alive(old_pid), "the old server ended too early");
+
+    let started = Instant::now();
+    let mut again = map_cmd(tmp.path(), &hc);
+    again.arg("--port").arg(port.to_string()).arg("--no-open");
+    let out = run_output(again);
+    let took = started.elapsed();
+    assert!(
+        out.status.success(),
+        "map failed while the old server was ending:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let record = read_server_record(tmp.path());
+    let new_pid = record["pid"].as_u64().unwrap() as u32;
+    let _new = PidCleanupGuard { pid: new_pid };
+    assert_ne!(new_pid, old_pid);
+    assert_eq!(record["port"], port);
+    assert!(took < Duration::from_secs(2), "map took {took:?}");
+    assert!(proc_alive(old_pid), "the old server did not overlap");
+
+    // The old one ends later and leaves the record of the new one alone.
+    assert!(wait_until(Duration::from_secs(8), || !proc_alive(old_pid)));
+    assert_eq!(read_server_record(tmp.path()), record);
+    let (resp, _) = exchange_token_for_cookie(port, record["token"].as_str().unwrap());
+    assert!(resp.starts_with("HTTP/1.1 302 "), "{resp}");
+}
+
+#[test]
+fn test_map_server_leaves_the_record_of_another_server_alone_when_it_ends() {
+    let tmp = TempDir::new().unwrap();
+    let hc = quiet_hc(tmp.path());
+    let (_port, pid, _token) = start_server(tmp.path(), &hc, &[]);
+    let _guard = PidCleanupGuard { pid };
+    let mut record = read_server_record(tmp.path());
+    record["pid"] = Value::from(pid + 1);
+    fs::write(tmp.path().join("data/map-server.json"), record.to_string()).unwrap();
+
+    terminate(pid);
+    assert!(wait_until(Duration::from_secs(4), || !proc_alive(pid)));
+    assert_eq!(read_server_record(tmp.path()), record);
+}
+
+fn terminate(pid: u32) {
+    let status = Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+/// Times that the threads of `pid` have gone to sleep and been woken up so far.
+fn wakeups(pid: u32) -> u64 {
+    fs::read_dir(format!("/proc/{pid}/task"))
+        .unwrap()
+        .filter_map(|task| fs::read_to_string(task.ok()?.path().join("status")).ok())
+        .filter_map(|status| {
+            let line = status
+                .lines()
+                .find(|l| l.starts_with("voluntary_ctxt_switches"))?;
+            line.split_whitespace().last()?.parse::<u64>().ok()
+        })
+        .sum()
+}
+
+#[test]
+fn test_map_server_with_a_quiet_window_sleeps_and_still_ends_at_once_on_sigterm() {
+    let tmp = TempDir::new().unwrap();
+    let hc = quiet_hc(tmp.path());
+    let (port, pid, token) = start_server(tmp.path(), &hc, &[]);
+    let _guard = PidCleanupGuard { pid };
+    let (_resp, cookie) = exchange_token_for_cookie(port, &token);
+    let mut sse = connect_sse(port, &cookie);
+    assert!(read_sse_frame(&mut sse, Duration::from_secs(3)).is_some());
+    thread::sleep(Duration::from_secs(1));
+
+    let before = wakeups(pid);
+    thread::sleep(Duration::from_secs(10));
+    let woken = wakeups(pid) - before;
+    println!("wakeups in 10 s: {woken}");
+    assert!(woken <= 30, "the server woke up {woken} times in 10 s");
+
+    let asked = Instant::now();
+    terminate(pid);
+    assert!(wait_until(Duration::from_secs(4), || !proc_alive(pid)));
+    let took = asked.elapsed();
+    println!("ended {took:?} after SIGTERM");
+    assert!(took < Duration::from_millis(1500), "took {took:?} to end");
+}
+
+#[test]
+fn test_map_server_answers_many_waiting_connections_without_delay() {
+    let tmp = TempDir::new().unwrap();
+    let hc = quiet_hc(tmp.path());
+    let (port, pid, token) = start_server(tmp.path(), &hc, &[]);
+    let _guard = PidCleanupGuard { pid };
+    thread::sleep(Duration::from_millis(300));
+
+    let started = Instant::now();
+    let mut waiting: Vec<TcpStream> = (0..20)
+        .map(|_| {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let req = format!("GET /?k={token} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+            s.write_all(req.as_bytes()).unwrap();
+            s
+        })
+        .collect();
+    for stream in &mut waiting {
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 302 "), "{resp}");
+    }
+    let took = started.elapsed();
+    assert!(
+        took < Duration::from_millis(900),
+        "20 answers took {took:?}"
+    );
+}
+
+#[test]
+fn test_map_server_without_file_descriptors_does_not_spin_and_recovers() {
+    let tmp = TempDir::new().unwrap();
+    let hc = quiet_hc(tmp.path());
+    let port = free_port();
+    let serve = map_cmd(tmp.path(), &hc);
+    // The same command under `ulimit -n`, which the detached server inherits.
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", "ulimit -n 20; exec \"$0\" \"$@\""])
+        .arg(serve.get_program())
+        .args(serve.get_args())
+        .env("VESAPA_GALAXY_MAP_REQ_TIMEOUT_MS", "20000")
+        .arg("--port")
+        .arg(port.to_string())
+        .arg("--no-open");
+    for (key, value) in serve.get_envs() {
+        match value {
+            Some(value) => cmd.env(key, value),
+            None => cmd.env_remove(key),
+        };
+    }
+    let out = run_output(cmd);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let record = read_server_record(tmp.path());
+    let pid = record["pid"].as_u64().unwrap() as u32;
+    let _guard = PidCleanupGuard { pid };
+
+    let held: Vec<TcpStream> = (0..25)
+        .map(|_| TcpStream::connect(("127.0.0.1", port)).unwrap())
+        .collect();
+    let open_files = || {
+        fs::read_dir(format!("/proc/{pid}/fd"))
+            .map(|d| d.count())
+            .unwrap_or(0)
+    };
+    assert!(
+        wait_until(Duration::from_secs(5), || open_files() >= 20),
+        "the server still has file descriptors: {}",
+        open_files()
+    );
+    let cpu = || {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        let fields: Vec<&str> = stat[stat.rfind(')').unwrap() + 2..].split(' ').collect();
+        fields[11].parse::<u64>().unwrap() + fields[12].parse::<u64>().unwrap()
+    };
+    let before = cpu();
+    thread::sleep(Duration::from_secs(2));
+    let ticks = cpu() - before;
+    println!("CPU ticks (10 ms) in 2 s without file descriptors: {ticks}");
+    assert!(ticks < 50, "the server is spinning: {ticks} ticks in 2 s");
+
+    drop(held);
+    thread::sleep(Duration::from_millis(500));
+    let (resp, _) = exchange_token_for_cookie(port, record["token"].as_str().unwrap());
+    assert!(resp.starts_with("HTTP/1.1 302 "), "{resp}");
+}
+
+/// Writes the `meta.json` of a run of `atlas-api`, with `fields` over the usual ones.
+fn write_run(tmp: &Path, slug: &str, fields: Value) -> PathBuf {
+    let run = tmp.join("data/runs").join(slug);
+    fs::create_dir_all(&run).unwrap();
+    let mut meta = serde_json::json!({
+        "slug": slug,
+        "repo_name": "atlas-api",
+        "repo_root": "/work/atlas-api",
+        "worktree": format!("/work/atlas-api/.orq/{slug}"),
+        "branch": format!("orq/{slug}"),
+        "runtime": "agy",
+        "role": "worker",
+        "account": "default",
+        "model": null,
+        "effort": null,
+        "mode": null,
+        "hc_address": "t999",
+        "hc_name": slug,
+        "machine": null,
+        "parent_terminal": null,
+        "parent_run": null,
+        "created_at": "2026-12-17T08:00:00Z",
+        "closed_at": null,
+        "prompt_file": run.join("prompt.md"),
+        "report_file": run.join("report.md"),
+        "learnings_file": run.join("learnings.md"),
+        "tmp_dir": run.join("tmp")
+    });
+    for (key, value) in fields.as_object().unwrap() {
+        meta[key] = value.clone();
+    }
+    fs::write(run.join("meta.json"), meta.to_string()).unwrap();
+    run
+}
+
+#[test]
+fn test_map_json_keeps_a_worker_with_its_leader_after_the_leader_terminal_is_removed() {
+    let tmp = TempDir::new().unwrap();
+    fs::create_dir_all(tmp.path().join("config")).unwrap();
+    let brain = fs::canonicalize(tmp.path().join("config")).unwrap();
+    write_run(
+        tmp.path(),
+        "lead",
+        serde_json::json!({"role": "sub-orchestrator", "hc_address": "t2", "parent_terminal": "t1"}),
+    );
+    write_run(
+        tmp.path(),
+        "kid",
+        serde_json::json!({"hc_address": "t3", "parent_terminal": "t2", "parent_run": "lead"}),
+    );
+    let terminal = |address: &str, slug: &str, parent: &str| {
+        serde_json::json!({"address": address, "name": slug, "parent": parent, "state": "live", "turn": 1,
+            "labels": {"galaxy": "1", "slug": slug, "repo": "atlas-api"},
+            "status": {"app": "antigravity", "state": "working"}})
+    };
+    let central = serde_json::json!({"address": "t1", "name": null, "parent": null, "cwd": brain, "labels": null,
+        "state": "live", "turn": 3, "status": {"app": "claude-code", "state": "idle"}});
+    let lead = terminal("t2", "lead", "t1");
+    let kid = terminal("t3", "kid", "t2");
+
+    for (name, terminals) in [
+        ("stub-hc-before", vec![&central, &lead, &kid]),
+        ("stub-hc-after", vec![&central, &kid]),
+    ] {
+        let snapshot = serde_json::json!({"seq": 1, "terminals": terminals});
+        let hc = write_executable(
+            tmp.path(),
+            name,
+            &format!("#!/usr/bin/env sh\nprintf '%s\\n' '{snapshot}'\nexec sleep 60\n"),
+        );
+        let out = run_map_json(tmp.path(), &hc);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let map: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let kid = &map["workers"][0];
+        let lead = &map["workers"][1];
+        assert_eq!(kid["slug"], "kid");
+        assert_eq!(lead["central"], "t1", "{name}");
+        assert_eq!(kid["parent"], "lead", "{name}");
+        assert_eq!(kid["central"], lead["central"], "{name}");
+    }
+}
+
+fn one_worker_hc(tmp: &Path) -> PathBuf {
+    write_executable(
+        tmp,
+        "stub-hc-one",
+        "#!/usr/bin/env sh\nprintf '%s\\n' '{\"seq\":1,\"terminals\":[{\"address\":\"t11\",\"name\":\"kid\",\"labels\":{\"galaxy\":\"1\",\"slug\":\"kid\",\"repo\":\"atlas-api\",\"role\":\"worker\"},\"state\":\"live\",\"status\":{\"app\":\"antigravity\",\"state\":\"idle\"},\"turn\":1}]}'\nexec sleep 60\n",
+    )
+}
+
+#[test]
+fn test_map_reads_again_a_report_rewritten_with_the_same_length_and_its_old_date() {
+    let tmp = TempDir::new().unwrap();
+    let hc = one_worker_hc(tmp.path());
+    let run = tmp.path().join("data/runs/kid");
+    fs::create_dir_all(&run).unwrap();
+    let report = run.join("report.md");
+    fs::write(&report, "done").unwrap();
+    let (port, pid, token) = start_server(tmp.path(), &hc, &[("VESAPA_GALAXY_MAP_POLL_MS", "200")]);
+    let _guard = PidCleanupGuard { pid };
+    let (_resp, cookie) = exchange_token_for_cookie(port, &token);
+    let mut sse = connect_sse(port, &cookie);
+    let mut next_state = || {
+        while let Some((event, data)) = read_sse_frame(&mut sse, Duration::from_secs(3)) {
+            if event == "state" {
+                let state: Value = serde_json::from_str(&data).unwrap();
+                return state["workers"][0]["state"].as_str().map(str::to_string);
+            }
+        }
+        None
+    };
+    assert_eq!(next_state().as_deref(), Some("review"));
+
+    let old = fs::metadata(&report).unwrap().modified().unwrap();
+    let mut file = fs::OpenOptions::new().write(true).open(&report).unwrap();
+    file.write_all(b"    ").unwrap();
+    file.set_modified(old).unwrap();
+    assert_eq!(next_state().as_deref(), Some("stopped"));
+}
+
+#[test]
+fn test_map_clicks_leave_no_threads_behind_when_herdr_app_leaves_a_process() {
+    let tmp = TempDir::new().unwrap();
+    let hc = one_worker_hc(tmp.path());
+    let left = tmp.path().join("left.pids");
+    let herdr = write_executable(
+        tmp.path(),
+        "stub-herdr-leaves",
+        &format!(
+            "#!/usr/bin/env sh\nsleep 20 &\necho $! >> \"{}\"\necho '{{}}'\n",
+            left.display()
+        ),
+    );
+    let port = free_port();
+    let mut cmd = map_cmd(tmp.path(), &hc);
+    cmd.arg("--herdr-app-bin")
+        .arg(&herdr)
+        .arg("--hyprctl-bin")
+        .arg("/nonexistent/hyprctl")
+        .arg("--port")
+        .arg(port.to_string())
+        .arg("--no-open");
+    assert!(run_output(cmd).status.success());
+    let record = read_server_record(tmp.path());
+    let pid = record["pid"].as_u64().unwrap() as u32;
+    let _guard = PidCleanupGuard { pid };
+    let (_resp, cookie) = exchange_token_for_cookie(port, record["token"].as_str().unwrap());
+    let threads = || {
+        fs::read_dir(format!("/proc/{pid}/task"))
+            .map(|d| d.count())
+            .unwrap_or(0)
+    };
+    thread::sleep(Duration::from_millis(500));
+    let before = threads();
+
+    for _ in 0..5 {
+        let resp = send_raw_http(
+            port,
+            format!("POST /open HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{{\"slug\":\"kid\"}}")
+                .as_bytes(),
+        );
+        assert!(resp.starts_with("HTTP/1.1 200 "), "{resp}");
+    }
+    let settled = wait_until(Duration::from_secs(3), || threads() <= before);
+    let after = threads();
+    println!("threads before {before}, after five clicks {after}");
+
+    let pids: Vec<u32> = fs::read_to_string(&left)
+        .unwrap()
+        .lines()
+        .map(|l| l.parse().unwrap())
+        .collect();
+    let alive = pids.iter().filter(|&&p| proc_alive(p)).count();
+    for pid in &pids {
+        terminate(*pid);
+    }
+    assert_eq!(alive, 5, "the processes left behind must live on");
+    assert!(settled, "{before} threads before, {after} after");
+    let names: Vec<_> = fs::read_dir(tmp.path().join("data"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.contains("open"))
+        .collect();
+    assert!(names.is_empty(), "files left behind: {names:?}");
+}

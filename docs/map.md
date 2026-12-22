@@ -137,7 +137,7 @@ flowchart LR
 
 A line of `hc events` does not refresh at once: the server waits until `hc` has been quiet for 250 ms (2 seconds at most), so a
 burst of changes gives one refresh. A refresh reads only what changed since the one before: each `meta.json`, whether each
-report has text and Central's last order are kept with the date and size of their file. The report of a closed run is never
+report has text and Central's last order are kept with the dates and size of their file. The report of a closed run is never
 read, and a report is read only up to its first character that is not blank.
 
 The page always receives a **complete state**, never a difference. It compares it with the one before. So a lost message does not matter: the next one
@@ -166,6 +166,9 @@ The terminals of `hc` carry the whole prompt of each agent among their arguments
 prompt is never read, shown or written in an error. Messages from agents lose their control characters and are cut at 200 characters.
 
 **Central** is a live terminal that runs Claude Code in the folder of the brain and is not a run.
+
+The **leader** of a worker is the run in `parent_run` of its `meta.json`, while that run is open, also when the terminal of the leader is gone. A worker
+belongs to the Central that its own chain of terminals reaches. If it reaches none, it takes the one of its leader, or of the leader of its leader.
 
 ### The last order
 
@@ -200,6 +203,14 @@ once that a window closed, without waiting for the next write to fail. Each time
 token is opened, or `vesapa-galaxy map` finds the server and reuses it), the clock starts again, so the new window always has
 the whole time to connect.
 
+When it ends, it first closes its port and lets go of `map-server.json`, and only then waits for its threads, which a slow `hc` can hold for some
+seconds. So `vesapa-galaxy map` works at any moment: if the old server is ending, a new one starts at once on the same port. A connection that
+the old one had not answered yet is cut, never answered by a server that is about to end.
+
+**It sleeps while nothing happens.** On Linux, the thread that accepts connections waits with `poll`: a connection, a signal or the end of the idle time
+wakes it, and otherwise it looks around once per second. On other systems it looks every 25 ms. A client over the limit of connections gets its
+503 in one write that never waits, so it cannot delay the next one.
+
 **It has few routes:**
 
 | Route | What it does |
@@ -232,7 +243,8 @@ para siempre*: run `vesapa-galaxy map` again.
   focus the window, if `hyprctl` exists.
 
 Each of those programs has a time limit. `herdr-app` runs in its own process group: when it takes too long the whole group is
-killed, and a process it left behind holding its output is not waited for. The page gives up on its request after 20 seconds.
+killed. Its output goes to private files without a name in the folder of the state, and only the first 64 KiB are read, so a process that it leaves
+behind can go on writing and nobody waits for it. The page gives up on its request after 20 seconds.
 Error messages never include the address with the token.
 
 ## The page
@@ -330,6 +342,7 @@ How to run them is in [development.md](development.md#checks).
 - The texts are only in Spanish.
 - It shows one Central. If there are several, the first one.
 - Workers on other machines do not appear.
-- A worker is linked to its leader through the live terminals of `hc`. If the terminal of the leader is gone, its workers hang from the planet, although `close` still knows whose they are.
+- Metadata from before `parent_run`, or a run without metadata, links a worker to its leader only through the terminals of `hc`. If the terminal of the leader is gone, that worker hangs from the planet.
+- If `herdr-app` leaves a process behind that never stops writing, its output takes space on the disk, in a file that nobody can see, until that process ends.
 - The fonts are not included. If IBM Plex is not installed, the page uses the ones of the system.
 - It can open terminals, but not send messages or close workers. That is on purpose.
