@@ -188,6 +188,7 @@ The folder `odd/tasks/` has one file for each big piece of work. It is written b
 | [odd/tasks/galaxy-map.md](../odd/tasks/galaxy-map.md) | The map, safe leaders, steps and verifiers |
 | [odd/tasks/review-issues-3-11.md](../odd/tasks/review-issues-3-11.md) | The fixes for issues 3 to 11, from an outside review |
 | [odd/tasks/noted-bugs-1.md](../odd/tasks/noted-bugs-1.md) | Wrong reports, foreign worktrees and empty review ranges |
+| [odd/tasks/noted-bugs-2.md](../odd/tasks/noted-bugs-2.md) | The map server, a dry run that writes, and the rest of issue 10 |
 
 They are a record of their moment, so some details have changed since then. For how things are today, read the code and these documents.
 

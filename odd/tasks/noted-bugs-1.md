@@ -1,6 +1,6 @@
 # Noted bugs, first batch: wrong reports, foreign worktrees, empty ranges
 
-Status: **done** (2026-12-21), merged and installed, not pushed. Approved with D1 and D2 as proposed.
+Status: **done** (2026-12-21), merged, installed and pushed (CI green). Approved with D1 and D2 as proposed.
 
 ## Goal
 
