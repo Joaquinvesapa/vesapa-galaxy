@@ -1,6 +1,6 @@
 # Task log, proof and landing for vesapa-galaxy
 
-Status: **approved** (2026-12-22), P1 and P2 done on `feat/task-log`. Written against `f713ac5`.
+Status: **approved** (2026-12-22), P1 done and P2 built on `feat/task-log`, with two points open (L6). Written against `f713ac5`.
 
 ## Goal
 
@@ -136,7 +136,7 @@ Built with today's process. The block is turned on only at the end, all at once.
 
 - [x] **P1. Log.** New `src/tasks.rs`: format, `task` commands, approval, commits, archive. Files: `src/main.rs`, `src/paths.rs`, `tests/tasks.rs`.
   Done when a log survives closing its worktree, and a file with a mistake is refused with the line.
-- [x] **P2. Proof.** New `src/check.rs`, `src/proof.rs`, `src/changes.rs`. Files: `src/tasks.rs`, `tests/check.rs`.
+- [ ] **P2. Proof.** (built; L6 is open) New `src/check.rs`, `src/proof.rs`, `src/changes.rs`. Files: `src/tasks.rs`, `tests/check.rs`.
   Done when a false "tests pass" report, an extra file and a useless test are each detected.
 - [ ] **P3. Worker and verifier.** `--task-ref`, generated prompts, permission rules, verdict, comparison, two rounds. Files: `src/spawn.rs`, `src/lifecycle.rs`, `src/guard.rs`.
   Done when a verifier that edits code gets its verdict voided, with `claude` and with `agy`.
@@ -185,3 +185,8 @@ part of option 20A and was not answered separately).
   dependencies, and tests that cannot be tried apart from the code.
 - **L5** (2026-12-22, round 2): V4, V5 and V6 pass. Fixed: deleted files that stayed in a kept folder, submodules, tests in comments, marks in one line, and commands that are not
   clearly tests, which now need a review.
+- **L6** (2026-12-22, round 3): V1, V4, V5 and V6 pass. Two rounds of fixes are used, so the user decides about what is left:
+  - Removing a test is not noticed in Kotlin names between backticks, Ruby Minitest, Go suites, C# and Dart.
+  - With `fails_before`, if the branch adds the npm script or the `make` target that the criterion runs, its absence on the old code counts as a failure there. The user has to approve
+    that script first, but then a useless test can be `proven`.
+  - Outside the list, rare: a command that replaces the parent folder of a submodule with a link makes the next check stop with an error.
