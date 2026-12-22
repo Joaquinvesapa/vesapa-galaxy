@@ -168,7 +168,7 @@ impl Env {
 
     fn status(&self) -> Value {
         let text = self.ok(&["task", "status", "login-flow", "--json"], true);
-        serde_json::from_str::<Value>(&text).unwrap()[0]["proofs"][0].clone()
+        serde_json::from_str::<Value>(&text).unwrap()["tasks"][0]["proofs"][0].clone()
     }
 }
 

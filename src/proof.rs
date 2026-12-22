@@ -280,7 +280,7 @@ pub(crate) fn evaluate(
 
     let mut items = Vec::new();
     if let Some(setup) = proof.setup.as_ref().filter(|setup| !setup.passed) {
-        items.push(command_item("setup", "The setup of the project", setup));
+        items.push(setup_item(setup));
     }
     if !proof.forbidden.is_empty() {
         items.push(ProofItem {
@@ -302,7 +302,7 @@ pub(crate) fn evaluate(
         items.push(item);
     }
     for check in config.iter().flat_map(|config| &config.checks) {
-        items.push(run_item(&check.name, "Check of the project", &check.run, proof).0);
+        items.push(project_item(check, &proof.results));
     }
     for (index, finding) in proof.findings.iter().enumerate() {
         let quote = accepted.iter().find_map(|accepted| match accepted {
@@ -424,7 +424,7 @@ pub(crate) fn covered<'a>(
 fn criterion_item(criterion: &Criterion, accepted: &[Accepted], proof: &Proof) -> ProofItem {
     match (criterion.kind, &criterion.run) {
         (CriterionKind::Command, Some(run)) => {
-            let (mut item, passed) = run_item(&criterion.id, &criterion.text, run, proof);
+            let (mut item, passed) = run_item(&criterion.id, &criterion.text, run, &proof.results);
             if passed && criterion.fails_before {
                 let old = proof.old_code.iter().find(|old| old.run == *run);
                 (item.status, item.note) = match old.map(|old| (old.outcome, &old.detail)) {
@@ -550,8 +550,8 @@ fn join_notes(a: &str, b: &str) -> String {
 }
 
 /// The item of a command, and whether it passed.
-fn run_item(id: &str, text: &str, run: &str, proof: &Proof) -> (ProofItem, bool) {
-    match proof.results.iter().find(|result| result.run == run) {
+fn run_item(id: &str, text: &str, run: &str, results: &[CommandResult]) -> (ProofItem, bool) {
+    match results.iter().find(|result| result.run == run) {
         Some(result) => (command_item(id, text, result), result.passed),
         None => (
             ProofItem {
@@ -566,6 +566,35 @@ fn run_item(id: &str, text: &str, run: &str, proof: &Proof) -> (ProofItem, bool)
             false,
         ),
     }
+}
+
+fn setup_item(setup: &CommandResult) -> ProofItem {
+    command_item("setup", "The setup of the project", setup)
+}
+
+fn project_item(check: &ProjectCheck, results: &[CommandResult]) -> ProofItem {
+    run_item(&check.name, "Check of the project", &check.run, results).0
+}
+
+/// How the commands of a run ended on the result of merging it.
+pub(crate) fn merge_items(
+    contract: &Contract,
+    slices: &[Slice],
+    config: &ProjectConfig,
+    setup: Option<&CommandResult>,
+    results: &[CommandResult],
+) -> Vec<ProofItem> {
+    let mut items: Vec<ProofItem> = setup
+        .filter(|setup| !setup.passed)
+        .map(setup_item)
+        .into_iter()
+        .collect();
+    items.extend(covered(contract, slices).filter_map(|criterion| {
+        let run = criterion.run.as_ref()?;
+        Some(run_item(&criterion.id, &criterion.text, run, results).0)
+    }));
+    items.extend(config.checks.iter().map(|c| project_item(c, results)));
+    items
 }
 
 fn command_item(id: &str, text: &str, result: &CommandResult) -> ProofItem {
@@ -619,7 +648,34 @@ pub fn format_proof(report: &ProofReport) -> String {
         report.slices.join(" "),
         short(&report.commit)
     );
-    for item in &report.items {
+    out.push_str(&format_items(&report.items));
+    for note in &report.notes {
+        let _ = writeln!(out, "  note: {note}");
+    }
+    let waiting: Vec<String> = report
+        .items
+        .iter()
+        .filter(|item| item.status == ItemStatus::WaitsForUser)
+        .map(|item| format!("--accept {}", item.id))
+        .collect();
+    // The other rounds are for the worker to correct, before the user looks at it
+    if report.state == ProofState::WaitsForUser
+        || report.state == ProofState::Failed && waiting.iter().any(|w| w.ends_with(ROUNDS_ID))
+    {
+        let _ = writeln!(
+            out,
+            "  show the user what waits for them, then: vesapa-galaxy task approve {} --run {} {} --quote \"<their answer>\"",
+            report.task,
+            report.run,
+            waiting.join(" ")
+        );
+    }
+    out
+}
+
+pub(crate) fn format_items(items: &[ProofItem]) -> String {
+    let mut out = String::new();
+    for item in items {
         let _ = writeln!(
             out,
             "  {:<14}  {}  {}",
@@ -646,27 +702,6 @@ pub fn format_proof(report: &ProofReport) -> String {
         {
             detail(&format!("output: {}", output.display()));
         }
-    }
-    for note in &report.notes {
-        let _ = writeln!(out, "  note: {note}");
-    }
-    let waiting: Vec<String> = report
-        .items
-        .iter()
-        .filter(|item| item.status == ItemStatus::WaitsForUser)
-        .map(|item| format!("--accept {}", item.id))
-        .collect();
-    // The other rounds are for the worker to correct, before the user looks at it
-    if report.state == ProofState::WaitsForUser
-        || report.state == ProofState::Failed && waiting.iter().any(|w| w.ends_with(ROUNDS_ID))
-    {
-        let _ = writeln!(
-            out,
-            "  show the user what waits for them, then: vesapa-galaxy task approve {} --run {} {} --quote \"<their answer>\"",
-            report.task,
-            report.run,
-            waiting.join(" ")
-        );
     }
     out
 }

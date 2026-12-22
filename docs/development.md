@@ -17,7 +17,7 @@ You need:
 
 - **Linux.** The program reads `/proc` and uses Unix permissions and signals.
 - **Rust 1.89 or newer**, with `rustfmt` and `clippy`. The code uses edition 2024 and the file locks of the standard library.
-- **Git**, because the tests create real repositories.
+- **Git** 2.38 or newer, because the tests create real repositories.
 - **Node**, for the tests of the map and for the stand-in of `hc` in `tests/guards.rs`.
 - **Chromium**, only for the layout check of the map.
 
@@ -64,6 +64,7 @@ Most tests run the real program from outside, as a user would, with invented fol
 | `tests/tasks.rs` | The logs of requests, with real commits |
 | `tests/check.rs` | Proof: false reports, useless tests, extra files, with real commits and commands |
 | `tests/review.rs` | Instructions from a log, verdicts, void ones, rounds |
+| `tests/land.rs` | Merging what is proven, and leaving everything alone when it cannot |
 | `tests/map.rs` | The server of the map, with real connections |
 | `web/map/galaxy.test.mjs` | The page: texts, errands, routes and layout |
 

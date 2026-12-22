@@ -44,7 +44,7 @@ Each command finds out who is calling. `hc` gives every program in its terminals
 | `read`, `status` | Any run | Itself, and the runs below it |
 | `send`, `close` | Any run | Only the runs below it, not itself |
 | `spawn` | Anything | Only a leader. Only workers. Only in its own repository. `--task-file` only from its own folder |
-| `task new`, `task approve`, `task done`, `check` | Anything | Refused. `task status` is not restricted |
+| `task new`, `task approve`, `task done`, `check`, `land` | Anything | Refused. `task status` is not restricted |
 | `ls`, `map`, `brain`, `accounts`, `central` | Anything | Not restricted |
 
 "Below it" means the runs that it started, the ones those started, and so on.
@@ -217,7 +217,20 @@ Limits:
 - Uncommitted edits in the worktree of the judged run are not noticed if that run is closed before the verdict is read, nor inside another repository that is not tracked there. They are not part of what is proven.
 - The main checkout is not compared, because you may be working there. Neither are other branches.
 - Without a task, it is only an instruction, as it always was.
-- Nothing stops a merge without a verdict yet. `close` does not look for one either.
+- `close` does not look for a verdict or for proof.
+
+## Landing
+
+[`land`](cli.md#land) refuses, with the branch and the files of the main checkout as they were:
+
+- a run without a check, or with one that is not `proven` or is of another commit;
+- a run that is a verifier, or that works on another machine;
+- a merge with conflicts, or that fails a check;
+- a main checkout that is not on a branch, or with a merge, a cherry-pick or a revert half done;
+- a merge that would write over a file that is not committed, also an ignored one;
+- when the branch, the run, the criteria or the configuration changed while the checks ran.
+
+It does not stop somebody who uses `git merge`: agents run as you. `task status` lists what got in that way.
 
 ## Files and credentials
 

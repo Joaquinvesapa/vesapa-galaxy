@@ -171,7 +171,14 @@ This is why a run stays open until its work is merged.
 
 ## 7. Merge
 
-The program never merges. Central, or you, reviews the diff and uses Git as always:
+In a project [with task logs](cli.md#galaxyconfigtoml), [`land`](cli.md#land) merges a run that is proven, and only if the checks also pass on the result of the merge:
+
+```sh
+vesapa-galaxy check login-flow
+vesapa-galaxy land login-flow
+```
+
+In the others the program never merges. Central, or you, reviews the diff and uses Git as always:
 
 ```sh
 git -C ~/work/atlas-api diff main...orq/login-flow

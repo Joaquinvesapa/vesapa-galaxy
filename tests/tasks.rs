@@ -85,7 +85,7 @@ impl Env {
 
     fn state(&self, name: &str) -> String {
         let json: Value = serde_json::from_str(&self.ok(&["status", name, "--json"])).unwrap();
-        json[0]["state"].as_str().unwrap().to_string()
+        json["tasks"][0]["state"].as_str().unwrap().to_string()
     }
 
     fn log(&self, name: &str) -> PathBuf {
@@ -344,7 +344,7 @@ fn test_private_log_never_touches_the_repository() {
     let env = Env::new();
     env.ok(&["new", "login-flow", "--request", "x", "--private"]);
     let json: Value = serde_json::from_str(&env.ok(&["status", "login-flow", "--json"])).unwrap();
-    let file = PathBuf::from(json[0]["file"].as_str().unwrap());
+    let file = PathBuf::from(json["tasks"][0]["file"].as_str().unwrap());
     assert!(
         file.starts_with(env.root.path().join("brain/tasks")),
         "{file:?}"

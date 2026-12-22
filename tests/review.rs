@@ -829,3 +829,34 @@ fn test_risk_needs_every_criterion_to_pass() {
         assert_eq!(env.check()["state"], state, "{name}");
     }
 }
+
+#[test]
+fn test_only_central_lands_and_not_before_every_verdict() {
+    let env = Env::checked();
+    env.verify("eye");
+    env.verify("eye-2");
+    env.answer("eye", ["pass", "pass"], json!([]));
+    env.check();
+    let main = env.git(&["rev-parse", "main"]);
+    env.refused(&["land", "kid"], "has not given its verdict");
+    env.refused(&["land", "eye"], "is a verifier");
+    // Read by `land` itself
+    env.answer("eye-2", ["pass", "fail"], json!([]));
+    env.refused(&["land", "kid"], "failed");
+    assert_eq!(env.git(&["rev-parse", "main"]), main);
+
+    let env = Env::checked();
+    env.verify("eye");
+    env.answer("eye", ["pass", "pass"], json!([]));
+    let out = env
+        .command(&["land", "kid"])
+        .env("HC_TERMINAL_ID", "t-kid")
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("only Central or the user"), "{err}");
+    env.ok(&["land", "kid"]);
+    env.ok(&["close", "eye", "--delete-branch", "--force"]);
+    env.ok(&["close", "kid", "--delete-branch"]);
+    assert_eq!(env.git(&["show", "main:app.sh"]), "session=day");
+}

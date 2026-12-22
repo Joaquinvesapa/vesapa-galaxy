@@ -17,6 +17,7 @@ Every file of `src/`: what it owns, how it works inside, what it refuses, who us
 - [tasks.rs](#tasksrs)
 - [check.rs, proof.rs and changes.rs](#checkrs-proofrs-and-changesrs)
 - [review.rs](#reviewrs)
+- [land.rs](#landrs)
 - [The map](#the-map)
 
 ## Who calls whom
@@ -32,6 +33,7 @@ flowchart TB
     proof["proof.rs"]
     changes["changes.rs"]
     review["review.rs"]
+    land["land.rs"]
     map["map/"]
     accounts["accounts.rs"]
     brain["brain.rs"]
@@ -44,6 +46,7 @@ flowchart TB
     main --> life
     main --> tasks
     main --> check
+    main --> land
     main --> map
     main --> accounts
     main --> brain
@@ -57,6 +60,11 @@ flowchart TB
     tasks --> guard
     tasks --> worktree
     tasks --> proof
+    land --> check
+    land --> tasks
+    land --> proof
+    land --> review
+    land --> worktree
     check --> tasks
     check --> proof
     check --> changes
@@ -74,7 +82,7 @@ flowchart TB
 ```
 
 To keep it readable, the diagram leaves out some arrows: everyone uses `paths.rs`; `spawn.rs` and `lifecycle.rs` also use `hc.rs` directly; and
-`lifecycle.rs`, `guard.rs`, `brain.rs`, `tasks.rs`, `check.rs` and `map/` take a few shared types and helpers from `spawn.rs`, such as `RunMeta`.
+`lifecycle.rs`, `guard.rs`, `brain.rs`, `tasks.rs`, `check.rs`, `land.rs` and `map/` take a few shared types and helpers from `spawn.rs`, such as `RunMeta`.
 
 Some rules hold in every file:
 
@@ -263,19 +271,20 @@ free, so that the advice works as written. Removing a terminal from `hc` is trie
 - `Contract`: the part of a log that the program reads, in TOML between two `+++` lines, with its `Criterion` and `Slice`. `parse_log` checks it and says the line of a mistake.
 - `TaskRepo`: where the logs of a repository are, and its lock. `commit` commits only the given files.
 - `new_task`, `approve_task`, `task_status` and `finish_task`: the four commands.
+- `Landing`: a merge made by `land`. They are in `.landed.json`, for the whole repository, and `unproven` lists what reached the branch in another way.
 
 **How it works.** `approve_task` saves a copy of the contract in `tasks/<repository>-<hash of its path>/` of the state folder, and the state of a task comes from comparing both. So an edit of the
 file never counts as an approval. If a repository is moved, its open tasks are drafts again.
 
 **Refuses** runs, except to look; symbolic links; a medium, large or risky task, or a change of an approved one, without the words of the user; and to commit without a branch.
 
-**Used by** `main.rs` and `check.rs`. **Tests:** in the same file and `tests/tasks.rs`.
+**Used by** `main.rs`, `check.rs`, `review.rs` and `land.rs`. **Tests:** in the same file and `tests/tasks.rs`.
 
 ## check.rs, proof.rs and changes.rs
 
 **Own** the proof of what a run did.
 
-- `check.rs` runs things. `Checkout` is the copy of the repository in `checks/<repository>/` of the state folder, for one check at a time. `Runner` runs a command there and `run_command` limits its time.
+- `check.rs` runs things. `Subject` is a run with its task and configuration, as they are now. `Checkout` is the copy of the repository in `checks/<repository>/` of the state folder, for one check at a time. `Runner` runs a command there and `run_command` limits its time.
 - `changes.rs` compares two commits and lists what the user has to see, as `Finding`. It knows the usual names of tests, dependency files and CI.
 - `proof.rs` has `ProjectConfig` (`galaxy/config.toml`), `Proof` (the facts that a check saves) and `evaluate`, which says what those facts are worth now.
 
@@ -286,7 +295,7 @@ hard links to them. Each command has a mark in its environment, and a small watc
 
 **Refuse** runs, verifiers, runs on another machine, tasks that are not approved, and projects without configuration.
 
-**Used by** `main.rs`, and `proof.rs` also by `tasks.rs`. **Tests:** in the same files and `tests/check.rs`.
+**Used by** `main.rs` and `land.rs`, and `proof.rs` also by `tasks.rs`. **Tests:** in the same files and `tests/check.rs`.
 
 ## review.rs
 
@@ -304,7 +313,23 @@ what belongs to the verifier is compared again: the worker goes on.
 
 **Refuses** what is listed in [safety.md](safety.md#what-spawn-refuses).
 
-**Used by** `spawn.rs`, `lifecycle.rs`, `check.rs`, `proof.rs` and `tasks.rs`. **Tests:** in the same file and `tests/review.rs`.
+**Used by** `spawn.rs`, `lifecycle.rs`, `check.rs`, `proof.rs`, `tasks.rs` and `land.rs`. **Tests:** in the same file and `tests/review.rs`.
+
+## land.rs
+
+**Owns** the merge of a run that is proven.
+
+- `proven`: the last check, only if it still proves the last commit of the run.
+- `merge_apart`: makes the merge with `git merge-tree` and `git commit-tree`, which touch no branch, index or file.
+- `Attempt`: that merge and how its commands ended, in `landing.json`, next to the proof.
+- `move_branch`: a fast-forward to that commit, so what gets in is what was checked.
+
+**How it works.** The checks run without the lock of the logs, because they can take long. Then it takes the lock, reads everything again and stops if something changed. The landing is recorded before the branch
+moves: if the program dies in between, a recorded merge that is in no branch does no harm, but one that got in without a record would look unproven.
+
+**Refuses** what is listed in [safety.md](safety.md#landing).
+
+**Used by** `main.rs`. **Tests:** `tests/land.rs`.
 
 ## The map
 

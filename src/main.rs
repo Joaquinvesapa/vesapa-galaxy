@@ -7,6 +7,7 @@ use vesapa_galaxy::brain::{self, BrainAddProjectArgs, BrainInitArgs, BrainStatus
 use vesapa_galaxy::central::{self, CentralArgs};
 use vesapa_galaxy::check::{self, CheckArgs};
 use vesapa_galaxy::hc::HcClient;
+use vesapa_galaxy::land::{self, LandArgs};
 use vesapa_galaxy::lifecycle::{self, CloseArgs, LsArgs, ReadArgs, SendArgs, StatusArgs};
 use vesapa_galaxy::map::{self, MapArgs};
 use vesapa_galaxy::paths::Paths;
@@ -66,6 +67,8 @@ enum Commands {
     },
     /// Prove what a run did: run its criteria on its commit, in a clean copy (code 0 only if proven)
     Check(CheckArgs),
+    /// Merge a proven run in the branch of the main checkout, if the merge passes the checks too
+    Land(LandArgs),
     /// Open the live orchestration map window (or print state with `--json`)
     Map(Box<MapArgs>),
 }
@@ -174,6 +177,7 @@ fn run() -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Commands::Check(args) => handle_check(&paths, args),
+        Commands::Land(args) => handle_land(&paths, args),
         Commands::Map(args) => {
             handle_map(&paths, *args)?;
             Ok(ExitCode::SUCCESS)
@@ -293,15 +297,11 @@ fn handle_task(paths: &Paths, action: TaskAction) -> Result<()> {
         TaskAction::Approve(args) => print(tasks::approve_task(paths, &args)?, args.json),
         TaskAction::Done(args) => print(tasks::finish_task(paths, &args)?, args.json),
         TaskAction::Status(args) => {
-            let outputs = tasks::task_status(paths, &args)?;
+            let status = tasks::task_status(paths, &args)?;
             if args.json {
-                println!("{}", serde_json::to_string_pretty(&outputs)?);
-            } else if args.name.is_some() {
-                outputs
-                    .iter()
-                    .for_each(|o| print!("{}", tasks::format_task(o)));
+                println!("{}", serde_json::to_string_pretty(&status)?);
             } else {
-                print!("{}", tasks::format_task_table(&outputs));
+                print!("{}", tasks::format_status(&status, args.name.is_some()));
             }
             Ok(())
         }
@@ -318,6 +318,20 @@ fn handle_check(paths: &Paths, args: CheckArgs) -> Result<ExitCode> {
     Ok(match report.state {
         ProofState::Proven => ExitCode::SUCCESS,
         _ => ExitCode::FAILURE,
+    })
+}
+
+fn handle_land(paths: &Paths, args: LandArgs) -> Result<ExitCode> {
+    let report = land::land_run(paths, &args)?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print!("{}", land::format_landing(&report));
+    }
+    Ok(if report.landed {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
     })
 }
 

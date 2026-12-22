@@ -9,7 +9,7 @@ use crate::paths::{Paths, validate_slug};
 use crate::proof::{self, Accepted, ItemStatus, ProjectConfig, Proof, ProofReport, ProofState};
 use crate::review::{self, Approved, ROUNDS_ID, Review};
 use crate::spawn::{ensure_private_dir, resolve_repo, utc_now_rfc3339, write_file_atomic_0600};
-use crate::worktree::{canonical, git_stdout};
+use crate::worktree::{canonical, git_stdout, resolve_commit};
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
@@ -223,9 +223,39 @@ pub struct TaskOutput {
     pub commit: Option<String>,
     #[serde(flatten)]
     pub contract: Contract,
+    /// Runs that `land` merged, and that are still in the branch of the main checkout.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub landed: Vec<Landing>,
     /// What was proven by each run, for an open task.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub proofs: Vec<ProofReport>,
+}
+
+/// A merge made by `land`. They are kept for the whole repository, because a task may be deleted by
+/// hand and its merges stay.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Landing {
+    pub task: String,
+    pub run: String,
+    /// The one that was proven.
+    pub commit: String,
+    pub merge: String,
+    pub branch: String,
+    pub landed_at: String,
+}
+
+/// A commit that `land` did not put in the branch of the main checkout.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UnprovenCommit {
+    pub commit: String,
+    pub subject: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct StatusOutput {
+    pub tasks: Vec<TaskOutput>,
+    pub unproven: Vec<UnprovenCommit>,
 }
 
 /// Where the logs of one repository are.
@@ -349,6 +379,7 @@ impl TaskRepo {
             file: found.file.clone(),
             private: found.private,
             commit,
+            landed: self.landed(&contract.task)?,
             proofs: if found.archived {
                 Vec::new()
             } else {
@@ -393,6 +424,135 @@ impl TaskRepo {
             String::from_utf8(raw).with_context(|| format!("{name} is not UTF-8"))?
         };
         ProjectConfig::parse(&name, &text).map(Some)
+    }
+
+    fn landings_file(&self) -> PathBuf {
+        // No task name starts with a dot
+        self.state_dir.join(".landed.json")
+    }
+
+    pub(crate) fn landings(&self) -> Result<Vec<Landing>> {
+        let file = self.landings_file();
+        if !exists_without_links(&self.state_dir, &file)? {
+            return Ok(Vec::new());
+        }
+        let raw = fs::read(&file).with_context(|| format!("failed to read {}", file.display()))?;
+        serde_json::from_slice(&raw).with_context(|| format!("failed to parse {}", file.display()))
+    }
+
+    /// The lock of the logs must be held.
+    pub(crate) fn add_landing(&self, landing: &Landing) -> Result<()> {
+        let mut landings = self.landings()?;
+        if !landings.iter().any(|known| known.merge == landing.merge) {
+            landings.push(landing.clone());
+            write_file_atomic_0600(
+                &self.landings_file(),
+                &serde_json::to_vec_pretty(&landings)?,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn is_in_head(&self, commit: &str) -> bool {
+        git_stdout(&self.root, &["merge-base", "--is-ancestor", commit, "HEAD"]).is_ok()
+    }
+
+    fn landed(&self, task: &str) -> Result<Vec<Landing>> {
+        let mut landings = self.landings()?;
+        // One whose proof is gone is of an older task with this name
+        landings.retain(|landing| {
+            landing.task == task
+                && proof::proof_file(&self.proof_dir(task, &landing.run)).exists()
+                && self.is_in_head(&landing.merge)
+        });
+        Ok(landings)
+    }
+
+    /// What reached the branch of the main checkout by another way than `land` since the project
+    /// joined, newest first. Commits of logs do not count, and neither does what was already
+    /// pushed, which the user approved.
+    pub(crate) fn unproven(&self) -> Result<Vec<UnprovenCommit>> {
+        if resolve_commit(&self.root, "HEAD").is_err() {
+            return Ok(Vec::new());
+        }
+        // Only what each commit or merge changed in this branch
+        let log = |args: &[&str]| -> Result<String> {
+            let mut all = vec![
+                "log",
+                "--first-parent",
+                "--no-patch",
+                "--no-follow",
+                "--no-show-signature",
+                "--no-color",
+            ];
+            all.extend(args);
+            let out = git_stdout(&self.root, &all)?;
+            Ok(String::from_utf8_lossy(&out).into_owned())
+        };
+        let joined = log(&[
+            "--diff-filter=A",
+            "--format=%H",
+            "HEAD",
+            "--",
+            "galaxy/config.toml",
+        ])?;
+        let Some(joined) = joined.lines().last() else {
+            return Ok(Vec::new());
+        };
+        let pushed = resolve_commit(&self.root, "@{upstream}").ok();
+        let mut args = vec!["--format=%H %s", "HEAD", "--not", joined];
+        args.extend(pushed.as_deref());
+        args.extend([
+            "--",
+            ".",
+            ":(exclude)galaxy/tasks",
+            ":(exclude)galaxy/archive",
+        ]);
+        let landings = self.landings()?;
+        Ok(log(&args)?
+            .lines()
+            .filter_map(|line| line.split_once(' '))
+            .filter(|(commit, _)| !landings.iter().any(|landing| landing.merge == *commit))
+            .map(|(commit, subject)| UnprovenCommit {
+                commit: commit.to_string(),
+                subject: subject.to_string(),
+            })
+            .collect())
+    }
+
+    /// Writes in the log of `task` that a run landed, and commits it. The lock must be held.
+    pub(crate) fn log_landing(&self, landing: &Landing) -> Result<Option<String>> {
+        let task = &landing.task;
+        let found = self.find_open(task)?;
+        let (text, _) = read_log(&found.file)?;
+        let entry = format!(
+            "landed run `{}`, commit `{}`, in `{}` as `{}`: the checks passed again on the merge",
+            landing.run,
+            proof::short(&landing.commit),
+            landing.branch,
+            proof::short(&landing.merge)
+        );
+        if text.contains(&entry) {
+            return Ok(None);
+        }
+        let reports = self.reports(task, found.private)?;
+        let updated = add_log_entry(
+            &fill_proof(&text, &proof::render_section(&reports)),
+            &landing.landed_at,
+            &entry,
+        );
+        write_log(&found.file, &updated)?;
+        if found.private {
+            return Ok(None);
+        }
+        let message = format!("docs(galaxy): record the landing of {}", landing.run);
+        match self.commit(&[&found.file], &message) {
+            Ok(commit) => Ok(Some(commit)),
+            Err(err) => {
+                write_log(&found.file, &text)?;
+                Err(err)
+            }
+        }
     }
 
     pub(crate) fn proofs_dir(&self, task: &str) -> PathBuf {
@@ -482,7 +642,7 @@ impl TaskRepo {
         };
         let branch = format!("refs/heads/{}", proof.branch);
         // A branch that is gone was landed or thrown away: it has no newer commits
-        let commit = crate::worktree::resolve_commit(&self.root, &branch).ok();
+        let commit = resolve_commit(&self.root, &branch).ok();
         Ok(Some(proof::evaluate(
             &approval.contract,
             &approval.accepted,
@@ -515,12 +675,12 @@ impl TaskRepo {
         Ok(reports)
     }
 
-    fn check_can_commit(&self) -> Result<()> {
+    pub(crate) fn check_can_commit(&self) -> Result<()> {
         git_stdout(&self.root, &["symbolic-ref", "--quiet", "HEAD"])
             .map(drop)
             .with_context(|| {
                 format!(
-                    "refusing to commit the log: {} is not on a branch",
+                    "refusing to commit in {}: it is not on a branch",
                     self.root.display()
                 )
             })
@@ -556,7 +716,7 @@ impl TaskRepo {
             let _ = git(&["reset", "--quiet"]);
             return Err(err);
         }
-        crate::worktree::resolve_commit(&self.root, "HEAD")
+        resolve_commit(&self.root, "HEAD")
     }
 }
 
@@ -800,8 +960,9 @@ fn accept_items(
     save_approval(repo, found, text, &approval, (&when, &entry), &message)
 }
 
-pub fn task_status(paths: &Paths, args: &TaskStatusArgs) -> Result<Vec<TaskOutput>> {
+pub fn task_status(paths: &Paths, args: &TaskStatusArgs) -> Result<StatusOutput> {
     let repo = TaskRepo::resolve(paths, &args.repo)?;
+    let unproven = repo.unproven()?;
     if let Some(name) = &args.name {
         validate_slug(name)?;
         let found = repo.find(name)?.with_context(|| {
@@ -810,7 +971,10 @@ pub fn task_status(paths: &Paths, args: &TaskStatusArgs) -> Result<Vec<TaskOutpu
                 repo.file(name, false, false).display()
             )
         })?;
-        return Ok(vec![repo.output(&found, None)?]);
+        return Ok(StatusOutput {
+            tasks: vec![repo.output(&found, None)?],
+            unproven,
+        });
     }
 
     let mut outputs = Vec::new();
@@ -841,7 +1005,10 @@ pub fn task_status(paths: &Paths, args: &TaskStatusArgs) -> Result<Vec<TaskOutpu
         }
     }
     outputs.sort_by(|a, b| a.contract.task.cmp(&b.contract.task));
-    Ok(outputs)
+    Ok(StatusOutput {
+        tasks: outputs,
+        unproven,
+    })
 }
 
 pub fn finish_task(paths: &Paths, args: &TaskDoneArgs) -> Result<TaskOutput> {
@@ -871,7 +1038,7 @@ pub fn finish_task(paths: &Paths, args: &TaskDoneArgs) -> Result<TaskOutput> {
     let updated = add_log_entry(
         &fill_proof(&text, &proof::render_section(&reports)),
         &utc_now_rfc3339(),
-        &describe_end(&contract, &reports),
+        &describe_end(&contract, &reports, &repo.landed(&args.name)?),
     );
     write_log(&target.file, &updated)?;
     fs::remove_file(&found.file)
@@ -915,13 +1082,23 @@ pub fn format_task(output: &TaskOutput) -> String {
     for slice in &contract.slices {
         let _ = writeln!(out, "  {}  covers {}", slice.id, slice.covers.join(", "));
     }
+    for landing in &output.landed {
+        let _ = writeln!(
+            out,
+            "  landed:  {}, commit {}, in {} as {}",
+            landing.run,
+            proof::short(&landing.commit),
+            landing.branch,
+            proof::short(&landing.merge)
+        );
+    }
     for report in &output.proofs {
         let _ = write!(out, "\n{}", proof::format_proof(report));
     }
     out
 }
 
-pub fn format_task_table(outputs: &[TaskOutput]) -> String {
+fn format_task_table(outputs: &[TaskOutput]) -> String {
     if outputs.is_empty() {
         return "No open tasks\n".to_string();
     }
@@ -934,6 +1111,35 @@ pub fn format_task_table(outputs: &[TaskOutput]) -> String {
             output.state.as_str(),
             describe_weight(&output.contract)
         );
+    }
+    out
+}
+
+/// `task status`: `one` shows the task in full instead of in a table.
+pub fn format_status(status: &StatusOutput, one: bool) -> String {
+    const SHOWN: usize = 10;
+    let mut out = if one {
+        status.tasks.iter().map(format_task).collect()
+    } else {
+        format_task_table(&status.tasks)
+    };
+    let unproven = &status.unproven;
+    if !unproven.is_empty() {
+        let _ = writeln!(
+            out,
+            "\nIn the branch of the main checkout without proof, and not pushed yet:"
+        );
+    }
+    for commit in unproven.iter().take(SHOWN) {
+        let _ = writeln!(
+            out,
+            "  {}  {}",
+            proof::short(&commit.commit),
+            commit.subject
+        );
+    }
+    if unproven.len() > SHOWN {
+        let _ = writeln!(out, "  and {} more", unproven.len() - SHOWN);
     }
     out
 }
@@ -1291,7 +1497,7 @@ fn fill_proof(text: &str, section: &str) -> String {
 }
 
 /// What the end of a log says about its criteria.
-fn describe_end(contract: &Contract, reports: &[ProofReport]) -> String {
+fn describe_end(contract: &Contract, reports: &[ProofReport], landed: &[Landing]) -> String {
     let proven = |id: &str| {
         reports
             .iter()
@@ -1304,7 +1510,7 @@ fn describe_end(contract: &Contract, reports: &[ProofReport]) -> String {
         .iter()
         .map(|criterion| criterion.id.as_str())
         .partition(|id| proven(id));
-    match (yes.is_empty(), no.is_empty()) {
+    let mut end = match (yes.is_empty(), no.is_empty()) {
         (true, _) => "archived. Nothing here was proven by vesapa-galaxy".to_string(),
         (false, true) => format!("archived. Passed in vesapa-galaxy: {}", yes.join(", ")),
         (false, false) => format!(
@@ -1312,7 +1518,15 @@ fn describe_end(contract: &Contract, reports: &[ProofReport]) -> String {
             yes.join(", "),
             no.join(", ")
         ),
+    };
+    if !landed.is_empty() {
+        let runs: Vec<String> = landed
+            .iter()
+            .map(|landing| format!("`{}` as `{}`", landing.run, proof::short(&landing.merge)))
+            .collect();
+        let _ = write!(end, ". Landed: {}", runs.join(", "));
     }
+    end
 }
 
 /// FNV-1a, because the hashes of the standard library may change between versions.

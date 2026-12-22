@@ -206,3 +206,10 @@ part of option 20A and was not answered separately).
   one that the user had not seen; a relative data folder reached the prompts as it was; and three breaks of the code that no test noticed.
 - **Known limits, round 2**: a run that reuses the name of an older one of the same task inherits its failed rounds; a slice with only `human` criteria that changes a risky path cannot be verified
   until its criteria change, and `spawn` says so.
+- **L12** (2026-12-22, approval to start P4): "Si, vamos con la fase 4".
+- **D8**, `land` always makes a merge commit, and moves the branch that is checked out in the main checkout, whatever its name.
+- **D9**, what `task status` calls unproven: commits since the project joined that `land` did not make, except logs and what was already pushed, because each push is approved by the user. A change of
+  `galaxy/config.toml` is in the list, which makes visible a known limit of P2.
+- **D10**, `task status --json` gives an object with `tasks` and `unproven` instead of a list. Nobody used it yet.
+- **Known limits of P4**: the merge does not run the hooks `pre-merge-commit` and `commit-msg`; a rebase after landing makes it look unproven; it needs Git 2.38; and a verifier judges the work of the run,
+  not the result of the merge, where only the commands run again.

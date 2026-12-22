@@ -17,6 +17,7 @@ The examples use invented names. In the JSON outputs, the paths are shortened: `
 | [`close`](#close) | Ends a run and cleans up |
 | [`task`](#task) | Keeps the log of a request: `new`, `approve`, `status`, `done` |
 | [`check`](#check) | Proves what a run did, on its commit and in a clean copy |
+| [`land`](#land) | Merges a proven run, if the merge passes the checks too |
 | [`map`](#map) | Opens the live map |
 | [`accounts`](#accounts) | Manages `agy` accounts: `add`, `list`, `usage`, `remove` |
 
@@ -443,7 +444,7 @@ Closed 'login-flow' at 2026-12-17T19:32:51Z
 Keeps the log of a request in its repository, in `galaxy/tasks/<name>.md`: what was asked, what has to be true, and what was decided. It always
 uses the main checkout, also when it is called from a worktree, so closing a worktree cannot lose it. Runs may only use `status`.
 
-This part only keeps the log. [`check`](#check) runs the commands of the criteria. Nothing stops a merge yet.
+This part only keeps the log. [`check`](#check) runs the commands of the criteria, and [`land`](#land) merges what is proven.
 
 ```sh
 vesapa-galaxy task new login-flow --size medium --risk security --request "I want the session to expire every day"
@@ -469,7 +470,7 @@ vesapa-galaxy task done login-flow
 | `--private` | `new`: keeps the log in `~/.config/vesapa-galaxy/tasks/`, for repositories that are not yours. It is not committed |
 | `--run <slug> --accept <id>` | `approve`: approves what the last check of that run left waiting for the user, such as `E1`, `C3`, `V1` or `R1`. `--accept` can be repeated. Needs `--quote` |
 | `--quote <text>` | `approve`: the answer of the user. Required for medium, large or risky tasks, and for any change after the first approval |
-| `--json` | JSON output. In `status`, a list |
+| `--json` | JSON output. In `status`, an object with `tasks` and `unproven` |
 | `--hc-bin <bin>` | `new`, `approve` and `done`: another program for `hc` |
 
 A task is `draft` until it is approved, `approved`, `changed` if its criteria, slices, size or risks are not the approved ones, or `archived`. The text
@@ -478,7 +479,11 @@ below the criteria can change at any time. Each commit takes only the log, on th
 `vesapa-galaxy` cannot know if a quote is true: Central writes it. It stays in the log, where you can read it. **Do not write secrets in a log**: it is
 committed with the project.
 
-`task status <NAME>` also shows what was proven by each run, and if it is still valid. `task done` writes it in the section `## Proof`.
+`task status <NAME>` also shows what was proven by each run, if it is still valid, and what landed. `task done` writes it in the section `## Proof`.
+
+**What reached the branch without proof.** `task status` also lists the commits in the branch of the main checkout that `land` did not put there: a merge by hand, a commit of yours, or a change of
+`galaxy/config.toml`. It looks from the commit that added that file. It leaves out the commits of the logs, and what is already in the upstream of the branch, because every push is approved by the user. It is only a
+warning. A rebase after landing gives the commits another number, so they appear in the list.
 
 ## check
 
@@ -569,6 +574,35 @@ run = "npm test"
 **Keep only what the tools rebuild by themselves**, such as `target/`: something old that stays could make a test pass.
 
 The commands run with `sh`, as you, with your permissions. They are not in a sandbox.
+
+## land
+
+Merges the branch of a run in the branch of the main checkout, and only if it is proven. Runs may not use it, and there is no option to skip a proof.
+
+```sh
+vesapa-galaxy land login-flow
+```
+
+1. It needs a `proven` check of the last commit of the run. It reads the verdicts that are ready, but does not repeat the check.
+2. It makes the merge as a commit that is in no branch, without touching your files. If there is a conflict, it says in which files, and nothing changes.
+3. It runs the commands of the criteria and of the project **on that merge**, in the clean copy that `check` uses. Two changes that are fine apart can break each other.
+4. If they pass, it moves the branch to that exact commit, and writes and commits the log. If they fail, the branch stays where it was.
+
+| Option | Meaning |
+|---|---|
+| `--task-ref <task>[#<slice>]` | Only needed if the run was started without a task |
+| `--json` | JSON output |
+| `--hc-bin <bin>` | Another program for `hc` |
+
+It ends with code 0 only if the run landed. **It never pushes.** It uses the branch that is checked out in the main checkout, whatever its name, and says which one it is.
+
+- **Your uncommitted files stay as they are**, staged or not. If the merge needs to write one of them, also one that Git ignores, it refuses. Move it and run `land` again: the checks that passed are not repeated.
+- **If something moves while the checks run**, such as the branch, the run or the criteria, nothing is merged. Run it again.
+- **A command that failed on a merge of the same work** has to pass twice in a row the next time.
+- **If only the log could not be written**, for example because of a hook, the merge stays and it says so. Run `land` again to write it.
+- With `commit.gpgSign`, the merge is signed. The hooks `pre-merge-commit` and `commit-msg` do not run for it; `post-merge` and the ones of the commit of the log do.
+
+It needs Git 2.38 or newer.
 
 ## map
 

@@ -4,13 +4,16 @@
 use crate::changes::{self, Expected};
 use crate::guard;
 use crate::paths::{Paths, validate_slug};
-use crate::proof::{CommandResult, OldOutcome, OldResult, Proof, ProofReport, covered};
+use crate::proof::{
+    CommandResult, OldOutcome, OldResult, ProjectConfig, Proof, ProofReport, covered,
+};
 use crate::review::{self, Approved};
-use crate::spawn::{ensure_private_dir, utc_now_rfc3339, write_file_atomic_0600};
-use crate::tasks::{TaskRepo, fnv1a, refuse_runs};
+use crate::spawn::{RunMeta, ensure_private_dir, utc_now_rfc3339, write_file_atomic_0600};
+use crate::tasks::{Contract, Slice, TaskRepo, fnv1a, refuse_runs};
 use crate::worktree::{self, git_stdout, resolve_commit};
 use anyhow::{Context, Result, bail};
 use clap::Args;
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write as _};
@@ -37,52 +40,107 @@ pub struct CheckArgs {
     pub hc_bin: String,
 }
 
+/// A run, its task and how its project is checked, as they are now.
+pub(crate) struct Subject {
+    pub repo: TaskRepo,
+    pub meta: RunMeta,
+    pub task: String,
+    pub approved: Approved,
+    pub config: ProjectConfig,
+    /// Where its branch is.
+    pub commit: String,
+}
+
+impl Subject {
+    /// `given` is the task, for a run that was started without one.
+    pub(crate) fn load(
+        paths: &Paths,
+        slug: &str,
+        given: Option<&str>,
+        action: &str,
+    ) -> Result<Self> {
+        let meta = guard::load_run_meta(paths, &paths.run_dir(slug)?)?
+            .with_context(|| format!("run '{slug}' not found"))?;
+        if let Some(machine) = &meta.machine {
+            bail!("cannot {action} '{slug}': it works on another machine ({machine})");
+        }
+        if let Some(target) = &meta.reviews {
+            bail!("'{slug}' is a verifier: {action} '{target}', the run it reviews");
+        }
+
+        let repo = TaskRepo::resolve(paths, &meta.repo_root)?;
+        let task_ref = match (given, meta.task_ref.as_deref()) {
+            (Some(given), Some(known)) if given != known => {
+                bail!("'{slug}' was started for '{known}', not for '{given}'")
+            }
+            (given, known) => given.or(known).with_context(|| {
+                format!("'{slug}' was started without a task: pass --task-ref <task>[#<slice>]")
+            })?,
+        };
+        let (task, slice) = review::split_ref(task_ref);
+        let task = task.to_string();
+        let approved = repo
+            .approved(&task, slice)
+            .with_context(|| format!("cannot {action} against '{task_ref}'"))?;
+        let private = approved.private;
+        let config = repo.config(private)?.with_context(|| {
+            format!(
+                "{} is missing: it says how the project is checked{}",
+                repo.config_name(private),
+                if private {
+                    ""
+                } else {
+                    ", and it has to be committed in the main checkout"
+                }
+            )
+        })?;
+        let commit = resolve_commit(repo.root(), &format!("refs/heads/{}", meta.branch))
+            .with_context(|| format!("the branch of '{slug}' cannot be read: {}", meta.branch))?;
+        Ok(Self {
+            repo,
+            meta,
+            task,
+            approved,
+            config,
+            commit,
+        })
+    }
+}
+
+/// The commands of the criteria of `slices` and of the project, each one once.
+pub(crate) fn commands_of(
+    contract: &Contract,
+    slices: &[Slice],
+    config: &ProjectConfig,
+) -> Vec<String> {
+    let mut seen = HashSet::new();
+    covered(contract, slices)
+        .filter_map(|criterion| criterion.run.as_ref())
+        .chain(config.checks.iter().map(|check| &check.run))
+        .filter(|run| seen.insert(run.as_str()))
+        .cloned()
+        .collect()
+}
+
 pub fn check_run(paths: &Paths, args: &CheckArgs) -> Result<ProofReport> {
     let slug = &args.slug;
     validate_slug(slug)?;
     refuse_runs(&args.hc_bin, "check a run")?;
-    let meta = guard::load_run_meta(paths, &paths.run_dir(slug)?)?
-        .with_context(|| format!("run '{slug}' not found"))?;
-    if let Some(machine) = &meta.machine {
-        bail!("cannot check '{slug}': it works on another machine ({machine})");
-    }
-    if let Some(target) = &meta.reviews {
-        bail!("'{slug}' is a verifier: check '{target}', the run it reviews");
-    }
-
-    let repo = TaskRepo::resolve(paths, &meta.repo_root)?;
-    let task_ref = match (&args.task_ref, &meta.task_ref) {
-        (Some(given), Some(known)) if given != known => {
-            bail!("'{slug}' was started for '{known}', not for '{given}'")
-        }
-        (given, known) => given.as_ref().or(known.as_ref()).with_context(|| {
-            format!("'{slug}' was started without a task: pass --task-ref <task>[#<slice>]")
-        })?,
-    };
-    let (task, slice) = review::split_ref(task_ref);
-    let Approved {
-        private,
-        contract,
-        slices,
-        ..
-    } = repo
-        .approved(task, slice)
-        .with_context(|| format!("cannot check against '{task_ref}'"))?;
-    let config = repo.config(private)?.with_context(|| {
-        format!(
-            "{} is missing: it says how the project is checked{}",
-            repo.config_name(private),
-            if private {
-                ""
-            } else {
-                ", and it has to be committed in the main checkout"
-            }
-        )
-    })?;
-
-    let branch = format!("refs/heads/{}", meta.branch);
-    let commit = resolve_commit(repo.root(), &branch)
-        .with_context(|| format!("the branch of '{slug}' cannot be read: {}", meta.branch))?;
+    let Subject {
+        repo,
+        meta,
+        task,
+        approved:
+            Approved {
+                private,
+                contract,
+                slices,
+                ..
+            },
+        config,
+        commit,
+    } = Subject::load(paths, slug, args.task_ref.as_deref(), "check")?;
+    let task = task.as_str();
     let base = git_stdout(repo.root(), &["merge-base", "HEAD", &commit])
         .context("the branch of the run and the main checkout have nothing in common")?;
     let base = String::from_utf8_lossy(&base).trim().to_string();
@@ -149,66 +207,37 @@ pub fn check_run(paths: &Paths, args: &CheckArgs) -> Result<ProofReport> {
         old_code,
     };
 
-    let mut commands: Vec<&str> = covered(&contract, &proof.slices)
-        .filter_map(|criterion| criterion.run.as_deref())
-        .chain(proof.config.checks.iter().map(|check| check.run.as_str()))
-        .collect();
-    let mut seen = std::collections::HashSet::new();
-    commands.retain(|run| seen.insert(*run));
-    let commands: Vec<String> = commands.into_iter().map(str::to_string).collect();
+    let commands = commands_of(&contract, &proof.slices, &proof.config);
     let before: Vec<String> = covered(&contract, &proof.slices)
         .filter(|criterion| criterion.fails_before)
         .filter_map(|criterion| criterion.run.clone())
         .collect();
 
-    let runner = Runner {
-        checkout: &checkout,
-        folder: &folder,
-        setup: proof.config.setup.clone(),
-        keep: proof.config.keep.clone(),
-        limit: Duration::from_secs(proof.config.time_limit_minutes * 60),
-    };
-    // Saved after each command, so that a check that is cut short does not hide a failure
+    let runner = Runner::new(&checkout, &folder, &proof.config);
     let save = |proof: &Proof| -> Result<()> {
         let _lock = repo.lock(paths)?;
         repo.save_proof(task, proof)
     };
-    let passed = |proof: &Proof, run: &str| proof.results.iter().any(|r| r.run == run && r.passed);
-
-    let pending: Vec<&String> = commands.iter().filter(|run| !passed(&proof, run)).collect();
-    let mut can_run = true;
-    if !pending.is_empty() {
-        checkout.place(&proof.commit, None, Some(&runner.keep))?;
-        proof.setup = runner.setup("setup")?;
-        can_run = proof.setup.as_ref().is_none_or(|setup| setup.passed);
-    }
-    save(&proof)?;
-    for run in pending.into_iter().filter(|_| can_run) {
-        let known = proof.results.iter().position(|result| result.run == *run);
-        // Kept only for this commit, so it failed on it
-        let unsteady = known.is_some();
-        let mut result = None;
-        for pass in 0..if unsteady { 2 } else { 1 } {
-            checkout.place(&proof.commit, None, None)?;
-            let ended = runner.run(run, "run", pass > 0)?;
-            let stop = !ended.passed;
-            result = Some(CommandResult { unsteady, ..ended });
-            if stop {
-                break;
-            }
-        }
-        let result = result.context("a command was not run")?;
-        match known {
-            Some(at) => proof.results[at] = result,
-            None => proof.results.push(result),
-        }
-        save(&proof)?;
-    }
+    let mut results = std::mem::take(&mut proof.results);
+    proof.setup = runner.run_pending(
+        &proof.commit,
+        &commands,
+        ("setup", "run"),
+        &mut results,
+        |setup, results| {
+            save(&Proof {
+                setup: setup.cloned(),
+                results: results.to_vec(),
+                ..proof.clone()
+            })
+        },
+    )?;
+    proof.results = results;
 
     let pending: Vec<String> = before
         .into_iter()
         .filter(|run| {
-            passed(&proof, run)
+            has_passed(&proof.results, run)
                 && !proof
                     .old_code
                     .iter()
@@ -235,7 +264,11 @@ pub fn check_run(paths: &Paths, args: &CheckArgs) -> Result<ProofReport> {
         .with_context(|| format!("the approval of '{task}' disappeared during the check"))
 }
 
-struct Runner<'a> {
+pub(crate) fn has_passed(results: &[CommandResult], run: &str) -> bool {
+    results.iter().any(|r| r.run == run && r.passed)
+}
+
+pub(crate) struct Runner<'a> {
     checkout: &'a Checkout,
     folder: &'a Path,
     setup: Option<String>,
@@ -243,7 +276,66 @@ struct Runner<'a> {
     limit: Duration,
 }
 
-impl Runner<'_> {
+impl<'a> Runner<'a> {
+    /// `folder` is where the outputs go.
+    pub(crate) fn new(checkout: &'a Checkout, folder: &'a Path, config: &ProjectConfig) -> Self {
+        Self {
+            checkout,
+            folder,
+            setup: config.setup.clone(),
+            keep: config.keep.clone(),
+            limit: Duration::from_secs(config.time_limit_minutes * 60),
+        }
+    }
+
+    /// Runs on `commit` the `commands` that have not passed in `results`, and gives how the setup
+    /// ended if it had to run. One that is there and did not pass has to pass twice in a row.
+    /// `names` are the ones of the output files of the setup and of the commands. `save` is called
+    /// after each command, so that being cut short does not hide a failure.
+    pub(crate) fn run_pending(
+        &self,
+        commit: &str,
+        commands: &[String],
+        names: (&str, &str),
+        results: &mut Vec<CommandResult>,
+        save: impl Fn(Option<&CommandResult>, &[CommandResult]) -> Result<()>,
+    ) -> Result<Option<CommandResult>> {
+        let pending: Vec<&String> = commands
+            .iter()
+            .filter(|run| !has_passed(results, run))
+            .collect();
+        let mut setup = None;
+        if !pending.is_empty() {
+            self.checkout.place(commit, None, Some(&self.keep))?;
+            setup = self.setup(names.0)?;
+        }
+        save(setup.as_ref(), results)?;
+        if setup.as_ref().is_some_and(|setup| !setup.passed) {
+            return Ok(setup);
+        }
+        for run in pending {
+            let known = results.iter().position(|result| result.run == *run);
+            let unsteady = known.is_some();
+            let mut result = None;
+            for pass in 0..if unsteady { 2 } else { 1 } {
+                self.checkout.place(commit, None, None)?;
+                let ended = self.run(run, names.1, pass > 0)?;
+                let stop = !ended.passed;
+                result = Some(CommandResult { unsteady, ..ended });
+                if stop {
+                    break;
+                }
+            }
+            let result = result.context("a command was not run")?;
+            match known {
+                Some(at) => results[at] = result,
+                None => results.push(result),
+            }
+            save(setup.as_ref(), results)?;
+        }
+        Ok(setup)
+    }
+
     /// Runs `command` in the checkout, with its output in a private file.
     fn run(&self, command: &str, prefix: &str, append: bool) -> Result<CommandResult> {
         let name = format!("{prefix}-{:016x}.log", fnv1a(Path::new(command)));
@@ -456,7 +548,7 @@ fn names_test(command: &str) -> bool {
 /// command run in it cannot move the branches of the user. The clone reads the objects of the
 /// user's repository from where they are: hard links to them, as `git clone` makes, would let a
 /// `chmod -R` in here reach them.
-struct Checkout {
+pub(crate) struct Checkout {
     dir: PathBuf,
     /// The repository of the user.
     root: PathBuf,
@@ -466,7 +558,7 @@ struct Checkout {
 }
 
 impl Checkout {
-    fn lock(paths: &Paths, key: &str, root: &Path) -> Result<Self> {
+    pub(crate) fn lock(paths: &Paths, key: &str, root: &Path) -> Result<Self> {
         let folder = paths.checks_dir().join(key);
         fs::create_dir_all(&paths.data_dir)
             .with_context(|| format!("failed to create {}", paths.data_dir.display()))?;
