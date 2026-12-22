@@ -137,7 +137,7 @@ flowchart LR
 
 A line of `hc events` does not refresh at once: the server waits until `hc` has been quiet for 250 ms (2 seconds at most), so a
 burst of changes gives one refresh. A refresh reads only what changed since the one before: each `meta.json`, whether each
-report has text and Central's last order are kept with the date and size of their file. The report of a closed run is never
+report has text and Central's last order are kept with the dates and size of their file. The report of a closed run is never
 read, and a report is read only up to its first character that is not blank.
 
 The page always receives a **complete state**, never a difference. It compares it with the one before. So a lost message does not matter: the next one

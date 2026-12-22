@@ -2183,3 +2183,41 @@ fn test_map_json_keeps_a_worker_with_its_leader_after_the_leader_terminal_is_rem
         assert_eq!(kid["central"], lead["central"], "{name}");
     }
 }
+
+fn one_worker_hc(tmp: &Path) -> PathBuf {
+    write_executable(
+        tmp,
+        "stub-hc-one",
+        "#!/usr/bin/env sh\nprintf '%s\\n' '{\"seq\":1,\"terminals\":[{\"address\":\"t11\",\"name\":\"kid\",\"labels\":{\"galaxy\":\"1\",\"slug\":\"kid\",\"repo\":\"atlas-api\",\"role\":\"worker\"},\"state\":\"live\",\"status\":{\"app\":\"antigravity\",\"state\":\"idle\"},\"turn\":1}]}'\nexec sleep 60\n",
+    )
+}
+
+#[test]
+fn test_map_reads_again_a_report_rewritten_with_the_same_length_and_its_old_date() {
+    let tmp = TempDir::new().unwrap();
+    let hc = one_worker_hc(tmp.path());
+    let run = tmp.path().join("data/runs/kid");
+    fs::create_dir_all(&run).unwrap();
+    let report = run.join("report.md");
+    fs::write(&report, "done").unwrap();
+    let (port, pid, token) = start_server(tmp.path(), &hc, &[("VESAPA_GALAXY_MAP_POLL_MS", "200")]);
+    let _guard = PidCleanupGuard { pid };
+    let (_resp, cookie) = exchange_token_for_cookie(port, &token);
+    let mut sse = connect_sse(port, &cookie);
+    let mut next_state = || {
+        while let Some((event, data)) = read_sse_frame(&mut sse, Duration::from_secs(3)) {
+            if event == "state" {
+                let state: Value = serde_json::from_str(&data).unwrap();
+                return state["workers"][0]["state"].as_str().map(str::to_string);
+            }
+        }
+        None
+    };
+    assert_eq!(next_state().as_deref(), Some("review"));
+
+    let old = fs::metadata(&report).unwrap().modified().unwrap();
+    let mut file = fs::OpenOptions::new().write(true).open(&report).unwrap();
+    file.write_all(b"    ").unwrap();
+    file.set_modified(old).unwrap();
+    assert_eq!(next_state().as_deref(), Some("stopped"));
+}

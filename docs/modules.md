@@ -253,7 +253,7 @@ folder, and symbolic links.
 
 ### map/memo.rs
 
-**Owns** what a refresh of the map keeps from the one before. `Stamp` is the version of a file (date, size and inode), and `Memo` keeps the result of reading each file with the stamp it was read at, so an unchanged file is not read again. `Memo::turn` starts a new refresh and forgets the files that the last one did not ask for. `ReadStats` counts the files opened and the bytes read, for the tests.
+**Owns** what a refresh of the map keeps from the one before. `Stamp` is the version of a file (dates of writing and of last change, size and inode), and `Memo` keeps the result of reading each file with the stamp it was read at, so an unchanged file is not read again. `Memo::turn` starts a new refresh and forgets the files that the last one did not ask for. `ReadStats` counts the files opened and the bytes read, for the tests.
 
 **Tests:** in `map/mod.rs` and `map/order.rs`, which count what each refresh reads.
 
