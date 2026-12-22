@@ -1892,3 +1892,78 @@ exec sleep 60
         "a burst of 15 lines in 750 ms gave {refreshes} refreshes"
     );
 }
+
+#[test]
+fn test_map_starts_at_once_on_the_same_port_while_the_old_server_waits_for_a_slow_hc() {
+    let tmp = TempDir::new().unwrap();
+    let slow = tmp.path().join("slow");
+    let hc = write_executable(
+        tmp.path(),
+        "stub-hc-slow",
+        &format!(
+            "#!/usr/bin/env sh\n[ -e '{}' ] && sleep 3\nprintf '%s\\n' '{{\"seq\":1,\"terminals\":[]}}'\nexec sleep 60\n",
+            slow.display()
+        ),
+    );
+    let (port, old_pid, _token) = start_server(
+        tmp.path(),
+        &hc,
+        &[
+            ("VESAPA_GALAXY_MAP_STARTUP_MS", "2000"),
+            ("VESAPA_GALAXY_MAP_POLL_MS", "200"),
+        ],
+    );
+    let _old = PidCleanupGuard { pid: old_pid };
+    fs::write(&slow, "").unwrap();
+    // Its idle time is over, and its last refresh still waits for `hc`.
+    thread::sleep(Duration::from_millis(2300));
+    fs::remove_file(&slow).unwrap();
+    assert!(proc_alive(old_pid), "the old server ended too early");
+
+    let started = Instant::now();
+    let mut again = map_cmd(tmp.path(), &hc);
+    again.arg("--port").arg(port.to_string()).arg("--no-open");
+    let out = run_output(again);
+    let took = started.elapsed();
+    assert!(
+        out.status.success(),
+        "map failed while the old server was ending:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let record = read_server_record(tmp.path());
+    let new_pid = record["pid"].as_u64().unwrap() as u32;
+    let _new = PidCleanupGuard { pid: new_pid };
+    assert_ne!(new_pid, old_pid);
+    assert_eq!(record["port"], port);
+    assert!(took < Duration::from_secs(2), "map took {took:?}");
+    assert!(proc_alive(old_pid), "the old server did not overlap");
+
+    // The old one ends later and leaves the record of the new one alone.
+    assert!(wait_until(Duration::from_secs(8), || !proc_alive(old_pid)));
+    assert_eq!(read_server_record(tmp.path()), record);
+    let (resp, _) = exchange_token_for_cookie(port, record["token"].as_str().unwrap());
+    assert!(resp.starts_with("HTTP/1.1 302 "), "{resp}");
+}
+
+#[test]
+fn test_map_server_leaves_the_record_of_another_server_alone_when_it_ends() {
+    let tmp = TempDir::new().unwrap();
+    let hc = quiet_hc(tmp.path());
+    let (_port, pid, _token) = start_server(tmp.path(), &hc, &[]);
+    let _guard = PidCleanupGuard { pid };
+    let mut record = read_server_record(tmp.path());
+    record["pid"] = Value::from(pid + 1);
+    fs::write(tmp.path().join("data/map-server.json"), record.to_string()).unwrap();
+
+    terminate(pid);
+    assert!(wait_until(Duration::from_secs(4), || !proc_alive(pid)));
+    assert_eq!(read_server_record(tmp.path()), record);
+}
+
+fn terminate(pid: u32) {
+    let status = Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+}

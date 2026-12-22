@@ -200,6 +200,10 @@ once that a window closed, without waiting for the next write to fail. Each time
 token is opened, or `vesapa-galaxy map` finds the server and reuses it), the clock starts again, so the new window always has
 the whole time to connect.
 
+When it ends, it first closes its port and lets go of `map-server.json`, and only then waits for its threads, which a slow `hc` can hold for some
+seconds. So `vesapa-galaxy map` works at any moment: if the old server is ending, a new one starts at once on the same port. A connection that
+the old one had not answered yet is cut, never answered by a server that is about to end.
+
 **It has few routes:**
 
 | Route | What it does |

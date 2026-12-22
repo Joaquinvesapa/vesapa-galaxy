@@ -410,7 +410,7 @@ pub fn serve_map(paths: &Paths, args: &MapArgs) -> Result<()> {
         write_startup_error(&err_path, &format!("{err}"));
         return Err(err);
     }
-    let _record_guard = RuntimeFileGuard {
+    let record_guard = RuntimeFileGuard {
         path: record_path,
         pid: my_pid,
     };
@@ -455,15 +455,17 @@ pub fn serve_map(paths: &Paths, args: &MapArgs) -> Result<()> {
 
     // Main accept & lifecycle loop.
     loop {
-        if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
-            break;
-        }
-
-        if is_idle_for_good(
-            &ctx.shared.lock().unwrap_or_else(|e| e.into_inner()),
-            &timings,
-        ) {
-            break;
+        {
+            let mut st = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
+            if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) || is_idle_for_good(&st, &timings) {
+                // Decided and closed under one lock: whoever learns that this server is ending
+                // finds the port free. Connections still in the queue of the kernel are reset, so
+                // a `vesapa-galaxy map` among them starts a new server.
+                st.shutdown = true;
+                drop(listener);
+                ctx.shared_cv.notify_all();
+                break;
+            }
         }
 
         match listener.accept() {
@@ -491,12 +493,11 @@ pub fn serve_map(paths: &Paths, args: &MapArgs) -> Result<()> {
         }
     }
 
-    // Graceful shutdown: wake SSE clients, wake refresher, kill `hc events`, join background threads.
-    {
-        let mut st = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
-        st.shutdown = true;
-        ctx.shared_cv.notify_all();
-    }
+    // From here on a new server can take the port, so let go of the record now: the threads below
+    // may wait seconds for a slow `hc`, and by then the record can be the one of that server.
+    drop(record_guard);
+
+    // Graceful shutdown: wake refresher, kill `hc events`, join background threads.
     {
         let (ref lock, ref cv) = *refresh_pair;
         let mut sig = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -748,7 +749,14 @@ fn run_state_refresher(
             break;
         }
 
-        match collect_map_state_cached(paths, hc, timings.hc_snapshot_timeout, &mut cache) {
+        let collected =
+            collect_map_state_cached(paths, hc, timings.hc_snapshot_timeout, &mut cache);
+        // Another server may own the file of names by now.
+        if is_shutdown(&ctx) {
+            break;
+        }
+
+        match collected {
             Ok(mut new_state) => {
                 names.apply(&mut new_state);
                 let Ok(new_json) = serde_json::to_string(&new_state) else {
@@ -897,6 +905,10 @@ fn handle_connection(mut stream: TcpStream, ctx: &Arc<ServerContext>) {
             {
                 // A window is on its way: give it the whole idle time to connect its stream.
                 let mut st = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
+                if st.shutdown {
+                    // No answer: `vesapa-galaxy map` must not reuse a server that is ending.
+                    return;
+                }
                 if st.active_clients == 0 {
                     st.last_disconnect = Some(Instant::now());
                 }
