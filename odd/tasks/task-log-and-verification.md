@@ -202,3 +202,7 @@ part of option 20A and was not answered separately).
 - **L10** (2026-12-22, independent verification of P3, round 1): all six points failed, each with a reproduction. Fixed, with a test for each: voiding a verdict erased its failures and serious
   findings, one approval of `R1` could serve two rounds, damaged metadata of one verifier lost the verdict of another, staged changes were not seen, a relative data folder, and a failed start that left
   the name taken. Three breaks of the code that no test noticed have a test now. Also: a verifier that has not answered blocks `proven`, and a task with a risk needs something to judge in each slice.
+- **L11** (2026-12-22, round 2): V1, V2, V4 and V5 pass, and no way to a false `proven` was found. Fixed, with tests: findings were numbered by the start of their verifier, so an approval could go to
+  one that the user had not seen; a relative data folder reached the prompts as it was; and three breaks of the code that no test noticed.
+- **Known limits, round 2**: a run that reuses the name of an older one of the same task inherits its failed rounds; a slice with only `human` criteria that changes a risky path cannot be verified
+  until its criteria change, and `spawn` says so.

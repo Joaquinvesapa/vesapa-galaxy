@@ -145,6 +145,10 @@ pub(crate) struct Review {
     pub criteria: Vec<Criterion>,
     before: Snapshot,
     pub outcome: Option<Outcome>,
+    /// Its place among the verdicts, by when they were read. The numbers of the findings follow
+    /// it: by the start, a late answer would give the number of one to another.
+    #[serde(default)]
+    pub read_order: Option<usize>,
 }
 
 impl Review {
@@ -434,6 +438,13 @@ pub(crate) fn collect(
             );
         }
     }
+    let mut last = reviews.iter().filter_map(|r| r.read_order).max();
+    for review in &mut reviews {
+        if review.read_order.is_none() && review.verdict().is_some() {
+            last = Some(last.map_or(0, |last| last + 1));
+            review.read_order = last;
+        }
+    }
     if reviews != before {
         repo.save_reviews(task, run, &reviews)?;
     }
@@ -578,6 +589,7 @@ impl ReviewPlan {
             criteria: self.criteria.clone(),
             before,
             outcome: None,
+            read_order: None,
         });
         self.repo.save_reviews(&self.task, run, &reviews)?;
         Ok(lock)
@@ -680,7 +692,9 @@ pub(crate) fn assign(
         .cloned()
         .collect();
     if criteria.is_empty() {
-        bail!("'{task_ref}' has nothing for a verifier: only the user can judge its criteria");
+        bail!(
+            "'{task_ref}' has nothing for a verifier: only the user can judge its criteria. Add one of kind \"review\" and ask the user to approve the change"
+        );
     }
     Ok(Some(Assignment {
         task_ref: task_ref.clone(),

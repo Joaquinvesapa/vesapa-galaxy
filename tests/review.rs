@@ -673,11 +673,89 @@ fn test_relative_data_folder() {
             .unwrap();
         String::from_utf8_lossy(&out.stdout).into_owned()
     };
-    assert!(state.exists());
-    env.verify("eye");
+    run(&env.spawn("eye", &["--reviews", "kid"]));
+    let file = state.join("runs/eye/verdict.json");
+    let prompt = env.prompt("eye");
+    assert!(
+        prompt.contains(&format!("`{}`", file.display())),
+        "{prompt}"
+    );
     env.answer("eye", ["pass", "pass"], json!([]));
     let closed = run(&["close", "eye"]);
     assert!(closed.contains("verdict:   given"), "{closed}");
+}
+
+fn finding(text: &str) -> Value {
+    json!([{"severity": "security", "text": text}])
+}
+
+#[test]
+fn test_late_finding_does_not_take_the_number_of_another() {
+    let env = Env::checked();
+    env.verify("eye-0");
+    env.verify("eye-1");
+    env.answer("eye-1", ["pass", "pass"], finding("seen"));
+    assert_eq!(item(&env.check(), "V1")["status"], "waits-for-user");
+    env.answer("eye-0", ["pass", "pass"], finding("not seen"));
+    env.ok(&["close", "eye-0"]);
+    env.accept("V1");
+    let report = env.check();
+    for (id, text, status) in [
+        ("V1", ": seen", "passed"),
+        ("V2", ": not seen", "waits-for-user"),
+    ] {
+        let item = item(&report, id);
+        assert!(item["text"].as_str().unwrap().ends_with(text), "{item}");
+        assert_eq!(item["status"], status);
+    }
+}
+
+#[test]
+fn test_finding_of_a_verdict_that_was_never_valid_is_kept() {
+    let env = Env::checked();
+    env.verify("eye");
+    fs::write(env.worktree("eye").join("new.sh"), "x\n").unwrap();
+    env.answer(
+        "eye",
+        ["pass", "pass"],
+        finding("The token is in the output"),
+    );
+    let report = env.check();
+    assert!(has_note(&report, "is void"), "{report:#}");
+    assert_eq!(item(&report, "V1")["status"], "waits-for-user");
+}
+
+#[test]
+fn test_worker_can_go_on_once_the_verdict_was_read() {
+    let env = Env::checked();
+    env.verify("eye");
+    env.answer("eye", ["pass", "fail"], json!([]));
+    assert_eq!(env.check()["state"], "failed");
+    fs::write(env.worktree("kid").join("app.sh"), "session=day # 2\n").unwrap();
+    let closed = env.ok(&["close", "eye"]);
+    assert!(closed.contains("verdict:   fail"), "{closed}");
+}
+
+#[test]
+fn test_record_of_an_older_verifier_does_not_take_a_new_verdict() {
+    let env = Env::checked();
+    env.verify("eye");
+    // It was closed by an older version, which did not read verdicts
+    let file = env.run_dir("eye").join("meta.json");
+    let mut meta: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    meta["closed_at"] = json!("2026-01-01T00:00:00Z");
+    fs::write(&file, meta.to_string()).unwrap();
+    fs::remove_file(env.root.path().join("hc/eye")).unwrap();
+    let worktree = env.worktree("eye");
+    env.git(&["worktree", "remove", worktree.to_str().unwrap()]);
+    env.git(&["branch", "-D", "orq/eye"]);
+    // The dates of the runs have seconds
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    env.verify("eye");
+    env.answer("eye", ["pass", "pass"], json!([]));
+    let report = env.check();
+    assert_eq!(report["state"], "proven", "{report:#}");
+    assert!(has_note(&report, "ended without a verdict"), "{report:#}");
 }
 
 #[test]

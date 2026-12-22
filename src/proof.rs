@@ -471,8 +471,9 @@ fn criterion_item(criterion: &Criterion, accepted: &[Accepted], proof: &Proof) -
 /// make it go away: the user decides about it.
 pub(crate) fn serious_remarks(reviews: &[Review]) -> impl Iterator<Item = (&Review, &Remark)> {
     let mut seen: Vec<&Remark> = Vec::new();
-    reviews
-        .iter()
+    let mut read: Vec<&Review> = reviews.iter().collect();
+    read.sort_by_key(|review| review.read_order);
+    read.into_iter()
         .filter_map(|review| Some((review, review.verdict()?)))
         .flat_map(|(review, verdict)| verdict.findings.iter().map(move |remark| (review, remark)))
         .filter(move |(_, remark)| {

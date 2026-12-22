@@ -44,10 +44,15 @@ impl Paths {
                 .join("vesapa-galaxy"),
         };
 
+        // Agents start in their own worktree, where a relative path would be another one
+        let absolute = |path: PathBuf| {
+            std::path::absolute(&path)
+                .with_context(|| format!("failed to find the folder {}", path.display()))
+        };
         Ok(Self {
             real_home,
-            config_dir,
-            data_dir,
+            config_dir: absolute(config_dir)?,
+            data_dir: absolute(data_dir)?,
         })
     }
 
