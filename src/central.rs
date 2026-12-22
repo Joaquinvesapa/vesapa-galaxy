@@ -63,7 +63,7 @@ pub struct CentralArgs {
     #[arg(long, env = "VESAPA_GALAXY_HERDR_APP_BIN", default_value = "herdr-app")]
     pub herdr_app_bin: String,
 
-    /// Print resolved launch plan without executing
+    /// Print resolved launch plan without executing or writing files
     #[arg(long)]
     pub dry_run: bool,
 
@@ -111,18 +111,28 @@ pub fn run_central(paths: &Paths, args: &CentralArgs) -> Result<CentralLaunchRes
     let cli_resume = validate_optional_non_empty("--resume", &args.resume)?;
     let cli_space = validate_optional_non_empty("--space", &args.space)?;
 
-    ensure_orchestrator_ready(paths, args.init)?;
+    let ready = ensure_orchestrator_ready(paths, args.init, args.dry_run)?;
 
     let config = brain::load_config(paths)?;
-    let brain_status = brain::brain_status(paths)?;
+    let mut brain_status = brain::brain_status(paths)?;
 
     let orchestrator_path = paths.orchestrator_md();
-    let orchestrator_md = fs::read_to_string(&orchestrator_path).with_context(|| {
-        format!(
-            "failed to read ORCHESTRATOR.md at {}",
-            orchestrator_path.display()
-        )
-    })?;
+    let orchestrator_md = match ready {
+        OrchestratorReady::OnDisk => fs::read_to_string(&orchestrator_path).with_context(|| {
+            format!(
+                "failed to read ORCHESTRATOR.md at {}",
+                orchestrator_path.display()
+            )
+        })?,
+        OrchestratorReady::WouldInit => {
+            let orchestrator_est_tokens = brain::estimate_tokens(brain::DEFAULT_ORCHESTRATOR_MD);
+            brain_status.has_orchestrator_md = true;
+            brain_status.orchestrator_bytes = brain::DEFAULT_ORCHESTRATOR_MD.len() as u64;
+            brain_status.orchestrator_est_tokens = orchestrator_est_tokens;
+            brain_status.total_est_tokens += orchestrator_est_tokens;
+            brain::DEFAULT_ORCHESTRATOR_MD.to_string()
+        }
+    };
 
     let system_prompt = render_central_system_prompt(paths, &orchestrator_md, &brain_status);
 
@@ -196,6 +206,12 @@ pub fn run_central(paths: &Paths, args: &CentralArgs) -> Result<CentralLaunchRes
     };
 
     if args.dry_run {
+        if matches!(ready, OrchestratorReady::WouldInit) {
+            eprintln!(
+                "Dry run: --init would create the brain at {}.",
+                paths.config_dir.display()
+            );
+        }
         return Ok(CentralLaunchResult {
             plan,
             dry_run: true,
@@ -326,19 +342,39 @@ pub fn format_central_result(res: &CentralLaunchResult) -> String {
     out
 }
 
-fn ensure_orchestrator_ready(paths: &Paths, auto_init: bool) -> Result<()> {
-    if let Ok(meta) = fs::symlink_metadata(&paths.config_dir) {
-        if meta.file_type().is_symlink() {
-            bail!(
-                "refusing to use symlinked config directory: {}",
-                paths.config_dir.display()
-            );
+enum OrchestratorReady {
+    OnDisk,
+    WouldInit,
+}
+
+fn ensure_orchestrator_ready(
+    paths: &Paths,
+    auto_init: bool,
+    dry_run: bool,
+) -> Result<OrchestratorReady> {
+    match fs::symlink_metadata(&paths.config_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!(
+                    "refusing to use symlinked config directory: {}",
+                    paths.config_dir.display()
+                );
+            }
+            if !meta.is_dir() {
+                bail!(
+                    "config path exists and is not a directory: {}",
+                    paths.config_dir.display()
+                );
+            }
         }
-        if !meta.is_dir() {
-            bail!(
-                "config path exists and is not a directory: {}",
-                paths.config_dir.display()
-            );
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!(
+                    "failed to inspect config directory {}",
+                    paths.config_dir.display()
+                )
+            });
         }
     }
 
@@ -357,12 +393,17 @@ fn ensure_orchestrator_ready(paths: &Paths, auto_init: bool) -> Result<()> {
                     orchestrator_path.display()
                 );
             }
-            Ok(())
+            Ok(OrchestratorReady::OnDisk)
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             if auto_init {
-                brain::init_brain(paths, false)?;
-                Ok(())
+                if dry_run {
+                    brain::check_init_targets(paths)?;
+                    Ok(OrchestratorReady::WouldInit)
+                } else {
+                    brain::init_brain(paths, false)?;
+                    Ok(OrchestratorReady::OnDisk)
+                }
             } else {
                 bail!(
                     "Central brain is not initialized: missing {}. Run `vesapa-galaxy brain init` or pass `--init`.",

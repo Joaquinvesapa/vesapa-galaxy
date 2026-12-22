@@ -127,7 +127,7 @@ vesapa-galaxy central --dry-run --json         # only shows what it would do
 | Option | Meaning |
 |---|---|
 | `--here` | Uses this terminal instead of a tab of `herdr-app` |
-| `--init` | Runs `brain init` if `ORCHESTRATOR.md` does not exist. Also with `--dry-run` |
+| `--init` | Runs `brain init` if `ORCHESTRATOR.md` does not exist (with `--dry-run`, previews the plan without writing anything) |
 | `--model <model>` | Model. Default: `[central].model` |
 | `--effort <level>` | Reasoning effort: `low`, `medium`, `high`, `xhigh` or `max`. Default: `[central].effort` |
 | `--autocompact <value>` | When to compact: `auto` or a number of tokens. Default: `[central].autocompact` |
@@ -136,7 +136,7 @@ vesapa-galaxy central --dry-run --json         # only shows what it would do
 | `--resume <session>` | Session of Claude Code to go on with |
 | `--claude-bin <bin>` | Program for Claude Code. Default: `claude` |
 | `--herdr-app-bin <bin>` | Program for `herdr-app`. Default: `herdr-app` |
-| `--dry-run` | Shows the plan without starting anything |
+| `--dry-run` | Shows the plan without starting or writing anything |
 | `--json` | JSON output. With `--here`, only together with `--dry-run` |
 
 The JSON has `mode` (`herdr-app` or `here`), `cwd`, `argv`, `herdr_payload`, `dry_run` and `launched`, plus `herdr_output` if `herdr-app` answered something. With `--here`, the
