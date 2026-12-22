@@ -88,6 +88,7 @@ It belongs to one computer and can hold credentials. It should never be publishe
 │       ├── meta.json            facts about the run
 │       ├── prompt.md            the exact prompt it received
 │       ├── report.md            written by the agent at the end
+│       ├── report.previous.md   previous report.md when a slug is reused
 │       ├── learnings.md         written by the agent, if it learned something
 │       └── tmp/                 scratch space of the agent
 ├── locks/

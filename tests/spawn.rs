@@ -3325,3 +3325,484 @@ exit 0
     let json_fb: Value = serde_json::from_slice(&out_fallback.stdout).expect("valid JSON");
     assert_eq!(json_fb["account"], "acct-free-a");
 }
+
+/// Stateful `hc` stub matching real `hc` output (`ls` omits `labels` and empty `name`; `get`
+/// returns `null` for empty fields). Controlled by flag files in `$FAKE_HC_STATE_DIR`:
+/// `err-run`, `garble-run`, `err-kill`.
+const STATEFUL_HC_SCRIPT: &str = r#"#!/usr/bin/env node
+const fs = require('fs');
+const dir = process.env.FAKE_HC_STATE_DIR;
+const [sub, ...args] = process.argv.slice(2);
+const at = (f) => `${dir}/${f}`;
+const has = (f) => fs.existsSync(at(f));
+const text = (f) => fs.readFileSync(at(f), 'utf8');
+const termsDir = at('terms');
+fs.mkdirSync(termsDir, { recursive: true });
+const file = (a) => `${termsDir}/${a}.json`;
+const all = () => fs.readdirSync(termsDir).map((f) => JSON.parse(fs.readFileSync(`${termsDir}/${f}`, 'utf8')));
+const save = (t) => fs.writeFileSync(file(t.address), JSON.stringify(t));
+const find = (target) => {
+  const found = all().filter((t) => t.address === target || t.name === target);
+  const t = found.find((t) => t.state === 'live') || found[0];
+  if (t) return t;
+  process.stderr.write(JSON.stringify({ error: { kind: 'not_found', message: `no terminal "${target}"` } }) + '\n');
+  process.exit(3);
+};
+const option = (name) => { const i = args.indexOf(name); return i < 0 ? undefined : args[i + 1]; };
+const labels = (argv) => Object.fromEntries(argv.flatMap((a, i) =>
+  a === '--label' ? [argv[i + 1].split(/=(.*)/s).slice(0, 2)] : []));
+const posArgs = (argv, flags = [], valueOpts = []) => {
+  const pos = [];
+  let afterDash = false;
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (afterDash) { pos.push(a); continue; }
+    if (a === '--') { afterDash = true; continue; }
+    if (flags.includes(a)) continue;
+    if (valueOpts.includes(a)) { i++; continue; }
+    pos.push(a);
+  }
+  return pos;
+};
+if (sub === 'run') {
+  if (has('err-run')) {
+    process.stderr.write('simulated hc run failure\n');
+    process.exit(1);
+  }
+  const own = args.slice(0, args.indexOf('--'));
+  const next = has('next-id') ? Number(text('next-id')) : 10;
+  fs.writeFileSync(at('next-id'), String(next + 1));
+  const t = {
+    address: `t${next}`,
+    name: option('--name') || '',
+    cwd: option('--cwd'),
+    state: 'live',
+    parent: process.env.HC_TERMINAL_ID || null,
+    labels: labels(own),
+    turn: 0,
+  };
+  save(t);
+  console.log(has('garble-run') ? 'not-json-output' : JSON.stringify(t));
+} else if (sub === 'ls') {
+  const want = Object.entries(labels(args));
+  const terminals = all()
+    .filter((t) => args.includes('--all') || t.state === 'live')
+    .filter((t) => want.every(([k, v]) => (t.labels || {})[k] === v))
+    .map(({ labels: _l, name, parent, status, ...rest }) => ({
+      ...rest,
+      ...(name ? { name } : {}),
+      ...(parent ? { parent } : {}),
+      ...(status ? { status: status.state } : {}),
+    }));
+  console.log(JSON.stringify({ hidden_finished: 0, machines: [], terminals }));
+} else if (sub === 'get') {
+  const pos = posArgs(args, ['--json']);
+  const t = find(pos[0]);
+  console.log(JSON.stringify({ ...t, name: t.name || null, parent: t.parent || null, status: t.status || null }));
+} else if (sub === 'kill') {
+  if (has('err-kill')) {
+    process.stderr.write('simulated hc kill failure\n');
+    process.exit(1);
+  }
+  const pos = posArgs(args);
+  save({ ...find(pos[0]), state: 'finished' });
+} else if (sub === 'rm') {
+  const pos = posArgs(args);
+  fs.unlinkSync(file(find(pos[0]).address));
+} else if (sub === 'read') {
+  const pos = posArgs(args, [], ['--lines']);
+  const t = find(pos[0]);
+  console.log(`live screen of ${t.name || t.address} (${t.address})`);
+} else {
+  process.stderr.write(`unexpected hc subcommand: ${sub}\n`);
+  process.exit(2);
+}
+"#;
+
+fn make_stateful_hc(env: &SpawnTestEnv) -> String {
+    write_executable(&env._root.path().join("stateful-hc"), STATEFUL_HC_SCRIPT)
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn spawn_claude_with_hc(env: &SpawnTestEnv, hc_bin: &str, slug: &str, task: &str) -> Output {
+    let repo_str = env.repo_dir.to_string_lossy().into_owned();
+    env.run_with_env(
+        &[
+            "spawn",
+            "--name",
+            slug,
+            "--repo",
+            &repo_str,
+            "--runtime",
+            "claude",
+            "--task",
+            task,
+            "--json",
+        ],
+        &[("VESAPA_GALAXY_HC_BIN", hc_bin)],
+    )
+}
+
+#[test]
+fn test_spawn_reuse_rotates_old_report_so_read_and_ls_start_clean() {
+    let env = SpawnTestEnv::new();
+    let hc_bin = make_stateful_hc(&env);
+
+    // 1. First spawn of `kid`, writes report.md, then close --delete-branch
+    let first = spawn_claude_with_hc(&env, &hc_bin, "kid", "First run of kid");
+    assert!(
+        first.status.success(),
+        "first spawn failed: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let run_dir = env.data_dir.join("runs/kid");
+    let report_path = run_dir.join("report.md");
+    let prev_path = run_dir.join("report.previous.md");
+    fs::write(&report_path, "OLD REPORT FROM FIRST RUN\n").unwrap();
+
+    let close1 = env.run_with_env(
+        &["close", "kid", "--delete-branch"],
+        &[("VESAPA_GALAXY_HC_BIN", &hc_bin)],
+    );
+    assert!(
+        close1.status.success(),
+        "first close failed: {}",
+        String::from_utf8_lossy(&close1.stderr)
+    );
+
+    // 2. Second spawn of `kid` reuses runs/kid: report.md moves to report.previous.md
+    let second = spawn_claude_with_hc(&env, &hc_bin, "kid", "Second run of kid");
+    assert!(
+        second.status.success(),
+        "second spawn failed: {}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert!(
+        fs::symlink_metadata(&report_path).is_err(),
+        "report.md should be moved aside before second terminal starts"
+    );
+    assert_eq!(
+        fs::read_to_string(&prev_path).unwrap(),
+        "OLD REPORT FROM FIRST RUN\n"
+    );
+
+    // `read kid` prints the live screen, NOT the old report
+    let read_out = env.run_with_env(&["read", "kid"], &[("VESAPA_GALAXY_HC_BIN", &hc_bin)]);
+    assert!(
+        read_out.status.success(),
+        "read kid failed: {}",
+        String::from_utf8_lossy(&read_out.stderr)
+    );
+    let read_text = String::from_utf8_lossy(&read_out.stdout);
+    assert!(
+        read_text.contains("live screen of kid"),
+        "read kid should print live screen, got:\n{read_text}"
+    );
+    assert!(
+        !read_text.contains("OLD REPORT FROM FIRST RUN"),
+        "read kid must not print old report:\n{read_text}"
+    );
+
+    // `ls` says REPORT no
+    let ls_out = env.run_with_env(&["ls"], &[("VESAPA_GALAXY_HC_BIN", &hc_bin)]);
+    assert!(ls_out.status.success());
+    let ls_text = String::from_utf8_lossy(&ls_out.stdout);
+    let kid_line = ls_text
+        .lines()
+        .find(|l| l.starts_with("kid"))
+        .expect("kid row in ls");
+    assert!(
+        kid_line.contains("no"),
+        "ls should say REPORT no for fresh respawn, got:\n{ls_text}"
+    );
+    let ls_json_out = env.run_with_env(&["ls", "--json"], &[("VESAPA_GALAXY_HC_BIN", &hc_bin)]);
+    let ls_json: Value = serde_json::from_slice(&ls_json_out.stdout).unwrap();
+    assert_eq!(ls_json[0]["has_report"], false);
+
+    // 3. Second run writes a new report, closes, and third spawn replaces report.previous.md
+    fs::write(&report_path, "SECOND REPORT\n").unwrap();
+    let close2 = env.run_with_env(
+        &["close", "kid", "--delete-branch"],
+        &[("VESAPA_GALAXY_HC_BIN", &hc_bin)],
+    );
+    assert!(close2.status.success());
+
+    let third = spawn_claude_with_hc(&env, &hc_bin, "kid", "Third run of kid");
+    assert!(
+        third.status.success(),
+        "third spawn failed: {}",
+        String::from_utf8_lossy(&third.stderr)
+    );
+    assert!(fs::symlink_metadata(&report_path).is_err());
+    assert_eq!(fs::read_to_string(&prev_path).unwrap(), "SECOND REPORT\n");
+
+    // No leftover temp backup files in runs/kid/
+    let leftovers: Vec<_> = fs::read_dir(&run_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(".report.previous"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "no backup dotfiles should remain: {leftovers:?}"
+    );
+}
+
+#[test]
+fn test_spawn_reuse_rollback_restores_report_and_previous_report() {
+    let env = SpawnTestEnv::new();
+    let hc_bin = make_stateful_hc(&env);
+
+    // Create a closed `kid` run with only report.md (no report.previous.md yet)
+    assert!(
+        spawn_claude_with_hc(&env, &hc_bin, "kid", "Initial run")
+            .status
+            .success()
+    );
+    let run_dir = env.data_dir.join("runs/kid");
+    let report_path = run_dir.join("report.md");
+    let prev_path = run_dir.join("report.previous.md");
+    fs::write(&report_path, "REPORT ONE\n").unwrap();
+    assert!(
+        env.run_with_env(
+            &["close", "kid", "--delete-branch"],
+            &[("VESAPA_GALAXY_HC_BIN", &hc_bin)],
+        )
+        .status
+        .success()
+    );
+
+    // 1. Failed spawn when only report.md existed -> restores report.md and leaves no report.previous.md
+    fs::write(env.hc_state_dir.join("err-run"), "1").unwrap();
+    let fail1 = spawn_claude_with_hc(&env, &hc_bin, "kid", "Failing spawn 1");
+    assert!(!fail1.status.success());
+    assert_eq!(fs::read_to_string(&report_path).unwrap(), "REPORT ONE\n");
+    assert!(
+        fs::symlink_metadata(&prev_path).is_err(),
+        "report.previous.md should not exist after rollback when it did not exist before"
+    );
+
+    // 2. Failed spawn when BOTH report.md and report.previous.md existed -> restores both
+    fs::write(&prev_path, "OLDER PREVIOUS\n").unwrap();
+    fs::write(&report_path, "REPORT TWO\n").unwrap();
+    let fail2 = spawn_claude_with_hc(&env, &hc_bin, "kid", "Failing spawn 2");
+    assert!(!fail2.status.success());
+    assert_eq!(fs::read_to_string(&report_path).unwrap(), "REPORT TWO\n");
+    assert_eq!(fs::read_to_string(&prev_path).unwrap(), "OLDER PREVIOUS\n");
+    let leftovers: Vec<_> = fs::read_dir(&run_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(".report.previous"))
+        .collect();
+    assert!(leftovers.is_empty(), "leftover backups: {leftovers:?}");
+    fs::remove_file(env.hc_state_dir.join("err-run")).unwrap();
+
+    // 3. Rollback keeps the run folder because a terminal may still be running (garble-run + err-kill):
+    // keep the rotated state so the live terminal never mistakes or overwrites the old report.
+    fs::write(env.hc_state_dir.join("garble-run"), "1").unwrap();
+    fs::write(env.hc_state_dir.join("err-kill"), "1").unwrap();
+    let fail3 = spawn_claude_with_hc(&env, &hc_bin, "kid", "Unconfirmed terminal");
+    assert!(!fail3.status.success());
+    let stderr3 = String::from_utf8_lossy(&fail3.stderr);
+    assert!(
+        stderr3.contains("kept its worktree"),
+        "expected kept notice, got: {stderr3}"
+    );
+    assert!(
+        fs::symlink_metadata(&report_path).is_err(),
+        "report.md should stay free while the unconfirmed terminal may be running"
+    );
+    assert_eq!(
+        fs::read_to_string(&prev_path).unwrap(),
+        "REPORT TWO\n",
+        "old report should remain safe in report.previous.md"
+    );
+    let leftovers3: Vec<_> = fs::read_dir(&run_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(".report.previous"))
+        .collect();
+    assert!(leftovers3.is_empty(), "leftover backups: {leftovers3:?}");
+}
+
+#[test]
+fn test_spawn_reuse_moves_symlink_report_as_link_and_refuses_directory_report() {
+    let env = SpawnTestEnv::new();
+    let hc_bin = make_stateful_hc(&env);
+
+    assert!(
+        spawn_claude_with_hc(&env, &hc_bin, "kid", "Base run")
+            .status
+            .success()
+    );
+    assert!(
+        env.run_with_env(
+            &["close", "kid", "--delete-branch"],
+            &[("VESAPA_GALAXY_HC_BIN", &hc_bin)],
+        )
+        .status
+        .success()
+    );
+
+    let run_dir = env.data_dir.join("runs/kid");
+    let report_path = run_dir.join("report.md");
+    let prev_path = run_dir.join("report.previous.md");
+    let external = env._root.path().join("external-report.txt");
+    fs::write(&external, "EXTERNAL TARGET\n").unwrap();
+    let dangling = env._root.path().join("does-not-exist.txt");
+
+    // 1. Symlink report.md + dangling symlink report.previous.md: rollback restores both as links
+    std::os::unix::fs::symlink(&external, &report_path).unwrap();
+    std::os::unix::fs::symlink(&dangling, &prev_path).unwrap();
+    fs::write(env.hc_state_dir.join("err-run"), "1").unwrap();
+    let fail_sym = spawn_claude_with_hc(&env, &hc_bin, "kid", "Rollback symlink");
+    assert!(!fail_sym.status.success());
+    assert!(
+        fs::symlink_metadata(&report_path)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(fs::read_link(&report_path).unwrap(), external);
+    assert!(
+        fs::symlink_metadata(&prev_path)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(fs::read_link(&prev_path).unwrap(), dangling);
+    assert_eq!(fs::read_to_string(&external).unwrap(), "EXTERNAL TARGET\n");
+    fs::remove_file(env.hc_state_dir.join("err-run")).unwrap();
+
+    // 2. Successful respawn moves symlink as a link without following or touching target
+    let ok_sym = spawn_claude_with_hc(&env, &hc_bin, "kid", "Respawn symlink");
+    assert!(
+        ok_sym.status.success(),
+        "respawn with symlink report failed: {}",
+        String::from_utf8_lossy(&ok_sym.stderr)
+    );
+    assert!(fs::symlink_metadata(&report_path).is_err());
+    assert!(
+        fs::symlink_metadata(&prev_path)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "report.previous.md must remain a symlink"
+    );
+    assert_eq!(fs::read_link(&prev_path).unwrap(), external);
+    assert_eq!(fs::read_to_string(&external).unwrap(), "EXTERNAL TARGET\n");
+
+    assert!(
+        env.run_with_env(
+            &["close", "kid", "--delete-branch"],
+            &[("VESAPA_GALAXY_HC_BIN", &hc_bin)],
+        )
+        .status
+        .success()
+    );
+
+    // 3. Dangling symlink and symlink-to-directory at report.md are both moved as links
+    let ext_dir = env._root.path().join("external-dir");
+    fs::create_dir(&ext_dir).unwrap();
+    fs::write(ext_dir.join("inside.txt"), "STAY PUT\n").unwrap();
+    std::os::unix::fs::symlink(&ext_dir, &report_path).unwrap();
+    let ok_dir_link = spawn_claude_with_hc(&env, &hc_bin, "kid", "Respawn symlink to dir");
+    assert!(
+        ok_dir_link.status.success(),
+        "respawn with symlink-to-dir failed: {}",
+        String::from_utf8_lossy(&ok_dir_link.stderr)
+    );
+    assert!(fs::symlink_metadata(&report_path).is_err());
+    assert!(
+        fs::symlink_metadata(&prev_path)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(fs::read_link(&prev_path).unwrap(), ext_dir);
+    assert_eq!(
+        fs::read_to_string(ext_dir.join("inside.txt")).unwrap(),
+        "STAY PUT\n"
+    );
+    assert!(
+        env.run_with_env(
+            &["close", "kid", "--delete-branch"],
+            &[("VESAPA_GALAXY_HC_BIN", &hc_bin)],
+        )
+        .status
+        .success()
+    );
+
+    std::os::unix::fs::symlink(&dangling, &report_path).unwrap();
+    let ok_dangling = spawn_claude_with_hc(&env, &hc_bin, "kid", "Respawn dangling");
+    assert!(
+        ok_dangling.status.success(),
+        "respawn with dangling symlink failed: {}",
+        String::from_utf8_lossy(&ok_dangling.stderr)
+    );
+    assert!(fs::symlink_metadata(&report_path).is_err());
+    assert!(
+        fs::symlink_metadata(&prev_path)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(fs::read_link(&prev_path).unwrap(), dangling);
+
+    assert!(
+        env.run_with_env(
+            &["close", "kid", "--delete-branch"],
+            &[("VESAPA_GALAXY_HC_BIN", &hc_bin)],
+        )
+        .status
+        .success()
+    );
+
+    // 4. Directory at report.md must not be lost or cause a half-made spawn
+    fs::create_dir(&report_path).unwrap();
+    fs::write(report_path.join("keep.txt"), "PRECIOUS DIR\n").unwrap();
+    let fail_dir = spawn_claude_with_hc(&env, &hc_bin, "kid", "Dir at report.md");
+    assert!(
+        !fail_dir.status.success(),
+        "spawn must refuse when report.md is a directory"
+    );
+    let err_dir = String::from_utf8_lossy(&fail_dir.stderr);
+    assert!(
+        err_dir.contains("report.md"),
+        "error should name report.md: {err_dir}"
+    );
+    assert_eq!(
+        fs::read_to_string(report_path.join("keep.txt")).unwrap(),
+        "PRECIOUS DIR\n"
+    );
+    assert!(!env.repo_dir.join(".orq/kid").exists());
+    assert!(!git_branch_exists(&env.repo_dir, "orq/kid"));
+
+    // 5. Directory at report.previous.md when report.md is a file must also refuse cleanly
+    fs::remove_dir_all(&report_path).unwrap();
+    fs::remove_file(&prev_path).unwrap();
+    fs::write(&report_path, "CURRENT FILE\n").unwrap();
+    fs::create_dir(&prev_path).unwrap();
+    fs::write(prev_path.join("keep-prev.txt"), "PRECIOUS PREV DIR\n").unwrap();
+    let fail_prev_dir = spawn_claude_with_hc(&env, &hc_bin, "kid", "Dir at report.previous.md");
+    assert!(
+        !fail_prev_dir.status.success(),
+        "spawn must refuse when report.previous.md is a directory"
+    );
+    let err_prev_dir = String::from_utf8_lossy(&fail_prev_dir.stderr);
+    assert!(
+        err_prev_dir.contains("report.previous.md"),
+        "error should name report.previous.md: {err_prev_dir}"
+    );
+    assert_eq!(fs::read_to_string(&report_path).unwrap(), "CURRENT FILE\n");
+    assert_eq!(
+        fs::read_to_string(prev_path.join("keep-prev.txt")).unwrap(),
+        "PRECIOUS PREV DIR\n"
+    );
+    assert!(!env.repo_dir.join(".orq/kid").exists());
+    assert!(!git_branch_exists(&env.repo_dir, "orq/kid"));
+}

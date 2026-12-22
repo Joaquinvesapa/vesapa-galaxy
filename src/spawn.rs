@@ -243,6 +243,30 @@ impl RepoContext {
     }
 }
 
+struct RotatedReport {
+    report_path: PathBuf,
+    previous_path: PathBuf,
+    previous_backup: Option<PathBuf>,
+}
+
+impl RotatedReport {
+    /// Keeps the rotated state (`report.previous.md` holds the old report) and removes any
+    /// staged backup of an even older `report.previous.md`.
+    fn commit(mut self) {
+        if let Some(backup) = self.previous_backup.take() {
+            let _ = fs::remove_file(&backup);
+        }
+    }
+
+    /// Restores `report.md` and any backed-up `report.previous.md` to their pre-spawn state.
+    fn restore(mut self) {
+        let _ = fs::rename(&self.previous_path, &self.report_path);
+        if let Some(backup) = self.previous_backup.take() {
+            let _ = fs::rename(&backup, &self.previous_path);
+        }
+    }
+}
+
 struct RollbackGuard<'a> {
     paths: &'a Paths,
     hc: &'a HcClient,
@@ -252,8 +276,11 @@ struct RollbackGuard<'a> {
     run_dir: PathBuf,
     created_worktree: bool,
     created_run_dir: bool,
+    rotated_report: Option<RotatedReport>,
     /// Address of the launched terminal. Not its name: that could be another terminal's address.
     launched: Option<String>,
+    /// True when `hc run` failed and we could not confirm every terminal of this slug ended.
+    terminal_may_be_running: bool,
     /// Why the worktree, branch and run folder must stay, and what to do about them.
     keep: Option<String>,
     armed: bool,
@@ -262,6 +289,9 @@ struct RollbackGuard<'a> {
 impl<'a> RollbackGuard<'a> {
     fn disarm(&mut self) {
         self.armed = false;
+        if let Some(rotated) = self.rotated_report.take() {
+            rotated.commit();
+        }
     }
 
     /// `hc run` failed, but it may have started the terminal before failing. Ends every terminal
@@ -286,6 +316,7 @@ impl<'a> RollbackGuard<'a> {
                 Ok(())
             });
         if let Err(why) = ended {
+            self.terminal_may_be_running = true;
             self.keep = Some(format!(
                 "a terminal of '{slug}' may still be running there ({why:#}); check `{} ls --all --label slug={slug}`, end it, then remove them",
                 self.hc.bin()
@@ -317,6 +348,16 @@ impl<'a> RollbackGuard<'a> {
         if let Some(address) = self.launched.as_deref() {
             let _ = self.hc.kill(address);
             let _ = self.hc.rm(address);
+        }
+
+        if let Some(rotated) = self.rotated_report.take() {
+            if self.terminal_may_be_running {
+                // Keep the rotated state so a possibly-running terminal never mistakes or
+                // overwrites the previous run's report, and drop the staged backup dotfile.
+                rotated.commit();
+            } else {
+                rotated.restore();
+            }
         }
 
         // Git fails if a worktree disappears while another command looks at them all
@@ -472,6 +513,10 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
         bail!("worktree path already exists: {}", worktree_path.display());
     }
 
+    // Check reusable run-folder report paths before mutating git so a directory at `report.md`
+    // or `report.previous.md` fails cleanly without leaving a half-made spawn.
+    check_report_rotation_paths(&run_dir)?;
+
     // Load role template before mutating git so template read errors fail cleanly
     let template_text = load_role_template(paths, role)?;
 
@@ -554,14 +599,21 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
         run_dir: run_dir.clone(),
         created_worktree: true,
         created_run_dir: false,
+        rotated_report: None,
         launched: None,
+        terminal_may_be_running: false,
         keep: None,
         armed: true,
     };
 
-    // 7. Create runs/<slug> (0700) and runs/<slug>/tmp (0700) and render prompt.md (0600)
+    // 7. Create runs/<slug> (0700) and runs/<slug>/tmp (0700), rotate any old report.md to
+    // report.previous.md before starting the terminal, and render prompt.md (0600)
     let created_run_dir = prepare_run_dirs(paths, &run_dir).map_err(|err| rollback.fail(err))?;
     rollback.created_run_dir = created_run_dir;
+    if !created_run_dir {
+        rollback.rotated_report =
+            rotate_previous_report(&run_dir).map_err(|err| rollback.fail(err))?;
+    }
 
     let tmp_dir = run_dir.join("tmp");
     let prompt_file = run_dir.join("prompt.md");
@@ -1338,6 +1390,149 @@ fn prepare_run_dirs(paths: &Paths, run_dir: &Path) -> Result<bool> {
     ensure_private_dir(&tmp_dir)?;
 
     Ok(created_run_dir)
+}
+
+fn check_report_rotation_paths(run_dir: &Path) -> Result<()> {
+    match fs::symlink_metadata(run_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!(
+                    "refusing to use symlinked run directory: {}",
+                    run_dir.display()
+                );
+            }
+            if !meta.is_dir() {
+                bail!(
+                    "run path exists and is not a directory: {}",
+                    run_dir.display()
+                );
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("failed to inspect run directory {}", run_dir.display()));
+        }
+    }
+
+    let report_path = run_dir.join("report.md");
+    match fs::symlink_metadata(&report_path) {
+        Ok(meta) => {
+            if meta.is_dir() {
+                bail!(
+                    "cannot reuse run folder: {} is a directory; move or remove it first",
+                    report_path.display()
+                );
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("failed to inspect {}", report_path.display()));
+        }
+    }
+
+    let previous_path = run_dir.join("report.previous.md");
+    match fs::symlink_metadata(&previous_path) {
+        Ok(meta) => {
+            if meta.is_dir() {
+                bail!(
+                    "cannot rotate previous report: {} is a directory; move or remove it first",
+                    previous_path.display()
+                );
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("failed to inspect {}", previous_path.display()));
+        }
+    }
+
+    Ok(())
+}
+
+fn rotate_previous_report(run_dir: &Path) -> Result<Option<RotatedReport>> {
+    let report_path = run_dir.join("report.md");
+    match fs::symlink_metadata(&report_path) {
+        Ok(meta) => {
+            if meta.is_dir() {
+                bail!(
+                    "cannot reuse run folder: {} is a directory; move or remove it first",
+                    report_path.display()
+                );
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("failed to inspect {}", report_path.display()));
+        }
+    }
+
+    let previous_path = run_dir.join("report.previous.md");
+    let previous_backup = match fs::symlink_metadata(&previous_path) {
+        Ok(meta) => {
+            if meta.is_dir() {
+                bail!(
+                    "cannot rotate previous report: {} is a directory; move or remove it first",
+                    previous_path.display()
+                );
+            }
+            let backup = pick_report_backup_path(run_dir);
+            fs::rename(&previous_path, &backup).with_context(|| {
+                format!(
+                    "failed to stage previous report {} -> {}",
+                    previous_path.display(),
+                    backup.display()
+                )
+            })?;
+            Some(backup)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("failed to inspect {}", previous_path.display()));
+        }
+    };
+
+    if let Err(err) = fs::rename(&report_path, &previous_path) {
+        if let Some(backup) = previous_backup.as_deref() {
+            let _ = fs::rename(backup, &previous_path);
+        }
+        return Err(err).with_context(|| {
+            format!(
+                "failed to move previous report {} -> {}",
+                report_path.display(),
+                previous_path.display()
+            )
+        });
+    }
+
+    Ok(Some(RotatedReport {
+        report_path,
+        previous_path,
+        previous_backup,
+    }))
+}
+
+fn pick_report_backup_path(run_dir: &Path) -> PathBuf {
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    for attempt in 0u32.. {
+        let candidate = if attempt == 0 {
+            run_dir.join(format!(".report.previous.md.bak.{pid}.{nanos}"))
+        } else {
+            run_dir.join(format!(".report.previous.md.bak.{pid}.{nanos}.{attempt}"))
+        };
+        if fs::symlink_metadata(&candidate).is_err() {
+            return candidate;
+        }
+    }
+    unreachable!()
 }
 
 /// Creates a folder, or leaves it be if another process has just created it.
