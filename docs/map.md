@@ -204,6 +204,10 @@ When it ends, it first closes its port and lets go of `map-server.json`, and onl
 seconds. So `vesapa-galaxy map` works at any moment: if the old server is ending, a new one starts at once on the same port. A connection that
 the old one had not answered yet is cut, never answered by a server that is about to end.
 
+**It sleeps while nothing happens.** On Linux, the thread that accepts connections waits with `poll`: a connection, a signal or the end of the idle time
+wakes it, and otherwise it looks around once per second. On other systems it looks every 25 ms. A client over the limit of connections gets its
+503 in one write that never waits, so it cannot delay the next one.
+
 **It has few routes:**
 
 | Route | What it does |

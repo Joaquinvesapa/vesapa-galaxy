@@ -1967,3 +1967,133 @@ fn terminate(pid: u32) {
         .unwrap();
     assert!(status.success());
 }
+
+/// Times that the threads of `pid` have gone to sleep and been woken up so far.
+fn wakeups(pid: u32) -> u64 {
+    fs::read_dir(format!("/proc/{pid}/task"))
+        .unwrap()
+        .filter_map(|task| fs::read_to_string(task.ok()?.path().join("status")).ok())
+        .filter_map(|status| {
+            let line = status
+                .lines()
+                .find(|l| l.starts_with("voluntary_ctxt_switches"))?;
+            line.split_whitespace().last()?.parse::<u64>().ok()
+        })
+        .sum()
+}
+
+#[test]
+fn test_map_server_with_a_quiet_window_sleeps_and_still_ends_at_once_on_sigterm() {
+    let tmp = TempDir::new().unwrap();
+    let hc = quiet_hc(tmp.path());
+    let (port, pid, token) = start_server(tmp.path(), &hc, &[]);
+    let _guard = PidCleanupGuard { pid };
+    let (_resp, cookie) = exchange_token_for_cookie(port, &token);
+    let mut sse = connect_sse(port, &cookie);
+    assert!(read_sse_frame(&mut sse, Duration::from_secs(3)).is_some());
+    thread::sleep(Duration::from_secs(1));
+
+    let before = wakeups(pid);
+    thread::sleep(Duration::from_secs(10));
+    let woken = wakeups(pid) - before;
+    println!("wakeups in 10 s: {woken}");
+    assert!(woken <= 30, "the server woke up {woken} times in 10 s");
+
+    let asked = Instant::now();
+    terminate(pid);
+    assert!(wait_until(Duration::from_secs(4), || !proc_alive(pid)));
+    let took = asked.elapsed();
+    println!("ended {took:?} after SIGTERM");
+    assert!(took < Duration::from_millis(1500), "took {took:?} to end");
+}
+
+#[test]
+fn test_map_server_answers_many_waiting_connections_without_delay() {
+    let tmp = TempDir::new().unwrap();
+    let hc = quiet_hc(tmp.path());
+    let (port, pid, token) = start_server(tmp.path(), &hc, &[]);
+    let _guard = PidCleanupGuard { pid };
+    thread::sleep(Duration::from_millis(300));
+
+    let started = Instant::now();
+    let mut waiting: Vec<TcpStream> = (0..20)
+        .map(|_| {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let req = format!("GET /?k={token} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+            s.write_all(req.as_bytes()).unwrap();
+            s
+        })
+        .collect();
+    for stream in &mut waiting {
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 302 "), "{resp}");
+    }
+    let took = started.elapsed();
+    assert!(
+        took < Duration::from_millis(900),
+        "20 answers took {took:?}"
+    );
+}
+
+#[test]
+fn test_map_server_without_file_descriptors_does_not_spin_and_recovers() {
+    let tmp = TempDir::new().unwrap();
+    let hc = quiet_hc(tmp.path());
+    let port = free_port();
+    let serve = map_cmd(tmp.path(), &hc);
+    // The same command under `ulimit -n`, which the detached server inherits.
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", "ulimit -n 20; exec \"$0\" \"$@\""])
+        .arg(serve.get_program())
+        .args(serve.get_args())
+        .env("VESAPA_GALAXY_MAP_REQ_TIMEOUT_MS", "20000")
+        .arg("--port")
+        .arg(port.to_string())
+        .arg("--no-open");
+    for (key, value) in serve.get_envs() {
+        match value {
+            Some(value) => cmd.env(key, value),
+            None => cmd.env_remove(key),
+        };
+    }
+    let out = run_output(cmd);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let record = read_server_record(tmp.path());
+    let pid = record["pid"].as_u64().unwrap() as u32;
+    let _guard = PidCleanupGuard { pid };
+
+    let held: Vec<TcpStream> = (0..25)
+        .map(|_| TcpStream::connect(("127.0.0.1", port)).unwrap())
+        .collect();
+    let open_files = || {
+        fs::read_dir(format!("/proc/{pid}/fd"))
+            .map(|d| d.count())
+            .unwrap_or(0)
+    };
+    assert!(
+        wait_until(Duration::from_secs(5), || open_files() >= 20),
+        "the server still has file descriptors: {}",
+        open_files()
+    );
+    let cpu = || {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        let fields: Vec<&str> = stat[stat.rfind(')').unwrap() + 2..].split(' ').collect();
+        fields[11].parse::<u64>().unwrap() + fields[12].parse::<u64>().unwrap()
+    };
+    let before = cpu();
+    thread::sleep(Duration::from_secs(2));
+    let ticks = cpu() - before;
+    println!("CPU ticks (10 ms) in 2 s without file descriptors: {ticks}");
+    assert!(ticks < 50, "the server is spinning: {ticks} ticks in 2 s");
+
+    drop(held);
+    thread::sleep(Duration::from_millis(500));
+    let (resp, _) = exchange_token_for_cookie(port, record["token"].as_str().unwrap());
+    assert!(resp.starts_with("HTTP/1.1 302 "), "{resp}");
+}
