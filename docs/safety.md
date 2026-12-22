@@ -105,7 +105,7 @@ handled), but the worktree and the branch were not touched and the run is not ma
 A run without `meta.json` (for example, after setting a damaged one aside) is found only through its terminal, so `close` cannot find it again
 after that: the message then ends with the commands that remove its worktree and branch by hand, to run once its work is saved. If what
 appeared is another run that owns the worktree, there are no such commands: the worktree is left to that run. If that run owns only the
-branch, the command removes the worktree and leaves the branch.
+branch, the command removes the worktree and leaves the branch. If the folder is already gone, there is no command.
 
 ### The work of others
 
@@ -132,9 +132,11 @@ owner from closing. Closed runs that recorded the same worktree do not count.
 
 An old record does not count either. It is left when a worktree made with `--worktree-dir` is removed by hand, its run is never closed, and
 another run gets the same folder. `close` takes the run it is closing as the owner if it has a `meta.json`, the worktree is on the branch
-recorded there, the other run records another branch, and the other run was not created later (`spawn` never takes a folder that exists).
-If any of that is missing, for example on a detached `HEAD`, it refuses. When the other run has no live terminal, the message also says how
-to free the worktree: close that run first with `--keep-worktree`, or set its `meta.json` aside if it is damaged.
+recorded there, the other run records another branch, and the other run was created earlier (`spawn` never takes a folder that exists).
+If any of that is missing, for example on a detached `HEAD` or with dates that are equal or unreadable, it refuses. If the other run has no
+live terminal, the message then also says how to free the worktree: close that run first with `--keep-worktree`, or set its `meta.json`
+aside if it is damaged.
+It does not say so to a run without `meta.json`, nor to one that is older than the other: they can only close with `--keep-worktree`.
 
 ### The work of the run itself
 
@@ -229,6 +231,10 @@ Details in [map.md](map.md#the-local-server).
   it and is closed. Nothing is left that says whose worktree it is. `close` only warns about the unreadable file.
 - A worktree that its run moved with `git worktree move`, or an extra one that it made inside its own. No `meta.json` records them, so
   closing a run without `meta.json` that was started there can remove them.
+- The worktree of a live run whose own `meta.json` is damaged or set aside, if an older run that is still open has a `meta.json` that
+  records the same folder, and that older run is closed. A terminal does not stop a run that has a `meta.json`.
+- The worktree of a run that got the folder of an older one and works on the branch of that older one, if the clock of the computer was set
+  back between the two `spawn` and the older run is closed: the dates then say that the older run is the owner.
 - Commits made on a detached `HEAD` and then left behind by going back to a branch. Only the record of that worktree had them.
 
 **Cases that refuse or wait more than needed**

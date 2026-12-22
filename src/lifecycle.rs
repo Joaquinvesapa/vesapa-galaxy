@@ -962,7 +962,11 @@ pub fn close_run(paths: &Paths, hc: &HcClient, args: &CloseArgs) -> Result<Close
                     return Err(err.context(format!(
                         "'{}' is not closed: its terminal was ended, but its worktree and branch were not touched, because it cannot be checked whether another run uses that worktree{}",
                         args.slug,
-                        by_hand("make sure that no other run uses it", args.force, None)
+                        by_hand(
+                            "make sure that no other run uses it and save any work left in it (uncommitted files, commits on a detached HEAD)",
+                            args.force,
+                            None
+                        )
                     )));
                 }
             };
@@ -1428,9 +1432,15 @@ fn finish_by_hand(
     force: bool,
     branch_owner: Option<&str>,
 ) -> String {
-    let lead = format!(
-        "; '{slug}' has no meta.json and its terminal is gone, so `close` cannot find it again: {first}, then"
+    let lost = format!(
+        "; '{slug}' has no meta.json and its terminal is gone, so `close` cannot find it again"
     );
+    if worktree.is_some_and(|wt| fs::symlink_metadata(wt).is_err()) {
+        return format!(
+            "{lost}; its worktree is already gone, and branch '{branch}' is left as it is"
+        );
+    }
+    let lead = format!("{lost}: {first}, then");
     let force = if force { " --force" } else { "" };
     let left = if !is_own_branch(slug, branch) {
         Some(format!(
@@ -1475,9 +1485,9 @@ fn finish_by_hand(
 ///
 /// A record may be old: its worktree was removed by hand and its folder given to `slug`. So it does
 /// not count if the worktree is on the branch that `slug` records, the other run records another
-/// one, and that run is not the newer of the two: `spawn` only takes a folder that does not exist,
-/// so the last run spawned there made it. The branch alone is not enough, since the new run may
-/// have switched to the branch of the old one.
+/// one, and that run is strictly older: `spawn` only takes a folder that does not exist, so the last
+/// run spawned there made it. Dates have only seconds, so a tie is a doubt. The branch alone is not
+/// enough, since the new run may have switched to the branch of the old one.
 fn other_owner_blockers(
     paths: &Paths,
     tree: &RunTree,
@@ -1505,19 +1515,21 @@ fn other_owner_blockers(
     let Some((position, own)) = holder(path).filter(|(i, _)| *i != 0) else {
         return Vec::new();
     };
+    let dates = |run: &str| tree.created_at(slug).zip(tree.created_at(run));
     let is_old_record = |run: &str| {
         meta.is_some_and(|m| {
             all[position].branch.as_ref() == Some(&m.branch)
                 && tree.branch_of(run).is_some_and(|branch| branch != m.branch)
-                && tree
-                    .created_at(run)
-                    .is_some_and(|date| date <= m.created_at.as_str())
+                && dates(run).is_some_and(|(own, other)| other < own)
         })
     };
-    // The way out if the record is old after all
+    // The way out if the record is old after all. Only for a run that may be the owner: to others it
+    // would say how to take the worktree
+    let may_be_owner =
+        |run: &str| meta.is_some() && !dates(run).is_some_and(|(own, other)| other > own);
     let free_first = |run: &str| {
         let is_live = |t: &HcTerminalSummary| guard::is_live(t) && t.name == run;
-        if !tree.open_runs().any(|r| r == run) || tree.terminals.iter().any(is_live) {
+        if !may_be_owner(run) || tree.terminals.iter().any(is_live) {
             return String::new();
         }
         let command = if tree.broken.contains_key(run) {

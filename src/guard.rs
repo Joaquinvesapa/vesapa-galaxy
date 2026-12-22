@@ -493,9 +493,19 @@ impl RunTree {
         self.links.get(slug)?.branch.as_deref()
     }
 
-    /// When a run was spawned, if its metadata says so.
+    /// When a run was spawned, if its metadata says so as `spawn` writes it: only then does the
+    /// order of the text say which run came first.
     pub(crate) fn created_at(&self, slug: &str) -> Option<&str> {
-        self.links.get(slug)?.created_at.as_deref()
+        let date = self.links.get(slug)?.created_at.as_deref()?;
+        let shape = b"0000-00-00T00:00:00Z";
+        let fits = |(c, s): (u8, &u8)| {
+            if *s == b'0' {
+                c.is_ascii_digit()
+            } else {
+                c == *s
+            }
+        };
+        (date.len() == shape.len() && date.bytes().zip(shape).all(fits)).then_some(date)
     }
 
     /// Runs on disk that are not closed.

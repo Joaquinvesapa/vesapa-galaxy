@@ -1892,6 +1892,69 @@ fn test_close_of_a_reused_worktree_dir_on_a_detached_head_says_the_way_out() {
     }
 }
 
+/// Dates have only seconds, so two equal ones do not say who came last: neither run takes the
+/// worktree, and the owner has a way out.
+#[test]
+fn test_close_with_equal_dates_does_not_guess_the_owner_of_a_reused_worktree_dir() {
+    let env = Env::new();
+    let (_, b) = env.reuse_worktree_dir();
+    let date = env.meta("b")["created_at"].clone();
+    env.edit_meta("a", |m| {
+        m.insert("created_at".into(), date);
+    });
+    env.git(&b.worktree, &["switch", "-q", "orq/a"]);
+    let err = env.refused(&["close", "a", "--force"]);
+    assert!(err.contains("run 'b'"), "{err}");
+    assert!(b.worktree.is_dir() && !env.is_closed("a"));
+
+    env.git(&b.worktree, &["switch", "-q", "orq/b"]);
+    let err = env.refused(&["close", "b"]);
+    env.shell(&advice(&err, "close a --keep-worktree"));
+    env.ok(&["close", "b"]);
+    assert!(!b.worktree.exists());
+}
+
+/// What is not a date does not say who came last, whatever its text sorts before or after.
+#[test]
+fn test_close_takes_an_unreadable_date_as_a_doubt() {
+    for date in ["", "0", "2026", "yesterday"] {
+        let env = Env::new();
+        let (_, b) = env.reuse_worktree_dir();
+        env.edit_meta("a", |m| {
+            m.insert("created_at".into(), json!(date));
+        });
+        let err = env.refused(&["close", "b"]);
+        assert!(err.contains("run 'a'"), "{date:?}: {err}");
+        env.shell(&advice(&err, "close a --keep-worktree"));
+        env.ok(&["close", "b"]);
+        assert!(!b.worktree.exists());
+    }
+}
+
+/// The way to free the worktree is for its owner: it is not offered to a run without metadata, even
+/// if the agent of the owner has ended.
+#[test]
+fn test_close_does_not_tell_a_run_without_metadata_how_to_take_a_worktree() {
+    let env = Env::new();
+    let victim = env.spawn(None, "victim", &[]);
+    env.drop_terminal(&victim.address);
+    env.add_terminal(ghost_terminal("t90", "ghost", "", &victim.worktree));
+    let err = env.refused(&["close", "ghost"]);
+    assert!(err.contains("close ghost --keep-worktree"), "{err}");
+    assert!(!err.contains("close victim"), "{err}");
+}
+
+/// Nor to an old run against a newer one.
+#[test]
+fn test_close_does_not_tell_a_stale_run_how_to_take_a_worktree() {
+    let env = Env::new();
+    let (_, b) = env.reuse_worktree_dir();
+    env.drop_terminal(&b.address);
+    let err = env.refused(&["close", "a"]);
+    assert!(err.contains("close a --keep-worktree"), "{err}");
+    assert!(!err.contains("close b"), "{err}");
+}
+
 /// Without `meta.json` there is no second `close`: what is left is done by hand, without the
 /// branch of the other run.
 #[test]
@@ -1939,6 +2002,42 @@ fn test_close_without_metadata_gives_advice_that_fits_when_hc_fails_after_the_ki
     env.set_meta_aside("gone");
     env.ok(&["close", "gone"]);
     assert!(!env.is_live(&run.address));
+}
+
+/// Nobody looked at the worktree after the kill, so the message says to save what is in it.
+#[test]
+fn test_close_says_to_save_late_work_when_hc_fails_after_the_kill() {
+    let env = Env::new();
+    let run = env.spawn(None, "kid", &[]);
+    env.git(&run.worktree, &["checkout", "-q", "--detach"]);
+    env.set_meta_aside("kid");
+    let wt = run.worktree.to_str().unwrap();
+    let fail = "echo broken > \"$STUB_DIR/err-ls\"";
+    env.behave(
+        "exec-kill",
+        &format!("git -C '{wt}' commit -q --allow-empty -m late; {fail}"),
+    );
+    let err = env.refused(&["close", "kid"]);
+    assert!(err.contains("save any work left in it"), "{err}");
+    assert!(err.contains("detached HEAD"), "{err}");
+    assert!(run.worktree.is_dir());
+}
+
+/// The folder went away while the terminal stopped: no command names it.
+#[test]
+fn test_close_names_no_command_for_a_folder_that_is_gone_after_the_kill() {
+    let env = Env::new();
+    let run = env.spawn(None, "gone", &[]);
+    env.set_meta_aside("gone");
+    let (repo, wt) = (env.repo.to_str().unwrap(), run.worktree.to_str().unwrap());
+    env.behave(
+        "exec-kill",
+        &format!("git -C '{repo}' worktree remove '{wt}'; echo broken > \"$STUB_DIR/err-ls\""),
+    );
+    let err = env.refused(&["close", "gone"]);
+    assert!(err.contains("already gone"), "{err}");
+    assert!(!err.contains("worktree remove"), "{err}");
+    assert!(env.has_branch("orq/gone"));
 }
 
 /// `hc` stops answering after the kill: who else uses the worktree is not known, so it stays.
