@@ -24,7 +24,7 @@ case "$sub" in
   get|kill|rm)
     for arg; do target=${arg#t-}; done
     if [ "$target" = central ]; then echo '{"address":"t-central","name":"central","state":"live","labels":{}}'; exit 0; fi
-    [ -f "$target" ] || { echo "error: no terminal '$target'" >&2; echo '{"error":{"code":"not_found"}}'; exit 1; }
+    [ -f "$target" ] || { echo "error: no terminal '$target'" >&2; echo '{"error":{"kind":"not_found"}}'; exit 1; }
     case "$sub" in get) show "$target" ;; rm) rm "$target" ;; esac ;;
 esac
 "#;
@@ -424,11 +424,18 @@ fn test_verdict_is_void_if_the_verifier_changed_something() {
             &["commit", "-q", "--allow-empty", "-m", "x"],
         );
     };
+    let staged: fn(&Env) = |env| {
+        env.git_in(
+            &env.worktree("eye"),
+            &["rm", "-q", "--cached", ".gitignore"],
+        );
+    };
     let other: fn(&Env) = |env| fs::write(env.worktree("kid").join("app.sh"), "x\n").unwrap();
     let cases = [
         (edit, "app.sh"),
         (hidden, "app.sh"),
         (new_file, "new.sh"),
+        (staged, ".gitignore"),
         (commit, "orq/eye moved"),
         (other, "the worktree of the run has changes in app.sh"),
     ];
@@ -528,6 +535,149 @@ fn test_failure_is_not_outvoted_and_rounds_are_limited() {
     env.verify("eye-4");
     env.answer("eye-4", ["pass", "pass"], json!([]));
     assert_eq!(env.check()["state"], "proven");
+
+    // That answer was for one round
+    env.work("session=day # 5\n");
+    env.check();
+    env.verify("eye-5");
+    env.answer("eye-5", ["pass", "fail"], json!([]));
+    env.check();
+    env.work("session=day # 6\n");
+    assert_eq!(item(&env.check(), "R1")["status"], "waits-for-user");
+    env.refused(&env.spawn("eye-6", &["--reviews", "kid"]), "4 times");
+}
+
+#[test]
+fn test_voiding_a_verdict_keeps_what_it_refused() {
+    for (results, findings, state) in [
+        (["pass", "fail"], json!([]), "failed"),
+        (
+            ["pass", "pass"],
+            json!([{"severity": "data-loss", "text": "It deletes the sessions"}]),
+            "waits-for-user",
+        ),
+    ] {
+        let env = Env::checked();
+        env.verify("eye");
+        env.verify("eye-2");
+        env.answer("eye", results, findings);
+        env.answer("eye-2", ["pass", "pass"], json!([]));
+        assert_eq!(env.check()["state"], state);
+        fs::write(env.worktree("eye").join("new.sh"), "x\n").unwrap();
+        let closed = env.ok(&["close", "eye", "--force"]);
+        assert!(closed.contains("verdict:   void"), "{closed}");
+        assert_eq!(env.check()["state"], state);
+    }
+}
+
+#[test]
+fn test_verdict_is_about_the_criterion_that_was_read() {
+    let env = Env::checked();
+    env.verify("eye");
+    env.answer("eye", ["pass", "pass"], json!([]));
+    assert_eq!(env.check()["state"], "proven");
+    env.edit_log("easy to follow", "easy to follow and has comments");
+    env.ok(&["task", "approve", "login-flow", "--quote", "si"]);
+    let report = env.check();
+    assert_eq!(item(&report, "C1")["status"], "passed");
+    assert_eq!(item(&report, "C2")["status"], "needs-review");
+}
+
+#[test]
+fn test_moving_the_branch_of_the_run_voids_the_verdict() {
+    let env = Env::checked();
+    env.verify("eye");
+    env.ok(&["close", "kid"]);
+    env.answer("eye", ["pass", "pass"], json!([]));
+    let commit = env.git(&["rev-parse", "orq/kid"]);
+    let other = env.git(&["commit-tree", "orq/kid^{tree}", "-p", "orq/kid", "-m", "x"]);
+    env.git(&["update-ref", "refs/heads/orq/kid", &other]);
+    env.check();
+    env.git(&["update-ref", "refs/heads/orq/kid", &commit]);
+    let report = env.check();
+    assert_eq!(report["state"], "needs-review", "{report:#}");
+    assert!(has_note(&report, "orq/kid moved"), "{report:#}");
+}
+
+#[test]
+fn test_damaged_verifier_does_not_lose_the_verdict_of_another() {
+    let env = Env::checked();
+    env.verify("eye");
+    env.verify("eye-2");
+    let meta = env.run_dir("eye").join("meta.json");
+    let good = fs::read_to_string(&meta).unwrap();
+    fs::write(&meta, "{").unwrap();
+    env.answer("eye-2", ["pass", "fail"], json!([]));
+    let closed = env.ok(&["close", "eye-2"]);
+    assert!(closed.contains("verdict:   fail"), "{closed}");
+    fs::write(&meta, good).unwrap();
+    env.answer("eye", ["pass", "pass"], json!([]));
+    assert_eq!(env.check()["state"], "failed");
+}
+
+#[test]
+fn test_verifier_at_work_can_still_find_something() {
+    let env = Env::checked();
+    env.verify("eye");
+    env.verify("eye-2");
+    env.answer("eye", ["pass", "pass"], json!([]));
+    assert_eq!(env.check()["state"], "needs-review");
+    env.ok(&["close", "eye-2"]);
+    assert_eq!(env.check()["state"], "proven");
+}
+
+#[test]
+fn test_failed_start_with_an_old_name_leaves_it_free() {
+    let env = Env::checked();
+    env.verify("eye");
+    env.ok(&["close", "eye", "--delete-branch", "--force"]);
+    let reviews = env
+        .root
+        .path()
+        .join("state/tasks")
+        .read_dir()
+        .unwrap()
+        .map(|entry| entry.unwrap().path().join("login-flow/kid/reviews.json"))
+        .find(|file| file.exists())
+        .unwrap();
+    // It is read once to decide and again to add to it, so damage it when the terminal starts
+    let hc = env.root.path().join("fake-hc");
+    let broken = FAKE_HC.replace(
+        "  run)\n",
+        &format!("  run)\n    echo '{{' > '{}'\n", reviews.display()),
+    );
+    let good = fs::read_to_string(&reviews).unwrap();
+    fs::write(&hc, broken).unwrap();
+    env.refused(&env.spawn("eye", &["--reviews", "kid"]), "failed to parse");
+    fs::write(&hc, FAKE_HC).unwrap();
+    fs::write(&reviews, good).unwrap();
+    assert!(!env.worktree("eye").exists());
+    env.verify("eye");
+}
+
+#[test]
+fn test_relative_data_folder() {
+    let env = Env::checked();
+    let state = env.root.path().join("state");
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_vesapa-galaxy"))
+            .current_dir(env.root.path())
+            .env("HOME", env.root.path().join("home"))
+            .env("VESAPA_GALAXY_HC_BIN", env.root.path().join("fake-hc"))
+            .env("FAKE_HC_DIR", env.root.path().join("hc"))
+            .env_remove("VESAPA_GALAXY_REAL_HOME")
+            .env_remove("HC_TERMINAL_ID")
+            .args(["--config-dir", "brain", "--data-dir", "state"])
+            .args(args)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    assert!(state.exists());
+    env.verify("eye");
+    env.answer("eye", ["pass", "pass"], json!([]));
+    let closed = run(&["close", "eye"]);
+    assert!(closed.contains("verdict:   given"), "{closed}");
 }
 
 #[test]
@@ -575,7 +725,11 @@ fn test_risk_needs_every_criterion_to_pass() {
     let env = Env::new();
     env.edit_log("risk = []", "risk = [\"security\"]");
     env.edit_log("kind = \"review\"", "kind = \"human\"");
-    env.ok(&["task", "approve", "login-flow", "--quote", "si"]);
+    // With a risk, a verifier needs something to judge in each part
+    let approve = ["task", "approve", "login-flow", "--quote", "si"];
+    env.refused(&approve, "slice 'T2'");
+    env.edit_log(r#"covers = ["C3"]"#, r#"covers = ["C1", "C3"]"#);
+    env.ok(&approve);
     env.ok(&env.spawn("kid", &["--task-ref", "login-flow#T1"]));
     env.work("session=day\n");
     env.check();

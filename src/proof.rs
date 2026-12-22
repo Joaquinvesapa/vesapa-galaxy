@@ -373,6 +373,10 @@ pub(crate) fn evaluate(
                     .is_some_and(|(_, answer)| answer.result == Mark::Pass)
             })
     };
+    // It may still say that something is wrong
+    let is_waiting = reviews
+        .iter()
+        .any(|review| review.commit == proof.commit && review.outcome.is_none());
     let lacks_verifier = !risks.is_empty() && !is_verified;
     if lacks_verifier {
         notes.push(format!("needs a verifier: {}", risks.join(", ")));
@@ -387,6 +391,7 @@ pub(crate) fn evaluate(
         ProofState::WaitsForUser
     } else if has(ItemStatus::NeedsReview)
         || lacks_verifier
+        || is_waiting
         || covered(contract, &proof.slices).next().is_none()
     {
         ProofState::NeedsReview
@@ -487,8 +492,8 @@ fn review_notes(reviews: &[Review], commit: &str) -> Vec<String> {
             None => notes.push(format!(
                 "the verifier `{name}` has not given its verdict yet"
             )),
-            Some(Outcome::Void(changes)) => notes.push(format!(
-                "the verdict of `{name}` is void, because something changed while it worked: {}",
+            Some(Outcome::Void { changes, .. }) => notes.push(format!(
+                "the verdict of `{name}` is void, so what it approved does not count: {}",
                 changes.join("; ")
             )),
             Some(Outcome::Missing(why)) => {

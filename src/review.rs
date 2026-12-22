@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
 use std::fmt::Write as _;
-use std::fs;
+use std::fs::{self, File};
 use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::PermissionsExt;
@@ -123,8 +123,13 @@ impl Verdict {
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum Outcome {
     Given(Verdict),
-    /// What changed while it worked.
-    Void(Vec<String>),
+    /// Something changed, so what it approved does not count. What it refused does.
+    Void {
+        changes: Vec<String>,
+        /// The whole verdict if it was read before the change. If not, only its findings: the
+        /// criteria may have been judged on the changed code.
+        said: Option<Verdict>,
+    },
     /// It ended without a verdict that can be used, and why.
     Missing(String),
 }
@@ -146,6 +151,7 @@ impl Review {
     pub(crate) fn verdict(&self) -> Option<&Verdict> {
         match &self.outcome {
             Some(Outcome::Given(verdict)) => Some(verdict),
+            Some(Outcome::Void { said, .. }) => said.as_ref(),
             _ => None,
         }
     }
@@ -157,6 +163,7 @@ impl Review {
             .iter()
             .any(|asked| asked == criterion)
             .then(|| verdict.criteria.iter().find(|a| a.id == criterion.id))?
+            .filter(|a| a.result == Mark::Fail || matches!(self.outcome, Some(Outcome::Given(_))))
     }
 }
 
@@ -304,7 +311,10 @@ fn branch_commit(repo: &Path, name: &str) -> Result<String> {
 /// Compares the files of `worktree` with its commit through an index of its own: marks such as
 /// `assume-unchanged`, or something staged, would hide a change in the one it has.
 fn look(scratch: &Path, worktree: &Path) -> Result<Folder> {
-    let index = scratch.join(format!(".index.{}", std::process::id()));
+    // Git takes a relative path from the worktree
+    let index = std::path::absolute(scratch)
+        .with_context(|| format!("failed to find {}", scratch.display()))?
+        .join(format!(".index.{}", std::process::id()));
     let git = |args: &[&str]| -> Result<Vec<u8>> {
         let output = Command::new("git")
             .arg("-C")
@@ -334,18 +344,30 @@ fn look(scratch: &Path, worktree: &Path) -> Result<Folder> {
         ])
     });
     let _ = fs::remove_file(&index);
-    let files = seen?
+    let mut files = seen?
         .split(|&b| b == 0)
         .filter_map(|entry| entry.split_at_checked(3))
         .map(|(state, name)| {
             let state = String::from_utf8_lossy(state).trim().to_string();
-            let content = describe_file(&worktree.join(OsStr::from_bytes(name)))?;
+            let content = describe_file(&worktree.join(OsStr::from_bytes(name)));
             Ok((
                 String::from_utf8_lossy(name).into_owned(),
                 format!("{state} {content}"),
             ))
         })
-        .collect::<Result<_>>()?;
+        .collect::<Result<BTreeMap<String, String>>>()?;
+    // What is only staged does not show above
+    let staged = worktree::git_stdout(
+        worktree,
+        &["diff-index", "--cached", "--no-renames", "-z", "HEAD"],
+    )?;
+    let mut fields = staged.split(|&b| b == 0);
+    while let (Some(what), Some(name)) = (fields.next(), fields.next()) {
+        let entry = files
+            .entry(String::from_utf8_lossy(name).into_owned())
+            .or_default();
+        let _ = write!(entry, " staged {}", String::from_utf8_lossy(what));
+    }
     let commit = resolve_commit(worktree, "HEAD")?;
     // Fails on a detached `HEAD`
     let head = match worktree::git_stdout(worktree, &["symbolic-ref", "--quiet", "HEAD"]) {
@@ -363,25 +385,28 @@ fn look(scratch: &Path, worktree: &Path) -> Result<Folder> {
     })
 }
 
-fn describe_file(path: &Path) -> Result<String> {
-    let what = || format!("failed to read {}", path.display());
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok("deleted".to_string()),
-        Err(err) => return Err(err).with_context(what),
+/// A file that cannot be read is a change too, if it could be before.
+fn describe_file(path: &Path) -> String {
+    let read = || -> io::Result<String> {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok("deleted".to_string()),
+            Err(err) => return Err(err),
+        };
+        let content = if meta.is_symlink() {
+            fs::read_link(path)?.into_os_string()
+        } else if meta.is_file() {
+            std::ffi::OsString::from_vec(fs::read(path)?)
+        } else {
+            return Ok("folder".to_string());
+        };
+        Ok(format!(
+            "{:o} {:016x}",
+            meta.permissions().mode(),
+            fnv1a(Path::new(&content))
+        ))
     };
-    let content = if meta.is_symlink() {
-        fs::read_link(path).with_context(what)?.into_os_string()
-    } else if meta.is_file() {
-        std::ffi::OsString::from_vec(fs::read(path).with_context(what)?)
-    } else {
-        return Ok("folder".to_string());
-    };
-    Ok(format!(
-        "{:o} {:016x}",
-        meta.permissions().mode(),
-        fnv1a(Path::new(&content))
-    ))
+    read().unwrap_or_else(|err| format!("unreadable: {}", err.kind()))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -400,51 +425,73 @@ pub(crate) fn collect(
     let before = reviews.clone();
     let scratch = repo.proof_dir(task, run);
     for review in &mut reviews {
-        if matches!(review.outcome, Some(Outcome::Void(_) | Outcome::Missing(_))) {
-            continue;
-        }
-        let run_dir = paths.run_dir(&review.verifier)?;
-        let meta = guard::load_run_meta(paths, &run_dir)?
-            .filter(|meta| meta.created_at == review.started_at && meta.closed_at.is_none());
-        let Some(meta) = meta else {
-            if review.outcome.is_none() {
-                review.outcome = Some(Outcome::Missing("it ended without a verdict".to_string()));
-            }
-            continue;
-        };
         let ends = closing == Some(review.verifier.as_str());
-        let given = review.outcome.is_some();
-        let raw = read_verdict(&verdict_file(&run_dir));
-        // Until it answers it may be looking at another commit
-        if !given && !ends && matches!(raw, Ok(None)) {
-            continue;
-        }
-        let changes = review.before.changes(&scratch, &meta, given)?;
-        if !changes.is_empty() {
-            review.outcome = Some(Outcome::Void(changes));
-            continue;
-        }
-        if given {
-            continue;
-        }
-        let verdict = raw.and_then(|raw| {
-            let raw = raw.with_context(|| format!("it did not write {VERDICT_FILE}"))?;
-            Verdict::parse(&raw, &review.commit, &review.criteria)
-        });
-        match verdict {
-            Ok(verdict) => review.outcome = Some(Outcome::Given(verdict)),
-            Err(err) if ends => review.outcome = Some(Outcome::Missing(format!("{err:#}"))),
-            // It can still correct it
-            Err(err) => eprintln!(
+        // A problem with one must not lose the verdict of another
+        if let Err(err) = read_one(paths, &scratch, review, ends) {
+            eprintln!(
                 "warning: the verdict of '{}' cannot be used: {err:#}",
                 review.verifier
-            ),
+            );
         }
     }
     if reviews != before {
         repo.save_reviews(task, run, &reviews)?;
     }
     Ok(reviews)
+}
+
+/// Updates the outcome of `review`. An error means that there is none yet.
+fn read_one(paths: &Paths, scratch: &Path, review: &mut Review, ends: bool) -> Result<()> {
+    if matches!(
+        review.outcome,
+        Some(Outcome::Void { .. } | Outcome::Missing(_))
+    ) {
+        return Ok(());
+    }
+    let run_dir = paths.run_dir(&review.verifier)?;
+    let meta = guard::load_run_meta(paths, &run_dir)?
+        .filter(|meta| meta.created_at == review.started_at && meta.closed_at.is_none());
+    let Some(meta) = meta else {
+        if review.outcome.is_none() {
+            review.outcome = Some(Outcome::Missing("it ended without a verdict".to_string()));
+        }
+        return Ok(());
+    };
+    let given = review.verdict().cloned();
+    let raw = read_verdict(&verdict_file(&run_dir));
+    // Until it answers it may be looking at another commit
+    if given.is_none() && !ends && matches!(raw, Ok(None)) {
+        return Ok(());
+    }
+    let answer = raw.and_then(|raw| {
+        let raw = raw.with_context(|| format!("it did not write {VERDICT_FILE}"))?;
+        Verdict::parse(&raw, &review.commit, &review.criteria)
+    });
+    let changes = match review.before.changes(scratch, &meta, given.is_some()) {
+        // Its worktree goes now, so this is the last look
+        Err(err) if ends => vec![format!("it cannot be compared: {err:#}")],
+        changes => changes?,
+    };
+    if !changes.is_empty() {
+        let said = given.or_else(|| {
+            answer.ok().map(|verdict| Verdict {
+                criteria: Vec::new(),
+                ..verdict
+            })
+        });
+        review.outcome = Some(Outcome::Void { changes, said });
+        return Ok(());
+    }
+    if given.is_some() {
+        return Ok(());
+    }
+    review.outcome = match answer {
+        Ok(verdict) => Some(Outcome::Given(verdict)),
+        Err(err) if ends => Some(Outcome::Missing(format!("{err:#}"))),
+        // It can still correct it
+        Err(err) => return Err(err),
+    };
+    Ok(())
 }
 
 fn read_verdict(file: &Path) -> Result<Option<Vec<u8>>> {
@@ -474,7 +521,7 @@ pub(crate) fn collect_closing(paths: &Paths, meta: &RunMeta) -> Result<Option<St
         .map(|review| match &review.outcome {
             Some(Outcome::Given(verdict)) if verdict.fails() => "fail".to_string(),
             Some(Outcome::Given(_)) => "given".to_string(),
-            Some(Outcome::Void(changes)) => format!("void: {}", changes.join("; ")),
+            Some(Outcome::Void { changes, .. }) => format!("void: {}", changes.join("; ")),
             Some(Outcome::Missing(why)) => format!("none: {why}"),
             None => "none".to_string(),
         }))
@@ -518,10 +565,11 @@ impl ReviewPlan {
         Snapshot::take(&scratch, worktree, branch, target)
     }
 
-    /// Records the verifier `meta`, which has just started.
-    pub(crate) fn start(&self, paths: &Paths, meta: &RunMeta, before: Snapshot) -> Result<()> {
+    /// Records the verifier `meta`, which has just started. Until `meta` is written nobody may
+    /// read the verdicts, so it returns their lock.
+    pub(crate) fn start(&self, paths: &Paths, meta: &RunMeta, before: Snapshot) -> Result<File> {
         let run = meta.reviews.as_deref().context("it reviews no run")?;
-        let _lock = self.repo.lock(paths)?;
+        let lock = self.repo.lock(paths)?;
         let mut reviews = self.repo.reviews(&self.task, run)?;
         reviews.push(Review {
             verifier: meta.slug.clone(),
@@ -531,7 +579,8 @@ impl ReviewPlan {
             before,
             outcome: None,
         });
-        self.repo.save_reviews(&self.task, run, &reviews)
+        self.repo.save_reviews(&self.task, run, &reviews)?;
+        Ok(lock)
     }
 }
 

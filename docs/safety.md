@@ -206,13 +206,15 @@ It is told not to fix anything. If it fixed things, nobody would be checking its
 1. The rules of the agent deny it to edit the repository, its own worktree and the one of the run it judges, and to use `git commit`, `push`, `merge`, `rebase` and `cherry-pick`. It can write in the folder of its
    run, where it keeps a copy to try things.
 2. Before it starts, the program records the commit, the files and the branch of both worktrees. It compares them when it reads the verdict, and again when the verifier is closed (then, only what belongs to the
-   verifier). **If something changed, the verdict is void**, for good.
+   verifier). **If something changed, the verdict is void**, for good: what it approved does not count. Its serious findings still do, and
+   so does a failure that was read before the change, so that voiding a verdict never opens the way.
 
 The second one is the real guard. The first one only stops most attempts: an agent can still write with a command of the shell.
 
 Limits:
 
 - A verifier that edits something and leaves it as it was is not noticed. Its verdict could be about the edited code.
+- Uncommitted edits in the worktree of the judged run are not noticed if that run is closed before the verdict is read, nor inside another repository that is not tracked there. They are not part of what is proven.
 - The main checkout is not compared, because you may be working there. Neither are other branches.
 - Without a task, it is only an instruction, as it always was.
 - Nothing stops a merge without a verdict yet. `close` does not look for one either.

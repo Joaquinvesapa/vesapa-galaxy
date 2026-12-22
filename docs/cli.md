@@ -505,7 +505,7 @@ It ends with code 0 only if everything is proven. The other states end with code
 | `failed` | A command failed, a verifier failed a criterion, a new test proves nothing, or the run changed `galaxy/` |
 | `expired` | There are newer commits, or the criteria or the configuration changed. Run it again: what is still valid is not repeated |
 | `waits for user` | A `human` criterion, something found in the changes, a serious finding of a verifier, or another round |
-| `needs review` | A `review` criterion, a risk, or a test that could not be tried on the old code. Start a verifier with `spawn --reviews` |
+| `needs review` | A `review` criterion, a risk, a verifier that has not answered, or a test that could not be tried on the old code. Start a verifier with `spawn --reviews` |
 
 **What waits for the user:** files that no slice names, new dependencies, removed, renamed or skipped tests, and changes in CI, in a `Makefile` or in the scripts of `package.json`. The
 approval of a file is for that run, and stays in later commits. The approval of a `human` criterion is only for the commit that the user saw.
@@ -545,7 +545,8 @@ correct it while it is open. `check` reads the verdicts, and so does `close` for
 
 - **It is void if something changed while the verifier worked:** the files, the commit or the branch of its worktree or of the run it judges. New files count, and ignored ones do not. See [safety.md](safety.md#verifiers).
 - **It is about one commit and the exact text of each criterion.** A failure stays for that commit, whatever another verifier says.
-- **With a risk**, every criterion for a verifier has to pass.
+- **With a risk**, every criterion for a verifier has to pass. So each slice of such a task needs one that is not `human`, and `task approve` asks for it.
+- **While a verifier has not answered**, its run is not `proven`, even if another one approved it. Close it if it is not needed.
 - **Rounds.** After three commits that a verifier failed (the first one and two corrections), `R1` waits for the user, and no other verifier starts until they approve another round.
 - **Findings.** `other` is only noted. `security` and `data-loss` wait for the user as `V1`, `V2`..., also in later commits.
 

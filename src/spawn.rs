@@ -824,15 +824,19 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
         tmp_dir,
     };
 
+    // Before the metadata: a record without its run is ignored
+    let reviews_lock = review_plan
+        .as_ref()
+        .zip(before)
+        .map(|(plan, before)| plan.start(paths, &meta, before))
+        .transpose()
+        .map_err(|err| rollback.fail(err))?;
     let meta_bytes = serde_json::to_vec_pretty(&meta).context("failed to serialize run metadata");
     meta_bytes
         .and_then(|bytes| write_file_atomic_0600(&meta_file, &bytes))
         .map_err(|err| rollback.fail(err))?;
 
-    if let Some((plan, before)) = review_plan.as_ref().zip(before) {
-        plan.start(paths, &meta, before)
-            .map_err(|err| rollback.fail(err))?;
-    }
+    drop(reviews_lock);
 
     // Child is live and metadata is durably persisted; disarm rollback.
     rollback.disarm();

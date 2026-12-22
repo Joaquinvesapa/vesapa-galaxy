@@ -1108,6 +1108,21 @@ fn check_complete(file: &Path, text: &str, contract: &Contract) -> Result<()> {
     if let Some(empty) = contract.slices.iter().find(|s| s.covers.is_empty()) {
         bail!("{name}: slice '{}' covers no criterion", empty.id);
     }
+    let is_human = |id: &String| {
+        let criterion = contract.criteria.iter().find(|c| c.id == *id);
+        criterion.is_some_and(|c| c.kind == CriterionKind::Human)
+    };
+    if !contract.risk.is_empty()
+        && let Some(slice) = contract
+            .slices
+            .iter()
+            .find(|s| s.covers.iter().all(is_human))
+    {
+        bail!(
+            "{name}: the task has a risk, and a verifier has nothing to judge in slice '{}': add a criterion of kind \"review\"",
+            slice.id
+        );
+    }
     let (_, body) = split_log(file, text)?;
     let request = body
         .split_once("## Request\n")

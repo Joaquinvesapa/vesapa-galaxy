@@ -199,3 +199,6 @@ part of option 20A and was not answered separately).
 - **L9** (2026-12-22, P3 tried with real agents in a scratch project): a `claude` worker did the task from its log and was checked. Two verifiers, one of each agent, gave a valid verdict. Asked to
   edit, `claude` was denied and stopped. `agy` was denied its editing tool and then wrote with the shell: its verdict was void. Without the rules, both edited and both verdicts were void.
 - **Known limits of P3**: an edit that is undone before the verdict is not noticed; the main checkout and other branches are not compared; a round counts only failures of a verifier, not of a command.
+- **L10** (2026-12-22, independent verification of P3, round 1): all six points failed, each with a reproduction. Fixed, with a test for each: voiding a verdict erased its failures and serious
+  findings, one approval of `R1` could serve two rounds, damaged metadata of one verifier lost the verdict of another, staged changes were not seen, a relative data folder, and a failed start that left
+  the name taken. Three breaks of the code that no test noticed have a test now. Also: a verifier that has not answered blocks `proven`, and a task with a risk needs something to judge in each slice.
