@@ -186,6 +186,8 @@ pub struct RunMeta {
     pub repo_root: PathBuf,
     pub worktree: PathBuf,
     pub branch: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_commit: Option<String>,
     pub runtime: RuntimeKind,
     pub role: RoleKind,
     pub account: Option<String>,
@@ -557,7 +559,7 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
 
     let review_commit_range = reviewed_run
         .as_ref()
-        .map(|_| resolve_review_commit_range(&repo_ctx, &base_commit));
+        .map(|target| resolve_review_commit_range(&repo_ctx, &base_commit, target));
 
     if repo_ctx.is_linked_worktree()
         && let Ok(dirty) = dirty_count(source)
@@ -623,11 +625,15 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
 
     let env_parent_terminal = guard::caller_terminal_id();
 
-    let review_ctx = reviewed_run.as_ref().map(|target| ReviewContext {
-        slug: &target.slug,
-        branch: &target.branch,
-        commit_range: review_commit_range.as_deref().unwrap_or(&base_commit),
-    });
+    let review_ctx =
+        reviewed_run
+            .as_ref()
+            .zip(review_commit_range.as_ref())
+            .map(|(target, commit_range)| ReviewContext {
+                slug: &target.slug,
+                branch: &target.branch,
+                commit_range,
+            });
 
     let prompt_text = render_prompt(&PromptContext {
         slug: &slug,
@@ -724,6 +730,7 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
         repo_root: repo_ctx.repo_root,
         worktree: canonical_worktree,
         branch,
+        base_commit: Some(base_commit),
         runtime,
         role,
         account: resolved_account,
@@ -1017,45 +1024,106 @@ fn resolve_reviewed_run(
     Ok(reviewed)
 }
 
-fn resolve_review_commit_range(repo_ctx: &RepoContext, target_ref: &str) -> String {
-    let tip = Command::new("git")
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReviewCommitRange {
+    Range(String),
+    NoCommits { tip: String },
+    MissingBase { tip: String },
+    RebasedBase { base: String, tip: String },
+    UnresolvedRef { target: String },
+}
+
+fn short_commit(hash: &str) -> String {
+    hash.chars().take(12).collect()
+}
+
+fn is_same_path(a: &Path, b: &Path) -> bool {
+    let ca = fs::canonicalize(a).unwrap_or_else(|_| a.to_path_buf());
+    let cb = fs::canonicalize(b).unwrap_or_else(|_| b.to_path_buf());
+    ca == cb
+}
+
+fn git_merge_base(repo_root: &Path, left: &str, right: &str) -> Option<String> {
+    Command::new("git")
         .arg("-C")
-        .arg(&repo_ctx.repo_root)
-        .args(["rev-parse", "--verify", &format!("{target_ref}^{{commit}}")])
+        .arg(repo_root)
+        .args(["merge-base", left, right])
         .output()
         .ok()
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+}
 
-    let Some(tip) = tip else {
-        return target_ref.to_string();
+fn git_is_ancestor(repo_root: &Path, ancestor: &str, descendant: &str) -> bool {
+    Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["merge-base", "--is-ancestor", ancestor, descendant])
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn resolve_review_commit_range(
+    repo_ctx: &RepoContext,
+    target_ref: &str,
+    reviewed: &RunMeta,
+) -> ReviewCommitRange {
+    let Ok(tip) = resolve_commit(&repo_ctx.repo_root, target_ref) else {
+        return ReviewCommitRange::UnresolvedRef {
+            target: target_ref.to_string(),
+        };
     };
+    let tip_short = short_commit(&tip);
 
+    // Compare against the checkout passed in `--repo`. Only fall back to the main checkout when
+    // `--repo` is the reviewed run's own worktree (whose HEAD is `tip`) and `base_commit` is absent.
     let mut base_head = resolve_commit(&repo_ctx.source_root, "HEAD").ok();
-    if base_head.as_deref() == Some(tip.as_str()) && repo_ctx.source_root != repo_ctx.repo_root {
+    if base_head.as_deref() == Some(tip.as_str())
+        && repo_ctx.source_root != repo_ctx.repo_root
+        && reviewed.base_commit.is_none()
+        && is_same_path(&repo_ctx.source_root, &reviewed.worktree)
+    {
         base_head = resolve_commit(&repo_ctx.repo_root, "HEAD").ok();
     }
 
-    let merge_base = base_head.and_then(|head| {
-        Command::new("git")
-            .arg("-C")
-            .arg(&repo_ctx.repo_root)
-            .args(["merge-base", &head, &tip])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .filter(|s| !s.is_empty())
-    });
+    let merge_base = base_head.and_then(|head| git_merge_base(&repo_ctx.repo_root, &head, &tip));
 
-    let tip_short = &tip[..tip.len().min(12)];
-    match merge_base {
-        Some(base) => {
-            let base_short = &base[..base.len().min(12)];
-            format!("{base_short}..{tip_short}")
+    if let Some(base) = merge_base
+        && base != tip
+    {
+        return ReviewCommitRange::Range(format!("{}..{tip_short}", short_commit(&base)));
+    }
+
+    // Computed range is empty (already merged or no commits) or has no common ancestor:
+    // fall back to the start commit recorded in `meta.json`.
+    let Some(recorded_raw) = reviewed
+        .base_commit
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return ReviewCommitRange::MissingBase { tip: tip_short };
+    };
+
+    let Ok(recorded) = resolve_commit(&repo_ctx.repo_root, recorded_raw) else {
+        return ReviewCommitRange::RebasedBase {
+            base: short_commit(recorded_raw),
+            tip: tip_short,
+        };
+    };
+
+    if recorded == tip {
+        return ReviewCommitRange::NoCommits { tip: tip_short };
+    }
+
+    if git_is_ancestor(&repo_ctx.repo_root, &recorded, &tip) {
+        ReviewCommitRange::Range(format!("{}..{tip_short}", short_commit(&recorded)))
+    } else {
+        ReviewCommitRange::RebasedBase {
+            base: short_commit(&recorded),
+            tip: tip_short,
         }
-        None => tip_short.to_string(),
     }
 }
 
@@ -1634,7 +1702,7 @@ fn load_role_template(paths: &Paths, role: RoleKind) -> Result<String> {
 struct ReviewContext<'a> {
     slug: &'a str,
     branch: &'a str,
-    commit_range: &'a str,
+    commit_range: &'a ReviewCommitRange,
 }
 
 struct PromptContext<'a> {
@@ -1662,11 +1730,43 @@ fn render_prompt(ctx: &PromptContext<'_>) -> String {
         let _ = writeln!(out);
         let _ = writeln!(out, "## Verification Scope");
         let _ = writeln!(out);
-        let _ = writeln!(
-            out,
-            "- Reviewing run `{}` on branch `{}` (commit range `{}`).",
-            review.slug, review.branch, review.commit_range
-        );
+        match review.commit_range {
+            ReviewCommitRange::Range(range) => {
+                let _ = writeln!(
+                    out,
+                    "- Reviewing run `{}` on branch `{}` (commit range `{range}`).",
+                    review.slug, review.branch
+                );
+            }
+            ReviewCommitRange::NoCommits { tip } => {
+                let _ = writeln!(
+                    out,
+                    "- Reviewing run `{}` on branch `{}` (no commits to review: tip `{tip}` matches its recorded start commit).",
+                    review.slug, review.branch
+                );
+            }
+            ReviewCommitRange::MissingBase { tip } => {
+                let _ = writeln!(
+                    out,
+                    "- Reviewing run `{}` on branch `{}` (commit range unknown: tip is `{tip}`, and no start commit is recorded in run metadata).",
+                    review.slug, review.branch
+                );
+            }
+            ReviewCommitRange::RebasedBase { base, tip } => {
+                let _ = writeln!(
+                    out,
+                    "- Reviewing run `{}` on branch `{}` (commit range unknown: tip is `{tip}`, and the recorded start commit `{base}` is not an ancestor of it, for example after a rebase).",
+                    review.slug, review.branch
+                );
+            }
+            ReviewCommitRange::UnresolvedRef { target } => {
+                let _ = writeln!(
+                    out,
+                    "- Reviewing run `{}` on branch `{}` (commit range unknown: could not resolve `{target}`).",
+                    review.slug, review.branch
+                );
+            }
+        }
         let _ = writeln!(
             out,
             "- Do not fix issues or edit tracked files; inspect, run checks, and write only your report (and scratch files in your assigned `tmp/`)."

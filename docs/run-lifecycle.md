@@ -154,8 +154,7 @@ What `--reviews` adds:
 - It does not point to the report of the other agent, so the verifier looks at the code and not at somebody's explanation of it.
 - The map shows it as a probe around the moon that it reviews.
 
-The range of commits is worked out when the verifier starts. Start it before merging: once the branch is merged, the range is
-empty, and the commits have to be named in the task.
+The range of commits is worked out when the verifier starts. Before a merge it uses the merge base with `--repo`; once the branch is merged (so the merge base is the tip itself), it falls back to the `base_commit` recorded in `meta.json`. If there is no recorded start commit (metadata older than the field), the run has no commits, or the recorded commit is no longer an ancestor of the tip (for example after a rebase), the prompt states plainly what is missing or not known instead of an empty range.
 
 ## 6. Fix
 

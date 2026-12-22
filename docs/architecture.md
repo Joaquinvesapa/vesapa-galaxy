@@ -120,6 +120,7 @@ local, so nothing has to be committed. Another place can be chosen for one run w
 | Field | Meaning |
 |---|---|
 | `slug`, `branch`, `worktree` | Name, branch and folder of the run |
+| `base_commit` | Full commit hash the branch started from; missing in older metadata |
 | `repo_name`, `repo_root` | Name and main checkout of the repository |
 | `runtime`, `role`, `account` | `agy` or `claude`; `worker` or `sub-orchestrator`; the `agy` account, or `null` |
 | `model`, `effort`, `mode` | Options given to the agent, or `null` |

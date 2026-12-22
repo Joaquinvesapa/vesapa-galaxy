@@ -3806,3 +3806,483 @@ fn test_spawn_reuse_moves_symlink_report_as_link_and_refuses_directory_report() 
     assert!(!env.repo_dir.join(".orq/kid").exists());
     assert!(!git_branch_exists(&env.repo_dir, "orq/kid"));
 }
+
+#[test]
+fn test_spawn_reviews_keeps_commit_range_after_no_ff_and_ff_merges() {
+    let env = SpawnTestEnv::new();
+    let repo_str = env.repo_dir.to_string_lossy().into_owned();
+    let main_start = git_stdout(&env.repo_dir, &env.real_home, &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+
+    // 1. Spawn `kid`, check base_commit is recorded in meta.json, add a commit
+    let kid_meta = spawn_json(&env.run(&[
+        "spawn",
+        "--name",
+        "kid",
+        "--repo",
+        &repo_str,
+        "--runtime",
+        "claude",
+        "--task",
+        "Implement feature",
+        "--json",
+    ]));
+    assert_eq!(kid_meta["base_commit"], main_start);
+    let kid_wt = PathBuf::from(kid_meta["worktree"].as_str().unwrap());
+    fs::write(kid_wt.join("a.txt"), "hello\n").unwrap();
+    let _ = git_stdout(&kid_wt, &env.real_home, &["add", "a.txt"]);
+    let _ = git_stdout(&kid_wt, &env.real_home, &["commit", "-m", "feat: add a"]);
+    let kid_tip = git_stdout(&kid_wt, &env.real_home, &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+    let expected_range = format!("{}..{}", &main_start[..12], &kid_tip[..12]);
+    let empty_range = format!("{}..{}", &kid_tip[..12], &kid_tip[..12]);
+
+    // Pre-merge verifier v1
+    spawn_json(&env.run(&[
+        "spawn",
+        "--name",
+        "v1",
+        "--repo",
+        &repo_str,
+        "--runtime",
+        "claude",
+        "--reviews",
+        "kid",
+        "--task",
+        "Verify kid before merge",
+        "--json",
+    ]));
+    let v1_prompt = fs::read_to_string(env.data_dir.join("runs/v1/prompt.md")).unwrap();
+    assert!(
+        v1_prompt.contains(&expected_range),
+        "v1 prompt should contain {expected_range}:\n{v1_prompt}"
+    );
+
+    // Merge --no-ff in main checkout, then spawn v2
+    let _ = git_stdout(
+        &env.repo_dir,
+        &env.real_home,
+        &["merge", "--no-ff", "orq/kid", "-m", "merge kid"],
+    );
+    spawn_json(&env.run(&[
+        "spawn",
+        "--name",
+        "v2",
+        "--repo",
+        &repo_str,
+        "--runtime",
+        "claude",
+        "--reviews",
+        "kid",
+        "--task",
+        "Verify kid after no-ff merge",
+        "--json",
+    ]));
+    let v2_prompt = fs::read_to_string(env.data_dir.join("runs/v2/prompt.md")).unwrap();
+    assert!(
+        v2_prompt.contains(&expected_range),
+        "v2 prompt after --no-ff merge should have same range {expected_range}:\n{v2_prompt}"
+    );
+    assert!(
+        !v2_prompt.contains(&empty_range),
+        "v2 prompt must never contain empty range {empty_range}:\n{v2_prompt}"
+    );
+
+    // 2. Fast-forward merge in main checkout
+    let ff_start = git_stdout(&env.repo_dir, &env.real_home, &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+    let kid_ff_meta = spawn_json(&env.run(&[
+        "spawn",
+        "--name",
+        "kid-ff",
+        "--repo",
+        &repo_str,
+        "--runtime",
+        "claude",
+        "--task",
+        "Implement ff feature",
+        "--json",
+    ]));
+    let kid_ff_wt = PathBuf::from(kid_ff_meta["worktree"].as_str().unwrap());
+    fs::write(kid_ff_wt.join("b.txt"), "ff\n").unwrap();
+    let _ = git_stdout(&kid_ff_wt, &env.real_home, &["add", "b.txt"]);
+    let _ = git_stdout(&kid_ff_wt, &env.real_home, &["commit", "-m", "feat: add b"]);
+    let ff_tip = git_stdout(&kid_ff_wt, &env.real_home, &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+    let ff_expected = format!("{}..{}", &ff_start[..12], &ff_tip[..12]);
+    let ff_empty = format!("{}..{}", &ff_tip[..12], &ff_tip[..12]);
+
+    let _ = git_stdout(
+        &env.repo_dir,
+        &env.real_home,
+        &["merge", "--ff-only", "orq/kid-ff"],
+    );
+    spawn_json(&env.run(&[
+        "spawn",
+        "--name",
+        "v-ff",
+        "--repo",
+        &repo_str,
+        "--runtime",
+        "claude",
+        "--reviews",
+        "kid-ff",
+        "--task",
+        "Verify kid-ff after fast-forward merge",
+        "--json",
+    ]));
+    let v_ff_prompt = fs::read_to_string(env.data_dir.join("runs/v-ff/prompt.md")).unwrap();
+    assert!(
+        v_ff_prompt.contains(&ff_expected),
+        "v-ff prompt after ff merge should have {ff_expected}:\n{v_ff_prompt}"
+    );
+    assert!(
+        !v_ff_prompt.contains(&ff_empty),
+        "v-ff prompt must never contain {ff_empty}:\n{v_ff_prompt}"
+    );
+}
+
+#[test]
+fn test_spawn_reviews_keeps_commit_range_after_leader_merges_child_in_worktree() {
+    let env = SpawnTestEnv::new();
+    let repo_str = env.repo_dir.to_string_lossy().into_owned();
+    let main_head = git_stdout(&env.repo_dir, &env.real_home, &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+
+    // Leader starts from main and makes its own commit L1
+    let lead_meta = spawn_json(&env.run(&[
+        "spawn",
+        "--name",
+        "lead",
+        "--repo",
+        &repo_str,
+        "--runtime",
+        "claude",
+        "--role",
+        "sub-orchestrator",
+        "--task",
+        "Lead work",
+        "--json",
+    ]));
+    let lead_wt = PathBuf::from(lead_meta["worktree"].as_str().unwrap());
+    let lead_wt_str = lead_wt.to_string_lossy().into_owned();
+    fs::write(lead_wt.join("lead.txt"), "leader commit\n").unwrap();
+    let _ = git_stdout(&lead_wt, &env.real_home, &["add", "lead.txt"]);
+    let _ = git_stdout(
+        &lead_wt,
+        &env.real_home,
+        &["commit", "-m", "feat: leader prep"],
+    );
+    let l1 = git_stdout(&lead_wt, &env.real_home, &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+
+    // 1. Child merged with --no-ff in leader's worktree
+    let c1_meta = spawn_json(&env.run(&[
+        "spawn",
+        "--name",
+        "child-noff",
+        "--repo",
+        &lead_wt_str,
+        "--runtime",
+        "claude",
+        "--task",
+        "Child 1",
+        "--json",
+    ]));
+    let c1_wt = PathBuf::from(c1_meta["worktree"].as_str().unwrap());
+    fs::write(c1_wt.join("c1.txt"), "child 1\n").unwrap();
+    let _ = git_stdout(&c1_wt, &env.real_home, &["add", "c1.txt"]);
+    let _ = git_stdout(&c1_wt, &env.real_home, &["commit", "-m", "feat: child 1"]);
+    let k1 = git_stdout(&c1_wt, &env.real_home, &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+    let c1_expected = format!("{}..{}", &l1[..12], &k1[..12]);
+
+    spawn_json(&env.run(&[
+        "spawn",
+        "--name",
+        "v-c1-pre",
+        "--repo",
+        &lead_wt_str,
+        "--runtime",
+        "claude",
+        "--reviews",
+        "child-noff",
+        "--task",
+        "Verify child-noff before merge",
+        "--json",
+    ]));
+    let v_c1_pre = fs::read_to_string(env.data_dir.join("runs/v-c1-pre/prompt.md")).unwrap();
+    assert!(v_c1_pre.contains(&c1_expected), "{v_c1_pre}");
+
+    let _ = git_stdout(
+        &lead_wt,
+        &env.real_home,
+        &["merge", "--no-ff", "orq/child-noff", "-m", "merge child 1"],
+    );
+    spawn_json(&env.run(&[
+        "spawn",
+        "--name",
+        "v-c1-post",
+        "--repo",
+        &lead_wt_str,
+        "--runtime",
+        "claude",
+        "--reviews",
+        "child-noff",
+        "--task",
+        "Verify child-noff after merge",
+        "--json",
+    ]));
+    let v_c1_post = fs::read_to_string(env.data_dir.join("runs/v-c1-post/prompt.md")).unwrap();
+    assert!(
+        v_c1_post.contains(&c1_expected),
+        "leader --no-ff merge should keep range {c1_expected}:\n{v_c1_post}"
+    );
+
+    // 2. Child merged with --ff-only in leader's worktree: must NOT jump to main's HEAD!
+    let l2 = git_stdout(&lead_wt, &env.real_home, &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+    let c2_meta = spawn_json(&env.run(&[
+        "spawn",
+        "--name",
+        "child-ff",
+        "--repo",
+        &lead_wt_str,
+        "--runtime",
+        "claude",
+        "--task",
+        "Child 2",
+        "--json",
+    ]));
+    let c2_wt = PathBuf::from(c2_meta["worktree"].as_str().unwrap());
+    fs::write(c2_wt.join("c2.txt"), "child 2\n").unwrap();
+    let _ = git_stdout(&c2_wt, &env.real_home, &["add", "c2.txt"]);
+    let _ = git_stdout(&c2_wt, &env.real_home, &["commit", "-m", "feat: child 2"]);
+    let k2 = git_stdout(&c2_wt, &env.real_home, &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+    let c2_expected = format!("{}..{}", &l2[..12], &k2[..12]);
+    let wrong_main_range = format!("{}..{}", &main_head[..12], &k2[..12]);
+
+    let _ = git_stdout(
+        &lead_wt,
+        &env.real_home,
+        &["merge", "--ff-only", "orq/child-ff"],
+    );
+    spawn_json(&env.run(&[
+        "spawn",
+        "--name",
+        "v-c2-post",
+        "--repo",
+        &lead_wt_str,
+        "--runtime",
+        "claude",
+        "--reviews",
+        "child-ff",
+        "--task",
+        "Verify child-ff after ff merge in leader worktree",
+        "--json",
+    ]));
+    let v_c2_post = fs::read_to_string(env.data_dir.join("runs/v-c2-post/prompt.md")).unwrap();
+    assert!(
+        v_c2_post.contains(&c2_expected),
+        "leader ff merge should keep range {c2_expected}:\n{v_c2_post}"
+    );
+    assert!(
+        !v_c2_post.contains(&wrong_main_range),
+        "leader ff merge must not blame leader commits ({wrong_main_range}):\n{v_c2_post}"
+    );
+}
+
+#[test]
+fn test_spawn_reviews_handles_no_commits_legacy_meta_and_rebased_base_without_empty_range() {
+    let env = SpawnTestEnv::new();
+    let repo_str = env.repo_dir.to_string_lossy().into_owned();
+    let start = git_stdout(&env.repo_dir, &env.real_home, &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+    let start_empty = format!("{}..{}", &start[..12], &start[..12]);
+
+    // 1. Run with no commits: never A..A, states plainly there are no commits
+    spawn_json(&env.run(&[
+        "spawn",
+        "--name",
+        "kid-empty",
+        "--repo",
+        &repo_str,
+        "--runtime",
+        "claude",
+        "--task",
+        "No commits yet",
+        "--json",
+    ]));
+    spawn_json(&env.run(&[
+        "spawn",
+        "--name",
+        "v-empty",
+        "--repo",
+        &repo_str,
+        "--runtime",
+        "claude",
+        "--reviews",
+        "kid-empty",
+        "--task",
+        "Verify empty run",
+        "--json",
+    ]));
+    let empty_prompt = fs::read_to_string(env.data_dir.join("runs/v-empty/prompt.md")).unwrap();
+    assert!(
+        !empty_prompt.contains(&start_empty),
+        "prompt must never contain {start_empty}:\n{empty_prompt}"
+    );
+    assert!(
+        empty_prompt.to_ascii_lowercase().contains("no commits"),
+        "prompt should plainly say there are no commits:\n{empty_prompt}"
+    );
+
+    // 2. Legacy meta.json without base_commit (after merge): still loads, never A..A
+    let old_meta = spawn_json(&env.run(&[
+        "spawn",
+        "--name",
+        "kid-legacy",
+        "--repo",
+        &repo_str,
+        "--runtime",
+        "claude",
+        "--task",
+        "Legacy run",
+        "--json",
+    ]));
+    let old_wt = PathBuf::from(old_meta["worktree"].as_str().unwrap());
+    fs::write(old_wt.join("legacy.txt"), "legacy\n").unwrap();
+    let _ = git_stdout(&old_wt, &env.real_home, &["add", "legacy.txt"]);
+    let _ = git_stdout(&old_wt, &env.real_home, &["commit", "-m", "feat: legacy"]);
+    let old_tip = git_stdout(&old_wt, &env.real_home, &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+    let old_empty = format!("{}..{}", &old_tip[..12], &old_tip[..12]);
+    let _ = git_stdout(
+        &env.repo_dir,
+        &env.real_home,
+        &["merge", "--no-ff", "orq/kid-legacy", "-m", "merge legacy"],
+    );
+
+    // Remove `base_commit` from runs/kid-legacy/meta.json to simulate older metadata
+    let legacy_meta_path = env.data_dir.join("runs/kid-legacy/meta.json");
+    let mut legacy_json: Value =
+        serde_json::from_str(&fs::read_to_string(&legacy_meta_path).unwrap()).unwrap();
+    legacy_json.as_object_mut().unwrap().remove("base_commit");
+    fs::write(
+        &legacy_meta_path,
+        serde_json::to_vec_pretty(&legacy_json).unwrap(),
+    )
+    .unwrap();
+
+    spawn_json(&env.run(&[
+        "spawn",
+        "--name",
+        "v-legacy",
+        "--repo",
+        &repo_str,
+        "--runtime",
+        "claude",
+        "--reviews",
+        "kid-legacy",
+        "--task",
+        "Verify legacy run",
+        "--json",
+    ]));
+    let legacy_prompt = fs::read_to_string(env.data_dir.join("runs/v-legacy/prompt.md")).unwrap();
+    assert!(
+        !legacy_prompt.contains(&old_empty),
+        "legacy prompt must never contain {old_empty}:\n{legacy_prompt}"
+    );
+    assert!(
+        legacy_prompt.contains("no recorded start commit")
+            || legacy_prompt.contains("no start commit"),
+        "legacy prompt should explain missing start commit:\n{legacy_prompt}"
+    );
+
+    // 3. Rebased branch where recorded base_commit is no longer an ancestor of tip
+    let _ = git_stdout(&env.repo_dir, &env.real_home, &["branch", "alt", &start]);
+    fs::write(env.repo_dir.join("main-only.txt"), "main\n").unwrap();
+    let _ = git_stdout(&env.repo_dir, &env.real_home, &["add", "main-only.txt"]);
+    let _ = git_stdout(
+        &env.repo_dir,
+        &env.real_home,
+        &["commit", "-m", "chore: diverge main"],
+    );
+    let diverged_base = git_stdout(&env.repo_dir, &env.real_home, &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+
+    let reb_meta = spawn_json(&env.run(&[
+        "spawn",
+        "--name",
+        "kid-rebased",
+        "--repo",
+        &repo_str,
+        "--runtime",
+        "claude",
+        "--task",
+        "Will be rebased",
+        "--json",
+    ]));
+    let reb_wt = PathBuf::from(reb_meta["worktree"].as_str().unwrap());
+    fs::write(reb_wt.join("reb.txt"), "rebased work\n").unwrap();
+    let _ = git_stdout(&reb_wt, &env.real_home, &["add", "reb.txt"]);
+    let _ = git_stdout(&reb_wt, &env.real_home, &["commit", "-m", "feat: reb"]);
+    // Rebase onto `alt` so `diverged_base` is no longer an ancestor of `orq/kid-rebased`
+    let _ = git_stdout(
+        &reb_wt,
+        &env.real_home,
+        &["rebase", "--onto", "alt", &diverged_base],
+    );
+    let reb_tip = git_stdout(&reb_wt, &env.real_home, &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+    let reb_empty = format!("{}..{}", &reb_tip[..12], &reb_tip[..12]);
+    let reb_invalid = format!("{}..{}", &diverged_base[..12], &reb_tip[..12]);
+    // Merge the rebased branch into main so merge-base(main, tip) == tip
+    let _ = git_stdout(
+        &env.repo_dir,
+        &env.real_home,
+        &["merge", "--no-ff", "orq/kid-rebased", "-m", "merge rebased"],
+    );
+
+    spawn_json(&env.run(&[
+        "spawn",
+        "--name",
+        "v-rebased",
+        "--repo",
+        &repo_str,
+        "--runtime",
+        "claude",
+        "--reviews",
+        "kid-rebased",
+        "--task",
+        "Verify rebased run",
+        "--json",
+    ]));
+    let reb_prompt = fs::read_to_string(env.data_dir.join("runs/v-rebased/prompt.md")).unwrap();
+    assert!(
+        !reb_prompt.contains(&reb_empty),
+        "rebased prompt must never contain {reb_empty}:\n{reb_prompt}"
+    );
+    assert!(
+        !reb_prompt.contains(&reb_invalid),
+        "rebased prompt must not emit non-ancestor range {reb_invalid}:\n{reb_prompt}"
+    );
+    assert!(
+        reb_prompt.contains("not an ancestor"),
+        "rebased prompt should explain base is not an ancestor:\n{reb_prompt}"
+    );
+}
