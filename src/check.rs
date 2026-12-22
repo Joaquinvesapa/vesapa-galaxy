@@ -5,8 +5,9 @@ use crate::changes::{self, Expected};
 use crate::guard;
 use crate::paths::{Paths, validate_slug};
 use crate::proof::{CommandResult, OldOutcome, OldResult, Proof, ProofReport, covered};
+use crate::review::{self, Approved};
 use crate::spawn::{ensure_private_dir, utc_now_rfc3339, write_file_atomic_0600};
-use crate::tasks::{Slice, TaskRepo, TaskState, fnv1a, refuse_runs};
+use crate::tasks::{TaskRepo, fnv1a, refuse_runs};
 use crate::worktree::{self, git_stdout, resolve_commit};
 use anyhow::{Context, Result, bail};
 use clap::Args;
@@ -24,9 +25,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub struct CheckArgs {
     /// Name of the run (slug)
     pub slug: String,
-    /// The task it works on, or one slice of it: `login-flow` or `login-flow#T1`
+    /// The task it works on, or one slice of it: `login-flow` or `login-flow#T1` [default: the
+    /// one it was started for]
     #[arg(long)]
-    pub task_ref: String,
+    pub task_ref: Option<String>,
     /// Output structured JSON
     #[arg(long)]
     pub json: bool,
@@ -49,38 +51,28 @@ pub fn check_run(paths: &Paths, args: &CheckArgs) -> Result<ProofReport> {
     }
 
     let repo = TaskRepo::resolve(paths, &meta.repo_root)?;
-    let (task, slice) = match args.task_ref.split_once('#') {
-        Some((task, slice)) => (task, Some(slice)),
-        None => (args.task_ref.as_str(), None),
+    let task_ref = match (&args.task_ref, &meta.task_ref) {
+        (Some(given), Some(known)) if given != known => {
+            bail!("'{slug}' was started for '{known}', not for '{given}'")
+        }
+        (given, known) => given.as_ref().or(known.as_ref()).with_context(|| {
+            format!("'{slug}' was started without a task: pass --task-ref <task>[#<slice>]")
+        })?,
     };
-    let found = repo.find_open(task)?;
-    let contract = match (repo.output(&found, None)?.state, repo.approval(task)?) {
-        (TaskState::Approved, Some(approval)) => approval.contract,
-        (state, _) => bail!(
-            "cannot check against '{task}': it is {}, not approved; run `vesapa-galaxy task approve {task}` first",
-            state.as_str()
-        ),
-    };
-    let slices: Vec<Slice> = contract
-        .slices
-        .iter()
-        .filter(|known| slice.is_none_or(|id| known.id == id))
-        .cloned()
-        .collect();
-    if slices.is_empty() {
-        bail!("task '{task}' has no slice '{}'", slice.unwrap_or_default());
-    }
-    if covered(&contract, &slices).next().is_none() {
-        bail!(
-            "cannot check against '{}': it covers no criterion",
-            args.task_ref
-        );
-    }
-    let config = repo.config(found.private)?.with_context(|| {
+    let (task, slice) = review::split_ref(task_ref);
+    let Approved {
+        private,
+        contract,
+        slices,
+        ..
+    } = repo
+        .approved(task, slice)
+        .with_context(|| format!("cannot check against '{task_ref}'"))?;
+    let config = repo.config(private)?.with_context(|| {
         format!(
             "{} is missing: it says how the project is checked{}",
-            repo.config_name(found.private),
-            if found.private {
+            repo.config_name(private),
+            if private {
                 ""
             } else {
                 ", and it has to be committed in the main checkout"
@@ -111,7 +103,7 @@ pub fn check_run(paths: &Paths, args: &CheckArgs) -> Result<ProofReport> {
                 .flat_map(|slice| slice.files.iter().map(String::as_str))
                 .collect(),
             risky: &config.risky_paths,
-            owns_folder: !found.private,
+            owns_folder: !private,
         },
     )?;
 
@@ -235,7 +227,11 @@ pub fn check_run(paths: &Paths, args: &CheckArgs) -> Result<ProofReport> {
         )?);
     }
     save(&proof)?;
-    repo.report(task, &proof, found.private)?
+    {
+        let _lock = repo.lock(paths)?;
+        review::collect(paths, &repo, task, slug, None)?;
+    }
+    repo.report(task, &proof, private)?
         .with_context(|| format!("the approval of '{task}' disappeared during the check"))
 }
 

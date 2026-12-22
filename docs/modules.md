@@ -16,6 +16,7 @@ Every file of `src/`: what it owns, how it works inside, what it refuses, who us
 - [lifecycle.rs](#lifecyclers)
 - [tasks.rs](#tasksrs)
 - [check.rs, proof.rs and changes.rs](#checkrs-proofrs-and-changesrs)
+- [review.rs](#reviewrs)
 - [The map](#the-map)
 
 ## Who calls whom
@@ -30,6 +31,7 @@ flowchart TB
     check["check.rs"]
     proof["proof.rs"]
     changes["changes.rs"]
+    review["review.rs"]
     map["map/"]
     accounts["accounts.rs"]
     brain["brain.rs"]
@@ -58,6 +60,12 @@ flowchart TB
     check --> tasks
     check --> proof
     check --> changes
+    check --> review
+    spawn --> review
+    life --> review
+    proof --> review
+    review --> tasks
+    review --> worktree
     check --> guard
     check --> worktree
     changes --> worktree
@@ -279,6 +287,24 @@ hard links to them. Each command has a mark in its environment, and a small watc
 **Refuse** runs, verifiers, runs on another machine, tasks that are not approved, and projects without configuration.
 
 **Used by** `main.rs`, and `proof.rs` also by `tasks.rs`. **Tests:** in the same files and `tests/check.rs`.
+
+## review.rs
+
+**Owns** what a run gets from the log of its task, and what a verifier says about it.
+
+- `assign`: called by `spawn`. It finds the task, checks that it can start and writes the instructions, with `worker_text` or `verifier_text`.
+- `Verdict`: the content of `verdict.json`. `parse` compares it with what was asked.
+- `Review`: a verifier from its start, with the `Snapshot` from before and its `Outcome`. They are kept in `reviews.json`, next to the proof.
+- `collect`: reads the verdicts that are ready and voids those with changes. `check` calls it, and `close` through `collect_closing`, after the terminal has ended and before the worktree goes.
+- `opinion` and `failed_rounds`: what `proof.rs` needs to say what the verdicts are worth.
+- `Limits`: the rules that deny editing, for each agent.
+
+**How it works.** `look` compares a worktree with its commit through an index of its own, because marks such as `assume-unchanged` in the usual one would hide a change. After a verdict is read, only
+what belongs to the verifier is compared again: the worker goes on.
+
+**Refuses** what is listed in [safety.md](safety.md#what-spawn-refuses).
+
+**Used by** `spawn.rs`, `lifecycle.rs`, `check.rs`, `proof.rs` and `tasks.rs`. **Tests:** in the same file and `tests/review.rs`.
 
 ## The map
 

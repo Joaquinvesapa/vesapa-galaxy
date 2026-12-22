@@ -63,6 +63,7 @@ Most tests run the real program from outside, as a user would, with invented fol
 | `tests/guards.rs` | Every way of losing work that was found, one test for each |
 | `tests/tasks.rs` | The logs of requests, with real commits |
 | `tests/check.rs` | Proof: false reports, useless tests, extra files, with real commits and commands |
+| `tests/review.rs` | Instructions from a log, verdicts, void ones, rounds |
 | `tests/map.rs` | The server of the map, with real connections |
 | `web/map/galaxy.test.mjs` | The page: texts, errands, routes and layout |
 

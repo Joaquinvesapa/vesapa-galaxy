@@ -949,6 +949,7 @@ mod tests {
             created_at: created_at.to_string(),
             closed_at: closed_at.map(str::to_string),
             reviews: None,
+            task_ref: None,
             prompt_file: PathBuf::from(format!("/runs/{slug}/prompt.md")),
             report_file: PathBuf::from(format!("/runs/{slug}/report.md")),
             learnings_file: PathBuf::from(format!("/runs/{slug}/learnings.md")),

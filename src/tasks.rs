@@ -7,6 +7,7 @@ use crate::guard::{self, Caller};
 use crate::hc::HcClient;
 use crate::paths::{Paths, validate_slug};
 use crate::proof::{self, Accepted, ItemStatus, ProjectConfig, Proof, ProofReport, ProofState};
+use crate::review::{self, Approved, ROUNDS_ID, Review};
 use crate::spawn::{ensure_private_dir, resolve_repo, utc_now_rfc3339, write_file_atomic_0600};
 use crate::worktree::{canonical, git_stdout};
 use anyhow::{Context, Result, bail};
@@ -74,7 +75,7 @@ pub struct TaskApproveArgs {
     /// Approve something that the last check of this run left waiting for the user
     #[arg(long, requires = "accept")]
     pub run: Option<String>,
-    /// What the user approves of that check, such as `E1` or `C3` (repeatable)
+    /// What the user approves of that check, such as `E1`, `C3`, `V1` or `R1` (repeatable)
     #[arg(long, requires = "run")]
     pub accept: Vec<String>,
     /// Output structured JSON
@@ -420,6 +421,55 @@ impl TaskRepo {
         )
     }
 
+    /// The verifiers of a run, in the order they started.
+    pub(crate) fn reviews(&self, task: &str, run: &str) -> Result<Vec<Review>> {
+        let file = self.proof_dir(task, run).join("reviews.json");
+        if !exists_without_links(&self.state_dir, &file)? {
+            return Ok(Vec::new());
+        }
+        let raw = fs::read(&file).with_context(|| format!("failed to read {}", file.display()))?;
+        serde_json::from_slice(&raw).with_context(|| format!("failed to parse {}", file.display()))
+    }
+
+    pub(crate) fn save_reviews(&self, task: &str, run: &str, reviews: &[Review]) -> Result<()> {
+        write_file_atomic_0600(
+            &self.proof_dir(task, run).join("reviews.json"),
+            &serde_json::to_vec_pretty(reviews)?,
+        )
+    }
+
+    /// The approved criteria of an open task, and its slices or only `slice`.
+    pub(crate) fn approved(&self, task: &str, slice: Option<&str>) -> Result<Approved> {
+        let found = self.find_open(task)?;
+        let (text, contract) = read_log(&found.file)?;
+        let state = self.state(&contract)?;
+        if state != TaskState::Approved {
+            bail!(
+                "'{task}' is {}, not approved; run `vesapa-galaxy task approve {task}` first",
+                state.as_str()
+            );
+        }
+        let slices: Vec<Slice> = contract
+            .slices
+            .iter()
+            .filter(|known| slice.is_none_or(|id| known.id == id))
+            .cloned()
+            .collect();
+        if slices.is_empty() {
+            bail!("task '{task}' has no slice '{}'", slice.unwrap_or_default());
+        }
+        if proof::covered(&contract, &slices).next().is_none() {
+            bail!("'{task}' covers no criterion there");
+        }
+        Ok(Approved {
+            file: found.file,
+            private: found.private,
+            text,
+            contract,
+            slices,
+        })
+    }
+
     /// What `proof` is worth now, or `None` if the task has no approved criteria.
     pub(crate) fn report(
         &self,
@@ -439,6 +489,7 @@ impl TaskRepo {
             self.config(private)?.as_ref(),
             commit.as_deref(),
             proof,
+            &self.reviews(task, &proof.run)?,
         )))
     }
 
@@ -688,6 +739,7 @@ fn accept_items(
             "the check of '{run}' expired, so the user has not seen the current result: run `vesapa-galaxy check {run} --task-ref {task}` again"
         );
     }
+    let reviews = repo.reviews(task, run)?;
     let when = utc_now_rfc3339();
     let mut accepted = Vec::new();
     for id in ids {
@@ -703,14 +755,30 @@ fn accept_items(
             .strip_prefix('E')
             .and_then(|number| number.parse::<usize>().ok())
             .and_then(|number| proof.findings.get(number.checked_sub(1)?));
-        approval.accepted.push(match finding {
-            Some(finding) => Accepted::Finding {
+        let remark = id
+            .strip_prefix('V')
+            .and_then(|number| number.parse::<usize>().ok())
+            .and_then(|number| proof::serious_remarks(&reviews).nth(number.checked_sub(1)?));
+        approval.accepted.push(match (finding, remark) {
+            (Some(finding), _) => Accepted::Finding {
                 run: run.to_string(),
                 finding: finding.clone(),
                 quote: quote.clone(),
                 accepted_at: when.clone(),
             },
-            None => Accepted::Criterion {
+            (None, Some((_, remark))) => Accepted::Remark {
+                run: run.to_string(),
+                remark: remark.clone(),
+                quote: quote.clone(),
+                accepted_at: when.clone(),
+            },
+            (None, None) if id == ROUNDS_ID => Accepted::Round {
+                run: run.to_string(),
+                failed: review::failed_rounds(&reviews),
+                quote: quote.clone(),
+                accepted_at: when.clone(),
+            },
+            (None, None) => Accepted::Criterion {
                 criterion: contract
                     .criteria
                     .iter()
@@ -927,7 +995,7 @@ fn read_log(file: &Path) -> Result<(String, Contract)> {
 }
 
 /// Splits a log in its contract and its Markdown.
-fn split_log<'a>(file: &Path, text: &'a str) -> Result<(&'a str, &'a str)> {
+pub(crate) fn split_log<'a>(file: &Path, text: &'a str) -> Result<(&'a str, &'a str)> {
     text.strip_prefix("+++\n")
         .and_then(|rest| rest.split_once("\n+++\n"))
         .with_context(|| {

@@ -190,7 +190,9 @@ those commands to check that they work.
 - a verifier for a run that does not exist, or belongs to another repository;
 - Claude Code in a repository that it does not trust yet;
 - a repository without commits, or a starting point that is not a commit;
-- a `config.toml` with mistakes or unknown keys.
+- a `config.toml` with mistakes or unknown keys;
+- in a project with `galaxy/config.toml`, a run without `--task-ref`, or with a task that is not approved;
+- a verifier of a task whose check is missing, expired or failed, or that failed too many times.
 
 ## Verifiers
 
@@ -199,11 +201,21 @@ request and what has to be true, starts from the same commits, and gives a verdi
 
 It is told not to fix anything. If it fixed things, nobody would be checking its changes.
 
-Two limits:
+**In a task with a log**, that is not left to its good will:
 
-- **It is an instruction, not a wall.** A verifier has its own worktree and could edit it. Its branch is separate, so nothing arrives at the reviewed
-  branch by itself.
-- **The verdict does not block anything.** `close` does not look for a `PASS`. Central or you decide.
+1. The rules of the agent deny it to edit the repository, its own worktree and the one of the run it judges, and to use `git commit`, `push`, `merge`, `rebase` and `cherry-pick`. It can write in the folder of its
+   run, where it keeps a copy to try things.
+2. Before it starts, the program records the commit, the files and the branch of both worktrees. It compares them when it reads the verdict, and again when the verifier is closed (then, only what belongs to the
+   verifier). **If something changed, the verdict is void**, for good.
+
+The second one is the real guard. The first one only stops most attempts: an agent can still write with a command of the shell.
+
+Limits:
+
+- A verifier that edits something and leaves it as it was is not noticed. Its verdict could be about the edited code.
+- The main checkout is not compared, because you may be working there. Neither are other branches.
+- Without a task, it is only an instruction, as it always was.
+- Nothing stops a merge without a verdict yet. `close` does not look for one either.
 
 ## Files and credentials
 

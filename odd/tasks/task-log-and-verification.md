@@ -1,6 +1,6 @@
 # Task log, proof and landing for vesapa-galaxy
 
-Status: **approved** (2026-12-22), P1 and P2 done on `feat/task-log`. Written against `f713ac5`.
+Status: **approved** (2026-12-22), P1, P2 and P3 done on `feat/task-log`. Written against `f713ac5`.
 
 ## Goal
 
@@ -138,7 +138,7 @@ Built with today's process. The block is turned on only at the end, all at once.
   Done when a log survives closing its worktree, and a file with a mistake is refused with the line.
 - [x] **P2. Proof.** New `src/check.rs`, `src/proof.rs`, `src/changes.rs`. Files: `src/tasks.rs`, `tests/check.rs`.
   Done when a false "tests pass" report, an extra file and a useless test are each detected.
-- [ ] **P3. Worker and verifier.** `--task-ref`, generated prompts, permission rules, verdict, comparison, two rounds. Files: `src/spawn.rs`, `src/lifecycle.rs`, `src/guard.rs`.
+- [x] **P3. Worker and verifier.** `--task-ref`, generated prompts, permission rules, verdict, comparison, two rounds. Files: `src/spawn.rs`, `src/lifecycle.rs`, `src/guard.rs`.
   Done when a verifier that edits code gets its verdict voided, with `claude` and with `agy`.
 - [ ] **P4. Landing.** New `src/land.rs`, `tests/land.rs`.
   Done when a merge that breaks the tests leaves `main` on the same commit.
@@ -192,3 +192,10 @@ part of option 20A and was not answered separately).
   - Outside the list, rare: a command that replaces the parent folder of a submodule with a link makes the next check stop with an error.
 - **L7** (2026-12-22): the user asked to fix the two points of L6: "Si, corregi los 2 puntos y avisame". Round 4 confirmed both, and found rarer variants of the second one and two false
   "skipped" findings, in C# and Dart. Those were fixed too, with the cases of the verifier as tests, and were not verified again by another agent. The submodule error of L6 stays.
+- **L8** (2026-12-22, approval to start P3): "Dale mandale nomas perrito malvado, seguimos con la fase 3".
+- **D5**, who reads the verdict: `check`, and `close` for a verifier that ends. There is no other command.
+- **D6**, order: a verifier starts only when the check of that commit has not failed, so that nobody judges what a command already refused.
+- **D7**, `--task-ref` is required from the moment a project has `galaxy/config.toml`, so it is part of the switch-on of P6. Runs from before can still be checked and reviewed.
+- **L9** (2026-12-22, P3 tried with real agents in a scratch project): a `claude` worker did the task from its log and was checked. Two verifiers, one of each agent, gave a valid verdict. Asked to
+  edit, `claude` was denied and stopped. `agy` was denied its editing tool and then wrote with the shell: its verdict was void. Without the rules, both edited and both verdicts were void.
+- **Known limits of P3**: an edit that is undone before the verdict is not noticed; the main checkout and other branches are not compared; a round counts only failures of a verifier, not of a command.

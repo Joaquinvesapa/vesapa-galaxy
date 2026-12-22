@@ -3,6 +3,9 @@
 //! approved now, so a change of one criterion only expires what depends on it.
 
 use crate::changes::Finding;
+use crate::review::{
+    self, MAX_RETURNS, Mark, Outcome, ROUNDS_ID, Remark, Review, Severity, failed_rounds,
+};
 use crate::tasks::{Contract, Criterion, CriterionKind, Slice, is_inside_repo};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -153,6 +156,20 @@ pub(crate) enum Accepted {
         quote: String,
         accepted_at: String,
     },
+    /// Something serious that a verifier found outside the criteria.
+    Remark {
+        run: String,
+        remark: Remark,
+        quote: String,
+        accepted_at: String,
+    },
+    /// Another round after that many failed ones.
+    Round {
+        run: String,
+        failed: usize,
+        quote: String,
+        accepted_at: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -200,7 +217,8 @@ impl ProofState {
     }
 }
 
-/// One thing that has to be true: a criterion (`C1`), a finding (`E1`) or a check of the project.
+/// One thing that has to be true: a criterion (`C1`), a finding (`E1`), something serious that a
+/// verifier found (`V1`), another round (`R1`) or a check of the project.
 #[derive(Debug, Clone, Serialize)]
 pub struct ProofItem {
     pub id: String,
@@ -212,6 +230,9 @@ pub struct ProofItem {
     pub command: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output: Option<PathBuf>,
+    /// What the verifier says. Not for the log, which may be public.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -235,6 +256,7 @@ pub(crate) fn evaluate(
     config: Option<&ProjectConfig>,
     branch_commit: Option<&str>,
     proof: &Proof,
+    reviews: &[Review],
 ) -> ProofReport {
     let mut notes = Vec::new();
     let expired = if branch_commit.is_some_and(|commit| commit != proof.commit) {
@@ -271,10 +293,13 @@ pub(crate) fn evaluate(
             ),
             command: None,
             output: None,
+            evidence: None,
         });
     }
     for criterion in covered(contract, &proof.slices) {
-        items.push(criterion_item(criterion, accepted, proof));
+        let mut item = criterion_item(criterion, accepted, proof);
+        add_opinion(&mut item, criterion, proof, reviews);
+        items.push(item);
     }
     for check in config.iter().flat_map(|config| &config.checks) {
         items.push(run_item(&check.name, "Check of the project", &check.run, proof).0);
@@ -296,10 +321,60 @@ pub(crate) fn evaluate(
         ));
     }
 
+    for (index, (review, remark)) in serious_remarks(reviews).enumerate() {
+        let quote = accepted.iter().find_map(|accepted| match accepted {
+            Accepted::Remark {
+                run,
+                remark: known,
+                quote,
+                ..
+            } if *run == proof.run && known == remark => Some(quote),
+            _ => None,
+        });
+        items.push(user_item(
+            format!("V{}", index + 1),
+            format!(
+                "{}, found by `{}` in commit {}: {}",
+                remark.severity.as_str(),
+                review.verifier,
+                short(&review.commit),
+                remark.text
+            ),
+            quote,
+        ));
+    }
+    let failed = failed_rounds(reviews);
+    if failed > MAX_RETURNS {
+        let quote = accepted.iter().find_map(|accepted| match accepted {
+            Accepted::Round {
+                run,
+                failed: known,
+                quote,
+                ..
+            } if *run == proof.run && *known == failed => Some(quote),
+            _ => None,
+        });
+        items.push(user_item(
+            ROUNDS_ID.to_string(),
+            format!("Verifiers failed it {failed} times: another round, or something else?"),
+            quote,
+        ));
+    }
+    notes.extend(review_notes(reviews, &proof.commit));
+
     let has = |status| items.iter().any(|item: &ProofItem| item.status == status);
     let mut risks = contract.risk.clone();
     risks.extend(proof.risky.iter().map(|path| format!("it changes {path}")));
-    if !risks.is_empty() {
+    let is_verified = {
+        let mut asked = review::for_verifier(contract, &proof.slices).peekable();
+        asked.peek().is_some()
+            && asked.all(|criterion| {
+                review::opinion(reviews, &proof.commit, criterion)
+                    .is_some_and(|(_, answer)| answer.result == Mark::Pass)
+            })
+    };
+    let lacks_verifier = !risks.is_empty() && !is_verified;
+    if lacks_verifier {
         notes.push(format!("needs a verifier: {}", risks.join(", ")));
     }
     let state = if expired.is_some() {
@@ -311,7 +386,7 @@ pub(crate) fn evaluate(
     } else if has(ItemStatus::WaitsForUser) {
         ProofState::WaitsForUser
     } else if has(ItemStatus::NeedsReview)
-        || !risks.is_empty()
+        || lacks_verifier
         || covered(contract, &proof.slices).next().is_none()
     {
         ProofState::NeedsReview
@@ -382,8 +457,82 @@ fn criterion_item(criterion: &Criterion, accepted: &[Accepted], proof: &Proof) -
             note: "another agent has to judge it".to_string(),
             command: None,
             output: None,
+            evidence: None,
         },
     }
+}
+
+/// What the verifiers found outside the criteria that stops the task. A later commit does not
+/// make it go away: the user decides about it.
+pub(crate) fn serious_remarks(reviews: &[Review]) -> impl Iterator<Item = (&Review, &Remark)> {
+    let mut seen: Vec<&Remark> = Vec::new();
+    reviews
+        .iter()
+        .filter_map(|review| Some((review, review.verdict()?)))
+        .flat_map(|(review, verdict)| verdict.findings.iter().map(move |remark| (review, remark)))
+        .filter(move |(_, remark)| {
+            let is_new = remark.severity != Severity::Other && !seen.contains(remark);
+            if is_new {
+                seen.push(remark);
+            }
+            is_new
+        })
+}
+
+fn review_notes(reviews: &[Review], commit: &str) -> Vec<String> {
+    let mut notes = Vec::new();
+    for review in reviews.iter().filter(|review| review.commit == commit) {
+        let name = &review.verifier;
+        match &review.outcome {
+            None => notes.push(format!(
+                "the verifier `{name}` has not given its verdict yet"
+            )),
+            Some(Outcome::Void(changes)) => notes.push(format!(
+                "the verdict of `{name}` is void, because something changed while it worked: {}",
+                changes.join("; ")
+            )),
+            Some(Outcome::Missing(why)) => {
+                notes.push(format!("`{name}` left no verdict that can be used: {why}"));
+            }
+            Some(Outcome::Given(verdict)) => notes.extend(
+                verdict
+                    .findings
+                    .iter()
+                    .filter(|remark| remark.severity == Severity::Other)
+                    .map(|remark| format!("noted by `{name}`: {}", remark.text)),
+            ),
+        }
+    }
+    notes
+}
+
+/// A verifier can fail what a command passed, and cover what it could not tell, but not pass
+/// what it failed.
+fn add_opinion(item: &mut ProofItem, criterion: &Criterion, proof: &Proof, reviews: &[Review]) {
+    let is_open = matches!(item.status, ItemStatus::Passed | ItemStatus::NeedsReview);
+    let Some((review, answer)) = review::opinion(reviews, &proof.commit, criterion)
+        .filter(|_| is_open && criterion.kind != CriterionKind::Human)
+    else {
+        return;
+    };
+    let says = match answer.result {
+        Mark::Pass => {
+            item.status = ItemStatus::Passed;
+            "pass"
+        }
+        Mark::Fail => {
+            item.status = ItemStatus::Failed;
+            "fail"
+        }
+        Mark::NotChecked => "not checked",
+    };
+    let before = if criterion.kind == CriterionKind::Review {
+        ""
+    } else {
+        &item.note
+    };
+    item.note = join_notes(before, &format!("verifier `{}`: {says}", review.verifier));
+    item.evidence = Some(answer.evidence.clone());
 }
 
 fn join_notes(a: &str, b: &str) -> String {
@@ -406,6 +555,7 @@ fn run_item(id: &str, text: &str, run: &str, proof: &Proof) -> (ProofItem, bool)
                 note: "not run yet on this commit".to_string(),
                 command: Some(run.to_string()),
                 output: None,
+                evidence: None,
             },
             false,
         ),
@@ -429,6 +579,7 @@ fn command_item(id: &str, text: &str, result: &CommandResult) -> ProofItem {
         note: join_notes(&result.detail, unsteady),
         command: Some(result.run.clone()),
         output: Some(result.output.clone()),
+        evidence: None,
     }
 }
 
@@ -443,6 +594,7 @@ fn user_item(id: String, text: String, quote: Option<&String>) -> ProofItem {
         note: quote.map_or(String::new(), |quote| format!("User: \"{quote}\"")),
         command: None,
         output: None,
+        evidence: None,
     }
 }
 
@@ -478,6 +630,9 @@ pub fn format_proof(report: &ProofReport) -> String {
         if !item.note.is_empty() {
             detail(&item.note);
         }
+        if let Some(evidence) = &item.evidence {
+            detail(&evidence.replace('\n', " "));
+        }
         if let Some(output) = item
             .output
             .as_ref()
@@ -489,13 +644,16 @@ pub fn format_proof(report: &ProofReport) -> String {
     for note in &report.notes {
         let _ = writeln!(out, "  note: {note}");
     }
-    if report.state == ProofState::WaitsForUser {
-        let waiting: Vec<String> = report
-            .items
-            .iter()
-            .filter(|item| item.status == ItemStatus::WaitsForUser)
-            .map(|item| format!("--accept {}", item.id))
-            .collect();
+    let waiting: Vec<String> = report
+        .items
+        .iter()
+        .filter(|item| item.status == ItemStatus::WaitsForUser)
+        .map(|item| format!("--accept {}", item.id))
+        .collect();
+    // The other rounds are for the worker to correct, before the user looks at it
+    if report.state == ProofState::WaitsForUser
+        || report.state == ProofState::Failed && waiting.iter().any(|w| w.ends_with(ROUNDS_ID))
+    {
         let _ = writeln!(
             out,
             "  show the user what waits for them, then: vesapa-galaxy task approve {} --run {} {} --quote \"<their answer>\"",

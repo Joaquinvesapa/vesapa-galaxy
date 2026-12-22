@@ -168,13 +168,17 @@ vesapa-galaxy spawn --name csv-import --repo ~/work/paper-trail --runtime claude
 # A verifier
 vesapa-galaxy spawn --name login-flow-check --repo ~/work/atlas-api --reviews login-flow \
   --task "Verify: tests pass, sessions expire after one day."
+
+# The same, in a project with task logs: the instructions come from the log
+vesapa-galaxy spawn --name login-flow --repo ~/work/atlas-api --task-ref login-flow#T1
+vesapa-galaxy spawn --name login-flow-check --repo ~/work/atlas-api --reviews login-flow
 ```
 
 | Option | Meaning |
 |---|---|
 | `--name <slug>` | Required. Name of the run: 1 to 32 lowercase letters, digits, `-` or `_`, starting with a letter or a digit |
 | `--repo <path>` | Required. The repository, a folder inside it, or one of its worktrees |
-| `--task <text>` | The task. Either this or `--task-file` is required |
+| `--task <text>` | The task. Either this or `--task-file` is required, except with `--task-ref`, where it only adds notes for a worker |
 | `--task-file <path>` | File with the task |
 | `--runtime <agy or claude>` | Which agent. Default: `[defaults].runtime` |
 | `--role <worker or sub-orchestrator>` | Worker or leader. Default: `[defaults].role` |
@@ -184,6 +188,7 @@ vesapa-galaxy spawn --name login-flow-check --repo ~/work/atlas-api --reviews lo
 | `--mode <mode>` | Permission mode, such as `accept-edits`, `auto` or `plan`. For Claude Code, `accept-edits` is translated to its own name |
 | `--base-ref <ref>` | Where the branch starts. Default: the commit that `--repo` is on, or the branch of the reviewed run |
 | `--reviews <slug>` | Makes it the verifier of that run. Only for workers |
+| `--task-ref <task>[#<slice>]` | The approved [task](#task) it works on, or one of its slices. Required in projects with `galaxy/config.toml`, except for the children of a leader, which cannot use it. For a verifier, the default is the task of the run it judges |
 | `--worktree-dir <dir>` | Another folder for the worktree. Default: `<repository>/.orq/<slug>` |
 | `--on <machine>` | Runs the terminal on another machine of `hc`. The worktree and the folder of the run are still created on this one |
 | `--no-notify` | `hc` does not write its own notices in the terminal of the parent |
@@ -235,6 +240,9 @@ With `--json`, the content of `meta.json` plus `auto_trusted`. The fields are ex
   "auto_trusted": true
 }
 ```
+
+**With `--task-ref`**, the prompt has the request, the criteria of that part, the expected files, what is out of scope, the decisions and how the work will be proven. `meta.json` also gets
+`task_ref`. It cannot be combined with `--on`. For a verifier, see [Verdicts](#verdicts).
 
 **Claude Code and trust.** If Claude Code has never been opened in the repository, `spawn` refuses. Run `claude` there once, accept the question, exit, and spawn again.
 
@@ -459,7 +467,7 @@ vesapa-galaxy task done login-flow
 | `--size <size>` | `new`: `small` (default), `medium` or `large` |
 | `--risk <text>` | `new`: a risk of the task. Can be repeated |
 | `--private` | `new`: keeps the log in `~/.config/vesapa-galaxy/tasks/`, for repositories that are not yours. It is not committed |
-| `--run <slug> --accept <id>` | `approve`: approves what the last check of that run left waiting for the user, such as `E1` or `C3`. `--accept` can be repeated. Needs `--quote` |
+| `--run <slug> --accept <id>` | `approve`: approves what the last check of that run left waiting for the user, such as `E1`, `C3`, `V1` or `R1`. `--accept` can be repeated. Needs `--quote` |
 | `--quote <text>` | `approve`: the answer of the user. Required for medium, large or risky tasks, and for any change after the first approval |
 | `--json` | JSON output. In `status`, a list |
 | `--hc-bin <bin>` | `new`, `approve` and `done`: another program for `hc` |
@@ -478,14 +486,14 @@ Proves what a run did. It takes the last commit of its branch, puts it in a clea
 what changed. What the worker says in its report does not count, and neither do its uncommitted files. Runs may not use it.
 
 ```sh
-vesapa-galaxy check login-flow --task-ref login-flow        # the whole task
-vesapa-galaxy check login-flow --task-ref login-flow#T1     # one slice of it
+vesapa-galaxy check login-flow                              # the task it was started for
+vesapa-galaxy check old-run --task-ref login-flow#T1        # a run that was started without one
 vesapa-galaxy task approve login-flow --run login-flow --accept E1 --quote "Yes, keep that file"
 ```
 
 | Option | Meaning |
 |---|---|
-| `--task-ref <task>[#<slice>]` | The approved task that the run works on, or one of its slices. Required |
+| `--task-ref <task>[#<slice>]` | The approved task that the run works on, or one of its slices. Only needed if it was started without one |
 | `--json` | JSON output |
 | `--hc-bin <bin>` | Another program for `hc` |
 
@@ -494,10 +502,10 @@ It ends with code 0 only if everything is proven. The other states end with code
 | State | Meaning |
 |---|---|
 | `proven` | All its criteria and the checks of the project passed, and nothing waits |
-| `failed` | A command failed, a new test proves nothing, or the run changed `galaxy/` |
+| `failed` | A command failed, a verifier failed a criterion, a new test proves nothing, or the run changed `galaxy/` |
 | `expired` | There are newer commits, or the criteria or the configuration changed. Run it again: what is still valid is not repeated |
-| `waits for user` | A `human` criterion, or something found in the changes |
-| `needs review` | A `review` criterion, a risk, or a test that could not be tried on the old code. There is no command to record a review yet |
+| `waits for user` | A `human` criterion, something found in the changes, a serious finding of a verifier, or another round |
+| `needs review` | A `review` criterion, a risk, or a test that could not be tried on the old code. Start a verifier with `spawn --reviews` |
 
 **What waits for the user:** files that no slice names, new dependencies, removed, renamed or skipped tests, and changes in CI, in a `Makefile` or in the scripts of `package.json`. The
 approval of a file is for that run, and stays in later commits. The approval of a `human` criterion is only for the commit that the user saw.
@@ -515,9 +523,35 @@ noticed.
 
 **Unsteady commands.** A command that failed on a commit has to pass twice in a row on that same commit.
 
+### Verdicts
+
+A verifier of a run with a task starts from the commit that was checked, once that check has not failed. It gets the request, what is out of scope and the criteria, except the `human` ones. It gets
+nothing else: `--task`, `--task-file` and `--base-ref` are refused, and it is told not to read the report of the worker. It writes `verdict.json` in its folder:
+
+```json
+{
+  "commit": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+  "criteria": [
+    { "id": "C1", "result": "pass", "evidence": "tests/session.rs:12 covers both sides of the limit" }
+  ],
+  "findings": [{ "severity": "other", "text": "The name of the function is vague" }]
+}
+```
+
+`result` is `pass`, `fail` or `not-checked`, and `severity` is `security`, `data-loss` or `other`. A verdict that leaves out a criterion, adds one or has no evidence cannot be used, and the verifier can
+correct it while it is open. `check` reads the verdicts, and so does `close` for a verifier that ends. Once read, a verdict does not change.
+
+**Run `check` before you send a failed work back to its worker.** Until the verdict is read, a change in the worktree or the branch of the worker voids it.
+
+- **It is void if something changed while the verifier worked:** the files, the commit or the branch of its worktree or of the run it judges. New files count, and ignored ones do not. See [safety.md](safety.md#verifiers).
+- **It is about one commit and the exact text of each criterion.** A failure stays for that commit, whatever another verifier says.
+- **With a risk**, every criterion for a verifier has to pass.
+- **Rounds.** After three commits that a verifier failed (the first one and two corrections), `R1` waits for the user, and no other verifier starts until they approve another round.
+- **Findings.** `other` is only noted. `security` and `data-loss` wait for the user as `V1`, `V2`..., also in later commits.
+
 ### galaxy/config.toml
 
-A project joins by having this file, committed in the main checkout. For a `--private` task it is `config.toml` in the folder of the private logs of that repository.
+A project joins by having this file, committed in the main checkout. From then on, `spawn` asks for `--task-ref`. For a `--private` task it is `config.toml` in the folder of the private logs of that repository.
 
 ```toml
 setup = "npm ci"                  # optional: once, before the commands

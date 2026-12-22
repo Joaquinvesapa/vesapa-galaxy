@@ -129,6 +129,7 @@ local, so nothing has to be committed. Another place can be chosen for one run w
 | `parent_terminal` | Address of the terminal that started it, or `null` |
 | `parent_run` | Slug of the run that started it; `null` when no run did; missing when it cannot be known |
 | `reviews` | Slug of the run it verifies, or `null` |
+| `task_ref` | Task that it works on or judges, such as `login-flow#T1`. Missing without one |
 | `created_at`, `closed_at` | Dates in UTC. `closed_at` is `null` while the run is open |
 | `prompt_file`, `report_file`, `learnings_file`, `tmp_dir` | Absolute paths |
 
@@ -173,7 +174,7 @@ leader, never inside it, and starts from the last commit of the leader.
 
 The worker does not receive the notes of the project, only what is in `prompt.md`. `spawn` writes it in this order:
 
-1. The task, as Central wrote it.
+1. The task, as Central wrote it, or made from the log of the task with `--task-ref`.
 2. For a verifier, which run, branch and commits to review, and how to answer.
 3. The rules of its role, from `templates/` or the built-in ones.
 4. Its paths: worktree, branch, `tmp/`, report and learnings.
@@ -221,6 +222,8 @@ so it can write its report. These rules only avoid a question. Who may touch whi
 [safety.md](safety.md#who-may-touch-what).
 
 Claude Code workers use your normal permissions, or the mode given with `--mode`.
+
+The verifier of a task, with either agent, also gets rules that deny it to edit the repository. See [safety.md](safety.md#verifiers).
 
 ## Data flows
 
