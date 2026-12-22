@@ -322,7 +322,7 @@ what belongs to the verifier is compared again: the worker goes on.
 - `proven`: the last check, only if it still proves the last commit of the run.
 - `merge_apart`: makes the merge with `git merge-tree` and `git commit-tree`, which touch no branch, index or file.
 - `Attempt`: that merge and how its commands ended, in `landing.json`, next to the proof.
-- `move_branch`: a fast-forward to that commit, so what gets in is what was checked.
+- `move_branch`: a fast-forward to that commit, so what gets in is what was checked. It does not let the settings of the user make another merge.
 
 **How it works.** The checks run without the lock of the logs, because they can take long. Then it takes the lock, reads everything again and stops if something changed. The landing is recorded before the branch
 moves: if the program dies in between, a recorded merge that is in no branch does no harm, but one that got in without a record would look unproven.

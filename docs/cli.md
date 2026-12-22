@@ -482,8 +482,8 @@ committed with the project.
 `task status <NAME>` also shows what was proven by each run, if it is still valid, and what landed. `task done` writes it in the section `## Proof`.
 
 **What reached the branch without proof.** `task status` also lists the commits in the branch of the main checkout that `land` did not put there: a merge by hand, a commit of yours, or a change of
-`galaxy/config.toml`. It looks from the commit that added that file. It leaves out the commits of the logs, and what is already in the upstream of the branch, because every push is approved by the user. It is only a
-warning. A rebase after landing gives the commits another number, so they appear in the list.
+`galaxy/config.toml`. It looks from the commit that added that file. It leaves out the commits of the logs, and what is already in a remote branch that this repository knows, because every push is approved by the user. It is only a
+warning. A `git pull` that makes a merge appears too, because nobody checked that merge. A rebase after landing gives the commits another number, so they appear in the list.
 
 ## check
 
@@ -598,9 +598,10 @@ It ends with code 0 only if the run landed. **It never pushes.** It uses the bra
 
 - **Your uncommitted files stay as they are**, staged or not. If the merge needs to write one of them, also one that Git ignores, it refuses. Move it and run `land` again: the checks that passed are not repeated.
 - **If something moves while the checks run**, such as the branch, the run or the criteria, nothing is merged. Run it again.
-- **A command that failed on a merge of the same work** has to pass twice in a row the next time.
+- **A command that failed on a merge of the same work** has to pass twice in a row the next time. The `setup` does not: it only prepares the copy.
+- **Ctrl+C while the branch moves** ends `land`, but Git finishes. Run `land` again to write the log. If Git itself is killed there, the branch does not move, but some files may stay changed: undo them with Git.
 - **If only the log could not be written**, for example because of a hook, the merge stays and it says so. Run `land` again to write it.
-- With `commit.gpgSign`, the merge is signed. The hooks `pre-merge-commit` and `commit-msg` do not run for it; `post-merge` and the ones of the commit of the log do.
+- Your merge strategy (`pull.twohead`, `mergeOptions`) is not used. With `commit.gpgSign`, the merge is signed. The hooks `pre-merge-commit` and `commit-msg` do not run for it; `post-merge` and the ones of the commit of the log do.
 
 It needs Git 2.38 or newer.
 

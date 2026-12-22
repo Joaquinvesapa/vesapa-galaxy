@@ -469,47 +469,38 @@ impl TaskRepo {
     }
 
     /// What reached the branch of the main checkout by another way than `land` since the project
-    /// joined, newest first. Commits of logs do not count, and neither does what was already
-    /// pushed, which the user approved.
+    /// joined, newest first. Commits of logs do not count, and neither does what is in a remote
+    /// branch: the user approved that push.
     pub(crate) fn unproven(&self) -> Result<Vec<UnprovenCommit>> {
         if resolve_commit(&self.root, "HEAD").is_err() {
             return Ok(Vec::new());
         }
-        // Only what each commit or merge changed in this branch
-        let log = |args: &[&str]| -> Result<String> {
-            let mut all = vec![
-                "log",
-                "--first-parent",
-                "--no-patch",
-                "--no-follow",
-                "--no-show-signature",
-                "--no-color",
-            ];
+        // Only what each commit or merge changed in this branch. Unlike `git log`, it does not
+        // look at the settings of the user
+        let list = |args: &[&str]| -> Result<String> {
+            let mut all = vec!["rev-list", "--first-parent"];
             all.extend(args);
             let out = git_stdout(&self.root, &all)?;
             Ok(String::from_utf8_lossy(&out).into_owned())
         };
-        let joined = log(&[
-            "--diff-filter=A",
-            "--format=%H",
-            "HEAD",
-            "--",
-            "galaxy/config.toml",
-        ])?;
-        let Some(joined) = joined.lines().last() else {
+        let touched = list(&["HEAD", "--", "galaxy/config.toml"])?;
+        let Some(joined) = touched.lines().last() else {
             return Ok(Vec::new());
         };
-        let pushed = resolve_commit(&self.root, "@{upstream}").ok();
-        let mut args = vec!["--format=%H %s", "HEAD", "--not", joined];
-        args.extend(pushed.as_deref());
-        args.extend([
+        let commits = list(&[
+            "--no-commit-header",
+            "--format=%H %s",
+            "HEAD",
+            "--not",
+            joined,
+            "--remotes",
             "--",
             ".",
             ":(exclude)galaxy/tasks",
             ":(exclude)galaxy/archive",
-        ]);
+        ])?;
         let landings = self.landings()?;
-        Ok(log(&args)?
+        Ok(commits
             .lines()
             .filter_map(|line| line.split_once(' '))
             .filter(|(commit, _)| !landings.iter().any(|landing| landing.merge == *commit))

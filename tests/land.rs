@@ -28,6 +28,11 @@ impl Env {
     /// not done anything yet. The project runs `check` for every task: `OUT` in it is a folder
     /// outside the repository.
     fn new(check: &str) -> Self {
+        Self::with(check, false)
+    }
+
+    /// A `private` log is with the notes of Central, and so is the configuration.
+    fn with(check: &str, private: bool) -> Self {
         let root = TempDir::new().unwrap();
         let repo = root.path().join("atlas-api");
         for dir in ["home", "out", "atlas-api/galaxy"] {
@@ -41,15 +46,17 @@ impl Env {
         fs::write(env.repo.join("other.txt"), "other\n").unwrap();
         fs::write(env.repo.join(".gitignore"), "*.tmp\n.orq/\n").unwrap();
         let check = check.replace("OUT", env.out("").to_str().unwrap());
-        fs::write(
-            env.repo.join("galaxy/config.toml"),
-            format!("[[checks]]\nname = \"suite\"\nrun = '''{check}'''\n"),
-        )
-        .unwrap();
+        let config = format!("[[checks]]\nname = \"suite\"\nrun = '''{check}'''\n");
+        fs::write(env.repo.join("galaxy/config.toml"), &config).unwrap();
         env.git(&["add", "."]);
         env.git(&["commit", "-q", "-m", "first"]);
-        env.ok(&["task", "new", "login-flow", "--request", "x"]);
-        let log = env.repo.join("galaxy/tasks/login-flow.md");
+        let mut new = vec!["task", "new", "login-flow", "--request", "x", "--json"];
+        new.extend(private.then_some("--private"));
+        let made: Value = serde_json::from_str(&env.ok(&new)).unwrap();
+        let log = PathBuf::from(made["file"].as_str().unwrap());
+        if private {
+            fs::write(log.ancestors().nth(2).unwrap().join("config.toml"), config).unwrap();
+        }
         let text = fs::read_to_string(&log).unwrap();
         fs::write(
             &log,
@@ -484,4 +491,114 @@ fn test_status_lists_what_reached_main_without_proof() {
     assert!(env.unproven().is_empty());
     env.commit(&env.repo, "other.txt", "x\n");
     assert_eq!(env.unproven(), ["change other.txt"]);
+}
+
+#[test]
+fn test_merge_strategy_of_the_user_does_not_replace_what_was_checked() {
+    for (name, value) in [
+        ("pull.twohead", "ours"),
+        ("branch.main.mergeOptions", "-s ours"),
+        ("branch.main.mergeOptions", "-s subtree"),
+        ("branch.main.mergeOptions", "-s ours --no-commit"),
+    ] {
+        let env = Env::proven("true");
+        env.git(&["config", name, value]);
+        let report = env.land();
+        assert_eq!(
+            report["merge"],
+            env.git(&["rev-parse", "main^"]),
+            "{name} {value}"
+        );
+        assert_eq!(env.git(&["show", "main:app.sh"]), "session=day", "{value}");
+        assert_eq!(env.git(&["status", "--porcelain"]), "", "{value}");
+    }
+}
+
+#[test]
+fn test_interrupting_it_does_not_leave_half_a_merge() {
+    use std::os::unix::process::CommandExt;
+    let env = Env::proven("true");
+    let started = env.out("started");
+    // Git writes the files slowly
+    let slow = format!("echo x > {}; sleep 1; cat", started.display());
+    env.git(&["config", "filter.slow.smudge", &slow]);
+    env.git(&["config", "filter.slow.clean", "cat"]);
+    fs::write(
+        env.repo.join(".git/info/attributes"),
+        "app.sh filter=slow\n",
+    )
+    .unwrap();
+    let mut child = env
+        .command(&["land", "kid"])
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let wait = |what: &dyn Fn() -> bool| {
+        for _ in 0..400 {
+            if what() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!(
+            "it took too long: {}, {}",
+            env.git(&["log", "--oneline", "-3"]),
+            env.git(&["status", "--porcelain"])
+        );
+    };
+    wait(&|| started.exists());
+    // To the whole group, as Ctrl+C in a terminal. That signal is ignored in some shells
+    let group = format!("-{}", child.id());
+    let killed = Command::new("kill").args(["-TERM", "--", &group]).status();
+    assert!(killed.unwrap().success());
+    assert!(!child.wait().unwrap().success());
+    wait(&|| env.git(&["show", "main:app.sh"]) == "session=day");
+    wait(&|| !env.repo.join(".git/index.lock").exists());
+    assert_eq!(env.git(&["status", "--porcelain"]), "");
+    assert!(env.unproven().is_empty());
+    assert_eq!(env.land()["log_commit"], env.main());
+}
+
+#[test]
+fn test_another_setup_runs_the_checks_again() {
+    let env = Env::with("echo x >> OUT/runs", true);
+    env.work("app.sh", "session=day\n");
+    env.ok(&["check", "kid"]);
+    let runs = || fs::read_to_string(env.out("runs")).unwrap().lines().count();
+    fs::write(env.repo.join("app.sh"), "session=mine\n").unwrap();
+    env.refused("Git refused to update");
+    assert_eq!(runs(), 2);
+
+    let status = env.status();
+    let log = PathBuf::from(status["tasks"][0]["file"].as_str().unwrap());
+    let config = log.ancestors().nth(2).unwrap().join("config.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(&config, format!("setup = \"true\"\n{text}")).unwrap();
+    env.ok(&["check", "kid"]);
+    assert_eq!(runs(), 3);
+    env.git(&["checkout", "-q", "--", "app.sh"]);
+    assert_eq!(env.land()["landed"], true);
+    assert_eq!(runs(), 4);
+    // Nothing of a private log goes to the repository
+    assert_eq!(
+        env.git(&["log", "-1", "--format=%s"]),
+        "Merge branch 'orq/kid'"
+    );
+}
+
+#[test]
+fn test_pushed_commits_are_not_listed_whatever_the_settings() {
+    let env = Env::new("true");
+    env.git(&["config", "log.showRoot", "false"]);
+    env.commit(&env.repo, "other.txt", "x\n");
+    assert_eq!(env.unproven(), ["change other.txt"]);
+    let remote = env.root.path().join("remote.git");
+    let remote = remote.to_str().unwrap();
+    env.git(&["init", "-q", "--bare", remote]);
+    env.git(&["remote", "add", "origin", remote]);
+    // Without an upstream
+    env.git(&["push", "-q", "origin", "main"]);
+    assert!(env.unproven().is_empty());
+    env.git(&["checkout", "-q", "-b", "away"]);
+    assert!(env.unproven().is_empty());
 }

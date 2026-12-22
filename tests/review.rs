@@ -860,3 +860,33 @@ fn test_only_central_lands_and_not_before_every_verdict() {
     env.ok(&["close", "kid", "--delete-branch"]);
     assert_eq!(env.git(&["show", "main:app.sh"]), "session=day");
 }
+
+#[test]
+fn test_verifier_that_starts_while_the_checks_run_stops_the_landing() {
+    let env = Env::new();
+    let act = env.root.path().join("act");
+    let config = format!(
+        "[[checks]]\nname = \"suite\"\nrun = \"[ ! -f {0} ] || sh {0}\"\n",
+        act.display()
+    );
+    fs::write(env.repo.join("galaxy/config.toml"), config).unwrap();
+    env.git(&["commit", "-q", "-am", "checks"]);
+    env.ok(&env.spawn("kid", &["--task-ref", "login-flow#T1"]));
+    env.work("session=day\n");
+    env.check();
+    env.verify("eye");
+    env.answer("eye", ["pass", "pass"], json!([]));
+    assert_eq!(env.check()["state"], "proven");
+
+    let root = env.root.path().display();
+    let spawn = env.spawn("eye-2", &["--reviews", "kid"]).join(" ");
+    let program = env!("CARGO_BIN_EXE_vesapa-galaxy");
+    fs::write(
+        &act,
+        format!("{program} --config-dir {root}/brain --data-dir {root}/state {spawn}"),
+    )
+    .unwrap();
+    let main = env.git(&["rev-parse", "main"]);
+    env.refused(&["land", "kid"], "`eye-2` has not given its verdict");
+    assert_eq!(env.git(&["rev-parse", "main"]), main);
+}

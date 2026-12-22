@@ -15,10 +15,11 @@ use anyhow::{Context, Result, bail};
 use clap::Args;
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 #[derive(Debug, Args)]
 pub struct LandArgs {
@@ -167,7 +168,12 @@ pub fn land_run(paths: &Paths, args: &LandArgs) -> Result<LandReport> {
     };
     // Before moving, so that being cut short does not leave a merge that looks unproven
     repo.add_landing(&landing)?;
-    move_branch(root, &report.merge)?;
+    move_branch(
+        root,
+        &report.branch,
+        &report.merge,
+        &folder.join("land-git.log"),
+    )?;
     report.landed = true;
     record(repo, &landing, &mut report);
     Ok(report)
@@ -366,11 +372,27 @@ fn merge_apart(subject: &Subject, onto: &str) -> Result<String> {
 
 /// Moves the branch of the main checkout to `merge`. Git refuses, before touching anything, if a
 /// file that is not committed is in the way, also an ignored one.
-fn move_branch(root: &Path, merge: &str) -> Result<()> {
-    let output = Command::new("git")
+fn move_branch(root: &Path, branch: &str, merge: &str, said: &Path) -> Result<()> {
+    const NOTHING: &str = "VESAPA_GALAXY_NOTHING";
+    let before = resolve_commit(root, "HEAD")?;
+    // A file and not a pipe: if this program dies, Git would die too when it writes to it
+    write_file_atomic_0600(said, b"")?;
+    let open = || {
+        OpenOptions::new()
+            .append(true)
+            .open(said)
+            .with_context(|| format!("failed to open {}", said.display()))
+    };
+    Command::new("git")
         .arg("-C")
         .arg(root)
-        // The settings of the user could turn it into another merge
+        // Some strategies of the user, such as `ours`, would make another merge in spite of
+        // `--ff-only`, and with other content
+        .env(NOTHING, "")
+        .args(["-c", "pull.twohead=ort"])
+        .arg(format!(
+            "--config-env=branch.{branch}.mergeOptions={NOTHING}"
+        ))
         .args([
             "merge",
             "--ff-only",
@@ -380,19 +402,36 @@ fn move_branch(root: &Path, merge: &str) -> Result<()> {
             "--quiet",
             merge,
         ])
-        .output()
+        .stdin(Stdio::null())
+        // Ctrl+C ends this program, and not Git while it writes the files
+        .process_group(0)
+        .stdout(open()?)
+        .stderr(open()?)
+        .status()
         .context("failed to run `git merge`")?;
-    // A hook of the user may have added commits after it
-    if git_stdout(root, &["merge-base", "--is-ancestor", merge, "HEAD"]).is_ok() {
+    // A hook of the user may have added commits after it, but not another merge on top of the old
+    // place of the branch
+    let not_before = format!("^{before}");
+    let steps = git_stdout(root, &["rev-list", "--first-parent", "HEAD", &not_before])?;
+    if String::from_utf8_lossy(&steps).lines().any(|c| c == merge) {
         return Ok(());
     }
+    let said = fs::read(said).with_context(|| format!("failed to read {}", said.display()))?;
+    let said = String::from_utf8_lossy(&said);
+    let said = said.trim();
     let now = resolve_commit(root, "HEAD")?;
+    if now != before {
+        bail!(
+            "{} moved to {}, which is not the merge that was checked ({}): look at it before going on. {said}",
+            root.display(),
+            short(&now),
+            short(merge)
+        );
+    }
     bail!(
-        "nothing was merged: Git refused to update {}, which is still at {}: {}{}\nThe checks are saved: once that is solved, `land` does not repeat them",
+        "nothing was merged: Git refused to update {}, which is still at {}: {said}\nThe checks are saved: once that is solved, `land` does not repeat them",
         root.display(),
-        short(&now),
-        String::from_utf8_lossy(&output.stderr).trim(),
-        String::from_utf8_lossy(&output.stdout).trim()
+        short(&now)
     );
 }
 

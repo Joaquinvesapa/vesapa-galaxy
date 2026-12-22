@@ -213,3 +213,6 @@ part of option 20A and was not answered separately).
 - **D10**, `task status --json` gives an object with `tasks` and `unproven` instead of a list. Nobody used it yet.
 - **Known limits of P4**: the merge does not run the hooks `pre-merge-commit` and `commit-msg`; a rebase after landing makes it look unproven; it needs Git 2.38; and a verifier judges the work of the run,
   not the result of the merge, where only the commands run again.
+- **L13** (2026-12-22, independent verification of P4, round 1): V1 and V6 pass. The rest failed, each with a reproduction. Fixed, with a test for each: a merge strategy in the settings of the user
+  (`ours`, `subtree`) made Git merge again, so `land` said "landed" about something that nobody had checked; interrupting `land` while Git wrote the files left them half done; pushed commits in the list
+  of unproven ones; a setting of `git log` that emptied that list; and two breaks of the code that no test noticed.
