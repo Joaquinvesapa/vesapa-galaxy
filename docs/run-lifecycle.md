@@ -78,7 +78,7 @@ vesapa-galaxy spawn --name login-flow --repo ~/work/atlas-api --task-file ./logi
 
 1. `.orq/` in the repository, and its line in `.git/info/exclude`.
 2. The branch and the worktree, with `git worktree add`.
-3. The folder of the run, with `tmp/` and `prompt.md`.
+3. The folder of the run, with `tmp/` and `prompt.md`. When reusing the folder of a closed run, any old `report.md` is moved to `report.previous.md` (replacing an older one) before the terminal starts.
 4. The terminal, with `hc run --bg` and the labels. The agent starts with the whole prompt as its first message.
 5. `meta.json`.
 
@@ -154,8 +154,7 @@ What `--reviews` adds:
 - It does not point to the report of the other agent, so the verifier looks at the code and not at somebody's explanation of it.
 - The map shows it as a probe around the moon that it reviews.
 
-The range of commits is worked out when the verifier starts. Start it before merging: once the branch is merged, the range is
-empty, and the commits have to be named in the task.
+The range of commits is worked out when the verifier starts. Before a merge it uses the merge base with `--repo`; once the branch is merged (so the merge base is the tip itself), it falls back to the `base_commit` recorded in `meta.json`. If there is no recorded start commit (metadata older than the field), the run has no commits, or the recorded commit is no longer an ancestor of the tip (for example after a rebase), the prompt states plainly what is missing or not known instead of an empty range.
 
 ## 6. Fix
 
@@ -240,19 +239,18 @@ waits and then says that it is already closed.
 
 The lock file `locks/login-flow.lock` appears with the first command about the run and is never deleted. It is empty.
 
-The name can be used again after closing, once the branch `orq/login-flow` is deleted. The folder of the run is the same one, so the old `report.md` is
-still there until the new agent writes over it. A new name avoids the confusion.
+The name can be used again after closing, once the branch `orq/login-flow` is deleted. When `spawn` reuses the folder, it moves any old `report.md` to `report.previous.md` (replacing an older one, and moving symbolic links as links without following them) before the terminal starts, so `read`, `ls`, `status` and the map never show the old report as the new run's. If `report.md` (or a `report.previous.md` that would be replaced) is a directory, `spawn` refuses so nothing is lost.
 
 ## When something fails
 
 **`spawn` fails while creating.** It undoes what it did, in the opposite order: it ends the terminal it started (by its address, so it cannot end
-another one), removes the worktree and the branch, and deletes the folder of the run if it created it. It holds `.worktrees.lock` meanwhile
+another one), removes the worktree and the branch, deletes the folder of the run if it created it, and puts any rotated `report.md` and `report.previous.md` back as they were. It holds `.worktrees.lock` meanwhile
 (if it cannot take it, it keeps the worktree, the branch and the folder of the run, and the error says so), and if Git cannot remove the worktree, it deletes the folder and makes Git forget that worktree alone: never `git worktree prune`, which
 would also forget any other worktree whose folder is away at that moment.
 
 `hc run` can fail after starting the terminal, for example when its answer cannot be read. Then `spawn` has no address, so before removing
 anything it ends every terminal with the labels `galaxy=1` and `slug=login-flow`. That is safe: it holds the lock of the name, and it already
-saw that no other terminal had it. If one cannot be ended, it keeps the worktree, the branch and the folder of the run, and the error says so. The folder `.orq/` and the line in
+saw that no other terminal had it. If one cannot be ended, it keeps the worktree, the branch and the folder of the run (leaving the old report in `report.previous.md` so the running terminal cannot mistake or overwrite it), and the error says so. The folder `.orq/` and the line in
 `.git/info/exclude` stay. They do no harm.
 
 ```mermaid

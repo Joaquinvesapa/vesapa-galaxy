@@ -904,6 +904,7 @@ mod tests {
             repo_root: PathBuf::from(format!("/work/{repo}")),
             worktree: PathBuf::from(format!("/work/{repo}/.orq/{slug}")),
             branch: format!("orq/{slug}"),
+            base_commit: None,
             runtime: RuntimeKind::Agy,
             role: RoleKind::Worker,
             account: Some("default".to_string()),

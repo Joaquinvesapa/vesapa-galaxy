@@ -211,6 +211,7 @@ With `--json`, the content of `meta.json` plus `auto_trusted`. The fields are ex
   "repo_root": "/work/atlas-api",
   "worktree": "/work/atlas-api/.orq/login-flow",
   "branch": "orq/login-flow",
+  "base_commit": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
   "runtime": "agy",
   "role": "worker",
   "account": "default",

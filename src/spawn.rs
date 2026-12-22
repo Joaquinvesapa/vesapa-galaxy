@@ -186,6 +186,8 @@ pub struct RunMeta {
     pub repo_root: PathBuf,
     pub worktree: PathBuf,
     pub branch: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_commit: Option<String>,
     pub runtime: RuntimeKind,
     pub role: RoleKind,
     pub account: Option<String>,
@@ -243,6 +245,30 @@ impl RepoContext {
     }
 }
 
+struct RotatedReport {
+    report_path: PathBuf,
+    previous_path: PathBuf,
+    previous_backup: Option<PathBuf>,
+}
+
+impl RotatedReport {
+    /// Keeps the rotated state (`report.previous.md` holds the old report) and removes any
+    /// staged backup of an even older `report.previous.md`.
+    fn commit(mut self) {
+        if let Some(backup) = self.previous_backup.take() {
+            let _ = fs::remove_file(&backup);
+        }
+    }
+
+    /// Restores `report.md` and any backed-up `report.previous.md` to their pre-spawn state.
+    fn restore(mut self) {
+        let _ = fs::rename(&self.previous_path, &self.report_path);
+        if let Some(backup) = self.previous_backup.take() {
+            let _ = fs::rename(&backup, &self.previous_path);
+        }
+    }
+}
+
 struct RollbackGuard<'a> {
     paths: &'a Paths,
     hc: &'a HcClient,
@@ -252,8 +278,11 @@ struct RollbackGuard<'a> {
     run_dir: PathBuf,
     created_worktree: bool,
     created_run_dir: bool,
+    rotated_report: Option<RotatedReport>,
     /// Address of the launched terminal. Not its name: that could be another terminal's address.
     launched: Option<String>,
+    /// True when `hc run` failed and we could not confirm every terminal of this slug ended.
+    terminal_may_be_running: bool,
     /// Why the worktree, branch and run folder must stay, and what to do about them.
     keep: Option<String>,
     armed: bool,
@@ -262,6 +291,9 @@ struct RollbackGuard<'a> {
 impl<'a> RollbackGuard<'a> {
     fn disarm(&mut self) {
         self.armed = false;
+        if let Some(rotated) = self.rotated_report.take() {
+            rotated.commit();
+        }
     }
 
     /// `hc run` failed, but it may have started the terminal before failing. Ends every terminal
@@ -286,6 +318,7 @@ impl<'a> RollbackGuard<'a> {
                 Ok(())
             });
         if let Err(why) = ended {
+            self.terminal_may_be_running = true;
             self.keep = Some(format!(
                 "a terminal of '{slug}' may still be running there ({why:#}); check `{} ls --all --label slug={slug}`, end it, then remove them",
                 self.hc.bin()
@@ -317,6 +350,16 @@ impl<'a> RollbackGuard<'a> {
         if let Some(address) = self.launched.as_deref() {
             let _ = self.hc.kill(address);
             let _ = self.hc.rm(address);
+        }
+
+        if let Some(rotated) = self.rotated_report.take() {
+            if self.terminal_may_be_running {
+                // Keep the rotated state so a possibly-running terminal never mistakes or
+                // overwrites the previous run's report, and drop the staged backup dotfile.
+                rotated.commit();
+            } else {
+                rotated.restore();
+            }
         }
 
         // Git fails if a worktree disappears while another command looks at them all
@@ -472,6 +515,10 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
         bail!("worktree path already exists: {}", worktree_path.display());
     }
 
+    // Check reusable run-folder report paths before mutating git so a directory at `report.md`
+    // or `report.previous.md` fails cleanly without leaving a half-made spawn.
+    check_report_rotation_paths(&run_dir)?;
+
     // Load role template before mutating git so template read errors fail cleanly
     let template_text = load_role_template(paths, role)?;
 
@@ -512,7 +559,7 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
 
     let review_commit_range = reviewed_run
         .as_ref()
-        .map(|_| resolve_review_commit_range(&repo_ctx, &base_commit));
+        .map(|target| resolve_review_commit_range(&repo_ctx, &base_commit, target));
 
     if repo_ctx.is_linked_worktree()
         && let Ok(dirty) = dirty_count(source)
@@ -554,14 +601,21 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
         run_dir: run_dir.clone(),
         created_worktree: true,
         created_run_dir: false,
+        rotated_report: None,
         launched: None,
+        terminal_may_be_running: false,
         keep: None,
         armed: true,
     };
 
-    // 7. Create runs/<slug> (0700) and runs/<slug>/tmp (0700) and render prompt.md (0600)
+    // 7. Create runs/<slug> (0700) and runs/<slug>/tmp (0700), rotate any old report.md to
+    // report.previous.md before starting the terminal, and render prompt.md (0600)
     let created_run_dir = prepare_run_dirs(paths, &run_dir).map_err(|err| rollback.fail(err))?;
     rollback.created_run_dir = created_run_dir;
+    if !created_run_dir {
+        rollback.rotated_report =
+            rotate_previous_report(&run_dir).map_err(|err| rollback.fail(err))?;
+    }
 
     let tmp_dir = run_dir.join("tmp");
     let prompt_file = run_dir.join("prompt.md");
@@ -571,11 +625,15 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
 
     let env_parent_terminal = guard::caller_terminal_id();
 
-    let review_ctx = reviewed_run.as_ref().map(|target| ReviewContext {
-        slug: &target.slug,
-        branch: &target.branch,
-        commit_range: review_commit_range.as_deref().unwrap_or(&base_commit),
-    });
+    let review_ctx =
+        reviewed_run
+            .as_ref()
+            .zip(review_commit_range.as_ref())
+            .map(|(target, commit_range)| ReviewContext {
+                slug: &target.slug,
+                branch: &target.branch,
+                commit_range,
+            });
 
     let prompt_text = render_prompt(&PromptContext {
         slug: &slug,
@@ -672,6 +730,7 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
         repo_root: repo_ctx.repo_root,
         worktree: canonical_worktree,
         branch,
+        base_commit: Some(base_commit),
         runtime,
         role,
         account: resolved_account,
@@ -965,45 +1024,106 @@ fn resolve_reviewed_run(
     Ok(reviewed)
 }
 
-fn resolve_review_commit_range(repo_ctx: &RepoContext, target_ref: &str) -> String {
-    let tip = Command::new("git")
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReviewCommitRange {
+    Range(String),
+    NoCommits { tip: String },
+    MissingBase { tip: String },
+    RebasedBase { base: String, tip: String },
+    UnresolvedRef { target: String },
+}
+
+fn short_commit(hash: &str) -> String {
+    hash.chars().take(12).collect()
+}
+
+fn is_same_path(a: &Path, b: &Path) -> bool {
+    let ca = fs::canonicalize(a).unwrap_or_else(|_| a.to_path_buf());
+    let cb = fs::canonicalize(b).unwrap_or_else(|_| b.to_path_buf());
+    ca == cb
+}
+
+fn git_merge_base(repo_root: &Path, left: &str, right: &str) -> Option<String> {
+    Command::new("git")
         .arg("-C")
-        .arg(&repo_ctx.repo_root)
-        .args(["rev-parse", "--verify", &format!("{target_ref}^{{commit}}")])
+        .arg(repo_root)
+        .args(["merge-base", left, right])
         .output()
         .ok()
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+}
 
-    let Some(tip) = tip else {
-        return target_ref.to_string();
+fn git_is_ancestor(repo_root: &Path, ancestor: &str, descendant: &str) -> bool {
+    Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["merge-base", "--is-ancestor", ancestor, descendant])
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn resolve_review_commit_range(
+    repo_ctx: &RepoContext,
+    target_ref: &str,
+    reviewed: &RunMeta,
+) -> ReviewCommitRange {
+    let Ok(tip) = resolve_commit(&repo_ctx.repo_root, target_ref) else {
+        return ReviewCommitRange::UnresolvedRef {
+            target: target_ref.to_string(),
+        };
     };
+    let tip_short = short_commit(&tip);
 
+    // Compare against the checkout passed in `--repo`. Only fall back to the main checkout when
+    // `--repo` is the reviewed run's own worktree (whose HEAD is `tip`) and `base_commit` is absent.
     let mut base_head = resolve_commit(&repo_ctx.source_root, "HEAD").ok();
-    if base_head.as_deref() == Some(tip.as_str()) && repo_ctx.source_root != repo_ctx.repo_root {
+    if base_head.as_deref() == Some(tip.as_str())
+        && repo_ctx.source_root != repo_ctx.repo_root
+        && reviewed.base_commit.is_none()
+        && is_same_path(&repo_ctx.source_root, &reviewed.worktree)
+    {
         base_head = resolve_commit(&repo_ctx.repo_root, "HEAD").ok();
     }
 
-    let merge_base = base_head.and_then(|head| {
-        Command::new("git")
-            .arg("-C")
-            .arg(&repo_ctx.repo_root)
-            .args(["merge-base", &head, &tip])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .filter(|s| !s.is_empty())
-    });
+    let merge_base = base_head.and_then(|head| git_merge_base(&repo_ctx.repo_root, &head, &tip));
 
-    let tip_short = &tip[..tip.len().min(12)];
-    match merge_base {
-        Some(base) => {
-            let base_short = &base[..base.len().min(12)];
-            format!("{base_short}..{tip_short}")
+    if let Some(base) = merge_base
+        && base != tip
+    {
+        return ReviewCommitRange::Range(format!("{}..{tip_short}", short_commit(&base)));
+    }
+
+    // Computed range is empty (already merged or no commits) or has no common ancestor:
+    // fall back to the start commit recorded in `meta.json`.
+    let Some(recorded_raw) = reviewed
+        .base_commit
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return ReviewCommitRange::MissingBase { tip: tip_short };
+    };
+
+    let Ok(recorded) = resolve_commit(&repo_ctx.repo_root, recorded_raw) else {
+        return ReviewCommitRange::RebasedBase {
+            base: short_commit(recorded_raw),
+            tip: tip_short,
+        };
+    };
+
+    if recorded == tip {
+        return ReviewCommitRange::NoCommits { tip: tip_short };
+    }
+
+    if git_is_ancestor(&repo_ctx.repo_root, &recorded, &tip) {
+        ReviewCommitRange::Range(format!("{}..{tip_short}", short_commit(&recorded)))
+    } else {
+        ReviewCommitRange::RebasedBase {
+            base: short_commit(&recorded),
+            tip: tip_short,
         }
-        None => tip_short.to_string(),
     }
 }
 
@@ -1340,6 +1460,149 @@ fn prepare_run_dirs(paths: &Paths, run_dir: &Path) -> Result<bool> {
     Ok(created_run_dir)
 }
 
+fn check_report_rotation_paths(run_dir: &Path) -> Result<()> {
+    match fs::symlink_metadata(run_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!(
+                    "refusing to use symlinked run directory: {}",
+                    run_dir.display()
+                );
+            }
+            if !meta.is_dir() {
+                bail!(
+                    "run path exists and is not a directory: {}",
+                    run_dir.display()
+                );
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("failed to inspect run directory {}", run_dir.display()));
+        }
+    }
+
+    let report_path = run_dir.join("report.md");
+    match fs::symlink_metadata(&report_path) {
+        Ok(meta) => {
+            if meta.is_dir() {
+                bail!(
+                    "cannot reuse run folder: {} is a directory; move or remove it first",
+                    report_path.display()
+                );
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("failed to inspect {}", report_path.display()));
+        }
+    }
+
+    let previous_path = run_dir.join("report.previous.md");
+    match fs::symlink_metadata(&previous_path) {
+        Ok(meta) => {
+            if meta.is_dir() {
+                bail!(
+                    "cannot rotate previous report: {} is a directory; move or remove it first",
+                    previous_path.display()
+                );
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("failed to inspect {}", previous_path.display()));
+        }
+    }
+
+    Ok(())
+}
+
+fn rotate_previous_report(run_dir: &Path) -> Result<Option<RotatedReport>> {
+    let report_path = run_dir.join("report.md");
+    match fs::symlink_metadata(&report_path) {
+        Ok(meta) => {
+            if meta.is_dir() {
+                bail!(
+                    "cannot reuse run folder: {} is a directory; move or remove it first",
+                    report_path.display()
+                );
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("failed to inspect {}", report_path.display()));
+        }
+    }
+
+    let previous_path = run_dir.join("report.previous.md");
+    let previous_backup = match fs::symlink_metadata(&previous_path) {
+        Ok(meta) => {
+            if meta.is_dir() {
+                bail!(
+                    "cannot rotate previous report: {} is a directory; move or remove it first",
+                    previous_path.display()
+                );
+            }
+            let backup = pick_report_backup_path(run_dir);
+            fs::rename(&previous_path, &backup).with_context(|| {
+                format!(
+                    "failed to stage previous report {} -> {}",
+                    previous_path.display(),
+                    backup.display()
+                )
+            })?;
+            Some(backup)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("failed to inspect {}", previous_path.display()));
+        }
+    };
+
+    if let Err(err) = fs::rename(&report_path, &previous_path) {
+        if let Some(backup) = previous_backup.as_deref() {
+            let _ = fs::rename(backup, &previous_path);
+        }
+        return Err(err).with_context(|| {
+            format!(
+                "failed to move previous report {} -> {}",
+                report_path.display(),
+                previous_path.display()
+            )
+        });
+    }
+
+    Ok(Some(RotatedReport {
+        report_path,
+        previous_path,
+        previous_backup,
+    }))
+}
+
+fn pick_report_backup_path(run_dir: &Path) -> PathBuf {
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    for attempt in 0u32.. {
+        let candidate = if attempt == 0 {
+            run_dir.join(format!(".report.previous.md.bak.{pid}.{nanos}"))
+        } else {
+            run_dir.join(format!(".report.previous.md.bak.{pid}.{nanos}.{attempt}"))
+        };
+        if fs::symlink_metadata(&candidate).is_err() {
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
 /// Creates a folder, or leaves it be if another process has just created it.
 pub(crate) fn create_dir(path: &Path, mode: u32) -> io::Result<()> {
     match DirBuilder::new().mode(mode).create(path) {
@@ -1439,7 +1702,7 @@ fn load_role_template(paths: &Paths, role: RoleKind) -> Result<String> {
 struct ReviewContext<'a> {
     slug: &'a str,
     branch: &'a str,
-    commit_range: &'a str,
+    commit_range: &'a ReviewCommitRange,
 }
 
 struct PromptContext<'a> {
@@ -1467,11 +1730,43 @@ fn render_prompt(ctx: &PromptContext<'_>) -> String {
         let _ = writeln!(out);
         let _ = writeln!(out, "## Verification Scope");
         let _ = writeln!(out);
-        let _ = writeln!(
-            out,
-            "- Reviewing run `{}` on branch `{}` (commit range `{}`).",
-            review.slug, review.branch, review.commit_range
-        );
+        match review.commit_range {
+            ReviewCommitRange::Range(range) => {
+                let _ = writeln!(
+                    out,
+                    "- Reviewing run `{}` on branch `{}` (commit range `{range}`).",
+                    review.slug, review.branch
+                );
+            }
+            ReviewCommitRange::NoCommits { tip } => {
+                let _ = writeln!(
+                    out,
+                    "- Reviewing run `{}` on branch `{}` (no commits to review: tip `{tip}` matches its recorded start commit).",
+                    review.slug, review.branch
+                );
+            }
+            ReviewCommitRange::MissingBase { tip } => {
+                let _ = writeln!(
+                    out,
+                    "- Reviewing run `{}` on branch `{}` (commit range unknown: tip is `{tip}`, and no start commit is recorded in run metadata).",
+                    review.slug, review.branch
+                );
+            }
+            ReviewCommitRange::RebasedBase { base, tip } => {
+                let _ = writeln!(
+                    out,
+                    "- Reviewing run `{}` on branch `{}` (commit range unknown: tip is `{tip}`, and the recorded start commit `{base}` is not an ancestor of it, for example after a rebase).",
+                    review.slug, review.branch
+                );
+            }
+            ReviewCommitRange::UnresolvedRef { target } => {
+                let _ = writeln!(
+                    out,
+                    "- Reviewing run `{}` on branch `{}` (commit range unknown: could not resolve `{target}`).",
+                    review.slug, review.branch
+                );
+            }
+        }
         let _ = writeln!(
             out,
             "- Do not fix issues or edit tracked files; inspect, run checks, and write only your report (and scratch files in your assigned `tmp/`)."

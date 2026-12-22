@@ -1148,3 +1148,57 @@ fn test_central_times_out_when_herdr_app_hangs_and_suggests_here() {
         "PTY timeout must not fall back to claude"
     );
 }
+
+#[test]
+fn test_brain_init_orchestrator_md_uses_reviews_and_current_rules() {
+    let env = BrainCentralTestEnv::new();
+    let init = env.run(&["brain", "init"]);
+    assert!(
+        init.status.success(),
+        "brain init failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+
+    let orch = fs::read_to_string(env.config_dir.join("ORCHESTRATOR.md")).unwrap();
+    assert!(
+        orch.contains("--reviews <slug>"),
+        "ORCHESTRATOR.md must document --reviews <slug>:\n{orch}"
+    );
+    assert!(
+        !orch.contains("--base-ref orq/"),
+        "ORCHESTRATOR.md must not tell Central to verify with --base-ref orq/:\n{orch}"
+    );
+    assert!(
+        !orch.to_ascii_lowercase().contains("verifier.md")
+            && !orch.to_ascii_lowercase().contains("verifier template"),
+        "ORCHESTRATOR.md must not mention a verifier template:\n{orch}"
+    );
+
+    let symptom_pos = orch
+        .find("### Write the Task From the Symptom")
+        .expect("missing '### Write the Task From the Symptom' section");
+    let verify_pos = orch
+        .find("### Verify Every Implementation")
+        .expect("missing '### Verify Every Implementation' section");
+    assert!(
+        symptom_pos < verify_pos,
+        "'Write the Task From the Symptom' must appear before 'Verify Every Implementation'"
+    );
+
+    for needle in [
+        "hint, not the task",
+        "not a fence",
+        "listens on a port",
+        "real data or another program's output",
+        "never the implementer's report or reasoning",
+        "same verifier",
+        "read-only against the user's real data",
+        "hc read <slug>",
+        "hc attach <slug>",
+    ] {
+        assert!(
+            orch.contains(needle),
+            "ORCHESTRATOR.md missing '{needle}':\n{orch}"
+        );
+    }
+}

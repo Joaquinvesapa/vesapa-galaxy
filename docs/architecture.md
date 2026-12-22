@@ -88,6 +88,7 @@ It belongs to one computer and can hold credentials. It should never be publishe
 │       ├── meta.json            facts about the run
 │       ├── prompt.md            the exact prompt it received
 │       ├── report.md            written by the agent at the end
+│       ├── report.previous.md   previous report.md when a slug is reused
 │       ├── learnings.md         written by the agent, if it learned something
 │       └── tmp/                 scratch space of the agent
 ├── locks/
@@ -119,6 +120,7 @@ local, so nothing has to be committed. Another place can be chosen for one run w
 | Field | Meaning |
 |---|---|
 | `slug`, `branch`, `worktree` | Name, branch and folder of the run |
+| `base_commit` | Full commit hash the branch started from; missing in older metadata |
 | `repo_name`, `repo_root` | Name and main checkout of the repository |
 | `runtime`, `role`, `account` | `agy` or `claude`; `worker` or `sub-orchestrator`; the `agy` account, or `null` |
 | `model`, `effort`, `mode` | Options given to the agent, or `null` |
