@@ -243,7 +243,8 @@ para siempre*: run `vesapa-galaxy map` again.
   focus the window, if `hyprctl` exists.
 
 Each of those programs has a time limit. `herdr-app` runs in its own process group: when it takes too long the whole group is
-killed, and a process it left behind holding its output is not waited for. The page gives up on its request after 20 seconds.
+killed. Its output goes to private files without a name in the folder of the state, and only the first 64 KiB are read, so a process that it leaves
+behind can go on writing and nobody waits for it. The page gives up on its request after 20 seconds.
 Error messages never include the address with the token.
 
 ## The page
@@ -342,5 +343,6 @@ How to run them is in [development.md](development.md#checks).
 - It shows one Central. If there are several, the first one.
 - Workers on other machines do not appear.
 - Metadata from before `parent_run`, or a run without metadata, links a worker to its leader only through the terminals of `hc`. If the terminal of the leader is gone, that worker hangs from the planet.
+- If `herdr-app` leaves a process behind that never stops writing, its output takes space on the disk, in a file that nobody can see, until that process ends.
 - The fonts are not included. If IBM Plex is not installed, the page uses the ones of the system.
 - It can open terminals, but not send messages or close workers. That is on purpose.

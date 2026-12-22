@@ -170,6 +170,7 @@ struct RefreshSignal {
 struct ServerContext {
     port: u16,
     token: String,
+    data_dir: PathBuf,
     herdr_app_bin: String,
     hyprctl_bin: String,
     request_timeout: Duration,
@@ -392,6 +393,7 @@ pub fn serve_map(paths: &Paths, args: &MapArgs) -> Result<()> {
     let ctx = Arc::new(ServerContext {
         port: actual_port,
         token: token.clone(),
+        data_dir: paths.data_dir.clone(),
         herdr_app_bin: args.herdr_app_bin.clone(),
         hyprctl_bin: args.hyprctl_bin.clone(),
         request_timeout: timings.request_timeout,
@@ -1269,7 +1271,7 @@ fn handle_open(stream: &mut TcpStream, req: &HttpRequest, ctx: &Arc<ServerContex
         }
     };
 
-    match open_worker_terminal(&ctx.herdr_app_bin, &ctx.hyprctl_bin, &addr) {
+    match open_worker_terminal(&ctx.data_dir, &ctx.herdr_app_bin, &ctx.hyprctl_bin, &addr) {
         Ok(()) => {
             let _ = write_json(stream, 200, "OK", r#"{"ok":true}"#);
         }

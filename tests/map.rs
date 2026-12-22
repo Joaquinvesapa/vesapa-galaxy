@@ -2221,3 +2221,69 @@ fn test_map_reads_again_a_report_rewritten_with_the_same_length_and_its_old_date
     file.set_modified(old).unwrap();
     assert_eq!(next_state().as_deref(), Some("stopped"));
 }
+
+#[test]
+fn test_map_clicks_leave_no_threads_behind_when_herdr_app_leaves_a_process() {
+    let tmp = TempDir::new().unwrap();
+    let hc = one_worker_hc(tmp.path());
+    let left = tmp.path().join("left.pids");
+    let herdr = write_executable(
+        tmp.path(),
+        "stub-herdr-leaves",
+        &format!(
+            "#!/usr/bin/env sh\nsleep 20 &\necho $! >> \"{}\"\necho '{{}}'\n",
+            left.display()
+        ),
+    );
+    let port = free_port();
+    let mut cmd = map_cmd(tmp.path(), &hc);
+    cmd.arg("--herdr-app-bin")
+        .arg(&herdr)
+        .arg("--hyprctl-bin")
+        .arg("/nonexistent/hyprctl")
+        .arg("--port")
+        .arg(port.to_string())
+        .arg("--no-open");
+    assert!(run_output(cmd).status.success());
+    let record = read_server_record(tmp.path());
+    let pid = record["pid"].as_u64().unwrap() as u32;
+    let _guard = PidCleanupGuard { pid };
+    let (_resp, cookie) = exchange_token_for_cookie(port, record["token"].as_str().unwrap());
+    let threads = || {
+        fs::read_dir(format!("/proc/{pid}/task"))
+            .map(|d| d.count())
+            .unwrap_or(0)
+    };
+    thread::sleep(Duration::from_millis(500));
+    let before = threads();
+
+    for _ in 0..5 {
+        let resp = send_raw_http(
+            port,
+            format!("POST /open HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{{\"slug\":\"kid\"}}")
+                .as_bytes(),
+        );
+        assert!(resp.starts_with("HTTP/1.1 200 "), "{resp}");
+    }
+    let settled = wait_until(Duration::from_secs(3), || threads() <= before);
+    let after = threads();
+    println!("threads before {before}, after five clicks {after}");
+
+    let pids: Vec<u32> = fs::read_to_string(&left)
+        .unwrap()
+        .lines()
+        .map(|l| l.parse().unwrap())
+        .collect();
+    let alive = pids.iter().filter(|&&p| proc_alive(p)).count();
+    for pid in &pids {
+        terminate(*pid);
+    }
+    assert_eq!(alive, 5, "the processes left behind must live on");
+    assert!(settled, "{before} threads before, {after} after");
+    let names: Vec<_> = fs::read_dir(tmp.path().join("data"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.contains("open"))
+        .collect();
+    assert!(names.is_empty(), "files left behind: {names:?}");
+}

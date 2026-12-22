@@ -2,14 +2,11 @@ use crate::map::assets::LIVE_PAGE_TITLE;
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 use std::env;
-use std::fs;
-use std::io::Read;
-use std::os::unix::fs::PermissionsExt;
+use std::fs::{self, File};
+use std::os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -17,9 +14,6 @@ const HERDR_TIMEOUT: Duration = Duration::from_secs(5);
 const HYPRCTL_TIMEOUT: Duration = Duration::from_secs(2);
 const OPENER_WAIT_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_CMD_OUTPUT_BYTES: usize = 64 * 1024;
-/// How long the output of a command that ended may keep coming: a process it left behind can hold
-/// its pipes open for as long as it lives.
-const READER_GRACE: Duration = Duration::from_millis(200);
 
 struct BoundedOutput {
     success: bool,
@@ -29,8 +23,9 @@ struct BoundedOutput {
 }
 
 /// Focuses or peeks a live local terminal in `herdr-app`, then best-effort focuses the
-/// `herdr-app` window via `hyprctl`.
+/// `herdr-app` window via `hyprctl`. Their output goes through unnamed files in `dir`.
 pub fn open_worker_terminal(
+    dir: &Path,
     herdr_app_bin: &str,
     hyprctl_bin: &str,
     terminal_addr: &str,
@@ -47,15 +42,16 @@ pub fn open_worker_terminal(
         .map_err(|_| "No se pudo armar la solicitud para herdr-app.".to_string())?;
 
     let herdr_bin = resolve_bin(herdr_app_bin, "herdr-app");
-    let focus_res = run_herdr_do(herdr_bin, "pane.focus", &payload);
+    let focus_res = run_herdr_do(dir, herdr_bin, "pane.focus", &payload);
     if focus_res.is_err() {
-        run_herdr_do(herdr_bin, "terminal.peek", &payload)?;
+        run_herdr_do(dir, herdr_bin, "terminal.peek", &payload)?;
     }
 
     // Best effort: bring herdr-app window to the front when hyprctl exists.
     let hypr = resolve_bin(hyprctl_bin, "hyprctl");
     if binary_exists(hypr) {
         let first = run_hyprctl_dispatch(
+            dir,
             hypr,
             &[
                 "dispatch",
@@ -63,7 +59,8 @@ pub fn open_worker_terminal(
             ],
         );
         if !first {
-            let _ = run_hyprctl_dispatch(hypr, &["dispatch", "focuswindow", "class:herdr-app"]);
+            let _ =
+                run_hyprctl_dispatch(dir, hypr, &["dispatch", "focuswindow", "class:herdr-app"]);
         }
     }
 
@@ -113,8 +110,8 @@ pub fn open_map_window(webapp_bin: &str, xdg_open_bin: &str, url: &str) -> Resul
     }
 }
 
-fn run_herdr_do(herdr_bin: &str, action: &str, payload: &str) -> Result<(), String> {
-    let out = match run_bounded(herdr_bin, &["do", action, payload], HERDR_TIMEOUT) {
+fn run_herdr_do(dir: &Path, herdr_bin: &str, action: &str, payload: &str) -> Result<(), String> {
+    let out = match run_bounded(dir, herdr_bin, &["do", action, payload], HERDR_TIMEOUT) {
         Ok(o) => o,
         Err(_) => {
             return Err("No se pudo ejecutar herdr-app.".to_string());
@@ -184,8 +181,8 @@ fn short_error(raw: &str) -> String {
     }
 }
 
-fn run_hyprctl_dispatch(hyprctl_bin: &str, args: &[&str]) -> bool {
-    let Ok(out) = run_bounded(hyprctl_bin, args, HYPRCTL_TIMEOUT) else {
+fn run_hyprctl_dispatch(dir: &Path, hyprctl_bin: &str, args: &[&str]) -> bool {
+    let Ok(out) = run_bounded(dir, hyprctl_bin, args, HYPRCTL_TIMEOUT) else {
         return false;
     };
     if out.timed_out || !out.success {
@@ -201,20 +198,20 @@ fn run_hyprctl_dispatch(hyprctl_bin: &str, args: &[&str]) -> bool {
     !(lower.contains("invalid") || lower.contains("error") || lower.contains("failed"))
 }
 
-/// Runs `bin` in its own process group, so that on timeout the whole group is killed, and never
-/// waits for its output past [`READER_GRACE`] after it ends.
-fn run_bounded(bin: &str, args: &[&str], timeout: Duration) -> Result<BoundedOutput> {
+/// Runs `bin` in its own process group, so that on timeout the whole group is killed. Its output
+/// goes to files and not to pipes: a process that it leaves behind can hold them, and write to them,
+/// for as long as it lives, and nobody here waits for it.
+fn run_bounded(dir: &Path, bin: &str, args: &[&str], timeout: Duration) -> Result<BoundedOutput> {
+    let stdout = unnamed_file(dir)?;
+    let stderr = unnamed_file(dir)?;
     let mut child = Command::new(bin)
         .args(args)
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdout(stdout.try_clone()?)
+        .stderr(stderr.try_clone()?)
         .process_group(0)
         .spawn()
         .with_context(|| format!("failed to execute `{bin}`"))?;
-
-    let (stdout, stdout_done) = read_capped(child.stdout.take());
-    let (stderr, stderr_done) = read_capped(child.stderr.take());
 
     let deadline = Instant::now() + timeout;
     let mut timed_out = false;
@@ -240,14 +237,10 @@ fn run_bounded(bin: &str, args: &[&str], timeout: Duration) -> Result<BoundedOut
         }
     };
 
-    let grace = Instant::now() + READER_GRACE;
-    let _ = stdout_done.recv_timeout(grace.saturating_duration_since(Instant::now()));
-    let _ = stderr_done.recv_timeout(grace.saturating_duration_since(Instant::now()));
-
     Ok(BoundedOutput {
         success: !timed_out && status.is_some_and(|s| s.success()),
-        stdout: take_text(&stdout),
-        stderr: take_text(&stderr),
+        stdout: read_start(&stdout),
+        stderr: read_start(&stderr),
         timed_out,
     })
 }
@@ -271,36 +264,24 @@ fn kill_group(pgid: u32) {
 #[cfg(not(target_os = "linux"))]
 fn kill_group(_pgid: u32) {}
 
-/// Reads `pipe` in the background, keeping its first [`MAX_CMD_OUTPUT_BYTES`] and draining the
-/// rest. The receiver hears when the pipe is closed by everyone who holds it.
-fn read_capped<R: Read + Send + 'static>(pipe: Option<R>) -> (Arc<Mutex<Vec<u8>>>, Receiver<()>) {
-    let buf = Arc::new(Mutex::new(Vec::new()));
-    let (done, done_rx) = mpsc::channel();
-    if let Some(mut pipe) = pipe {
-        let buf = Arc::clone(&buf);
-        thread::spawn(move || {
-            let mut chunk = [0u8; 4096];
-            loop {
-                match pipe.read(&mut chunk) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        let mut kept = buf.lock().unwrap_or_else(|e| e.into_inner());
-                        let room = MAX_CMD_OUTPUT_BYTES.saturating_sub(kept.len());
-                        kept.extend_from_slice(&chunk[..n.min(room)]);
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
-                    Err(_) => break,
-                }
-            }
-            let _ = done.send(());
-        });
-    }
-    (buf, done_rx)
+/// A new private file that has no name any more, so nothing has to be cleaned up.
+fn unnamed_file(dir: &Path) -> Result<File> {
+    let (pid, thread) = (std::process::id(), thread::current().id());
+    let path = dir.join(format!(".map-open.{pid}.{thread:?}.tmp"));
+    let file = File::options()
+        .read(true)
+        .append(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?;
+    fs::remove_file(&path)?;
+    Ok(file)
 }
 
-fn take_text(buf: &Mutex<Vec<u8>>) -> String {
-    let kept = buf.lock().unwrap_or_else(|e| e.into_inner());
-    String::from_utf8_lossy(&kept).into_owned()
+fn read_start(file: &File) -> String {
+    let mut buf = vec![0; MAX_CMD_OUTPUT_BYTES];
+    let n = file.read_at(&mut buf, 0).unwrap_or(0);
+    String::from_utf8_lossy(&buf[..n]).into_owned()
 }
 
 pub fn resolve_bin<'a>(bin: &'a str, default: &'a str) -> &'a str {
@@ -398,7 +379,7 @@ esac
         );
 
         let _read = STUB_LOCK.read().unwrap();
-        open_worker_terminal(&herdr, &hypr, "t42").unwrap();
+        open_worker_terminal(tmp.path(), &herdr, &hypr, "t42").unwrap();
 
         let h_calls = fs::read_to_string(&herdr_log).unwrap();
         assert!(h_calls.contains(r#"do|pane.focus|{"terminal":"t42"}"#));
@@ -419,7 +400,8 @@ esac
         );
 
         let _read = STUB_LOCK.read().unwrap();
-        let err = open_worker_terminal(&herdr, "/nonexistent/hyprctl", "t9").unwrap_err();
+        let err =
+            open_worker_terminal(tmp.path(), &herdr, "/nonexistent/hyprctl", "t9").unwrap_err();
         assert!(err.contains("terminal not found"));
     }
 
@@ -458,7 +440,7 @@ esac
         );
         let _read = STUB_LOCK.read().unwrap();
         let start = Instant::now();
-        let out = run_bounded(&stub, &[], Duration::from_millis(300)).unwrap();
+        let out = run_bounded(tmp.path(), &stub, &[], Duration::from_millis(300)).unwrap();
         let took = start.elapsed();
         assert!(out.timed_out);
         assert!(took < Duration::from_secs(2), "run_bounded took {took:?}");
@@ -479,7 +461,7 @@ esac
         );
         let _read = STUB_LOCK.read().unwrap();
         let start = Instant::now();
-        let out = run_bounded(&stub, &[], Duration::from_secs(5)).unwrap();
+        let out = run_bounded(tmp.path(), &stub, &[], Duration::from_secs(5)).unwrap();
         let took = start.elapsed();
         let _ = Command::new("kill")
             .arg(fs::read_to_string(&pid_file).unwrap().trim())
@@ -487,6 +469,25 @@ esac
         assert!(took < Duration::from_secs(2), "run_bounded took {took:?}");
         assert!(out.success && !out.timed_out);
         assert_eq!(out.stdout.trim(), r#"{"ok":true}"#);
+    }
+
+    #[test]
+    fn test_run_bounded_keeps_the_start_of_a_long_output_and_leaves_no_file() {
+        let tmp = TempDir::new().unwrap();
+        let data = tmp.path().join("data");
+        fs::create_dir(&data).unwrap();
+        let stub = write_stub(
+            tmp.path(),
+            "stub-herdr-long",
+            "#!/usr/bin/env sh\necho first\nhead -c 200000 /dev/zero\necho oops >&2\nexit 3\n",
+        );
+        let _read = STUB_LOCK.read().unwrap();
+        let out = run_bounded(&data, &stub, &[], Duration::from_secs(5)).unwrap();
+        assert!(!out.success && !out.timed_out);
+        assert!(out.stdout.starts_with("first\n"));
+        assert_eq!(out.stdout.len(), MAX_CMD_OUTPUT_BYTES);
+        assert_eq!(out.stderr, "oops\n");
+        assert_eq!(fs::read_dir(&data).unwrap().count(), 0);
     }
 
     #[test]
