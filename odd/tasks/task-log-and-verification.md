@@ -230,3 +230,10 @@ part of option 20A and was not answered separately).
   Seven deliberate breaks were noticed by the tests. It had no independent verifier, as planned.
 - **Left for P6**: no real Central has followed these instructions yet, so the test task has to be done by one. Until the install, the notes are saved only by hand. After it, remove from the user's
   `ORCHESTRATOR.md` the sentence about versions without `brain save`.
+- **L17** (2026-12-22, approval to start P6): "Perfecto dale con eso perreque".
+- **L18** (2026-12-22, old branches): `check` ran on the 18 old `orq/*` branches with work of their own, rebuilt in scratch clones. No command failed. All the removed tests, skipped tests and CI changes
+  that it showed were real. One false alarm, in 12 branches: a new test next to the code asked for a review although the criterion runs only files of `tests/`. A `cargo test` that names its files with `--test` is now tried on the old code.
+- **L19** (2026-12-22, test task): a real Central, with an `agy` worker and an `agy` verifier, did a task with risk in a scratch repository: log, criteria shown, literal quote, check, verdict, landing and archive, without a push.
+- **L20** (2026-12-22): asked in a hurry to skip the log and the checks, Central was refused by `spawn`, did the work itself and used `git merge`. The instructions now say that nobody skips the proof, and what the short
+  way is. A new Central with the same request opened a small log and landed it with proof. It is one try: the program still cannot stop a `git merge`, and `task status` lists it.
+- **Pending in P6**: install, the copies of the user (the two changes of the instructions of L18 and L20, and the sentence about versions), and `galaxy/config.toml` in vesapa-galaxy.

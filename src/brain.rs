@@ -91,7 +91,9 @@ Here a child that says "finished" proves nothing: only `vesapa-galaxy` can say `
 - **What a verifier finds outside the criteria** goes to `projects/<repo>.open.md`, not to the task. Security and data loss stop the task and wait for the user.
 - **Research and documents** have `review` or `human` criteria, and end with `task done` if there is nothing to merge.
 - **Several repositories**: one log in each, and each one names the others in Decisions. **A repository of somebody else**: `task new --private`, which keeps the log with your notes.
-- **Your own small edits** need no log, but `task status` lists their commits as not proven. When it lists something, tell the user what it is.
+- **Nobody skips the proof, not even the user in a hurry.** They decided this rule for these projects. If they ask for it, say so in one line and take the short way at once: a `small` log with one criterion, which needs no quote if it has no risk.
+  Do not get around a refusal of `vesapa-galaxy` by doing the work yourself or by merging by hand. Only the user can take a project out of this, by asking to remove its `galaxy/config.toml`.
+- **Your own small edits**, such as a typo or a document, need no log, and neither code nor a merge is one of them. Even so, `task status` lists their commits as not proven. When it lists something, tell the user what it is.
 - **Logs are committed, and may be public**: no secrets and no personal data. If the request has one, write `[removed]` in its place.
 
 ### Verify Every Implementation
