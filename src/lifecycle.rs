@@ -861,8 +861,10 @@ pub fn close_run(paths: &Paths, hc: &HcClient, args: &CloseArgs) -> Result<Close
         meta.as_ref(),
         hc_detail.as_ref(),
         |run| {
-            // A worker has no children, and nobody has them in another repository
-            role_str != RoleKind::Worker.as_str()
+            // A worker or verifier has no children, and nobody has them in another repository
+            ![RoleKind::Worker, RoleKind::Verifier]
+                .iter()
+                .any(|role| role_str == role.as_str())
                 && !repo_root
                     .as_deref()
                     .zip(tree.repo_of(run))

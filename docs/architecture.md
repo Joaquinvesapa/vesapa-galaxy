@@ -8,7 +8,7 @@ describes the pieces, the files, how the state is known without a database, and 
 - [Files on disk](#files-on-disk)
 - [How the state is known without a database](#how-the-state-is-known-without-a-database)
 - [Roles: worker, leader and verifier](#roles-worker-leader-and-verifier)
-- [What goes into a prompt](#what-goes-into-a-prompt)
+- [What an agent is given](#what-an-agent-is-given)
 - [Isolated agy accounts](#isolated-agy-accounts)
 - [Permissions of an agy worker](#permissions-of-an-agy-worker)
 - [Data flows](#data-flows)
@@ -65,8 +65,9 @@ Portable and readable. It can live in a private Git repository, but the folder i
 ~/.config/vesapa-galaxy/
 ├── config.toml                  defaults for Central and for spawn
 ├── ORCHESTRATOR.md              how Central should work
-├── templates/
+├── roles/
 │   ├── worker.md                rules for a worker
+│   ├── verifier.md              rules for a verifier
 │   └── sub-orchestrator.md      rules for a leader
 └── projects/
     ├── atlas-api.md             what matters about the project
@@ -74,8 +75,9 @@ Portable and readable. It can live in a private Git repository, but the folder i
     └── atlas-api.open.md        open items, one per line
 ```
 
-`brain init` writes copies of the built-in templates. From then on the copies win: a new version of the program does not change
-them. `config.toml` is described in [cli.md](cli.md#configtoml).
+`brain init` writes copies of the built-in role files. From then on the copies win: a new version of the program does not change
+them. If a role file is missing, the built-in text is used. Older versions kept these rules in `templates/`: that folder is not
+read any more, `brain init` and `spawn` say so, and it is yours to remove. `config.toml` is described in [cli.md](cli.md#configtoml).
 
 ### Runtime state: `~/.local/share/vesapa-galaxy/`
 
@@ -86,7 +88,9 @@ It belongs to one computer and can hold credentials. It should never be publishe
 ├── runs/
 │   └── login-flow/
 │       ├── meta.json            facts about the run
-│       ├── prompt.md            the exact prompt it received
+│       ├── prompt.md            the exact first message it received
+│       ├── role.md              the exact rules of its role
+│       ├── .agents/agents/      for agy: the agent that carries those rules
 │       ├── report.md            written by the agent at the end
 │       ├── report.previous.md   previous report.md when a slug is reused
 │       ├── learnings.md         written by the agent, if it learned something
@@ -122,7 +126,7 @@ local, so nothing has to be committed. Another place can be chosen for one run w
 | `slug`, `branch`, `worktree` | Name, branch and folder of the run |
 | `base_commit` | Full commit hash the branch started from; missing in older metadata |
 | `repo_name`, `repo_root` | Name and main checkout of the repository |
-| `runtime`, `role`, `account` | `agy` or `claude`; `worker` or `sub-orchestrator`; the `agy` account, or `null` |
+| `runtime`, `role`, `account` | `agy` or `claude`; `worker`, `verifier` or `sub-orchestrator`; the `agy` account, or `null` |
 | `model`, `effort`, `mode` | Options given to the agent, or `null` |
 | `hc_address`, `hc_name` | Address and name of its terminal |
 | `machine` | Value of `--on`, or `null` |
@@ -163,21 +167,41 @@ if it crashes. See [safety.md](safety.md#locks).
 - A **worker** (`--role worker`) does one task and starts nobody.
 - A **leader** (`--role sub-orchestrator`) may split its task and start workers in the same repository. It merges their branches into its own,
   and Central merges the branch of the leader. A leader cannot start another leader.
-- A **verifier** is a worker started with `--reviews <slug>`. It starts from the branch of that run and is asked for a verdict, not for
-  changes.
+- A **verifier** (`--reviews <slug>`, which alone means `--role verifier`) starts from the branch of that run and gives a verdict, not
+  changes. Its editing tools cannot touch the code: see [safety.md](safety.md#verifiers). A leader may start verifiers of its children.
+  Runs made before this role existed say `worker` and have `reviews`; they work as before.
 
 When a leader passes its own worktree to `--repo`, `spawn` finds the main checkout. The new worktree goes next to the one of the
 leader, never inside it, and starts from the last commit of the leader.
 
-## What goes into a prompt
+## What an agent is given
 
-The worker does not receive the notes of the project, only what is in `prompt.md`. `spawn` writes it in this order:
+A child does not receive the notes of the project. It gets two things, kept apart like the instructions and the task of a subagent.
+
+**The rules of its role**, from `roles/<role>.md` or the built-in text, copied to `role.md` in the folder of the run:
+
+| Runtime | How they are passed |
+|---|---|
+| `claude` | `--append-system-prompt-file <run folder>/role.md` |
+| `agy` | `--agent vesapa-galaxy-<role>`, an agent defined in `<run folder>/.agents/agents/`, which `agy` finds through the `--add-dir` of that folder |
+
+Nothing of this is written in the repository, in `~/.gemini` or in `~/.claude`.
+
+**The first message**, `prompt.md`, in this order:
 
 1. The task, as Central wrote it.
-2. For a verifier, which run, branch and commits to review, and how to answer.
-3. The rules of its role, from `templates/` or the built-in ones.
-4. Its paths: worktree, branch, `tmp/`, report and learnings.
-5. How to report steps, and the exact command to tell its parent that it finished.
+2. For a verifier, which run, branch and commits to review.
+3. Its paths: worktree, branch, `tmp/`, report and learnings.
+4. How to report steps, and the exact command to tell its parent that it finished.
+
+With `agy`, `--agent` changes more than the rules. This was tried with `agy` 1.5.25:
+
+- It still reads the `AGENTS.md` of the repository, your global rules, your skills and your MCP servers. `/compact` and `--mode` still work.
+- The agent has only the tools that its definition lists, besides the MCP ones. `spawn` lists the tools to read, edit and run commands,
+  and, for a leader only, those that start other agents. The `swarm` tool of the default agent is not available to a custom one, and
+  naming it stops `agy` from starting.
+- Some built-in instructions of the default agent are not given: what it is, how the terminal sandbox works, where the transcripts of
+  conversations are, which slash commands to suggest to you, and that it is running in a terminal and not in the desktop app.
 
 The stable part, like your notes, stays in Central. That conversation is used again and again, which is the case where a prompt
 cache helps. Workers live for one task and work in bursts.
@@ -230,7 +254,7 @@ Claude Code workers use your normal permissions, or the mode given with `--mode`
 flowchart LR
     notes["notes of the project"] --> central["Central"]
     central -- task --> spawn["spawn"]
-    spawn -- "prompt.md" --> worker["worker"]
+    spawn -- "role + prompt.md" --> worker["worker"]
     worker -- commits --> branch["branch orq/slug"]
     worker -- "report.md" --> central
     worker -- "one line with hc send" --> central

@@ -95,7 +95,8 @@ vesapa-galaxy status login-flow    # branch, commits, uncommitted files
 ```
 
 **4. Another agent verifies it.** This is optional, and worth it when the change is risky. The verifier starts from the
-branch of the worker. It is told what to check, not what the worker thought, and answers `PASS` or `FAIL` with evidence.
+branch of the worker. It is told what to check, not what the worker thought, and answers `PASS` or `FAIL` with evidence. Its editing
+tools cannot change the code.
 
 ```sh
 vesapa-galaxy spawn --name login-flow-check --repo ~/work/atlas-api --reviews login-flow \
@@ -209,7 +210,7 @@ optional: without it, Central runs in your terminal, and the map cannot open the
 ```sh
 cargo install --path . --locked
 
-vesapa-galaxy brain init                                             # config.toml, notes and templates
+vesapa-galaxy brain init                                             # config.toml, notes and role files
 vesapa-galaxy brain add-project atlas-api --repo ~/work/atlas-api    # notes about a project: fill them in
 vesapa-galaxy central                                                # Central in a herdr-app tab
 vesapa-galaxy central --here                                         # or in this terminal

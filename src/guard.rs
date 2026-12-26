@@ -835,9 +835,9 @@ pub(crate) fn check_run_may_spawn(caller: &CallerRun, role: Option<RoleKind>) ->
             caller.slug
         );
     }
-    if role.is_some_and(|r| r != RoleKind::Worker) {
+    if role == Some(RoleKind::SubOrchestrator) {
         bail!(
-            "refusing to spawn: the leader '{}' may only spawn children with `--role worker`",
+            "refusing to spawn: the leader '{}' may only spawn workers (`--role worker`) and verifiers (`--reviews <run>`)",
             caller.slug
         );
     }

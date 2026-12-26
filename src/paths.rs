@@ -44,6 +44,10 @@ impl Paths {
                 .join("vesapa-galaxy"),
         };
 
+        // Agents start in their worktree, where a relative path would point elsewhere
+        let data_dir = std::path::absolute(&data_dir)
+            .with_context(|| format!("invalid data directory {:?}", data_dir.display()))?;
+
         Ok(Self {
             real_home,
             config_dir,
@@ -63,6 +67,12 @@ impl Paths {
         self.config_dir.join("projects")
     }
 
+    /// The rules of each role, `roles/<role>.md`.
+    pub fn roles_dir(&self) -> PathBuf {
+        self.config_dir.join("roles")
+    }
+
+    /// Where the rules of the roles used to be; no longer read.
     pub fn templates_dir(&self) -> PathBuf {
         self.config_dir.join("templates")
     }

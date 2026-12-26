@@ -1,8 +1,5 @@
 use crate::paths::{Paths, validate_slug};
-use crate::spawn::{
-    DEFAULT_SUB_ORCHESTRATOR_TEMPLATE, DEFAULT_WORKER_TEMPLATE, RoleKind, RuntimeKind,
-    write_file_atomic_0600,
-};
+use crate::spawn::{RoleKind, RuntimeKind, warn_old_templates, write_file_atomic_0600};
 use anyhow::{Context, Result, bail};
 use clap::Args;
 use serde::{Deserialize, Serialize};
@@ -104,7 +101,7 @@ Every child is a live interactive terminal in `hc`. `herdr-app do` needs a `herd
 
 #[derive(Debug, Clone, Args)]
 pub struct BrainInitArgs {
-    /// Overwrite existing config.toml, ORCHESTRATOR.md, and templates
+    /// Overwrite existing config.toml, ORCHESTRATOR.md, and role files
     #[arg(long)]
     pub force: bool,
 
@@ -240,8 +237,9 @@ pub struct BrainStatus {
     pub has_orchestrator_md: bool,
     pub orchestrator_bytes: u64,
     pub orchestrator_est_tokens: usize,
-    pub has_worker_template: bool,
-    pub has_sub_orchestrator_template: bool,
+    pub has_worker_role: bool,
+    pub has_verifier_role: bool,
+    pub has_sub_orchestrator_role: bool,
     pub projects: Vec<ProjectBrainStatus>,
     pub total_est_tokens: usize,
 }
@@ -330,28 +328,27 @@ pub fn load_config(paths: &Paths) -> Result<BrainConfig> {
 pub fn init_brain(paths: &Paths, force: bool) -> Result<BrainInitResult> {
     ensure_config_dir_0700(&paths.config_dir)?;
     ensure_private_subdir(&paths.projects_dir(), "projects")?;
-    ensure_private_subdir(&paths.templates_dir(), "templates")?;
+    ensure_private_subdir(&paths.roles_dir(), "roles")?;
 
-    let targets = vec![
+    let mut targets = vec![
         (paths.config_file(), DEFAULT_CONFIG_TOML),
         (paths.orchestrator_md(), DEFAULT_ORCHESTRATOR_MD),
-        (
-            paths.templates_dir().join("worker.md"),
-            DEFAULT_WORKER_TEMPLATE,
-        ),
-        (
-            paths.templates_dir().join("sub-orchestrator.md"),
-            DEFAULT_SUB_ORCHESTRATOR_TEMPLATE,
-        ),
     ];
+    targets.extend(RoleKind::ALL.map(|role| (role_path(paths, role), role.built_in_rules())));
 
     let (created, skipped) = write_managed_files(targets, force)?;
+
+    warn_old_templates(paths);
 
     Ok(BrainInitResult {
         config_dir: paths.config_dir.clone(),
         created,
         skipped,
     })
+}
+
+fn role_path(paths: &Paths, role: RoleKind) -> PathBuf {
+    paths.roles_dir().join(format!("{}.md", role.as_str()))
 }
 
 /// Validates every path that `init_brain` would create or touch, without writing anything.
@@ -384,7 +381,7 @@ pub fn check_init_targets(paths: &Paths) -> Result<()> {
 
     for (dir, label) in [
         (paths.projects_dir(), "projects"),
-        (paths.templates_dir(), "templates"),
+        (paths.roles_dir(), "roles"),
     ] {
         match fs::symlink_metadata(&dir) {
             Ok(meta) => {
@@ -410,12 +407,11 @@ pub fn check_init_targets(paths: &Paths) -> Result<()> {
         }
     }
 
-    for path in [
-        paths.config_file(),
-        paths.orchestrator_md(),
-        paths.templates_dir().join("worker.md"),
-        paths.templates_dir().join("sub-orchestrator.md"),
-    ] {
+    let roles = RoleKind::ALL.map(|role| role_path(paths, role));
+    for path in [paths.config_file(), paths.orchestrator_md()]
+        .into_iter()
+        .chain(roles)
+    {
         validate_managed_target(&path)?;
     }
 
@@ -482,8 +478,9 @@ pub fn brain_status(paths: &Paths) -> Result<BrainStatus> {
                 has_orchestrator_md: false,
                 orchestrator_bytes: 0,
                 orchestrator_est_tokens: 0,
-                has_worker_template: false,
-                has_sub_orchestrator_template: false,
+                has_worker_role: false,
+                has_verifier_role: false,
+                has_sub_orchestrator_role: false,
                 projects: Vec::new(),
                 total_est_tokens: 0,
             });
@@ -507,37 +504,39 @@ pub fn brain_status(paths: &Paths) -> Result<BrainStatus> {
             None => (false, 0, 0),
         };
 
-    let templates_dir = paths.templates_dir();
-    let (has_worker_template, has_sub_orchestrator_template) =
-        match fs::symlink_metadata(&templates_dir) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    bail!(
-                        "refusing to inspect symlinked templates directory: {}",
-                        templates_dir.display()
-                    );
-                }
-                if !meta.is_dir() {
-                    bail!(
-                        "templates path exists and is not a directory: {}",
-                        templates_dir.display()
-                    );
-                }
-                (
-                    check_regular_file_no_symlink(&templates_dir.join("worker.md"))?,
-                    check_regular_file_no_symlink(&templates_dir.join("sub-orchestrator.md"))?,
-                )
+    let roles_dir = paths.roles_dir();
+    let [
+        has_worker_role,
+        has_verifier_role,
+        has_sub_orchestrator_role,
+    ] = match fs::symlink_metadata(&roles_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!(
+                    "refusing to inspect symlinked roles directory: {}",
+                    roles_dir.display()
+                );
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => (false, false),
-            Err(err) => {
-                return Err(err).with_context(|| {
-                    format!(
-                        "failed to inspect templates directory {}",
-                        templates_dir.display()
-                    )
-                });
+            if !meta.is_dir() {
+                bail!(
+                    "roles path exists and is not a directory: {}",
+                    roles_dir.display()
+                );
             }
-        };
+            let [worker, verifier, leader] = RoleKind::ALL.map(|role| role_path(paths, role));
+            [
+                check_regular_file_no_symlink(&worker)?,
+                check_regular_file_no_symlink(&verifier)?,
+                check_regular_file_no_symlink(&leader)?,
+            ]
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => [false; 3],
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!("failed to inspect roles directory {}", roles_dir.display())
+            });
+        }
+    };
 
     let projects = scan_projects_dir(&paths.projects_dir())?;
     let total_est_tokens =
@@ -549,8 +548,9 @@ pub fn brain_status(paths: &Paths) -> Result<BrainStatus> {
         has_orchestrator_md,
         orchestrator_bytes,
         orchestrator_est_tokens,
-        has_worker_template,
-        has_sub_orchestrator_template,
+        has_worker_role,
+        has_verifier_role,
+        has_sub_orchestrator_role,
         projects,
         total_est_tokens,
     })
@@ -612,16 +612,13 @@ pub fn format_brain_status(status: &BrainStatus) -> String {
         status.orchestrator_bytes,
         status.orchestrator_est_tokens
     );
-    let _ = writeln!(
-        out,
-        "  templates/worker.md:      {}",
-        present_label(status.has_worker_template)
-    );
-    let _ = writeln!(
-        out,
-        "  templates/sub-orch...md:  {}",
-        present_label(status.has_sub_orchestrator_template)
-    );
+    for (label, present) in [
+        ("roles/worker.md:", status.has_worker_role),
+        ("roles/verifier.md:", status.has_verifier_role),
+        ("roles/sub-orch...md:", status.has_sub_orchestrator_role),
+    ] {
+        let _ = writeln!(out, "  {label:<26}{}", present_label(present));
+    }
     let _ = writeln!(
         out,
         "  Central cache footprint:  ~{} tokens (ORCHESTRATOR.md + main projects/*.md)",

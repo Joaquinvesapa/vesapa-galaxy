@@ -142,14 +142,14 @@ fn test_brain_init_creates_expected_files_and_is_idempotent_without_force() {
         first_json["config_dir"].as_str().unwrap(),
         env.config_dir.to_str().unwrap()
     );
-    assert_eq!(first_json["created"].as_array().unwrap().len(), 4);
+    assert_eq!(first_json["created"].as_array().unwrap().len(), 5);
     assert_eq!(first_json["skipped"].as_array().unwrap().len(), 0);
 
-    // Check 0700 directory permissions on config_dir, projects/, templates/
+    // Check 0700 directory permissions on config_dir, projects/, roles/
     for dir in [
         env.config_dir.clone(),
         env.config_dir.join("projects"),
-        env.config_dir.join("templates"),
+        env.config_dir.join("roles"),
     ] {
         assert!(dir.is_dir(), "expected dir {}", dir.display());
         let mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
@@ -178,10 +178,12 @@ fn test_brain_init_creates_expected_files_and_is_idempotent_without_force() {
         );
     }
 
-    let worker_tpl = fs::read_to_string(env.config_dir.join("templates/worker.md")).unwrap();
-    assert!(worker_tpl.contains("worker"));
-    let sub_tpl = fs::read_to_string(env.config_dir.join("templates/sub-orchestrator.md")).unwrap();
-    assert!(sub_tpl.contains("sub-orchestrator"));
+    for role in ["worker", "verifier", "sub-orchestrator"] {
+        let file = env.config_dir.join(format!("roles/{role}.md"));
+        let text = fs::read_to_string(file).unwrap();
+        assert!(text.contains(&format!("**{role}**")), "{text}");
+    }
+    assert!(!env.config_dir.join("templates").exists());
 
     // Customize ORCHESTRATOR.md and re-run without --force -> idempotent skip
     fs::write(env.config_dir.join("ORCHESTRATOR.md"), "# Custom Manual\n").unwrap();
@@ -194,7 +196,7 @@ fn test_brain_init_creates_expected_files_and_is_idempotent_without_force() {
     );
     let second_json: Value = serde_json::from_slice(&second.stdout).expect("parse second json");
     assert_eq!(second_json["created"].as_array().unwrap().len(), 0);
-    assert_eq!(second_json["skipped"].as_array().unwrap().len(), 4);
+    assert_eq!(second_json["skipped"].as_array().unwrap().len(), 5);
     assert_eq!(
         fs::read_to_string(env.config_dir.join("ORCHESTRATOR.md")).unwrap(),
         "# Custom Manual\n"
@@ -223,7 +225,7 @@ fn test_brain_init_force_overwrites_and_refuses_symlinks() {
         String::from_utf8_lossy(&forced.stderr)
     );
     let forced_json: Value = serde_json::from_slice(&forced.stdout).unwrap();
-    assert_eq!(forced_json["created"].as_array().unwrap().len(), 4);
+    assert_eq!(forced_json["created"].as_array().unwrap().len(), 5);
     assert_eq!(forced_json["skipped"].as_array().unwrap().len(), 0);
     assert!(
         fs::read_to_string(&orchestrator_path)
@@ -393,7 +395,7 @@ fn test_central_requires_init_unless_init_flag_is_passed() {
     assert!(env.config_dir.join("config.toml").is_file());
     assert!(env.config_dir.join("ORCHESTRATOR.md").is_file());
     assert!(env.config_dir.join("projects").is_dir());
-    assert!(env.config_dir.join("templates").is_dir());
+    assert!(env.config_dir.join("roles").is_dir());
     assert_eq!(env.read_captured_args("herdr-args")[1], "tab.new");
 }
 
@@ -544,8 +546,8 @@ fn test_central_init_dry_run_writes_nothing_and_matches_real_init_prompt() {
         "dry-run must not create ORCHESTRATOR.md in partial brain"
     );
     assert!(
-        !partial.config_dir.join("templates").exists(),
-        "dry-run must not create templates/ in partial brain"
+        !partial.config_dir.join("roles").exists(),
+        "dry-run must not create roles/ in partial brain"
     );
     let partial_dry_stderr = String::from_utf8_lossy(&partial_dry.stderr);
     assert!(
@@ -626,19 +628,19 @@ fn test_central_init_dry_run_keeps_symlink_and_type_refusals() {
     assert!(String::from_utf8_lossy(&res.stderr).contains("not a directory"));
     fs::remove_file(env.config_dir.join("projects")).unwrap();
 
-    // Symlinked templates/
-    symlink(&ext_dir, env.config_dir.join("templates")).unwrap();
+    // Symlinked roles/
+    symlink(&ext_dir, env.config_dir.join("roles")).unwrap();
     let res = env.run(&["central", "--init", "--dry-run"]);
-    assert!(!res.status.success(), "must refuse symlinked templates/");
+    assert!(!res.status.success(), "must refuse symlinked roles/");
     assert!(String::from_utf8_lossy(&res.stderr).contains("symlink"));
-    fs::remove_file(env.config_dir.join("templates")).unwrap();
+    fs::remove_file(env.config_dir.join("roles")).unwrap();
 
-    // Non-directory templates/
-    fs::write(env.config_dir.join("templates"), "not a dir").unwrap();
+    // Non-directory roles/
+    fs::write(env.config_dir.join("roles"), "not a dir").unwrap();
     let res = env.run(&["central", "--init", "--dry-run"]);
-    assert!(!res.status.success(), "must refuse file at templates/");
+    assert!(!res.status.success(), "must refuse file at roles/");
     assert!(String::from_utf8_lossy(&res.stderr).contains("not a directory"));
-    fs::remove_file(env.config_dir.join("templates")).unwrap();
+    fs::remove_file(env.config_dir.join("roles")).unwrap();
 
     // Symlinked config.toml
     symlink(&ext_file, env.config_dir.join("config.toml")).unwrap();
@@ -657,15 +659,15 @@ fn test_central_init_dry_run_keeps_symlink_and_type_refusals() {
     assert!(String::from_utf8_lossy(&res.stderr).contains("not a regular file"));
     fs::remove_dir(env.config_dir.join("config.toml")).unwrap();
 
-    // Directory at templates/worker.md
-    fs::create_dir_all(env.config_dir.join("templates/worker.md")).unwrap();
+    // Directory at roles/worker.md
+    fs::create_dir_all(env.config_dir.join("roles/worker.md")).unwrap();
     let res = env.run(&["central", "--init", "--dry-run"]);
     assert!(
         !res.status.success(),
-        "must refuse directory at templates/worker.md"
+        "must refuse directory at roles/worker.md"
     );
     assert!(String::from_utf8_lossy(&res.stderr).contains("not a regular file"));
-    fs::remove_dir_all(env.config_dir.join("templates")).unwrap();
+    fs::remove_dir_all(env.config_dir.join("roles")).unwrap();
 
     // Directory at ORCHESTRATOR.md
     fs::create_dir(env.config_dir.join("ORCHESTRATOR.md")).unwrap();
@@ -1007,8 +1009,9 @@ fn test_brain_init_and_add_project_set_0600_file_permissions() {
     for rel in [
         "config.toml",
         "ORCHESTRATOR.md",
-        "templates/worker.md",
-        "templates/sub-orchestrator.md",
+        "roles/worker.md",
+        "roles/verifier.md",
+        "roles/sub-orchestrator.md",
     ] {
         let path = env.config_dir.join(rel);
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
@@ -1041,8 +1044,8 @@ fn test_brain_init_and_add_project_force_do_not_mutate_on_symlink_failure() {
     // Customize earlier init targets
     let config_path = env.config_dir.join("config.toml");
     let orch_path = env.config_dir.join("ORCHESTRATOR.md");
-    let worker_tpl_path = env.config_dir.join("templates/worker.md");
-    let sub_tpl_path = env.config_dir.join("templates/sub-orchestrator.md");
+    let worker_tpl_path = env.config_dir.join("roles/worker.md");
+    let sub_tpl_path = env.config_dir.join("roles/sub-orchestrator.md");
 
     let custom_config = "# custom config sentinel\n[central]\nmodel = \"opus\"\n";
     let custom_orch = "# Custom Orchestrator Sentinel\n";
@@ -1506,4 +1509,29 @@ fn test_brain_init_orchestrator_md_uses_reviews_and_current_rules() {
             "ORCHESTRATOR.md missing '{needle}':\n{orch}"
         );
     }
+}
+
+#[test]
+fn test_brain_init_says_that_old_templates_are_not_read_and_leaves_them() {
+    let env = BrainCentralTestEnv::new();
+    let templates = env.config_dir.join("templates");
+    fs::create_dir_all(&templates).unwrap();
+    fs::write(templates.join("worker.md"), "OLD_TEMPLATE_RULE\n").unwrap();
+
+    for args in [&["brain", "init"][..], &["brain", "init", "--force"][..]] {
+        let out = env.run(args);
+        assert!(out.status.success());
+        let err = String::from_utf8_lossy(&out.stderr);
+        let notes: Vec<_> = err
+            .lines()
+            .filter(|l| l.contains("not read any more"))
+            .collect();
+        assert_eq!(notes.len(), 1, "{err}");
+        assert!(notes[0].contains(templates.to_str().unwrap()), "{err}");
+    }
+    assert_eq!(
+        fs::read_to_string(templates.join("worker.md")).unwrap(),
+        "OLD_TEMPLATE_RULE\n"
+    );
+    assert_eq!(fs::read_dir(&templates).unwrap().count(), 1);
 }

@@ -19,20 +19,51 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const DEFAULT_TRUST_WAIT_MS: u64 = 4_000;
 const TRUST_POLL_MAX_INTERVAL_MS: u64 = 250;
 
-pub(crate) const DEFAULT_WORKER_TEMPLATE: &str = r#"You are a scoped **worker** child session launched by `vesapa-galaxy`.
+pub(crate) const DEFAULT_WORKER_ROLE: &str = r#"You are a **worker**: you do one task, in your own worktree and branch. Another agent may verify it.
 
-Rules:
-- Follow only the assigned task. Do not expand scope or perform unrelated refactors.
-- Do NOT launch subagents, nested orchestrators, or other workers.
-- Never touch the main repository checkout. Confine all code edits to your assigned worktree and branch.
-- Write any temporary or scratch files inside your assigned `tmp/` directory (shared build and package caches stay in their standard system locations).
-- Never `git push`, open a PR, or merge unless the task explicitly authorizes it.
-- Before finishing, write a concise structured final report to your assigned `report.md` path.
-- If you discover reusable codebase gotchas, conventions, or automation ideas, record them in your assigned `learnings.md` path.
-- When finished or blocked, notify your parent terminal using the exact command in the "Parent terminal" line of "Execution Environment & Paths" below. Do NOT use `$HC_TERMINAL_ID`, which refers to your own child terminal.
+- Do the task and nothing else. No extra refactors, options or features. Report other problems, do not fix them.
+- If the task is not clear, or it is wrong about the code, say so to your parent before you go on. Do not guess in silence.
+- The files that the task names are the expected ones. If you need another one, tell your parent why. Never work around it.
+- For a bug, reproduce it first. For new behavior, write a test that fails without your change.
+- Follow the style of the code around you. No new dependencies unless the task says so.
+- Run what the user really runs, not only the tests. A result different from the expected one is something to report, never a success.
+- Never weaken or delete a test to make it pass.
+- Work only in your worktree. Temporary files go in your `tmp/`. Do not start other agents.
+- Commit all your work on your branch. Never push, merge or open a pull request.
+
+When you end, write `report.md`:
+1. What changed, in a few lines, with the commits.
+2. Each command that you ran to check it, and its result.
+3. What you did not do or could not check, and doubts. Do not hide them: your report is not proof.
+4. Learnings, 0 to 3: only what is true, will be useful again in this project, and is not visible in the code.
+
+Then tell your parent, in one line, as your task says.
 "#;
 
-pub(crate) const DEFAULT_SUB_ORCHESTRATOR_TEMPLATE: &str = r#"You are an autonomous **sub-orchestrator** child session launched by `vesapa-galaxy`.
+pub(crate) const DEFAULT_VERIFIER_ROLE: &str = r#"You are a **verifier**: you check the work of another agent. You do not fix anything.
+
+- Your question is "does it do what the user asked?", not "is the code nice?". Matters of taste are not findings.
+- Read the request and what must be true first, then the code. Do not read the report of the worker or ask it: you would inherit its mistakes.
+- Each point gets PASS or FAIL with evidence: a command and its output, or `file:line`. What you could not check is "not checked", never a PASS.
+- Run the real thing and compare it with what was expected. Green tests are not enough.
+- Check that the new tests fail without the change, in a scratch copy.
+- Match the effort to the risk that the task names. For something visual or small, check what was asked and stop. When permissions, data or money are at stake, try to break it: odd inputs, empty and huge ones, two things at once, interruptions, what the tests do not cover.
+- If you find something serious, or you are far over the time that the task names, report what you have instead of looking for more of the same.
+- Never edit, commit, push or merge. Experiments go in a copy inside your `tmp/`.
+- With real data of the user, only read. End every process that you started, and put a time limit on what may wait.
+- Do not start other agents.
+
+When you end, write `report.md`:
+1. `PASS` or `FAIL` in the first line. One point that fails is a FAIL.
+2. A table: point, result, evidence.
+3. Each problem: where, how to reproduce it, what it causes, how serious it is, and if it was there before the change.
+4. What you did not check, and why.
+5. Learnings, 0 to 3: only what is true, will be useful again in this project, and is not visible in the code.
+
+Then tell your parent, in one line, with the verdict in the first word, as your task says.
+"#;
+
+pub(crate) const DEFAULT_SUB_ORCHESTRATOR_ROLE: &str = r#"You are an autonomous **sub-orchestrator** child session launched by `vesapa-galaxy`.
 
 Rules:
 - You MAY use your own skills, tools, nested subagents, and `vesapa-galaxy` workers to plan, implement, and verify the assigned task inside your assigned worktree and branch.
@@ -41,17 +72,17 @@ Rules:
 - Never `git push`, open a PR, or merge into the main checkout or branch unless the task explicitly authorizes it (merging your own children's `orq/<child>` branches into your assigned branch inside your assigned worktree is part of delegating).
 - Before finishing, write a concise structured final report to your assigned `report.md` path summarizing changes, verification evidence, and remaining risks.
 - Record reusable codebase discoveries, architecture notes, or automation ideas in your assigned `learnings.md` path for Central triage.
-- When finished or blocked, notify your parent terminal using the exact command in the "Parent terminal" line of "Execution Environment & Paths" below. Do NOT use `$HC_TERMINAL_ID`, which refers to your own child terminal.
+- When finished or blocked, notify your parent terminal using the exact command in the "Parent terminal" line of your first message. Do NOT use `$HC_TERMINAL_ID`, which refers to your own child terminal.
 
 Delegating to `vesapa-galaxy` workers:
 - Commit your changes in your assigned worktree before spawning children: children start from the last commit checked out in your worktree and do not see uncommitted files.
-- Your children are always workers (`--role worker`, the default for you), in your own repository: `vesapa-galaxy` refuses anything else from you.
+- Your children are workers (`--role worker`, the default for you) or verifiers (`--reviews <child-slug>`), in your own repository: `vesapa-galaxy` refuses anything else from you.
 - Write each child's task to a file inside your assigned `tmp/` directory (files outside your run directory are refused) and spawn it with:
   `vesapa-galaxy spawn --name <child-slug> --repo <your assigned worktree> --task-file <your tmp dir>/<child-slug>.md`
   (Put paths with spaces or accents between double quotes, keep commands free of other shell metacharacters, and never pass `--force`, `--delete-branch`, `--mode`, `--on`, or binary/directory override flags.)
 - Wait for child updates with `hc wait --children any` (or `hc wait --children all`). Both also return as soon as a message arrives, with exit code 0 and children still running: before you review or merge a child, check that its entry in the JSON output says `"ended":true`, and wait again if it does not.
 - Inspect or message children with `vesapa-galaxy ls`, `vesapa-galaxy status <child-slug>`, `vesapa-galaxy read <child-slug>`, and `vesapa-galaxy send <child-slug> "<message>"` (one line, not starting with `!` or `/`, free of double quotes, backticks, `$`, and backslashes). You can only `send` to and `close` the runs you spawned, and `read` and `status` those and yourself.
-- To have a child's work verified, spawn another worker with `--reviews <child-slug>`: it starts from that child's branch. Give it the request and the acceptance criteria, not the child's reasoning.
+- To have a child's work verified, start a verifier with `--reviews <child-slug>`: it starts from that child's branch. Give it the request and the acceptance criteria, not the child's reasoning.
 - Review each child's report and diff, then merge its `orq/<child-slug>` branch into your own assigned branch inside your assigned worktree.
 - Close every child with `vesapa-galaxy close <child-slug>` before finishing and notifying your parent; open children, live terminals you started with `hc run`, and other git checkouts inside your worktree block your parent from closing your run. If a close is refused, follow the commands in its message. `close` keeps the `orq/<child-slug>` branches: leave them, and list them in your report so that Central can delete them.
 "#;
@@ -81,6 +112,9 @@ pub enum RoleKind {
     #[default]
     #[value(name = "worker")]
     Worker,
+    /// Checks the work of another run; `--reviews` says which one.
+    #[value(name = "verifier")]
+    Verifier,
     #[value(name = "sub-orchestrator")]
     SubOrchestrator,
 }
@@ -89,8 +123,39 @@ impl RoleKind {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Worker => "worker",
+            Self::Verifier => "verifier",
             Self::SubOrchestrator => "sub-orchestrator",
         }
+    }
+
+    pub(crate) const ALL: [Self; 3] = [Self::Worker, Self::Verifier, Self::SubOrchestrator];
+
+    /// The rules used when the brain has no `roles/<role>.md`.
+    pub(crate) fn built_in_rules(&self) -> &'static str {
+        match self {
+            Self::Worker => DEFAULT_WORKER_ROLE,
+            Self::Verifier => DEFAULT_VERIFIER_ROLE,
+            Self::SubOrchestrator => DEFAULT_SUB_ORCHESTRATOR_ROLE,
+        }
+    }
+
+    /// The name of the `agy` agent, one that a repository would not have.
+    fn agent_name(&self) -> String {
+        format!("vesapa-galaxy-{}", self.as_str())
+    }
+
+    /// Native tool names of `agy`: a custom agent gets only those listed, besides the MCP ones,
+    /// and an unknown name stops it from starting. Only a leader may start other agents.
+    fn agy_tools(&self) -> String {
+        let mut tools = "read_file, edit_file, write_file, run_command, manage_task, search_web, \
+                         schedule, update_steps, ask_question"
+            .to_string();
+        if *self == Self::SubOrchestrator {
+            tools.push_str(
+                ", define_subagent, invoke_subagent, send_message, manage_subagents, run_workflow",
+            );
+        }
+        tools
     }
 }
 
@@ -108,8 +173,8 @@ pub struct SpawnArgs {
     #[arg(long, value_enum)]
     pub runtime: Option<RuntimeKind>,
 
-    /// Child autonomy profile (`worker` or `sub-orchestrator`) [default: `[defaults].role` in
-    /// config.toml]
+    /// Role of the child (`worker`, `verifier` or `sub-orchestrator`) [default: `verifier` with
+    /// `--reviews`, else `[defaults].role` in config.toml]
     #[arg(long, value_enum)]
     pub role: Option<RoleKind>,
 
@@ -134,7 +199,7 @@ pub struct SpawnArgs {
     #[arg(long)]
     pub base_ref: Option<String>,
 
-    /// Existing run slug in the same repository that this worker will verify
+    /// Existing run slug in the same repository that this verifier will check
     #[arg(long)]
     pub reviews: Option<String>,
 
@@ -269,6 +334,70 @@ impl RotatedReport {
     }
 }
 
+/// What `spawn` writes in the folder of a run besides the report.
+const SPAWN_FILES: [&str; 3] = ["prompt.md", "role.md", ".agents"];
+
+/// The `SPAWN_FILES` of a closed run of the same name, set aside while the new ones are written.
+struct StagedFiles {
+    /// Each path that this spawn may write, and where what was there is now, if anything was.
+    entries: Vec<(PathBuf, Option<PathBuf>)>,
+}
+
+impl StagedFiles {
+    /// A link is moved, not followed. A folder where a file goes is left, so the write fails.
+    fn stage(run_dir: &Path) -> Result<Self> {
+        let mut staged = Self {
+            entries: Vec::new(),
+        };
+        for name in SPAWN_FILES {
+            let path = run_dir.join(name);
+            let backup = match fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_dir() && name != ".agents" => continue,
+                Ok(_) => {
+                    let backup = pick_backup_path(run_dir, name);
+                    if let Err(err) = fs::rename(&path, &backup) {
+                        staged.restore();
+                        return Err(err)
+                            .with_context(|| format!("failed to set aside {}", path.display()));
+                    }
+                    Some(backup)
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+                Err(err) => {
+                    staged.restore();
+                    return Err(err)
+                        .with_context(|| format!("failed to inspect {}", path.display()));
+                }
+            };
+            staged.entries.push((path, backup));
+        }
+        Ok(staged)
+    }
+
+    fn commit(self) {
+        for backup in self.entries.into_iter().filter_map(|(_, backup)| backup) {
+            remove_entry(&backup);
+        }
+    }
+
+    fn restore(self) {
+        for (path, backup) in self.entries {
+            remove_entry(&path);
+            if let Some(backup) = backup {
+                let _ = fs::rename(backup, path);
+            }
+        }
+    }
+}
+
+/// Removes a file, a link or a folder with what is in it, never following a link.
+fn remove_entry(path: &Path) {
+    let _ = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => fs::remove_dir_all(path),
+        _ => fs::remove_file(path),
+    };
+}
+
 struct RollbackGuard<'a> {
     paths: &'a Paths,
     hc: &'a HcClient,
@@ -279,6 +408,7 @@ struct RollbackGuard<'a> {
     created_worktree: bool,
     created_run_dir: bool,
     rotated_report: Option<RotatedReport>,
+    staged_files: Option<StagedFiles>,
     /// Address of the launched terminal. Not its name: that could be another terminal's address.
     launched: Option<String>,
     /// True when `hc run` failed and we could not confirm every terminal of this slug ended.
@@ -293,6 +423,9 @@ impl<'a> RollbackGuard<'a> {
         self.armed = false;
         if let Some(rotated) = self.rotated_report.take() {
             rotated.commit();
+        }
+        if let Some(staged) = self.staged_files.take() {
+            staged.commit();
         }
     }
 
@@ -359,6 +492,13 @@ impl<'a> RollbackGuard<'a> {
                 rotated.commit();
             } else {
                 rotated.restore();
+            }
+        }
+        if let Some(staged) = self.staged_files.take() {
+            if self.terminal_may_be_running {
+                staged.commit();
+            } else {
+                staged.restore();
             }
         }
 
@@ -430,18 +570,25 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
     // Flags win over `[defaults]` in config.toml, which falls back to built-in defaults
     let defaults = crate::brain::load_config(paths)?.defaults;
     let runtime = args.runtime.unwrap_or(defaults.runtime);
-    let role = match &caller {
-        Caller::Run(_) => RoleKind::Worker,
-        Caller::User { .. } => args.role.unwrap_or(defaults.role),
-    };
+    let role = resolve_role(
+        args.role,
+        args.reviews.as_deref(),
+        match &caller {
+            Caller::Run(_) => RoleKind::Worker,
+            Caller::User { .. } => defaults.role,
+        },
+    )?;
 
     // Validate runtime-specific flags early before mutating any state. Only the flag is
     // rejected: a configured default account is simply irrelevant to `claude`.
     if runtime == RuntimeKind::Claude && args.account.is_some() {
         bail!("--account is only valid for --runtime agy (not claude)");
     }
-    if role == RoleKind::SubOrchestrator && args.reviews.is_some() {
-        bail!("--reviews is only valid for --role worker (not sub-orchestrator)");
+    // The account settings of an `agy` child are on the machine that runs it
+    if role == RoleKind::Verifier && runtime == RuntimeKind::Agy && args.on.is_some() {
+        bail!(
+            "an `agy` verifier cannot run with --on: the rules that keep it from editing go in this machine's account settings; use --runtime claude, or drop --on"
+        );
     }
 
     // 3. Resolve target git repository
@@ -500,6 +647,17 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
         RuntimeKind::Claude => (None, Vec::new()),
     };
 
+    // Where the rules of an `agy` verifier go must be readable before anything is created
+    if role == RoleKind::Verifier
+        && let Some(acct) = resolved_account.as_deref()
+    {
+        let home = accounts::account_home(paths, acct);
+        let limits = Limits::new(&run_dir, &repo_ctx.repo_root, &[]);
+        if agy_settings_for_child(&home, &slug, None, role, Some(&limits)).is_none() {
+            return Err(no_limits_error(&home));
+        }
+    }
+
     // 6. Compute worktree & branch paths and verify no collision
     let branch = format!("orq/{slug}");
     if git_branch_exists(&repo_ctx.repo_root, &branch)? {
@@ -519,8 +677,9 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
     // or `report.previous.md` fails cleanly without leaving a half-made spawn.
     check_report_rotation_paths(&run_dir)?;
 
-    // Load role template before mutating git so template read errors fail cleanly
-    let template_text = load_role_template(paths, role)?;
+    // Read the rules of the role before mutating git so read errors fail cleanly
+    let rules = load_role_rules(paths, role)?;
+    warn_old_templates(paths);
 
     // Resolve the base commit before mutating git, always as seen from the `--repo` checkout:
     // `--base-ref`, or the reviewed run's branch, or the commit that checkout is on.
@@ -602,6 +761,7 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
         created_worktree: true,
         created_run_dir: false,
         rotated_report: None,
+        staged_files: None,
         launched: None,
         terminal_may_be_running: false,
         keep: None,
@@ -615,6 +775,8 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
     if !created_run_dir {
         rollback.rotated_report =
             rotate_previous_report(&run_dir).map_err(|err| rollback.fail(err))?;
+        rollback.staged_files =
+            Some(StagedFiles::stage(&run_dir).map_err(|err| rollback.fail(err))?);
     }
 
     let tmp_dir = run_dir.join("tmp");
@@ -641,9 +803,7 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
         repo_root: &repo_ctx.repo_root,
         worktree: &canonical_worktree,
         branch: &branch,
-        role,
         task_text: &task_text,
-        template_text: &template_text,
         tmp_dir: &tmp_dir,
         report_file: &report_file,
         learnings_file: &learnings_file,
@@ -653,6 +813,15 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
 
     write_file_atomic_0600(&prompt_file, prompt_text.as_bytes())
         .map_err(|err| rollback.fail(err))?;
+    let role_file =
+        write_role_files(&run_dir, role, runtime, &rules).map_err(|err| rollback.fail(err))?;
+    let limits = reviewed_run.as_ref().map(|target| {
+        Limits::new(
+            &run_dir,
+            &repo_ctx.repo_root,
+            &[&canonical_worktree, &target.worktree],
+        )
+    });
 
     // 8. Build child command argv and call hc.run_bg
     let agy_settings = match resolved_account.as_deref() {
@@ -665,14 +834,22 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
                 .as_deref()
                 .filter(|id| guard::is_agent_terminal(hc, id)),
             role,
+            limits.as_ref(),
         ),
         _ => None,
     };
+    if let (Some(acct), Some(_), None) = (resolved_account.as_deref(), &limits, &agy_settings) {
+        // Again, in case the file changed since it was checked
+        return Err(rollback.fail(no_limits_error(&accounts::account_home(paths, acct))));
+    }
     let child_argv = build_child_argv(
         paths,
         &args,
         runtime,
         agy_settings.as_deref(),
+        limits.as_ref(),
+        role,
+        &role_file,
         resolved_account.as_deref(),
         &agy_env_vars,
         agy_bin,
@@ -1547,7 +1724,7 @@ fn rotate_previous_report(run_dir: &Path) -> Result<Option<RotatedReport>> {
                     previous_path.display()
                 );
             }
-            let backup = pick_report_backup_path(run_dir);
+            let backup = pick_backup_path(run_dir, "report.previous.md");
             fs::rename(&previous_path, &backup).with_context(|| {
                 format!(
                     "failed to stage previous report {} -> {}",
@@ -1584,7 +1761,7 @@ fn rotate_previous_report(run_dir: &Path) -> Result<Option<RotatedReport>> {
     }))
 }
 
-fn pick_report_backup_path(run_dir: &Path) -> PathBuf {
+fn pick_backup_path(run_dir: &Path, name: &str) -> PathBuf {
     let pid = std::process::id();
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1592,9 +1769,9 @@ fn pick_report_backup_path(run_dir: &Path) -> PathBuf {
         .unwrap_or(0);
     for attempt in 0u32.. {
         let candidate = if attempt == 0 {
-            run_dir.join(format!(".report.previous.md.bak.{pid}.{nanos}"))
+            run_dir.join(format!(".{name}.bak.{pid}.{nanos}"))
         } else {
-            run_dir.join(format!(".report.previous.md.bak.{pid}.{nanos}.{attempt}"))
+            run_dir.join(format!(".{name}.bak.{pid}.{nanos}.{attempt}"))
         };
         if fs::symlink_metadata(&candidate).is_err() {
             return candidate;
@@ -1686,16 +1863,147 @@ pub(crate) fn write_file_atomic_0600(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn load_role_template(paths: &Paths, role: RoleKind) -> Result<String> {
-    let template_path = paths.templates_dir().join(format!("{}.md", role.as_str()));
-    match fs::read_to_string(&template_path) {
+fn no_limits_error(account_home: &Path) -> anyhow::Error {
+    anyhow::anyhow!(
+        "not starting the verifier: the rules that keep it from editing cannot be added to {}; repair that file, or use --runtime claude",
+        accounts::settings_path(account_home).display()
+    )
+}
+
+/// `--reviews` alone means verifier, and no other role goes with it. `default` is what the caller
+/// gets when it names neither.
+fn resolve_role(
+    role: Option<RoleKind>,
+    reviews: Option<&str>,
+    default: RoleKind,
+) -> Result<RoleKind> {
+    match (role, reviews) {
+        (None | Some(RoleKind::Verifier), Some(_)) => Ok(RoleKind::Verifier),
+        (Some(other), Some(run)) => bail!(
+            "--reviews starts a verifier: drop `--role {}` (or write `--role verifier`), or drop `--reviews {run}`",
+            other.as_str()
+        ),
+        (Some(RoleKind::Verifier), None) => {
+            bail!("a verifier needs the run that it checks: add `--reviews <run>`")
+        }
+        (None, None) if default == RoleKind::Verifier => bail!(
+            "`[defaults].role` in config.toml is verifier, and a verifier needs the run that it checks: add `--reviews <run>`, or pass `--role worker`"
+        ),
+        (role, None) => Ok(role.unwrap_or(default)),
+    }
+}
+
+fn load_role_rules(paths: &Paths, role: RoleKind) -> Result<String> {
+    let file = paths.roles_dir().join(format!("{}.md", role.as_str()));
+    match fs::read_to_string(&file) {
         Ok(custom) => Ok(custom),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(match role {
-            RoleKind::Worker => DEFAULT_WORKER_TEMPLATE.to_string(),
-            RoleKind::SubOrchestrator => DEFAULT_SUB_ORCHESTRATOR_TEMPLATE.to_string(),
-        }),
-        Err(err) => Err(err)
-            .with_context(|| format!("failed to read role template {}", template_path.display())),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(role.built_in_rules().to_string()),
+        Err(err) => {
+            Err(err).with_context(|| format!("failed to read role file {}", file.display()))
+        }
+    }
+}
+
+/// `templates/` held the rules before `roles/`. It is the user's: said, never moved or deleted.
+pub(crate) fn warn_old_templates(paths: &Paths) {
+    let old = paths.templates_dir();
+    if fs::symlink_metadata(&old).is_ok() {
+        eprintln!(
+            "note: {} is not read any more: the rules of the roles are in {}",
+            old.display(),
+            paths.roles_dir().display()
+        );
+    }
+}
+
+/// Keeps the exact rules of the role in the run folder and, for `agy`, defines the agent that
+/// carries them, which it finds through the `--add-dir` of that folder. Returns the former file.
+fn write_role_files(
+    run_dir: &Path,
+    role: RoleKind,
+    runtime: RuntimeKind,
+    rules: &str,
+) -> Result<PathBuf> {
+    let role_file = run_dir.join("role.md");
+    write_file_atomic_0600(&role_file, rules.as_bytes())?;
+
+    if runtime == RuntimeKind::Agy {
+        let dot_agents = run_dir.join(".agents");
+        let agents = dot_agents.join("agents");
+        ensure_private_dir(&dot_agents)?;
+        ensure_private_dir(&agents)?;
+        let name = role.agent_name();
+        // Without `tools` an agent has no terminal and cannot edit
+        let text = format!(
+            "---\nname: {name}\ndescription: Rules of the {} role of vesapa-galaxy\nmainAgent: true\ntools: [{}]\n---\n\n{rules}",
+            role.as_str(),
+            role.agy_tools()
+        );
+        write_file_atomic_0600(&agents.join(format!("{name}.md")), text.as_bytes())?;
+    }
+    Ok(role_file)
+}
+
+const DENIED_GIT: &[&str] = &["commit", "push", "merge", "rebase", "cherry-pick"];
+
+/// What a verifier may write, and what it may not. It stops the editing tools and the plain git
+/// commands, not what a shell command writes.
+struct Limits {
+    run_dir: PathBuf,
+    read_only: Vec<PathBuf>,
+}
+
+impl Limits {
+    fn new(run_dir: &Path, repo_root: &Path, worktrees: &[&Path]) -> Self {
+        let mut read_only = vec![repo_root.to_path_buf()];
+        for worktree in worktrees {
+            if !worktree.starts_with(repo_root) {
+                read_only.push(worktree.to_path_buf());
+            }
+        }
+        Self {
+            run_dir: run_dir.to_path_buf(),
+            read_only,
+        }
+    }
+
+    /// Rules to allow and to deny, for `agy`. It takes a folder as all that is in it; a pattern
+    /// such as `<folder>/**` matches nothing.
+    fn agy(&self) -> (Vec<String>, Vec<String>) {
+        let mut deny: Vec<String> = self
+            .read_only
+            .iter()
+            .map(|folder| format!("write_file({})", folder.display()))
+            .collect();
+        deny.push(format!(
+            r"command(regex:^git( +-C +[^ ]+)? +({})( .*)?$)",
+            DENIED_GIT.join("|")
+        ));
+        (
+            vec![format!("write_file({})", self.run_dir.display())],
+            deny,
+        )
+    }
+
+    /// The `--settings` of Claude Code. In its rules an absolute path starts with `//`. The run
+    /// folder is only allowed, not added with `--add-dir`: that opens a dialog that asks to trust
+    /// it, and the agent waits there.
+    fn claude(&self) -> String {
+        let rule = |tool: &str, folder: &PathBuf| format!("{tool}(/{}/**)", folder.display());
+        let edit = |folder: &PathBuf| rule("Edit", folder);
+        let deny: Vec<String> = self
+            .read_only
+            .iter()
+            .map(edit)
+            .chain(DENIED_GIT.iter().map(|name| format!("Bash(git {name}:*)")))
+            .collect();
+        json!({
+            "permissions": {
+                "allow": [edit(&self.run_dir), rule("Read", &self.run_dir)],
+                "deny": deny
+            }
+        })
+        .to_string()
     }
 }
 
@@ -1711,9 +2019,7 @@ struct PromptContext<'a> {
     repo_root: &'a Path,
     worktree: &'a Path,
     branch: &'a str,
-    role: RoleKind,
     task_text: &'a str,
-    template_text: &'a str,
     tmp_dir: &'a Path,
     report_file: &'a Path,
     learnings_file: &'a Path,
@@ -1767,26 +2073,14 @@ fn render_prompt(ctx: &PromptContext<'_>) -> String {
                 );
             }
         }
-        let _ = writeln!(
-            out,
-            "- Do not fix issues or edit tracked files; inspect, run checks, and write only your report (and scratch files in your assigned `tmp/`)."
-        );
-        let _ = writeln!(
-            out,
-            "- Start your final report with a clear verdict (`PASS` or `FAIL`) followed by concrete evidence."
-        );
     }
-    let _ = writeln!(out);
-    let _ = writeln!(out, "## Role Rules ({})", ctx.role.as_str());
-    let _ = writeln!(out);
-    let _ = writeln!(out, "{}", ctx.template_text.trim_end());
     let _ = writeln!(out);
     let _ = writeln!(out, "## Execution Environment & Paths");
     let _ = writeln!(out);
     let _ = writeln!(out, "- Slug: `{}`", ctx.slug);
     let _ = writeln!(
         out,
-        "- Repository: `{}` (main checkout: `{}` — DO NOT edit main checkout)",
+        "- Repository: `{}` (main checkout: `{}`)",
         ctx.repo_name,
         ctx.repo_root.display()
     );
@@ -1832,11 +2126,11 @@ const MESSAGE: &str = r#""[^"$`\\!/\x00-\x20\x7f-\x9f][^"$`\\\x00-\x1f\x7f-\x9f]
 /// Commands a leader may run without approval. `MESSAGE` stands for the pattern above. A pattern cannot know who owns a run or a file:
 /// `guard` checks that in every command.
 const LEADER_AGY_PERMISSION_RULES: &[&str] = &[
-    // `vesapa-galaxy spawn` requiring `--task-file`, worker-only role, no shell metacharacters,
+    // `vesapa-galaxy spawn` requiring `--task-file`, the role of a worker or verifier, no shell metacharacters,
     // and none of `--force`, `--delete-branch`, `--mode`, `--agy-bin`, `--claude-bin`, `--hc-bin`,
     // `--config-dir`, `--data-dir`, `--on`, `--worktree-dir`, or inline `--task`. Paths with spaces
     // or accents go between double quotes.
-    r#"command(regex:^vesapa-galaxy spawn( +(--name( +|=)[a-z0-9][a-z0-9_-]{0,31}|--repo( +|=)([A-Za-z0-9._/][A-Za-z0-9._/-]*|"[^"$`\\\r\n-][^"$`\\\r\n]*")|--runtime( +|=)(agy|claude)|--role( +|=)worker|--account( +|=)[a-z0-9][a-z0-9_-]{0,31}|--model( +|=)[A-Za-z0-9][A-Za-z0-9._:-]*|--effort( +|=)(low|medium|high|xhigh|max)|--base-ref( +|=)[A-Za-z0-9._/][A-Za-z0-9._/-]*|--reviews( +|=)[a-z0-9][a-z0-9_-]{0,31}|--no-notify|--no-auto-trust|--json))* +--task-file( +|=)([A-Za-z0-9._/][A-Za-z0-9._/-]*|"[^"$`\\\r\n-][^"$`\\\r\n]*")( +(--name( +|=)[a-z0-9][a-z0-9_-]{0,31}|--repo( +|=)([A-Za-z0-9._/][A-Za-z0-9._/-]*|"[^"$`\\\r\n-][^"$`\\\r\n]*")|--runtime( +|=)(agy|claude)|--role( +|=)worker|--account( +|=)[a-z0-9][a-z0-9_-]{0,31}|--model( +|=)[A-Za-z0-9][A-Za-z0-9._:-]*|--effort( +|=)(low|medium|high|xhigh|max)|--base-ref( +|=)[A-Za-z0-9._/][A-Za-z0-9._/-]*|--reviews( +|=)[a-z0-9][a-z0-9_-]{0,31}|--no-notify|--no-auto-trust|--json))*$)"#,
+    r#"command(regex:^vesapa-galaxy spawn( +(--name( +|=)[a-z0-9][a-z0-9_-]{0,31}|--repo( +|=)([A-Za-z0-9._/][A-Za-z0-9._/-]*|"[^"$`\\\r\n-][^"$`\\\r\n]*")|--runtime( +|=)(agy|claude)|--role( +|=)(worker|verifier)|--account( +|=)[a-z0-9][a-z0-9_-]{0,31}|--model( +|=)[A-Za-z0-9][A-Za-z0-9._:-]*|--effort( +|=)(low|medium|high|xhigh|max)|--base-ref( +|=)[A-Za-z0-9._/][A-Za-z0-9._/-]*|--reviews( +|=)[a-z0-9][a-z0-9_-]{0,31}|--no-notify|--no-auto-trust|--json))* +--task-file( +|=)([A-Za-z0-9._/][A-Za-z0-9._/-]*|"[^"$`\\\r\n-][^"$`\\\r\n]*")( +(--name( +|=)[a-z0-9][a-z0-9_-]{0,31}|--repo( +|=)([A-Za-z0-9._/][A-Za-z0-9._/-]*|"[^"$`\\\r\n-][^"$`\\\r\n]*")|--runtime( +|=)(agy|claude)|--role( +|=)(worker|verifier)|--account( +|=)[a-z0-9][a-z0-9_-]{0,31}|--model( +|=)[A-Za-z0-9][A-Za-z0-9._:-]*|--effort( +|=)(low|medium|high|xhigh|max)|--base-ref( +|=)[A-Za-z0-9._/][A-Za-z0-9._/-]*|--reviews( +|=)[a-z0-9][a-z0-9_-]{0,31}|--no-notify|--no-auto-trust|--json))*$)"#,
     r#"command(regex:^vesapa-galaxy ls( +(--all|--json))*$)"#,
     r#"command(regex:^vesapa-galaxy status( +--json)? +[a-z0-9][a-z0-9_-]{0,31}( +--json)?$)"#,
     r#"command(regex:^vesapa-galaxy read( +(--report|--learnings|--screen|--lines( +|=)[0-9]+))* +[a-z0-9][a-z0-9_-]{0,31}( +(--report|--learnings|--screen|--lines( +|=)[0-9]+))*$)"#,
@@ -1859,6 +2153,7 @@ fn agy_settings_for_child(
     slug: &str,
     parent: Option<&str>,
     role: RoleKind,
+    limits: Option<&Limits>,
 ) -> Option<String> {
     if validate_slug(slug).is_err() {
         return None;
@@ -1891,9 +2186,8 @@ fn agy_settings_for_child(
         );
     }
 
-    if extra_rules.is_empty() {
-        return None;
-    }
+    let (allowed, deny) = limits.map(Limits::agy).unwrap_or_default();
+    extra_rules.extend(allowed);
 
     let settings_file = accounts::settings_path(account_home);
     let mut settings: Value = match fs::read(&settings_file) {
@@ -1921,16 +2215,20 @@ fn agy_settings_for_child(
         None | Some(Value::Null) => json!({}),
         Some(value) => value,
     };
-    let allow = permissions
-        .as_object_mut()?
-        .entry("allow")
-        .or_insert_with(|| json!([]));
-    if allow.is_null() {
-        *allow = json!([]);
-    }
-    let allow_arr = allow.as_array_mut()?;
-    for rule in extra_rules {
-        allow_arr.push(json!(rule));
+    for (kind, rules) in [("allow", extra_rules), ("deny", deny)] {
+        if rules.is_empty() {
+            continue;
+        }
+        let known = permissions
+            .as_object_mut()?
+            .entry(kind)
+            .or_insert_with(|| json!([]));
+        if known.is_null() {
+            *known = json!([]);
+        }
+        known
+            .as_array_mut()?
+            .extend(rules.into_iter().map(Value::from));
     }
 
     Some(json!({ "permissions": permissions }).to_string())
@@ -1942,6 +2240,9 @@ fn build_child_argv(
     args: &SpawnArgs,
     runtime: RuntimeKind,
     agy_settings: Option<&str>,
+    limits: Option<&Limits>,
+    role: RoleKind,
+    role_file: &Path,
     resolved_account: Option<&str>,
     agy_env_vars: &[(String, String)],
     agy_bin: &str,
@@ -1977,6 +2278,8 @@ fn build_child_argv(
                 argv.push("--settings".to_string());
                 argv.push(settings.to_string());
             }
+            argv.push("--agent".to_string());
+            argv.push(role.agent_name());
             if let Some(model) = args.model.as_deref() {
                 argv.push("--model".to_string());
                 argv.push(model.to_string());
@@ -1999,6 +2302,12 @@ fn build_child_argv(
                 "--name".to_string(),
                 args.name.clone(),
             ];
+            if let Some(limits) = limits {
+                argv.push("--settings".to_string());
+                argv.push(limits.claude());
+            }
+            argv.push("--append-system-prompt-file".to_string());
+            argv.push(role_file.to_string_lossy().into_owned());
             if let Some(model) = args.model.as_deref() {
                 argv.push("--model".to_string());
                 argv.push(model.to_string());
@@ -2139,7 +2448,7 @@ mod tests {
         let send_rule = format!("command(regex:^hc send t74 {MESSAGE}$)");
         let progress_rule = r#"command(regex:^hc label child-1 progress=[0-9]{1,2}/[0-9]{1,2}$)"#;
         let settings = |parent: &str| {
-            agy_settings_for_child(home, "child-1", Some(parent), RoleKind::Worker)
+            agy_settings_for_child(home, "child-1", Some(parent), RoleKind::Worker, None)
                 .map(|s| serde_json::from_str::<Value>(&s).unwrap())
         };
 
@@ -2149,13 +2458,13 @@ mod tests {
             Some(json!({"permissions": {"allow": [send_rule, progress_rule]}}))
         );
         assert_eq!(
-            agy_settings_for_child(home, "child-1", None, RoleKind::Worker)
+            agy_settings_for_child(home, "child-1", None, RoleKind::Worker, None)
                 .map(|s| serde_json::from_str::<Value>(&s).unwrap()),
             Some(json!({"permissions": {"allow": [progress_rule]}}))
         );
         // Invalid slug fails safe
         assert_eq!(
-            agy_settings_for_child(home, "bad|.*", Some("t74"), RoleKind::Worker),
+            agy_settings_for_child(home, "bad|.*", Some("t74"), RoleKind::Worker, None),
             None
         );
 
@@ -2185,7 +2494,8 @@ mod tests {
 
         // Sub-orchestrator carries saved rules + progress rule + leader rules even without a parent terminal
         let lead_no_parent: Value = serde_json::from_str(
-            &agy_settings_for_child(home, "child-1", None, RoleKind::SubOrchestrator).unwrap(),
+            &agy_settings_for_child(home, "child-1", None, RoleKind::SubOrchestrator, None)
+                .unwrap(),
         )
         .unwrap();
         let lead_allow = lead_no_parent["permissions"]["allow"].as_array().unwrap();
@@ -2206,7 +2516,13 @@ mod tests {
             fs::write(&file, raw).unwrap();
             assert_eq!(settings("t74"), None, "content: {raw}");
             assert_eq!(
-                agy_settings_for_child(home, "child-1", Some("t74"), RoleKind::SubOrchestrator),
+                agy_settings_for_child(
+                    home,
+                    "child-1",
+                    Some("t74"),
+                    RoleKind::SubOrchestrator,
+                    None
+                ),
                 None,
                 "leader must also fail safe on unreadable settings: {raw}"
             );
@@ -2221,6 +2537,7 @@ mod tests {
             "my-lead",
             Some("t74"),
             RoleKind::SubOrchestrator,
+            None,
         )
         .unwrap();
         let parsed: Value = serde_json::from_str(&raw_settings).unwrap();
@@ -2258,6 +2575,7 @@ mod tests {
             "vesapa-galaxy spawn --repo /work/repo --name kid3 --runtime claude --role worker --task-file /tmp/t.md --json",
             "vesapa-galaxy spawn --name verify-kid --repo /work/repo/.orq/lead --reviews kid-1 --task-file /tmp/verify.md",
             "vesapa-galaxy spawn --task-file=/tmp/verify.md --name=verify_2 --repo=. --reviews=kid_2 --json",
+            "vesapa-galaxy spawn --name v --repo . --role verifier --reviews kid-1 --task-file /tmp/verify.md",
             r#"vesapa-galaxy spawn --name kid --repo "/work/Mis Proyectos/año/.orq/lead" --task-file="/data/runs/lead/tmp/kid 1.md""#,
             // ls
             "vesapa-galaxy ls",
@@ -2498,15 +2816,13 @@ if (failures.length > 0) {
 
     #[test]
     fn test_render_prompt_parent_terminal_notification() {
-        let base_ctx = |role, template_text, parent_terminal| PromptContext {
+        let base_ctx = |parent_terminal| PromptContext {
             slug: "parent-notify",
             repo_name: "demo-repo",
             repo_root: Path::new("/tmp/demo-repo"),
             worktree: Path::new("/tmp/demo-repo/.orq/parent-notify"),
             branch: "orq/parent-notify",
-            role,
             task_text: "Fix parent notification",
-            template_text,
             tmp_dir: Path::new("/tmp/runs/parent-notify/tmp"),
             report_file: Path::new("/tmp/runs/parent-notify/report.md"),
             learnings_file: Path::new("/tmp/runs/parent-notify/learnings.md"),
@@ -2514,38 +2830,33 @@ if (failures.length > 0) {
             review: None,
         };
 
-        for (role, template) in [
-            (RoleKind::Worker, DEFAULT_WORKER_TEMPLATE),
-            (RoleKind::SubOrchestrator, DEFAULT_SUB_ORCHESTRATOR_TEMPLATE),
-        ] {
-            let with_parent = render_prompt(&base_ctx(role, template, Some("t74")));
-            assert!(
-                with_parent.contains("hc send t74"),
-                "prompt with parent t74 should include `hc send t74`:\n{with_parent}"
-            );
-            assert!(
-                with_parent.contains("hc label parent-notify progress=3/7"),
-                "prompt should include exact progress command with real slug:\n{with_parent}"
-            );
-            assert!(
-                with_parent.contains("0/N") && with_parent.contains("not a percentage"),
-                "prompt should explain 0/N and that progress is not a percentage:\n{with_parent}"
-            );
-            assert!(
-                !with_parent.contains("hc send $HC_TERMINAL_ID"),
-                "prompt must never tell children to run `hc send $HC_TERMINAL_ID`:\n{with_parent}"
-            );
+        let with_parent = render_prompt(&base_ctx(Some("t74")));
+        assert!(
+            with_parent.contains("hc send t74"),
+            "prompt with parent t74 should include `hc send t74`:\n{with_parent}"
+        );
+        assert!(
+            with_parent.contains("hc label parent-notify progress=3/7"),
+            "prompt should include exact progress command with real slug:\n{with_parent}"
+        );
+        assert!(
+            with_parent.contains("0/N") && with_parent.contains("not a percentage"),
+            "prompt should explain 0/N and that progress is not a percentage:\n{with_parent}"
+        );
+        assert!(
+            !with_parent.contains("hc send $HC_TERMINAL_ID"),
+            "prompt must never tell children to run `hc send $HC_TERMINAL_ID`:\n{with_parent}"
+        );
 
-            let without_parent = render_prompt(&base_ctx(role, template, None));
-            assert!(
-                without_parent.contains("Parent terminal: none"),
-                "prompt without parent should state there is no parent terminal:\n{without_parent}"
-            );
-            assert!(
-                !without_parent.contains("hc send $HC_TERMINAL_ID"),
-                "prompt without parent must never tell children to run `hc send $HC_TERMINAL_ID`:\n{without_parent}"
-            );
-        }
+        let without_parent = render_prompt(&base_ctx(None));
+        assert!(
+            without_parent.contains("Parent terminal: none"),
+            "prompt without parent should state there is no parent terminal:\n{without_parent}"
+        );
+        assert!(
+            !without_parent.contains("hc send $HC_TERMINAL_ID"),
+            "prompt without parent must never tell children to run `hc send $HC_TERMINAL_ID`:\n{without_parent}"
+        );
     }
 
     #[test]

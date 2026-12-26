@@ -618,10 +618,10 @@ fn test_spawn_claude_sub_orchestrator_uses_role_template_and_flags() {
 
     let prompt = fs::read_to_string(env.data_dir.join("runs/refactor-lead/prompt.md")).unwrap();
     assert!(prompt.contains("Lead the multi-step refactor across modules."));
+    let rules = fs::read_to_string(env.data_dir.join("runs/refactor-lead/role.md")).unwrap();
     assert!(
-        prompt.to_ascii_lowercase().contains("sub-orchestrator")
-            && prompt.to_ascii_lowercase().contains("subagent"),
-        "expected sub-orchestrator template text in prompt:\n{prompt}"
+        rules.contains("sub-orchestrator") && rules.contains("subagent"),
+        "expected the sub-orchestrator role:\n{rules}"
     );
 
     let hc_args = env.read_hc_run_args();
@@ -646,41 +646,6 @@ fn test_spawn_claude_sub_orchestrator_uses_role_template_and_flags() {
 
     // Claude spawns must never trigger agy trust-dialog polling
     assert!(!env.hc_state_dir.join("get-count").exists());
-}
-
-#[test]
-fn test_spawn_custom_template_override_from_config_dir() {
-    let env = SpawnTestEnv::new();
-    let templates_dir = env.config_dir.join("templates");
-    fs::create_dir_all(&templates_dir).unwrap();
-    fs::write(
-        templates_dir.join("worker.md"),
-        "CUSTOM_WORKER_RULE_MARKER: Always run cargo clippy before reporting.\n",
-    )
-    .unwrap();
-
-    let repo_str = env.repo_dir.to_string_lossy().into_owned();
-    let out = env.run(&[
-        "spawn",
-        "--name",
-        "custom-tpl",
-        "--repo",
-        &repo_str,
-        "--runtime",
-        "claude",
-        "--task",
-        "Verify template override",
-    ]);
-
-    assert!(
-        out.status.success(),
-        "spawn with custom template should succeed: stderr={}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-
-    let prompt = fs::read_to_string(env.data_dir.join("runs/custom-tpl/prompt.md")).unwrap();
-    assert!(prompt.contains("CUSTOM_WORKER_RULE_MARKER"));
-    assert!(prompt.contains("Verify template override"));
 }
 
 #[test]
@@ -1061,8 +1026,11 @@ fn test_spawn_uses_config_defaults_when_flags_omitted() {
     let hc_args = env.read_hc_run_args();
     assert!(hc_args.contains(&"role=sub-orchestrator".to_string()));
     assert!(hc_args.contains(&"account=acct-low".to_string()));
-    let prompt = fs::read_to_string(env.data_dir.join("runs/from-config/prompt.md")).unwrap();
-    assert!(prompt.contains("## Role Rules (sub-orchestrator)"));
+    assert!(
+        fs::read_to_string(env.data_dir.join("runs/from-config/role.md"))
+            .unwrap()
+            .contains("**sub-orchestrator**")
+    );
 }
 
 #[test]
@@ -2258,7 +2226,7 @@ fn test_spawn_isolated_agy_carries_real_home_so_leader_resolves_default_account(
 }
 
 #[test]
-fn test_spawn_agy_sub_orchestrator_gets_leader_rules_only_for_that_role_and_matches_brain_init_template()
+fn test_spawn_agy_sub_orchestrator_gets_leader_rules_only_for_that_role_and_matches_brain_init_role()
  {
     let env = SpawnTestEnv::new();
     add_account(&env, "acct-lead");
@@ -2367,16 +2335,13 @@ fn test_spawn_agy_sub_orchestrator_gets_leader_rules_only_for_that_role_and_matc
         None
     );
 
-    // 5. Compiled sub-orchestrator template agrees with `brain init`
-    let compiled_prompt =
-        fs::read_to_string(env.data_dir.join("runs/leader-with-parent/prompt.md")).unwrap();
+    // 5. The built-in sub-orchestrator role agrees with `brain init`
+    let compiled =
+        fs::read_to_string(env.data_dir.join("runs/leader-with-parent/role.md")).unwrap();
     assert!(env.run(&["brain", "init"]).status.success());
     let brain_template =
-        fs::read_to_string(env.config_dir.join("templates/sub-orchestrator.md")).unwrap();
-    assert!(
-        compiled_prompt.contains(brain_template.trim_end()),
-        "compiled sub-orchestrator template and `brain init` template must match"
-    );
+        fs::read_to_string(env.config_dir.join("roles/sub-orchestrator.md")).unwrap();
+    assert_eq!(compiled, brain_template);
     for expected in [
         "Commit your changes",
         "--task-file",
@@ -2384,6 +2349,7 @@ fn test_spawn_agy_sub_orchestrator_gets_leader_rules_only_for_that_role_and_matc
         "merge",
         "vesapa-galaxy close",
         "--role worker",
+        "--reviews",
     ] {
         assert!(
             brain_template.contains(expected),
@@ -2451,7 +2417,7 @@ fn test_spawn_reviews_starts_from_target_branch_labels_meta_and_renders_verifier
     ]);
     let ver_meta = spawn_json(&ver_out);
     assert_eq!(ver_meta["reviews"], "feat-impl");
-    assert_eq!(ver_meta["role"], "worker");
+    assert_eq!(ver_meta["role"], "verifier");
 
     let ver_wt = PathBuf::from(ver_meta["worktree"].as_str().unwrap());
     let ver_head = git_stdout(&ver_wt, &env.real_home, &["rev-parse", "HEAD"])
@@ -2490,12 +2456,10 @@ fn test_spawn_reviews_starts_from_target_branch_labels_meta_and_renders_verifier
         prompt.contains(&expected_range),
         "expected commit range {expected_range} in prompt:\n{prompt}"
     );
-    assert!(prompt.contains("Do not fix"), "{prompt}");
-    assert!(
-        prompt.contains("PASS") && prompt.contains("FAIL"),
-        "{prompt}"
-    );
-    assert!(prompt.contains("evidence"), "{prompt}");
+    let rules = fs::read_to_string(env.data_dir.join("runs/verify-feat/role.md")).unwrap();
+    assert!(rules.contains("do not fix"), "{rules}");
+    assert!(rules.contains("PASS") && rules.contains("FAIL"), "{rules}");
+    assert!(rules.contains("evidence"), "{rules}");
     assert!(
         !prompt.contains(&impl_report),
         "verifier prompt must not point to implementer report path {impl_report}:\n{prompt}"
@@ -2629,20 +2593,7 @@ fn test_spawn_reviews_rejects_unknown_foreign_self_and_sub_orchestrator_before_m
     assert_rejected_cleanly(
         "bad-role",
         &["--role", "sub-orchestrator", "--reviews", "local-run"],
-        "--reviews is only valid for --role worker",
-    );
-
-    // 6. Configured default role = sub-orchestrator
-    fs::create_dir_all(&env.config_dir).unwrap();
-    fs::write(
-        env.config_dir.join("config.toml"),
-        "[defaults]\nrole = \"sub-orchestrator\"\n",
-    )
-    .unwrap();
-    assert_rejected_cleanly(
-        "bad-cfg-role",
-        &["--reviews", "local-run"],
-        "--reviews is only valid for --role worker",
+        "drop `--role sub-orchestrator`",
     );
 }
 
@@ -4285,4 +4236,718 @@ fn test_spawn_reviews_handles_no_commits_legacy_meta_and_rebased_base_without_em
         reb_prompt.contains("not an ancestor"),
         "rebased prompt should explain base is not an ancestor:\n{reb_prompt}"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Roles: the rules go to the agent as its instructions, apart from the first message
+
+/// Spawns with `--json` and returns the metadata and the argv of the child.
+#[track_caller]
+fn spawn_child(env: &SpawnTestEnv, name: &str, extra: &[&str]) -> (Value, Vec<String>) {
+    let repo = env.repo_dir.to_string_lossy().into_owned();
+    let mut args = vec![
+        "spawn",
+        "--name",
+        name,
+        "--repo",
+        &repo,
+        "--no-auto-trust",
+        "--task",
+        "Do the small thing",
+        "--json",
+    ];
+    args.extend_from_slice(extra);
+    let meta = spawn_json(&env.run(&args));
+    let hc_args = env.read_hc_run_args();
+    let sep = hc_args.iter().position(|a| a == "--").unwrap();
+    (meta, hc_args[sep + 1..].to_vec())
+}
+
+fn value_after<'a>(argv: &'a [String], flag: &str) -> Option<&'a str> {
+    let pos = argv.iter().position(|a| a == flag)?;
+    argv.get(pos + 1).map(String::as_str)
+}
+
+const RULE_PHRASES: &[&str] = &[
+    "Role Rules",
+    "You are a",
+    "Do not fix",
+    "Never push",
+    "Never edit",
+    "DO NOT edit",
+    "verdict",
+];
+
+#[test]
+fn test_first_message_has_the_task_and_no_rules_of_the_role() {
+    let env = SpawnTestEnv::new();
+    let claude = ["--runtime", "claude"];
+    spawn_child(&env, "impl", &claude);
+    spawn_child(&env, "check", &["--runtime", "claude", "--reviews", "impl"]);
+    spawn_child(
+        &env,
+        "lead",
+        &["--runtime", "claude", "--role", "sub-orchestrator"],
+    );
+    for name in ["impl", "check", "lead"] {
+        let prompt =
+            fs::read_to_string(env.data_dir.join(format!("runs/{name}/prompt.md"))).unwrap();
+        assert!(prompt.contains("Do the small thing"), "{prompt}");
+        assert!(prompt.contains("report.md"), "{prompt}");
+        assert!(prompt.contains("Parent terminal"), "{prompt}");
+        assert!(
+            prompt.contains(&format!("hc label {name} progress=")),
+            "{prompt}"
+        );
+        for phrase in RULE_PHRASES {
+            assert!(!prompt.contains(phrase), "{name} has {phrase:?}:\n{prompt}");
+        }
+    }
+    let check = fs::read_to_string(env.data_dir.join("runs/check/prompt.md")).unwrap();
+    assert!(
+        check.contains("## Verification Scope") && check.contains("orq/impl"),
+        "{check}"
+    );
+}
+
+#[test]
+fn test_claude_gets_the_rules_of_each_role_as_an_appended_system_prompt_file() {
+    let env = SpawnTestEnv::new();
+    let cases: [(&str, &[&str], &str, &str); 3] = [
+        ("impl", &[], "worker", "You are a **worker**"),
+        (
+            "check",
+            &["--reviews", "impl"],
+            "verifier",
+            "You are a **verifier**",
+        ),
+        (
+            "lead",
+            &["--role", "sub-orchestrator"],
+            "sub-orchestrator",
+            "**sub-orchestrator**",
+        ),
+    ];
+    for (name, extra, role, opening) in cases {
+        let mut args = vec!["--runtime", "claude"];
+        args.extend_from_slice(extra);
+        let (meta, argv) = spawn_child(&env, name, &args);
+        assert_eq!(meta["role"], role);
+        let file = env.data_dir.join(format!("runs/{name}/role.md"));
+        assert_eq!(
+            value_after(&argv, "--append-system-prompt-file"),
+            file.to_str(),
+            "{argv:?}"
+        );
+        assert!(!argv.contains(&"--agent".to_string()), "{argv:?}");
+        assert!(fs::read_to_string(&file).unwrap().contains(opening));
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        // Only a verifier is limited
+        assert_eq!(
+            value_after(&argv, "--settings").is_some(),
+            role == "verifier"
+        );
+    }
+}
+
+#[test]
+fn test_agy_gets_the_rules_of_each_role_as_an_agent_of_the_run_folder() {
+    let env = SpawnTestEnv::new();
+    let cases: [(&str, &[&str], &str); 3] = [
+        ("impl", &[], "worker"),
+        ("check", &["--reviews", "impl"], "verifier"),
+        ("lead", &["--role", "sub-orchestrator"], "sub-orchestrator"),
+    ];
+    for (name, extra, role) in cases {
+        let mut args = vec!["--runtime", "agy", "--account", "default"];
+        args.extend_from_slice(extra);
+        let (_, argv) = spawn_child(&env, name, &args);
+        let run_dir = env.data_dir.join(format!("runs/{name}"));
+        let agent = format!("vesapa-galaxy-{role}");
+        assert_eq!(
+            value_after(&argv, "--agent"),
+            Some(agent.as_str()),
+            "{argv:?}"
+        );
+        assert_eq!(
+            value_after(&argv, "--add-dir"),
+            run_dir.to_str(),
+            "{argv:?}"
+        );
+
+        let rules = fs::read_to_string(run_dir.join("role.md")).unwrap();
+        let text = fs::read_to_string(run_dir.join(format!(".agents/agents/{agent}.md"))).unwrap();
+        let (front, body) = text
+            .strip_prefix("---\n")
+            .and_then(|t| t.split_once("\n---\n"))
+            .unwrap_or_else(|| panic!("no frontmatter:\n{text}"));
+        assert_eq!(body.trim_start_matches('\n'), rules);
+        assert!(front.contains(&format!("name: {agent}\n")), "{front}");
+        assert!(front.contains("description: "), "{front}");
+        assert!(front.contains("mainAgent: true"), "{front}");
+        let tools = front
+            .lines()
+            .find_map(|l| l.strip_prefix("tools: ["))
+            .unwrap_or_else(|| panic!("no tools:\n{front}"));
+        for tool in ["read_file", "edit_file", "write_file", "run_command"] {
+            assert!(tools.contains(tool), "{tools}");
+        }
+        // Only a leader may start other agents
+        assert_eq!(
+            tools.contains("invoke_subagent"),
+            role == "sub-orchestrator",
+            "{tools}"
+        );
+    }
+    // Nothing of this goes in the repository or in the folders of the agents
+    assert!(!env.repo_dir.join(".agents").exists());
+    assert!(!env.repo_dir.join(".orq/impl/.agents").exists());
+    assert!(!env.real_home.join(".gemini/agents").exists());
+    assert!(!env.real_home.join(".claude").exists());
+}
+
+#[test]
+fn test_a_reused_run_folder_keeps_only_the_agent_of_its_new_role() {
+    let env = SpawnTestEnv::new();
+    let agy = ["--runtime", "agy", "--account", "default"];
+    spawn_child(&env, "impl", &agy);
+    spawn_child(&env, "again", &agy);
+    let repo = env.repo_dir.to_string_lossy().into_owned();
+    let closed = env.run(&["close", "again"]);
+    assert!(
+        closed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&closed.stderr)
+    );
+    git_stdout(
+        Path::new(&repo),
+        &env.real_home,
+        &["branch", "-D", "orq/again"],
+    );
+
+    // A link left where the folder goes is not followed
+    let elsewhere = env._root.path().join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    let agents = env.data_dir.join("runs/again/.agents");
+    fs::remove_dir_all(&agents).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &agents).unwrap();
+
+    let mut args = agy.to_vec();
+    args.extend(["--reviews", "impl"]);
+    spawn_child(&env, "again", &args);
+    let names: Vec<_> = fs::read_dir(agents.join("agents"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(names, ["vesapa-galaxy-verifier.md"]);
+    assert!(
+        !fs::symlink_metadata(&agents)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(fs::read_dir(&elsewhere).unwrap().next().is_none());
+}
+
+#[test]
+fn test_role_refusals_say_what_to_write_and_change_nothing() {
+    let env = SpawnTestEnv::new();
+    spawn_child(&env, "impl", &["--runtime", "claude"]);
+    let repo = env.repo_dir.to_string_lossy().into_owned();
+    let refused = |extra: &[&str]| {
+        let mut args = vec![
+            "spawn",
+            "--name",
+            "no",
+            "--repo",
+            &repo,
+            "--runtime",
+            "claude",
+            "--task",
+            "Should fail",
+        ];
+        args.extend_from_slice(extra);
+        let out = env.run(&args);
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(!out.status.success(), "{extra:?}");
+        assert!(!env.data_dir.join("runs/no").exists(), "{extra:?}");
+        assert!(!git_branch_exists(&env.repo_dir, "orq/no"), "{extra:?}");
+        err
+    };
+    let err = refused(&["--role", "verifier"]);
+    assert!(err.contains("--reviews <run>"), "{err}");
+    for role in ["worker", "sub-orchestrator"] {
+        let err = refused(&["--role", role, "--reviews", "impl"]);
+        assert!(err.contains(&format!("drop `--role {role}`")), "{err}");
+    }
+    fs::create_dir_all(&env.config_dir).unwrap();
+    fs::write(
+        env.config_dir.join("config.toml"),
+        "[defaults]\nrole = \"verifier\"\n",
+    )
+    .unwrap();
+    let err = refused(&[]);
+    assert!(
+        err.contains("--reviews <run>") && err.contains("config.toml"),
+        "{err}"
+    );
+
+    // With `--on` the rules of an `agy` verifier cannot be given to it
+    let out = env.run(&[
+        "spawn",
+        "--name",
+        "no",
+        "--repo",
+        &repo,
+        "--runtime",
+        "agy",
+        "--account",
+        "default",
+        "--task",
+        "Should fail",
+        "--reviews",
+        "impl",
+        "--on",
+        "box",
+    ]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && err.contains("--runtime claude"),
+        "{err}"
+    );
+    assert!(!git_branch_exists(&env.repo_dir, "orq/no"));
+}
+
+#[test]
+fn test_reviews_alone_means_verifier_whatever_the_configured_role() {
+    let env = SpawnTestEnv::new();
+    spawn_child(&env, "impl", &["--runtime", "claude"]);
+    fs::create_dir_all(&env.config_dir).unwrap();
+    fs::write(
+        env.config_dir.join("config.toml"),
+        "[defaults]\nrole = \"sub-orchestrator\"\n",
+    )
+    .unwrap();
+    for (name, extra) in [("v1", &[][..]), ("v2", &["--role", "verifier"][..])] {
+        let mut args = vec!["--runtime", "claude", "--reviews", "impl"];
+        args.extend_from_slice(extra);
+        let (meta, _) = spawn_child(&env, name, &args);
+        assert_eq!(meta["role"], "verifier");
+        assert!(
+            env.read_hc_run_args()
+                .contains(&"role=verifier".to_string())
+        );
+    }
+}
+
+#[test]
+fn test_a_role_file_of_the_brain_wins_and_a_missing_one_gives_the_built_in_text() {
+    let env = SpawnTestEnv::new();
+    let roles = env.config_dir.join("roles");
+    fs::create_dir_all(&roles).unwrap();
+    let custom = "CUSTOM_WORKER_RULE: run clippy before reporting.\n";
+    fs::write(roles.join("worker.md"), custom).unwrap();
+
+    let claude = ["--runtime", "claude"];
+    let (_, argv) = spawn_child(&env, "impl", &claude);
+    let copy = value_after(&argv, "--append-system-prompt-file").unwrap();
+    assert_eq!(fs::read_to_string(copy).unwrap(), custom);
+
+    // No roles/verifier.md
+    spawn_child(&env, "check", &["--runtime", "claude", "--reviews", "impl"]);
+    let built_in = fs::read_to_string(env.data_dir.join("runs/check/role.md")).unwrap();
+    assert!(built_in.contains("You are a **verifier**"), "{built_in}");
+}
+
+#[test]
+fn test_spawn_says_that_old_templates_are_not_read_and_leaves_them() {
+    let env = SpawnTestEnv::new();
+    let templates = env.config_dir.join("templates");
+    fs::create_dir_all(&templates).unwrap();
+    fs::write(templates.join("worker.md"), "OLD_TEMPLATE_RULE\n").unwrap();
+    let repo = env.repo_dir.to_string_lossy().into_owned();
+
+    let out = env.run(&[
+        "spawn",
+        "--name",
+        "impl",
+        "--repo",
+        &repo,
+        "--runtime",
+        "claude",
+        "--task",
+        "Do it",
+    ]);
+    assert!(out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    let notes: Vec<_> = err
+        .lines()
+        .filter(|l| l.contains("not read any more"))
+        .collect();
+    assert_eq!(notes.len(), 1, "{err}");
+    assert!(notes[0].contains(templates.to_str().unwrap()), "{err}");
+    let rules = fs::read_to_string(env.data_dir.join("runs/impl/role.md")).unwrap();
+    assert!(!rules.contains("OLD_TEMPLATE_RULE"), "{rules}");
+    assert_eq!(
+        fs::read_to_string(templates.join("worker.md")).unwrap(),
+        "OLD_TEMPLATE_RULE\n"
+    );
+}
+
+#[test]
+fn test_a_verifier_may_not_edit_the_checkout_its_worktree_or_the_reviewed_one() {
+    let env = SpawnTestEnv::new();
+    add_account(&env, "acct-check");
+    write_agy_state(
+        &env.data_dir.join("agy-accounts/acct-check"),
+        "settings.json",
+        r#"{"permissions":{"allow":["command(git status)"],"deny":["command(rm)"]}}"#,
+    );
+    let repo = env.repo_dir.to_string_lossy().into_owned();
+    let outside = env._root.path().join("impl-wt");
+    let (impl_meta, _) = spawn_child(
+        &env,
+        "impl",
+        &[
+            "--runtime",
+            "claude",
+            "--worktree-dir",
+            outside.to_str().unwrap(),
+        ],
+    );
+    let reviewed = impl_meta["worktree"].as_str().unwrap().to_string();
+    let main = fs::canonicalize(&repo).unwrap();
+    let main = main.to_str().unwrap();
+
+    let (_, argv) = spawn_child(&env, "cl", &["--runtime", "claude", "--reviews", "impl"]);
+    let run_dir = env.data_dir.join("runs/cl");
+    // `--add-dir` would stop the agent at a "trust this folder" dialog of the run folder
+    assert!(!argv.contains(&"--add-dir".to_string()), "{argv:?}");
+    let settings: Value = serde_json::from_str(value_after(&argv, "--settings").unwrap()).unwrap();
+    assert_eq!(
+        settings["permissions"]["allow"],
+        serde_json::json!([
+            format!("Edit(/{}/**)", run_dir.display()),
+            format!("Read(/{}/**)", run_dir.display())
+        ])
+    );
+    let deny = settings["permissions"]["deny"].as_array().unwrap();
+    for rule in [
+        format!("Edit(/{main}/**)"),
+        format!("Edit(/{reviewed}/**)"),
+        "Bash(git commit:*)".to_string(),
+        "Bash(git push:*)".to_string(),
+    ] {
+        assert!(
+            deny.contains(&Value::from(rule.clone())),
+            "{rule}: {deny:?}"
+        );
+    }
+
+    let (_, argv) = spawn_child(
+        &env,
+        "ag",
+        &[
+            "--runtime",
+            "agy",
+            "--account",
+            "acct-check",
+            "--reviews",
+            "impl",
+        ],
+    );
+    let settings: Value = serde_json::from_str(value_after(&argv, "--settings").unwrap()).unwrap();
+    let permissions = &settings["permissions"];
+    let allow = permissions["allow"].as_array().unwrap();
+    let deny = permissions["deny"].as_array().unwrap();
+    assert!(
+        allow.contains(&Value::from("command(git status)")),
+        "{allow:?}"
+    );
+    let own = env.data_dir.join("runs/ag");
+    assert!(allow.contains(&Value::from(format!("write_file({})", own.display()))));
+    for rule in [
+        "command(rm)".to_string(),
+        format!("write_file({main})"),
+        format!("write_file({reviewed})"),
+    ] {
+        assert!(
+            deny.contains(&Value::from(rule.clone())),
+            "{rule}: {deny:?}"
+        );
+    }
+    assert!(
+        deny.iter()
+            .any(|r| r.as_str().unwrap().contains("commit|push|merge")),
+        "{deny:?}"
+    );
+}
+
+#[test]
+fn test_a_verifier_does_not_start_without_its_rules_against_editing() {
+    let env = SpawnTestEnv::new();
+    add_account(&env, "acct-broken");
+    write_agy_state(
+        &env.data_dir.join("agy-accounts/acct-broken"),
+        "settings.json",
+        "not json",
+    );
+    spawn_child(&env, "impl", &["--runtime", "claude"]);
+    let repo = env.repo_dir.to_string_lossy().into_owned();
+    let out = env.run(&[
+        "spawn",
+        "--name",
+        "check",
+        "--repo",
+        &repo,
+        "--runtime",
+        "agy",
+        "--account",
+        "acct-broken",
+        "--reviews",
+        "impl",
+        "--task",
+        "Check it",
+    ]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    assert!(err.contains("settings.json"), "{err}");
+    assert!(!env.data_dir.join("runs/check").exists());
+    assert!(!git_branch_exists(&env.repo_dir, "orq/check"));
+}
+
+// ---------------------------------------------------------------------------------------------
+// A spawn that does not happen leaves things as they were
+
+/// Every file of a run folder with its content, without `tmp/`.
+fn run_folder(dir: &Path) -> std::collections::BTreeMap<PathBuf, String> {
+    let mut files = std::collections::BTreeMap::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(folder) = pending.pop() {
+        for entry in fs::read_dir(&folder).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.strip_prefix(dir).unwrap().to_path_buf();
+            if name == Path::new("tmp") {
+                continue;
+            }
+            if path.is_dir() {
+                files.insert(name, String::new());
+                pending.push(path);
+            } else {
+                files.insert(name, fs::read_to_string(&path).unwrap());
+            }
+        }
+    }
+    files
+}
+
+#[test]
+fn test_a_failed_spawn_on_the_name_of_a_closed_run_puts_its_files_back() {
+    let env = SpawnTestEnv::new();
+    let claude: &[&str] = &["--runtime", "claude"];
+    let agy: &[&str] = &["--runtime", "agy", "--account", "default"];
+    let claude_check: &[&str] = &["--runtime", "claude", "--reviews", "impl"];
+    let agy_check: &[&str] = &[
+        "--runtime",
+        "agy",
+        "--account",
+        "default",
+        "--reviews",
+        "impl",
+    ];
+    spawn_child(&env, "impl", claude);
+    let repo = env.repo_dir.to_string_lossy().into_owned();
+    let cases = [
+        ("same", agy, agy, false),
+        ("other-role", agy, agy_check, false),
+        ("to-claude", agy, claude_check, false),
+        ("to-agy", claude, agy_check, false),
+        ("no-role-file", claude, agy, true),
+    ];
+    for (name, before, after, older_run) in cases {
+        spawn_child(&env, name, before);
+        let closed = env.run(&["close", name]);
+        assert!(
+            closed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&closed.stderr)
+        );
+        git_stdout(
+            &env.repo_dir,
+            &env.real_home,
+            &["branch", "-D", &format!("orq/{name}")],
+        );
+        let run_dir = env.data_dir.join(format!("runs/{name}"));
+        if older_run {
+            fs::remove_file(run_dir.join("role.md")).unwrap();
+        }
+        let was = run_folder(&run_dir);
+
+        fs::write(env.hc_state_dir.join("fail-run"), "1").unwrap();
+        let mut args = vec![
+            "spawn",
+            "--name",
+            name,
+            "--repo",
+            &repo,
+            "--task",
+            "Another task",
+        ];
+        args.extend_from_slice(after);
+        let out = env.run(&args);
+        assert!(!out.status.success(), "{name}");
+        assert_eq!(run_folder(&run_dir), was, "{name}");
+        fs::remove_file(env.hc_state_dir.join("fail-run")).unwrap();
+
+        // And one that works leaves nothing of the earlier one aside
+        spawn_child(&env, name, after);
+        let names: Vec<PathBuf> = run_folder(&run_dir).into_keys().collect();
+        assert!(
+            !names.iter().any(|n| n.to_string_lossy().contains(".bak")),
+            "{name}: {names:?}"
+        );
+    }
+}
+
+#[test]
+fn test_broken_account_settings_stop_a_verifier_before_anything_is_created() {
+    let env = SpawnTestEnv::new();
+    add_account(&env, "acct-broken");
+    let repo = env.repo_dir.to_string_lossy().into_owned();
+    let outside = env._root.path().join("impl-wt");
+    spawn_child(
+        &env,
+        "impl",
+        &[
+            "--runtime",
+            "claude",
+            "--worktree-dir",
+            outside.to_str().unwrap(),
+        ],
+    );
+    let exclude = env.repo_dir.join(".git/info/exclude");
+    let was = fs::read_to_string(&exclude).unwrap_or_default();
+    assert!(!env.repo_dir.join(".orq").exists());
+
+    for settings in ["not json", r#"{"permissions":{"deny":"all"}}"#] {
+        write_agy_state(
+            &env.data_dir.join("agy-accounts/acct-broken"),
+            "settings.json",
+            settings,
+        );
+        let out = env.run(&[
+            "spawn",
+            "--name",
+            "check",
+            "--repo",
+            &repo,
+            "--runtime",
+            "agy",
+            "--account",
+            "acct-broken",
+            "--reviews",
+            "impl",
+            "--task",
+            "Check it",
+        ]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{err}");
+        assert!(err.contains("settings.json"), "{err}");
+        assert!(!env.repo_dir.join(".orq").exists(), "{settings}");
+        assert_eq!(fs::read_to_string(&exclude).unwrap_or_default(), was);
+        assert!(!env.data_dir.join("runs/check").exists());
+        assert!(!git_branch_exists(&env.repo_dir, "orq/check"));
+    }
+}
+
+#[test]
+fn test_a_relative_data_dir_reaches_the_agents_as_an_absolute_path() {
+    let env = SpawnTestEnv::new();
+    spawn_child(&env, "impl", &["--runtime", "claude"]);
+    let root = fs::canonicalize(env._root.path()).unwrap();
+    let data = root.join("data");
+    let spawn = |name: &str, runtime: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_vesapa-galaxy"))
+            .current_dir(&root)
+            .env("HOME", &env.real_home)
+            .env("VESAPA_GALAXY_HC_BIN", &env.fake_hc)
+            .env("VESAPA_GALAXY_AGY_BIN", &env.fake_agy)
+            .env("VESAPA_GALAXY_CLAUDE_BIN", &env.fake_claude)
+            .env("FAKE_HC_STATE_DIR", &env.hc_state_dir)
+            .env_remove("VESAPA_GALAXY_REAL_HOME")
+            .env_remove("HC_TERMINAL_ID")
+            .arg("--config-dir")
+            .arg(&env.config_dir)
+            .args(["--data-dir", "data", "spawn", "--name", name, "--repo"])
+            .arg(&env.repo_dir)
+            .args([
+                "--reviews",
+                "impl",
+                "--no-auto-trust",
+                "--task",
+                "Check",
+                "--json",
+            ])
+            .args(runtime)
+            .output()
+            .unwrap();
+        let meta = spawn_json(&out);
+        let hc_args = env.read_hc_run_args();
+        let sep = hc_args.iter().position(|a| a == "--").unwrap();
+        (meta, hc_args[sep + 1..].to_vec())
+    };
+
+    let (meta, argv) = spawn("cl", &["--runtime", "claude"]);
+    let run_dir = data.join("runs/cl");
+    assert_eq!(
+        value_after(&argv, "--append-system-prompt-file"),
+        run_dir.join("role.md").to_str()
+    );
+    let settings: Value = serde_json::from_str(value_after(&argv, "--settings").unwrap()).unwrap();
+    assert_eq!(
+        settings["permissions"]["allow"][0],
+        format!("Edit(/{}/**)", run_dir.display())
+    );
+    assert_eq!(
+        meta["report_file"].as_str(),
+        run_dir.join("report.md").to_str()
+    );
+    let prompt = argv.last().unwrap();
+    assert!(prompt.contains(&format!("`{}`", run_dir.join("report.md").display())));
+
+    let (_, argv) = spawn("ag", &["--runtime", "agy", "--account", "default"]);
+    let run_dir = data.join("runs/ag");
+    assert_eq!(value_after(&argv, "--add-dir"), run_dir.to_str());
+    let settings: Value = serde_json::from_str(value_after(&argv, "--settings").unwrap()).unwrap();
+    let allow = settings["permissions"]["allow"].as_array().unwrap();
+    assert!(allow.contains(&Value::from(format!("write_file({})", run_dir.display()))));
+}
+
+#[test]
+fn test_the_verifier_rules_ask_for_effort_in_proportion_to_the_risk() {
+    let env = SpawnTestEnv::new();
+    assert!(env.run(&["brain", "init"]).status.success());
+    let rules = fs::read_to_string(env.config_dir.join("roles/verifier.md")).unwrap();
+    let lines: Vec<&str> = rules.lines().collect();
+    let first = lines
+        .iter()
+        .position(|l| l.starts_with("- Match the effort to the risk that the task names."))
+        .unwrap_or_else(|| panic!("{rules}"));
+    assert!(
+        lines[first].contains("check what was asked and stop"),
+        "{rules}"
+    );
+    assert!(
+        lines[first].contains("try to break it: odd inputs"),
+        "{rules}"
+    );
+    assert!(
+        lines[first + 1].starts_with("- If you find something serious,")
+            && lines[first + 1].contains("report what you have"),
+        "{rules}"
+    );
+    assert!(!rules.contains("\n- Try to break it"), "{rules}");
 }

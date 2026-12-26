@@ -103,7 +103,7 @@ enum AccountsAction {
 
 #[derive(Debug, Subcommand)]
 enum BrainAction {
-    /// Initialize ~/.config/vesapa-galaxy/ with default config.toml, ORCHESTRATOR.md, and templates
+    /// Initialize ~/.config/vesapa-galaxy/ with default config.toml, ORCHESTRATOR.md, and role files
     Init(BrainInitArgs),
     /// Scaffold projects/<name>.{md,learnings.md,open.md} in the Markdown brain
     AddProject(BrainAddProjectArgs),
