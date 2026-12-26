@@ -1,6 +1,7 @@
 use crate::hc::HcClient;
 use crate::map::assets::asset_for_path;
 use crate::map::design_routes::{artboard_for_path, post_design};
+use crate::map::http::is_json_object;
 use crate::map::http::{
     ARTBOARD_CSP_HEADER, HttpRequest, ParseError, constant_time_eq, cookie_name, has_valid_cookie,
     is_json_content_type, query_token, read_request_with_timeout, validate_host, validate_origin,
@@ -890,6 +891,28 @@ fn reject_connection_limit(mut stream: TcpStream) {
     }
 }
 
+/// A plain refusal. Under `/design/` it carries the policy of artboards, as every answer there does.
+fn refuse(
+    stream: &mut TcpStream,
+    req: &HttpRequest,
+    (status, reason): (u16, &str),
+    extra_headers: &[(&str, &str)],
+    message: &str,
+) -> io::Result<()> {
+    if !req.path.starts_with("/design/") {
+        return write_plain_error(stream, status, reason, extra_headers, message);
+    }
+    write_response_with_csp(
+        stream,
+        status,
+        reason,
+        "text/plain; charset=utf-8",
+        ARTBOARD_CSP_HEADER,
+        extra_headers,
+        message.as_bytes(),
+    )
+}
+
 fn handle_connection(mut stream: TcpStream, ctx: &Arc<ServerContext>) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_write_timeout(Some(RESPONSE_WRITE_TIMEOUT));
@@ -938,7 +961,13 @@ fn handle_connection(mut stream: TcpStream, ctx: &Arc<ServerContext>) {
     };
 
     if !validate_host(&req, ctx.port) {
-        let _ = write_plain_error(&mut stream, 403, "Forbidden", &[], "invalid Host header\n");
+        let _ = refuse(
+            &mut stream,
+            &req,
+            (403, "Forbidden"),
+            &[],
+            "invalid Host header\n",
+        );
         return;
     }
 
@@ -994,7 +1023,7 @@ fn handle_connection(mut stream: TcpStream, ctx: &Arc<ServerContext>) {
 
     // Every other route (including `/`, assets, `/events`, `/open`) requires the auth cookie.
     if !has_valid_cookie(&req, &cookie_name(ctx.port), &ctx.token) {
-        let _ = write_plain_error(&mut stream, 403, "Forbidden", &[], "forbidden\n");
+        let _ = refuse(&mut stream, &req, (403, "Forbidden"), &[], "forbidden\n");
         return;
     }
 
@@ -1049,10 +1078,10 @@ fn route_authenticated(stream: &mut TcpStream, req: &HttpRequest, ctx: &Arc<Serv
 
     if req.path.starts_with("/design/") {
         if req.method != "GET" {
-            let _ = write_plain_error(
+            let _ = refuse(
                 stream,
-                405,
-                "Method Not Allowed",
+                req,
+                (405, "Method Not Allowed"),
                 &[("Allow", "GET")],
                 "method not allowed\n",
             );
@@ -1068,7 +1097,7 @@ fn route_authenticated(stream: &mut TcpStream, req: &HttpRequest, ctx: &Arc<Serv
                 &[],
                 &html,
             ),
-            None => write_plain_error(stream, 404, "Not Found", &[], "not found\n"),
+            None => refuse(stream, req, (404, "Not Found"), &[], "not found\n"),
         };
         return;
     }
@@ -1284,9 +1313,10 @@ fn handle_open(stream: &mut TcpStream, req: &HttpRequest, ctx: &Arc<ServerContex
         return;
     }
 
-    let parsed: OpenRequest = match serde_json::from_slice(&req.body) {
-        Ok(v) => v,
-        Err(_) => {
+    let object = is_json_object(&req.body).then(|| serde_json::from_slice(&req.body).ok());
+    let parsed: OpenRequest = match object.flatten() {
+        Some(v) => v,
+        None => {
             let _ = write_json(
                 stream,
                 400,

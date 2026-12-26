@@ -255,7 +255,7 @@ free, so that the advice works as written. Removing a terminal from `hc` is trie
 - `design/chosen.rs`: `read_chosen`, the chosen artboard, also of a finished design.
 - `design/user.rs`: `user_action`, what the user does from the map (choose, unchoose, change, undo, end): no caller to check, a limit for the lock, and each action leaves an answer.
 - `design/store.rs`: symlink checks, private directory creation, the `Record` that `design.json` holds, and `commit`, the only way to change a design: new artboard files first (`0600`, synced), then one rename of `design.json`, then removal of the files that nothing names.
-- `design/check.rs`: validation of project names, briefs, `NN-name.html` filenames, `artboards.json` entries (`200..=4000`), feedback text (at most 2000 characters, allowing `\n` with CRLF normalized to LF and refusing other control characters) and points (`0..=100`), plus the hand-written HTML/CSS safety scan.
+- `design/check.rs`: validation of project names, briefs, `NN-name.html` filenames, `artboards.json` entries (width `200..=4000`, height `200..=12000`), feedback text (at most 2000 characters, allowing `\n` with CRLF normalized to LF and refusing other control characters) and points (`0..=100`), plus the hand-written HTML/CSS safety scan.
 - `design/format.rs`: human-readable tables and summaries.
 
 **How it works.** Every write takes the lock of its design and ends in `commit`. Reads take none: `design.json` is always whole, and a reader that loses an artboard to a change reads it again. `publish` validates the entire folder and reads every artboard into memory before touching the store. `wait` claims the unread answers (`n > seen`) of each design, prints them, and only then marks them as read.

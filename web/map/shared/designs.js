@@ -79,9 +79,9 @@
     };
     fly = requestAnimationFrame(step);
   };
-  const fitted = (some) => { const b = $(".dv-board"); return Board.fit(some, b.clientWidth, b.clientHeight); };
-  const all = (smooth = true) => { const d = design(); if (d && d.artboards.length) goTo(fitted(places(d, remember(current))), smooth); };
-  const one = (smooth = true) => { const d = design(), m = remember(current); if (d && d.artboards.length) goTo(fitted(places(d, m).filter((p) => p.file === artboard(d, m)._rawFile)), smooth); };
+  const camera = (how, some) => { const b = $(".dv-board"); return how(some, b.clientWidth, b.clientHeight); };
+  const all = (smooth = true) => { const d = design(); if (d && d.artboards.length) goTo(camera(Board.fit, places(d, remember(current))), smooth); };
+  const one = (smooth = true) => { const d = design(), m = remember(current); if (d && d.artboards.length) goTo(camera(Board.read, places(d, m).filter((p) => p.file === artboard(d, m)._rawFile)), smooth); };
   const zoom = (k, cx, cy) => {
     cancelAnimationFrame(fly);
     const m = remember(current), b = $(".dv-board");
@@ -103,7 +103,7 @@
       let n = nodes.get(key(p));
       if (!n) {
         const el = document.createElement("div");
-        el.innerHTML = `<div class="dv-cap"></div><iframe sandbox=""></iframe><div class="dv-line"></div><div class="dv-pins"></div>`;
+        el.innerHTML = `<div class="dv-cap"></div><iframe sandbox="" inert tabindex="-1"></iframe><div class="dv-line"></div><div class="dv-pins"></div>`;
         n = { el, version: null }; nodes.set(key(p), n); world.append(el);
       }
       n.el.className = `dv-art ${p.was ? "was" : d.chosen === p.file ? "chosen" : p.file === artboard(d, m)._rawFile ? "sel" : ""}`;
@@ -113,6 +113,8 @@
       if (load.has(Board.frameKey(p))) { // a new frame in place of the old one: changing its src would add to the history
         const old = n.el.querySelector("iframe"), frame = document.createElement("iframe");
         frame.setAttribute("sandbox", "");
+        frame.setAttribute("inert", ""); // nor the keyboard gets into it
+        frame.setAttribute("tabindex", "-1");
         frame.src = LIVE ? Board.frameUrl(d._rawId, p.file, a.version, p.was) : "about:blank";
         if (n.version !== null && !p.was) { n.flash = true; n.el.classList.add("flash"); setTimeout(() => { n.flash = false; n.el.classList.remove("flash"); }, 1400); }
         old.replaceWith(frame); n.version = a.version;

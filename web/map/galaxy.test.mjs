@@ -1123,7 +1123,31 @@ test("the frames of the artboards never get scripts or the origin of the map", (
   const files = ["index.html", "page.js", ...fs.readdirSync(path.join(dir, "shared")).map((f) => `shared/${f}`)];
   for (const file of files) assert.doesNotMatch(fs.readFileSync(path.join(dir, file), "utf8"), /allow-(scripts|same-origin)/, file);
   const view = fs.readFileSync(path.join(dir, "shared/designs.js"), "utf8");
-  const frames = view.match(/createElement\("iframe"\)|<iframe[^>]*>/g), sandboxes = view.match(/setAttribute\("sandbox", ""\)|<iframe sandbox="">/g);
+  const frames = view.match(/createElement\("iframe"\)|<iframe[^>]*>/g), sandboxes = view.match(/setAttribute\("sandbox", ""\)|<iframe sandbox=""[ >]/g);
   assert.ok(frames.length && sandboxes.length === frames.length, "every frame is sandboxed");
   assert.doesNotMatch(view, /srcdoc|\.sandbox\b|removeAttribute\("sandbox"\)/);
+});
+
+test("the keyboard does not get into the frames of the artboards", () => {
+  const view = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "shared/designs.js"), "utf8");
+  const frames = view.match(/createElement\("iframe"\)|<iframe[^>]*>/g);
+  for (const [made, markup] of [[/setAttribute\("inert", ""\)/g, / inert[ >]/], [/setAttribute\("tabindex", "-1"\)/g, /tabindex="-1"/]]) {
+    assert.equal((view.match(made) || []).length + frames.filter((f) => markup.test(f)).length, frames.length);
+  }
+  assert.doesNotMatch(view, /removeAttribute\("(inert|tabindex)"\)/);
+});
+
+test("a proposal much taller than the board is shown to its width, from its top", () => {
+  const long = [{ x: 0, w: 1440, h: 9000 }], W = 1080, H = 800;
+  const c = Board.read(long, W, H);
+  assert.ok(Math.abs(c.s - (W - 80) / 1440) < 1e-9);
+  assert.ok(Math.abs(c.x - 40) < 1e-9 && c.y > 0 && c.y < 80, "the top is in sight");
+  assert.ok(long[0].h * c.s > 2 * H, "the rest is reached with the wheel");
+  // Never past its real size.
+  assert.equal(Board.read([{ x: 0, w: 390, h: 6000 }], 1600, 800).s, 1);
+  // The usual sizes are shown whole, as before.
+  for (const some of [[{ x: 0, w: 1280, h: 800 }], [{ x: 0, w: 390, h: 844 }], [{ x: 0, w: 1440, h: 900 }]]) assert.deepEqual(Board.read(some, W, H), Board.fit(some, W, H));
+  // And everything can be seen at once, even the longest.
+  const all = Board.fit([{ x: 0, w: 4000, h: 12000 }], 760, 470);
+  assert.ok(12000 * all.s <= 470);
 });

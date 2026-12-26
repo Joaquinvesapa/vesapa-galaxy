@@ -288,7 +288,8 @@ the files.
 
 - They are served only for a file that an active design lists, behind the cookie, from the store, never through a link.
 - Each one is shown in an `<iframe sandbox="">`: no scripts, no access to the map, no forms. `allow-scripts` and
-  `allow-same-origin` are never added; a test fails if one appears.
+  `allow-same-origin` are never added; a test fails if one appears. The frames are also `inert`, so the keyboard does not
+  get into them: the map takes no click in them, and Tab and Enter would have followed a link.
 - Its answer replaces the policy of the map with `sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:;
   font-src data:; form-action 'none'; base-uri 'none'; frame-ancestors 'self'`, which holds also when the address is opened by itself.
 - The page allows only frames of its own origin, so an artboard cannot navigate its frame elsewhere.
@@ -296,15 +297,27 @@ the files.
 - Before it is served, it goes through the scan of `design publish` again. One that the scan refuses is not sent: a small fixed
   page, with the same policy, says that the proposal has something that is not allowed. The tags that could reach outside, `<link`
   among them, are refused wherever they are written, also inside comments or text, because a browser and the scan do not agree on
-  where those end. It is one more layer; the sandbox and the policy stay the wall.
+  where those end. Links are allowed by a list, not forbidden by one: `href` only empty or to a `#` of the page, `src`,
+  `poster` and `srcset` only `data:`, and no SVG animation of an `href`. It is one more layer; the sandbox and the policy stay
+  the wall.
 
-**What still gets out.** Tried with Chromium, with hostile artboards written straight into a scratch store: `<link rel="prerender">`
-in plain HTML, after `<!-->`, after a comment closed with `--!>` and after `<!--` inside a `<title>`, besides scripts and
-`<meta http-equiv>`. None was served, and no server got a request from one. The policy alone does not stop `rel="prerender"`: it
-sends one request without cookies. So if an artboard ever got past the scan, it could tell an outside server that it was opened,
-with text that its author already wrote; it could not read anything from the map.
-`<meta http-equiv>` is looked for only up to the next `>`, so one with a `>` in an earlier value, written after `<!-->`, gets
-through; a refresh sent nothing when it was tried, because the sandbox stops it.
+**What still gets out.** Tried with Chromium, with hostile artboards written straight into a scratch store: `<link rel="prerender">`,
+also hidden after `<!-->`, `--!>` or a comment inside a `<title>`, scripts, `<meta http-equiv>`, and links with a scheme written
+as `&#104;ttp:`, `&#47;&#47;` or `ht&#9;tp:`. None was served, and no server got a request from one.
+
+The policy and the sandbox do not stop everything by themselves. What follows gets out only from an artboard that got past the
+scan, and lets it tell an outside server that it was opened, with text that its author already wrote; it reads nothing from the
+map.
+
+- `<link rel="prerender">` sends one request without cookies, and `preconnect` and `dns-prefetch` resolve a name and open a
+  connection, as soon as the artboard is shown.
+- A link, followed with the keyboard. In the map the frames are inert, so this takes the address of the artboard opened by
+  itself: there it navigates. Before the frames were inert, Tab and Enter in the map got a name resolved and a connection
+  opened, although the policy blocked the page.
+
+The scan reads HTML more simply than a browser does, so it is not proof that nothing else gets past. `<meta http-equiv>` is
+looked for only up to the next `>`, so one with a `>` in an earlier value, written after `<!-->`, gets through; a refresh sent
+nothing when it was tried, because the sandbox stops it.
 
 ## Known limits
 

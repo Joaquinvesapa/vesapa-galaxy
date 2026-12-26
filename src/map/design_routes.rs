@@ -3,6 +3,7 @@
 
 use crate::design::check::scan_html_safety;
 use crate::design::{ActionError, FeedbackPoint, UserAction, Which, read_artboard, user_action};
+use crate::map::http::is_json_object;
 use crate::paths::Paths;
 use serde::Deserialize;
 use std::time::Duration;
@@ -35,6 +36,9 @@ fn refusal(status: u16, reason: &'static str, message: &str) -> Answer {
 
 /// The action of a body, only when it brings exactly what that action takes.
 fn parse_action(body: &[u8]) -> Option<(String, UserAction)> {
+    if !is_json_object(body) {
+        return None;
+    }
     let request: DesignRequest = serde_json::from_slice(body).ok()?;
     let point = match (request.x, request.y) {
         (Some(x), Some(y)) => Some(FeedbackPoint { x, y }),

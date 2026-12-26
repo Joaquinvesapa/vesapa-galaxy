@@ -126,14 +126,15 @@ While a [design](cli.md#design) is active, the map shows it, and only then:
 - In the header, the button *Designer*, with how many designs wait for a choice.
 
 Both lead to the view of the designs, which covers the window. There is one tab for each active design, of any project, and each
-one remembers its camera and what is selected. It opens on the first proposal, fitted.
+one remembers its camera and what is selected. It opens on the first proposal, fitted. One that is much taller than the board, such as a long page, is
+shown to its width and from its top, and the wheel goes down it; *Ver todo* shows everything.
 
 | You do | It does |
 |---|---|
 | Drag from anywhere, turn the wheel, slide two fingers, or use the arrows | Moves the board |
 | `ctrl` + wheel, or a pinch | Zooms where the pointer is |
 | `+`, `-`, `0` | Zoom in, out, and real size |
-| `1`, `2`, or a double click | Fits all the proposals, or the selected one |
+| `1`, `2`, or a double click | Fits all the proposals, or looks at the selected one |
 | `Esc` | Leaves the point you were about to mark, or goes back to the map |
 
 In the side panel you choose a proposal (*Elegir esta*) or take the choice back, ask for a change (*Pedir un cambio*), with or

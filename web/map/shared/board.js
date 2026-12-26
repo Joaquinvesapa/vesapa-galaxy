@@ -1,7 +1,7 @@
 /* The board of a design, as pure functions: where each artboard is, the camera, and what has to be loaded
  * again. No DOM here. A camera is { x, y, s }: where the world starts on the board, and its scale. */
 (function (global) {
-  const GAP = 160, MIN = 0.05, MAX = 4, clamp = (x, a, b) => Math.max(a, Math.min(b, x));
+  const GAP = 160, MIN = 0.02, MAX = 4, clamp = (x, a, b) => Math.max(a, Math.min(b, x));
 
   // Every artboard in a row. before: the file whose previous version stands to the left of the new one.
   const places = (artboards, before) => {
@@ -20,6 +20,15 @@
     const x = Math.min(...some.map((p) => p.x)), r = Math.max(...some.map((p) => p.x + p.w)), h = Math.max(...some.map((p) => p.h));
     const s = clamp(Math.min((W - 80) / (r - x), (H - 150) / h, 1.5), MIN, MAX);
     return { s, x: (W - (r - x) * s) / 2 - x * s, y: (H - 40 - h * s) / 2 + 10 };
+  };
+
+  /* The camera to look at `some` closely: fitted, or, when they are so much taller than the board that whole they
+   * would be tiny (a long page), to its width and from its top, to go down with the wheel. */
+  const read = (some, W, H) => {
+    if (!some.length) return fit(some, W, H);
+    const x = Math.min(...some.map((p) => p.x)), r = Math.max(...some.map((p) => p.x + p.w)), h = Math.max(...some.map((p) => p.h));
+    const s = clamp(Math.min((W - 80) / (r - x), 1), MIN, MAX);
+    return h * s > 2 * H ? { s, x: (W - (r - x) * s) / 2 - x * s, y: 48 } : fit(some, W, H);
   };
 
   // Zooms by k keeping what is under (cx, cy) where it is.
@@ -56,7 +65,7 @@
     return artboard && artboard.isOpen ? "working" : "arrived";
   };
 
-  const api = { GAP, MIN, MAX, places, fit, zoomAt, pan, wheelFactor, pointAt, frameKey, frames, changed, frameUrl, progress };
+  const api = { GAP, MIN, MAX, places, fit, read, zoomAt, pan, wheelFactor, pointAt, frameKey, frames, changed, frameUrl, progress };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else global.GalaxyBoard = api;
 })(typeof window !== "undefined" ? window : globalThis);
