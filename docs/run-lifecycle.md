@@ -234,7 +234,7 @@ waits and then says that it is already closed.
 | Moment | Repository | Folder of the run | `hc` | Brain |
 |---|---|---|---|---|
 | Before | Nothing | Nothing | Nothing | Notes of the project |
-| After `spawn` | Branch and worktree | `prompt.md`, `meta.json`, empty `tmp/` | Live terminal with labels | The same |
+| After `spawn` | Branch and worktree | `prompt.md`, `role.md`, `.agents/agents/` (only `agy`), `meta.json`, empty `tmp/` | Live terminal with labels | The same |
 | Working | Commits on the branch | Files in `tmp/` | Label `progress`, if it reports steps | The same |
 | Finished | The same | `report.md`, maybe `learnings.md` | Terminal alive, not working | The same |
 | After `close` | Branch, no worktree | `report.md`, `learnings.captured.md`, small text files in `tmp/`, `closed_at` in `meta.json` | Nothing | Inbox with the new learnings |

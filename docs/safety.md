@@ -43,7 +43,7 @@ Each command finds out who is calling. `hc` gives every program in its terminals
 |---|---|---|
 | `read`, `status` | Any run | Itself, and the runs below it |
 | `send`, `close` | Any run | Only the runs below it, not itself |
-| `spawn` | Anything | Only a leader. Only workers. Only in its own repository. `--task-file` only from its own folder |
+| `spawn` | Anything | Only a leader. Only workers and verifiers. Only in its own repository. `--task-file` only from its own folder |
 | `ls`, `map`, `brain`, `accounts`, `central` | Anything | Not restricted |
 
 "Below it" means the runs that it started, the ones those started, and so on.
@@ -69,7 +69,7 @@ There are three possible answers about two runs:
 - **Not related.** It does not block.
 - **Maybe.** The metadata is from an older version and only has an address, or a link of the chain is missing or unreadable. This also
   blocks, and the message says how to settle it: by writing `"parent_run": null` in the file of the other run. A doubt does not
-  block a worker, which cannot have children, or a run that is known to be in another repository.
+  block a worker or a verifier, which cannot have children, or a run that is known to be in another repository.
 
 Acting on others asks for more than blocking does: for a run to touch another one, the relation has to be certain. A doubt is a no.
 

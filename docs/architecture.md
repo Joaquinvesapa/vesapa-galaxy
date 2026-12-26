@@ -8,7 +8,7 @@ describes the pieces, the files, how the state is known without a database, and 
 - [Files on disk](#files-on-disk)
 - [How the state is known without a database](#how-the-state-is-known-without-a-database)
 - [Roles: worker, leader and verifier](#roles-worker-leader-and-verifier)
-- [What goes into a prompt](#what-goes-into-a-prompt)
+- [What an agent is given](#what-an-agent-is-given)
 - [Isolated agy accounts](#isolated-agy-accounts)
 - [Permissions of an agy worker](#permissions-of-an-agy-worker)
 - [Data flows](#data-flows)
