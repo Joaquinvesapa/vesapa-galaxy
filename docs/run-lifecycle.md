@@ -165,7 +165,7 @@ The range of commits is worked out when the verifier starts. Before a merge it u
 
 ## Designs
 
-A design is worked on by one designer, which stays open: Central opens the file that the user wants changed (`design change`) and
+A design is worked on by one designer, which stays open (another is refused while it runs): Central opens the file that the user wants changed (`design change`) and
 sends the request with `send`. If the designer died, `spawn --design <id>` starts another, which gets the published files and the
 requests not done. Only the user ends a design; then the one who builds it starts with `--builds <id>`.
 
@@ -192,6 +192,8 @@ git -C ~/work/atlas-api merge orq/login-flow
 ```
 
 ## 8. Close
+
+Closing a designer also takes it off its design.
 
 ```sh
 vesapa-galaxy close login-flow
@@ -245,7 +247,7 @@ waits and then says that it is already closed.
 | Moment | Repository | Folder of the run | `hc` | Brain |
 |---|---|---|---|---|
 | Before | Nothing | Nothing | Nothing | Learnings of the project |
-| After `spawn` | Branch and worktree | `prompt.md`, `role.md`, `.agents/agents/` (only `agy`), `meta.json`, `tmp/` (empty, or `v1/` and `shots/` for a designer), `design.html` and `design.json` with `--builds` | Live terminal with labels | The same |
+| After `spawn` | Branch and worktree | `prompt.md`, `role.md`, `.agents/agents/` (only `agy`), `meta.json`, `tmp/` (empty, or `v1/` for a designer), `design.html` and `design.json` with `--builds` | Live terminal with labels | The same |
 | Working | Commits on the branch | Files in `tmp/` | Label `progress`, if it reports steps | The same |
 | Finished | The same | `report.md` | Terminal alive, not working | The same |
 | After `close` | Branch, no worktree | `report.md`, small text files in `tmp/`, `closed_at` in `meta.json` | Nothing | The same, until Central writes |

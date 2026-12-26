@@ -5274,7 +5274,6 @@ fn test_design_alone_means_designer_and_the_first_message_has_what_it_needs() {
         "<p>roomy</p>"
     );
     assert!(tmp.join("v1/artboards.json").is_file());
-    assert!(tmp.join("shots").is_dir());
 
     let prompt = prompt_of(&env, "login-designer");
     let t = tmp.display();
@@ -5284,6 +5283,7 @@ fn test_design_alone_means_designer_and_the_first_message_has_what_it_needs() {
         "A login screen for Acme".to_string(),
         format!("`vesapa-galaxy design publish login-new {t}/v1`"),
         format!("`vesapa-galaxy design checkout login-new {t}/v2`"),
+        format!("`vesapa-galaxy design capture login-new {t}/v1 NN-name.html`"),
         "02-roomy.html".to_string(),
         "12.5".to_string(),
         "40.0".to_string(),
@@ -5402,6 +5402,7 @@ fn test_a_designer_that_does_not_start_leaves_the_design_as_it_was() {
     let env = SpawnTestEnv::new();
     published_design(&env, "login-new");
     ok(&env, &["design", "assign", "login-new", "earlier"]);
+    ended_terminal(&env, "earlier");
     let was = design_json(&env, "login-new");
     fs::write(env.hc_state_dir.join("fail-run"), "1").unwrap();
     let repo = env.repo_dir.to_string_lossy().into_owned();
@@ -5461,8 +5462,14 @@ fn test_a_claude_designer_edits_no_code_and_runs_only_its_design_commands_unaske
     );
 
     let commands: Vec<&String> = allow.iter().filter(|r| r.starts_with("Bash(")).collect();
-    // No wildcard: it would also take `--hc-bin <program>`
-    assert!(commands.iter().all(|r| !r.contains('*')), "{commands:?}");
+    // A wildcard would also take `--hc-bin <program>`: only `capture` has one, for the name of the
+    // file, and it refuses every option
+    assert!(
+        commands
+            .iter()
+            .all(|r| !r.contains('*') || r.starts_with("Bash(vesapa-galaxy design capture ")),
+        "{commands:?}"
+    );
     let t = run_dir.join("tmp");
     let t = t.display();
     for rule in [
@@ -5470,6 +5477,7 @@ fn test_a_claude_designer_edits_no_code_and_runs_only_its_design_commands_unaske
         format!("Bash(vesapa-galaxy design publish login-new {t}/v1)"),
         format!("Bash(vesapa-galaxy design checkout login-new {t}/v2)"),
         format!("Bash(vesapa-galaxy design publish login-new {t}/v2)"),
+        format!("Bash(vesapa-galaxy design capture login-new {t}/v2 *)"),
     ] {
         assert!(allow.contains(&rule), "{rule}: {commands:?}");
     }
@@ -5516,7 +5524,7 @@ fn test_an_agy_designer_has_its_agent_its_limits_and_exact_rules() {
     for start in [
         "command(regex:^vesapa-galaxy design (checkout|publish) login-new ",
         "command(regex:^vesapa-galaxy design show login-new",
-        "command(regex:^chromium --headless --screenshot=",
+        "command(regex:^vesapa-galaxy design capture login-new ",
     ] {
         assert!(
             allow.iter().any(|r| {
@@ -5648,4 +5656,89 @@ fn test_builds_refusals_say_what_to_write_and_change_nothing() {
         assert!(!env.data_dir.join("runs/no").exists(), "{extra:?}");
         assert!(!git_branch_exists(&env.repo_dir, "orq/no"), "{extra:?}");
     }
+}
+
+/// The terminal of the run `name` has ended.
+fn ended_terminal(env: &SpawnTestEnv, name: &str) {
+    fs::write(
+        env.hc_state_dir.join(format!("get-{name}.json")),
+        format!(
+            r#"{{"address":"t60","name":"{name}","parent":null,"state":"finished","status":null,"labels":{{"galaxy":"1"}}}}"#
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn test_a_design_has_one_live_designer_and_close_leaves_it_without_one() {
+    let env = SpawnTestEnv::new();
+    published_design(&env, "login-new");
+    let designer = ["--runtime", "claude", "--design", "login-new"];
+    spawn_child(&env, "first", &designer);
+
+    let repo = env.repo_dir.to_string_lossy().into_owned();
+    let out = env.run(&[
+        "spawn",
+        "--name",
+        "second",
+        "--repo",
+        &repo,
+        "--runtime",
+        "claude",
+        "--task",
+        "x",
+        "--design",
+        "login-new",
+    ]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    for needle in ["vesapa-galaxy close first", "vesapa-galaxy send first"] {
+        assert!(err.contains(needle), "{needle}: {err}");
+    }
+    assert!(!env.data_dir.join("runs/second").exists());
+    assert!(!git_branch_exists(&env.repo_dir, "orq/second"));
+    assert_eq!(design_json(&env, "login-new")["designer"], "first");
+
+    // Its terminal ended: another may take over, without closing it first
+    ended_terminal(&env, "first");
+    spawn_child(&env, "second", &designer);
+    assert_eq!(design_json(&env, "login-new")["designer"], "second");
+
+    // Closing one that is not the designer any more changes nothing
+    ok(&env, &["close", "first"]);
+    assert_eq!(design_json(&env, "login-new")["designer"], "second");
+    ok(&env, &["close", "second"]);
+    assert_eq!(design_json(&env, "login-new")["designer"], Value::Null);
+}
+
+#[test]
+fn test_builds_checks_the_project_of_the_design_as_design_does() {
+    let env = SpawnTestEnv::new();
+    published_design(&env, "login-new");
+    ok(&env, &["design", "choose", "login-new", "01-compact.html"]);
+    let other = env._root.path().join("other-repo");
+    fs::create_dir_all(&other).unwrap();
+    init_git_repo(&other, &env.real_home);
+    let repo = other.to_string_lossy().into_owned();
+    let out = env.run(&[
+        "spawn",
+        "--name",
+        "no",
+        "--repo",
+        &repo,
+        "--runtime",
+        "claude",
+        "--task",
+        "x",
+        "--builds",
+        "login-new",
+    ]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    assert!(
+        err.contains("of project 'demo-repo'") && err.contains("--repo"),
+        "{err}"
+    );
+    assert!(!env.data_dir.join("runs/no").exists());
+    assert!(!git_branch_exists(&other, "orq/no"));
 }

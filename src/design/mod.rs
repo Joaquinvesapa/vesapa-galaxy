@@ -1,5 +1,6 @@
 //! Private design store and `vesapa-galaxy design ...` commands.
 
+mod capture;
 pub(crate) mod check;
 mod chosen;
 mod format;
@@ -10,6 +11,7 @@ mod read;
 pub(crate) mod store;
 mod user;
 
+pub use capture::capture_design;
 pub use chosen::{ChosenArtboard, read_chosen};
 pub use format::{
     format_change_result, format_design_show, format_designs_table, format_publish_result,
@@ -95,6 +97,16 @@ pub enum DesignAction {
         id: String,
         /// Target empty or new directory
         dir: PathBuf,
+    },
+    /// Take the picture of one artboard of a working folder, after the check of publish and without
+    /// network. No option may follow its arguments
+    Capture {
+        /// Design ID
+        id: String,
+        /// Working folder with `artboards.json` and the artboard
+        dir: PathBuf,
+        /// Artboard file, `NN-name.html`; the picture is `NN-name.png` beside it
+        file: String,
     },
     /// Validate a working folder and replace changed artboards in the store
     Publish {
@@ -379,12 +391,34 @@ pub(crate) fn pending_requests(shown: &DesignShow) -> Vec<&FeedbackEntry> {
         .collect()
 }
 
-/// Makes `run` the designer of the active design `id`, and returns who was before.
-pub(crate) fn take_designer(paths: &Paths, id: &str, run: &str) -> Result<Option<String>> {
+/// Takes `run`, which is closing, off the designs that name it: a later run of that name gets
+/// nothing of them.
+pub(crate) fn release_designer(paths: &Paths, run: &str) -> Result<()> {
+    for found in list_designs(paths, true)? {
+        if found.designer.as_deref() == Some(run) {
+            restore_designer(paths, &found.id, run, None)?;
+        }
+    }
+    Ok(())
+}
+
+/// Makes `run` the designer of the active design `id`, whose designer is still `expected`, and
+/// returns who was before.
+pub(crate) fn take_designer(
+    paths: &Paths,
+    id: &str,
+    run: &str,
+    expected: Option<&str>,
+) -> Result<Option<String>> {
     let _lock = DesignLock::wait_exclusive(paths, id)?;
     let (dir, mut record) = load(paths, id)?;
     if !record.active {
         bail!("design '{id}' is not active; run `vesapa-galaxy design open {id}` first");
+    }
+    if record.designer.as_deref() != expected {
+        bail!(
+            "another run was made the designer of design '{id}' meanwhile; see `vesapa-galaxy design ls`"
+        );
     }
     let previous = record.designer.replace(run.to_string());
     commit(&dir, &record, &[])?;

@@ -97,7 +97,7 @@ pub(crate) const DEFAULT_DESIGNER_ROLE: &str = r#"You are a **designer**: you pr
 - Propose 2 or 3 options that differ in the idea, not in the color. For each one, say in one line what is good and what it costs. If the task asks for one, make one.
 - Use real content: names, amounts and dates that could be true, long texts too, and the empty and error states when they matter.
 - Each proposal is one HTML file, `NN-name.html` (such as `01-compact.html`), complete in itself: styles inside, pictures as inline SVG or `data:`. No scripts, no `<link>`, nothing from the network: it would be refused, and it would not run.
-- `artboards.json`, next to them, lists each one in order: `[{"file": "01-compact.html", "title": "...", "width": 1280, "height": 800, "tradeoff": "what is good and what it costs"}]`. At most 6, each side from 200 to 4000. The folder holds only these files.
+- `artboards.json`, next to them, lists each one in order: `[{"file": "01-compact.html", "title": "...", "width": 1280, "height": 800, "tradeoff": "what is good and what it costs"}]`. At most 6, each side from 200 to 4000. The folder holds only these files and their captures.
 - Write and edit the files with your editing tools, not with shell commands or scripts, which wait for approval.
 - Make a capture of each one at its size, with the command of your first message, and look at it before you publish. Correct what is cut, crowded, misaligned or hard to read. Never judge it only from the code.
 - Publish with `design publish`. It is the only way: do not start a server, do not open a browser for the user.
@@ -775,23 +775,25 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
     brain::warn_old_projects(paths);
     let learnings = brain::learnings_for(paths, &repo_ctx.repo_root, &repo_ctx.repo_name)?;
     // The project of a design is the name of its learnings file, or of the folder of its repository
+    let notes = learnings
+        .as_ref()
+        .and_then(|l| l.path.file_stem()?.to_str());
     let designing = match args.design.as_deref() {
         Some(id) => {
-            let notes = learnings.as_ref().and_then(|l| l.path.file_stem());
             let shown = design::active_design(paths, id)?;
-            let project = shown.design.project.as_str();
-            if project != repo_ctx.repo_name && notes.and_then(|n| n.to_str()) != Some(project) {
-                bail!(
-                    "design '{id}' is of project '{project}', and {} is '{}': give the repository of '{project}' to `--repo`, or create a design with `vesapa-galaxy design new <new-id> --project {} --brief <text>`",
-                    repo_ctx.repo_root.display(),
-                    repo_ctx.repo_name,
-                    repo_ctx.repo_name
-                );
+            check_design_project(&shown, &repo_ctx, notes)?;
+            if let Some(other) = shown.design.designer.as_deref()
+                && other != slug
+            {
+                check_designer_is_gone(paths, hc, id, other)?;
             }
             Some(shown)
         }
         None => None,
     };
+    if let Some(id) = args.builds.as_deref() {
+        check_design_project(&design::show_design(paths, id)?, &repo_ctx, notes)?;
+    }
     if let Some(found) = learnings.as_ref()
         && found.bytes > brain::LEARNINGS_LIMIT
     {
@@ -943,14 +945,11 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
     if let Some(shown) = &designing {
         let id = shown.design.id.as_str();
         let first = tmp_dir.join("v1");
-        for folder in [first.clone(), tmp_dir.join("shots")] {
-            if fs::symlink_metadata(&folder).is_err() {
-                rollback.made.push(folder);
-            }
+        if fs::symlink_metadata(&first).is_err() {
+            rollback.made.push(first.clone());
         }
         design::checkout_into_run(paths, id, &slug, &first)
-            .and_then(|_| ensure_private_dir(&tmp_dir.join("shots")))
-            .and_then(|()| design::take_designer(paths, id, &slug))
+            .and_then(|_| design::take_designer(paths, id, &slug, shown.design.designer.as_deref()))
             .map(|previous| {
                 rollback.assigned = Some((id.to_string(), slug.clone(), previous));
             })
@@ -1389,6 +1388,39 @@ struct Builds {
     file: String,
     width: u32,
     height: u32,
+}
+
+fn check_design_project(
+    shown: &DesignShow,
+    repo_ctx: &RepoContext,
+    notes: Option<&str>,
+) -> Result<()> {
+    let (id, project) = (&shown.design.id, shown.design.project.as_str());
+    if project != repo_ctx.repo_name && notes != Some(project) {
+        bail!(
+            "design '{id}' is of project '{project}', and {} is '{}': give the repository of '{project}' to `--repo`, or create a design with `vesapa-galaxy design new <new-id> --project {} --brief <text>`",
+            repo_ctx.repo_root.display(),
+            repo_ctx.repo_name,
+            repo_ctx.repo_name
+        );
+    }
+    Ok(())
+}
+
+/// A design has one designer at work: `other`, which it names, must not be running.
+fn check_designer_is_gone(paths: &Paths, hc: &HcClient, id: &str, other: &str) -> Result<()> {
+    // Held by whoever is starting or closing it
+    if RunLock::try_exclusive(paths, other)?.is_none() {
+        bail!(
+            "'{other}', the designer of design '{id}', is being started or closed right now; try again when that ends"
+        );
+    }
+    if guard::run_terminal(hc, other)?.is_some_and(|t| t.state.as_deref() != Some("finished")) {
+        bail!(
+            "design '{id}' already has a designer at work, '{other}': send it the change with `vesapa-galaxy send {other} \"<the change>\"` (after `vesapa-galaxy design change {id} <file>`), or close it first with `vesapa-galaxy close {other}`"
+        );
+    }
+    Ok(())
 }
 
 /// The chosen proposal of design `id`, and its file.
@@ -2213,8 +2245,9 @@ struct DesignRules {
 }
 
 impl DesignRules {
-    /// Exact commands: in a rule of Claude Code a `*` also matches further options, such as
-    /// `--hc-bin <program>`. So a capture, whose name and size vary, has no rule there.
+    /// Exact commands, since in a rule of Claude Code a `*` also matches further options, such as
+    /// `--hc-bin <program>`. The one exception is `capture`, whose file name varies: it refuses
+    /// every option.
     fn claude(&self) -> Vec<String> {
         let id = &self.id;
         let mut commands = vec![
@@ -2230,6 +2263,7 @@ impl DesignRules {
             for verb in ["checkout", "publish"] {
                 commands.push(format!("vesapa-galaxy design {verb} {id} {folder}"));
             }
+            commands.push(format!("vesapa-galaxy design capture {id} {folder} *"));
         }
         commands.iter().map(|c| format!("Bash({c})")).collect()
     }
@@ -2246,19 +2280,12 @@ impl DesignRules {
         } else {
             format!("'{}/{round}'", regex_literal(quoted.trim_matches('\'')))
         };
-        let mut rules = vec![
+        let name = "[0-9]{2}-[a-z0-9][a-z0-9_-]{0,63}";
+        vec![
             format!("command(regex:^vesapa-galaxy design (checkout|publish) {id} {folder}$)"),
+            format!(r"command(regex:^vesapa-galaxy design capture {id} {folder} {name}\.html$)"),
             format!("command(regex:^vesapa-galaxy design show {id}( --json)?$)"),
-        ];
-        if quoted == tmp {
-            let tmp = regex_literal(&tmp);
-            let name = "[0-9]{2}-[a-z0-9][a-z0-9_-]{0,63}";
-            let side = "[1-9][0-9]{2,3}";
-            rules.push(format!(
-                r"command(regex:^chromium --headless --screenshot={tmp}/shots/{name}\.png --window-size={side},{side} file://{tmp}/{round}/{name}\.html$)"
-            ));
-        }
-        rules
+        ]
     }
 }
 
@@ -2407,11 +2434,9 @@ fn render_designer(out: &mut String, shown: &DesignShow, tmp: &Path) {
         "- Before a change, get the current files into a new folder: `vesapa-galaxy design checkout {id} {}`, then edit and publish that folder. Use v3 the next time, and so on up to v{DESIGN_ROUNDS}.",
         folder(2)
     );
-    let shots = tmp.join("shots");
     let _ = writeln!(
         out,
-        "- Capture: `chromium --headless --screenshot={}/NN-name.png --window-size=WIDTH,HEIGHT file://{}/NN-name.html` (the folder of the file that you edit).",
-        shots.display(),
+        "- Capture: `vesapa-galaxy design capture {id} {} NN-name.html` leaves `NN-name.png` beside the file, at the size that `artboards.json` gives it (use the folder of the file that you edit).",
         folder(1)
     );
     let _ = writeln!(
@@ -3245,9 +3270,7 @@ if (failures.length > 0) {
             })
             .collect();
         assert!(rules.iter().all(|r| r.starts_with('^') && r.ends_with('$')));
-        let capture = format!(
-            "chromium --headless --screenshot={run}/shots/01-a.png --window-size=1280,800 file://{run}/v1/01-a.html"
-        );
+        let capture = format!("vesapa-galaxy design capture login-new {run}/v1 01-a.html");
         let publish = format!("vesapa-galaxy design publish login-new {run}/v1");
         let must_match = [
             publish.clone(),
@@ -3258,7 +3281,7 @@ if (failures.length > 0) {
         ];
         let must_not_match = [
             format!("{publish} --hc-bin /tmp/x"),
-            format!("{capture} --renderer-cmd-prefix=/tmp/x"),
+            format!("{capture} --hc-bin /tmp/x"),
             format!("{publish} && id"),
             format!("vesapa-galaxy design publish other {run}/v1"),
             format!("vesapa-galaxy design publish login-new {run}/v31"),
@@ -3267,9 +3290,10 @@ if (failures.length > 0) {
             "vesapa-galaxy design show other".to_string(),
             "vesapa-galaxy design done login-new".to_string(),
             "vesapa-galaxy design choose login-new 01-a.html".to_string(),
-            capture.replace("shots/01-a.png", "role.md"),
+            capture.replace("01-a.html", "../role.md"),
             capture.replace("/home/ann/.local", "/home/annx.local"),
-            capture.replace(&format!("file://{run}/v1/01-a.html"), "https://example.com"),
+            capture.replace("login-new", "other"),
+            format!("chromium --headless --screenshot={run}/a.png file://{run}/v1/01-a.html"),
         ];
         let must_match: Vec<&str> = must_match.iter().map(String::as_str).collect();
         let must_not_match: Vec<&str> = must_not_match.iter().map(String::as_str).collect();

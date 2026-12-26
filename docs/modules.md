@@ -248,9 +248,10 @@ free, so that the advice works as written. Removing a terminal from `hc` is trie
 
 **Owns** the private design store under `<config_dir>/designs/<id>/` and every `vesapa-galaxy design ...` command.
 
-- `design/mod.rs`: what `spawn` needs (`active_design`, `pending_requests`, `take_designer`, `restore_designer`); `DesignAction`, data types (`Design`, `Artboard`, `ArtboardMeta`, `FeedbackEntry`, `FeedbackKind` with `undo`, `FeedbackPoint`), lifecycle commands (`new_design`, `assign_design`, `list_designs`, `show_design`, `choose_design`, `wait_designs`, `done_design`, `open_design`), and the public `record_feedback` function behind `design choose`. `wait_designs` receives the function that prints the answers.
+- `design/mod.rs`: what `spawn` needs (`active_design`, `pending_requests`, `take_designer`, `restore_designer`, and `release_designer` for `close`); `DesignAction`, data types (`Design`, `Artboard`, `ArtboardMeta`, `FeedbackEntry`, `FeedbackKind` with `undo`, `FeedbackPoint`), lifecycle commands (`new_design`, `assign_design`, `list_designs`, `show_design`, `choose_design`, `wait_designs`, `done_design`, `open_design`), and the public `record_feedback` function behind `design choose`. `wait_designs` receives the function that prints the answers.
 - `design/publish.rs`: `checkout_design`, `publish_design`, `change_design`, `undo_design`, the check of the folders of `checkout` and `publish`, and `checkout_into_run` for whoever prepares the folder of a new run (`spawn --design`).
 - `design/read.rs`: `read_artboard`, one version of an artboard of an active design.
+- `design/capture.rs`: `capture_design`, the picture of an artboard of a work folder, taken after the scan of `publish` by a chromium without network.
 - `design/chosen.rs`: `read_chosen`, the chosen artboard, also of a finished design.
 - `design/user.rs`: `user_action`, what the user does from the map (choose, unchoose, change, undo, end): no caller to check, a limit for the lock, and each action leaves an answer.
 - `design/store.rs`: symlink checks, private directory creation, the `Record` that `design.json` holds, and `commit`, the only way to change a design: new artboard files first (`0600`, synced), then one rename of `design.json`, then removal of the files that nothing names.

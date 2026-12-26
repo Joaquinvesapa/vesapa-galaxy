@@ -22,7 +22,7 @@ use std::path::{Component, Path, PathBuf};
 /// Which folders of runs a work folder may be in: the rest of the brain and of the data folder is
 /// out of bounds.
 #[derive(Clone, Copy)]
-enum Runs<'a> {
+pub(super) enum Runs<'a> {
     None,
     Of(&'a str),
     Any,
@@ -30,7 +30,7 @@ enum Runs<'a> {
 
 /// The folder that `checkout` writes into or `publish` reads, without `.`, `..` or a slash at the
 /// end: reached through no link, and outside the brain and the data folder but for `runs`.
-fn work_dir(paths: &Paths, dir: &Path, runs: Runs, verb: &str) -> Result<PathBuf> {
+pub(super) fn work_dir(paths: &Paths, dir: &Path, runs: Runs, verb: &str) -> Result<PathBuf> {
     let absolute = std::path::absolute(dir)
         .with_context(|| format!("refusing to {verb} {:?}", dir.display()))?;
     let mut at = PathBuf::new();
@@ -259,6 +259,13 @@ pub fn publish_design(
         };
         if name == ARTBOARDS_JSON {
             has_artboards_json = true;
+            continue;
+        }
+        // The pictures that `design capture` leaves beside the files are not published
+        if name
+            .strip_suffix(".png")
+            .is_some_and(|stem| validate_artboard_filename(&format!("{stem}.html")).is_ok())
+        {
             continue;
         }
         validate_artboard_filename(&name).with_context(|| {

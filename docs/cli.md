@@ -193,8 +193,8 @@ vesapa-galaxy spawn --name login-screen --repo ~/work/atlas-api --builds login-n
 | `--mode <mode>` | Permission mode, such as `accept-edits`, `auto` or `plan`. For Claude Code, `accept-edits` is translated to its own name |
 | `--base-ref <ref>` | Where the branch starts. Default: the commit that `--repo` is on, or the branch of the reviewed run |
 | `--reviews <slug>` | Makes it the verifier of that run. Not with `--role worker` or `--role sub-orchestrator`, and `--role verifier` needs it. An `agy` verifier cannot use `--on` |
-| `--design <id>` | Makes it the designer of that design, which has to be active and of the project of `--repo`. Only you or Central. Not with another `--role`, `--reviews`, `--builds` or `--on`; `--role designer` needs it |
-| `--builds <id>` | Gives the run the chosen proposal of that design to build: see [below](#designer-and-builder). The design may be finished. Not with `--reviews` or `--on`, and the run is a worker or a leader |
+| `--design <id>` | Makes it the designer of that design, which has to be active and of the project of `--repo`. Only you or Central. Not with another `--role`, `--reviews`, `--builds` or `--on`; `--role designer` needs it. Refused while the designer that the design names is running |
+| `--builds <id>` | Gives the run the chosen proposal of that design to build: see [below](#designer-and-builder). The design may be finished. The design has to be of the project of `--repo`. Not with `--reviews` or `--on`, and the run is a worker or a leader |
 | `--worktree-dir <dir>` | Another folder for the worktree. Default: `<repository>/.orq/<slug>` |
 | `--on <machine>` | Runs the terminal on another machine of `hc`. The worktree and the folder of the run are still created on this one |
 | `--no-notify` | `hc` does not write its own notices in the terminal of the parent |
@@ -247,9 +247,8 @@ With `--json`, the content of `meta.json` plus `auto_trusted`. The fields are ex
 
 ### Designer and builder
 
-With `--design`, `spawn` puts what is published in `tmp/v1` of the run, makes the run the designer (replacing a previous one), and
-adds to the first message the ID, the brief, that folder, the commands `design publish` and `design checkout` and one to capture a
-proposal, and the changes that the user asked for and no later version answers. If the spawn fails, the design is as it was.
+With `--design`, `spawn` puts what is published in `tmp/v1` of the run, makes the run the designer (replacing one that is not running any more), and
+adds to the first message the ID, the brief, that folder, the commands `design publish`, `design checkout` and `design capture`, and the changes that the user asked for and no later version answers. If the spawn fails, the design is as it was.
 
 With `--builds`, the run folder gets `design.html`, a copy of the chosen proposal, and `design.json`, which says which one and its
 size. The first message says where it is, its size and that the result has to match it. A verifier of that run (`--reviews`)
@@ -548,7 +547,7 @@ published after it.
 
 Manages private sets of 1 to 6 UI proposals (artboards) under `~/.config/vesapa-galaxy/designs/<id>/`. Nothing is written in project repositories.
 
-All subcommands accept `--hc-bin <bin>` (or `VESAPA_GALAXY_HC_BIN`) to check who is calling. `ls` and `show` are open to anyone; `checkout` and `publish` allow Central or the assigned designer run; every other `design` subcommand is for Central or the user only. See [safety.md](safety.md#who-may-touch-what).
+All subcommands accept `--hc-bin <bin>` (or `VESAPA_GALAXY_HC_BIN`) to check who is calling. `ls` and `show` are open to anyone; `checkout`, `publish` and `capture` allow Central or the assigned designer run; every other `design` subcommand is for Central or the user only. See [safety.md](safety.md#who-may-touch-what).
 
 | Subcommand | What it does |
 |---|---|
@@ -557,6 +556,7 @@ All subcommands accept `--hc-bin <bin>` (or `VESAPA_GALAXY_HC_BIN`) to check who
 | `design ls [--all] [--json]` | Lists active designs and how many answers wait; `--all` adds finished ones. A damaged design is named in a warning and left out |
 | `design show <id> [--json]` | Prints one design, its folder, its artboards and its answers |
 | `design checkout <id> <dir>` | Copies the published artboards and `artboards.json` (`file`, `title`, `width`, `height`, `tradeoff`) into an empty or new folder ([where](#design-folders)) |
+| `design capture <id> <dir> <file>` | Writes `NN-name.png` beside `<dir>/NN-name.html`, at the width and height that `<dir>/artboards.json` gives it. See [below](#design-capture) |
 | `design publish <id> <dir> [--json]` | Checks the folder ([where](#design-folders)) and replaces what changed. See rules below |
 | `design change <id> <file>... [--add] [--json]` | Opens those artboards for one change and keeps their current version as the previous one. `--add` lets the next publish that changes something add one new artboard (up to 6 total); that publish uses it up whether it adds one or not |
 | `design undo <id> <file> [--json]` | Swaps an artboard with its previous version: content, title, size and trade-off. `version` goes up |
@@ -586,9 +586,17 @@ better than one lost, so whoever reads them must accept a repeat (`#n` tells the
 designs are delivered. After printing, marking may take up to one more second. A damaged design is named in a warning, once, and the
 others go on; when every ID given is damaged, `wait` fails.
 
+### `design capture`
+
+It runs the scan of `publish` on the file and only then starts `chromium`, headless, without network, with a temporary profile
+that it deletes, for at most 30 seconds; its whole process group is ended. It opens a copy of the checked bytes, so the file
+has to be complete in itself. No option may follow its arguments (`--config-dir` and the like go before `design`). Without
+`chromium` in the `PATH` it says so; `VESAPA_GALAXY_CHROMIUM_BIN` names another program. Who may use it, and in which folders,
+is as for `checkout`. `publish` ignores the `NN-name.png` files of the folder.
+
 ### Design folders
 
-The folder given to `checkout` or `publish` cannot be reached through a symbolic link, in the folder itself or in any of its
+The folder given to `checkout`, `capture` or `publish` cannot be reached through a symbolic link, in the folder itself or in any of its
 parents, with or without a slash at the end. It cannot be inside the brain or the data folder either, except:
 
 - a run may use its own run folder, `<data>/runs/<run>/`;
@@ -601,7 +609,7 @@ It refuses without changing anything when:
 - the design does not exist, is not active, or the calling run is not its assigned designer;
 - after the first publish, a file is new (without `--add`), renamed or missing — the error names the published file to edit in place;
 - an artboard that is not in `open_for_change` differs from the published one;
-- an entry in the folder is a symbolic link, not a regular file, not `artboards.json` or `NN-name.html`, or exceeds 512 KiB; `artboards.json` lacks a required field, has fewer than 1 or more than 6 entries, or a width/height is outside `200..=4000`;
+- an entry in the folder is a symbolic link, not a regular file, not `artboards.json`, `NN-name.html` or a capture `NN-name.png` (which is ignored), or an artboard exceeds 512 KiB; `artboards.json` lacks a required field, has fewer than 1 or more than 6 entries, or a width/height is outside `200..=4000`;
 - an artboard contains `<script`, `<iframe`, `<object`, `<embed`, `<link`, `<base`, `<frame`, `<frameset`, `<portal` or `<fencedframe`, or a `<meta` with `http-equiv` before its next `>`. These are looked for in the raw text, in any case, so also inside comments, `title`, `textarea`, `style` or quotes. The name has to end there (a space or new line, `/`, `>` or the end of the file): `<linear` and `<basefont` are allowed. To show one as text, write `&lt;link`;
 - an artboard contains an `on...=` attribute, or a network reference (`http:`, `https:`, `//`) in `src`, `href`, CSS `url()` or CSS `@import` (`xmlns` attributes and URLs in plain text are allowed).
 
@@ -717,4 +725,4 @@ account = "auto"      # auto, default, or an isolated account
 
 Others that it reads: `HC_TERMINAL_ID`, set by `hc`, to know who is calling; `VESAPA_GALAXY_REAL_HOME`, set by `spawn` for isolated accounts; `CLAUDE_CONFIG_DIR`, to find the last order of Central; and `XDG_CONFIG_HOME` and `XDG_DATA_HOME`.
 
-The times of the map server, `design wait`, and external calls can be changed for tests, in milliseconds: `VESAPA_GALAXY_MAP_IDLE_MS`, `VESAPA_GALAXY_MAP_STARTUP_MS`, `VESAPA_GALAXY_MAP_DEBOUNCE_MS`, `VESAPA_GALAXY_MAP_POLL_MS`, `VESAPA_GALAXY_MAP_HEARTBEAT_MS`, `VESAPA_GALAXY_MAP_RETRY_MS`, `VESAPA_GALAXY_MAP_REQ_TIMEOUT_MS`, `VESAPA_GALAXY_MAP_SNAPSHOT_TIMEOUT_MS`, `VESAPA_GALAXY_DESIGN_WAIT_POLL_MS`, `VESAPA_GALAXY_HC_TIMEOUT_MS`, `VESAPA_GALAXY_HC_SEND_TIMEOUT_MS`, `VESAPA_GALAXY_AGY_USAGE_TIMEOUT_MS` and `VESAPA_GALAXY_HERDR_APP_TIMEOUT_MS`.
+The times of the map server, `design wait`, and external calls can be changed for tests, in milliseconds: `VESAPA_GALAXY_MAP_IDLE_MS`, `VESAPA_GALAXY_MAP_STARTUP_MS`, `VESAPA_GALAXY_MAP_DEBOUNCE_MS`, `VESAPA_GALAXY_MAP_POLL_MS`, `VESAPA_GALAXY_MAP_HEARTBEAT_MS`, `VESAPA_GALAXY_MAP_RETRY_MS`, `VESAPA_GALAXY_MAP_REQ_TIMEOUT_MS`, `VESAPA_GALAXY_MAP_SNAPSHOT_TIMEOUT_MS`, `VESAPA_GALAXY_DESIGN_WAIT_POLL_MS`, `VESAPA_GALAXY_CAPTURE_TIMEOUT_MS`, `VESAPA_GALAXY_HC_TIMEOUT_MS`, `VESAPA_GALAXY_HC_SEND_TIMEOUT_MS`, `VESAPA_GALAXY_AGY_USAGE_TIMEOUT_MS` and `VESAPA_GALAXY_HERDR_APP_TIMEOUT_MS`.
