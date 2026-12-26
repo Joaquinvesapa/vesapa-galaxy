@@ -83,6 +83,16 @@ impl Paths {
         self.config_dir.join("templates")
     }
 
+    /// Private design folders under `<config_dir>/designs/`.
+    pub fn designs_dir(&self) -> PathBuf {
+        self.config_dir.join("designs")
+    }
+
+    pub fn design_dir(&self, id: &str) -> Result<PathBuf> {
+        validate_design_id(id)?;
+        Ok(self.designs_dir().join(id))
+    }
+
     pub fn agy_accounts_dir(&self) -> PathBuf {
         self.data_dir.join("agy-accounts")
     }
@@ -164,6 +174,12 @@ pub fn validate_slug(slug: &str) -> Result<()> {
     Ok(())
 }
 
+/// Validates a design ID using the same rules as a run slug:
+/// 1..=32 characters of `[a-z0-9-_]`, starting with a lowercase letter or digit.
+pub fn validate_design_id(id: &str) -> Result<()> {
+    validate_slug(id).with_context(|| format!("invalid design id '{id}'"))
+}
+
 /// Validates an isolated `agy` account profile name.
 /// Rejects `"default"` (reserved for the system keyring account) and `"auto"` (selector keyword).
 pub fn validate_account_name(name: &str) -> Result<()> {
@@ -198,6 +214,11 @@ mod tests {
             paths.run_dir("auth_fix").unwrap(),
             PathBuf::from("/tmp/data/runs/auth_fix")
         );
+        assert_eq!(
+            paths.design_dir("login-new").unwrap(),
+            PathBuf::from("/tmp/cfg/designs/login-new")
+        );
+        assert!(paths.design_dir("../escape").is_err());
     }
 
     #[test]

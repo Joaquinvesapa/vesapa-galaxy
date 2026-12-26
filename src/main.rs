@@ -5,6 +5,7 @@ use std::process::ExitCode;
 use vesapa_galaxy::accounts;
 use vesapa_galaxy::brain::{self, BrainAddProjectArgs, BrainInitArgs, BrainStatusArgs};
 use vesapa_galaxy::central::{self, CentralArgs};
+use vesapa_galaxy::design::{self, DesignAction};
 use vesapa_galaxy::hc::HcClient;
 use vesapa_galaxy::lifecycle::{self, CloseArgs, LsArgs, ReadArgs, SendArgs, StatusArgs};
 use vesapa_galaxy::map::{self, MapArgs};
@@ -58,6 +59,20 @@ enum Commands {
     Close(CloseArgs),
     /// Open the live orchestration map window (or print state with `--json`)
     Map(Box<MapArgs>),
+    /// Manage private UI designs, artboards, and review answers
+    Design {
+        /// Path or command name for `hc` (used to check who is calling)
+        #[arg(
+            long,
+            env = "VESAPA_GALAXY_HC_BIN",
+            default_value = "hc",
+            global = true
+        )]
+        hc_bin: String,
+
+        #[command(subcommand)]
+        action: DesignAction,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -163,6 +178,7 @@ fn run() -> Result<ExitCode> {
             handle_map(&paths, *args)?;
             Ok(ExitCode::SUCCESS)
         }
+        Commands::Design { hc_bin, action } => handle_design(&paths, hc_bin, action),
     }
 }
 
@@ -275,6 +291,156 @@ fn handle_map(paths: &Paths, args: MapArgs) -> Result<()> {
         map::MapCommandOutput::Served => {}
     }
     Ok(())
+}
+
+fn handle_design(paths: &Paths, hc_bin: String, action: DesignAction) -> Result<ExitCode> {
+    let hc = HcClient::new(hc_bin);
+    match action {
+        DesignAction::New {
+            id,
+            project,
+            brief,
+            json,
+        } => {
+            let design = design::new_design(paths, &hc, &id, &project, &brief)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&design)?);
+            } else {
+                println!(
+                    "Created design '{}' for project '{}' at {}",
+                    design.id,
+                    design.project,
+                    paths.design_dir(&design.id)?.display()
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        DesignAction::Assign { id, run, json } => {
+            let design = design::assign_design(paths, &hc, &id, &run)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&design)?);
+            } else {
+                println!("Assigned designer '{}' to design '{}'", run, design.id);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        DesignAction::Ls { all, json } => {
+            let list = design::list_designs(paths, all)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&list)?);
+            } else {
+                print!("{}", design::format_designs_table(&list, all));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        DesignAction::Show { id, json } => {
+            let shown = design::show_design(paths, &id)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&shown)?);
+            } else {
+                print!("{}", design::format_design_show(&shown));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        DesignAction::Checkout { id, dir } => {
+            let result = design::checkout_design(paths, &hc, &id, &dir)?;
+            println!(
+                "Checked out {} artboard(s) of design '{}' to {}",
+                result.artboards,
+                result.id,
+                result.dir.display()
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        DesignAction::Publish { id, dir, json } => {
+            let result = design::publish_design(paths, &hc, &id, &dir)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            } else if result.changed.is_empty() && result.added.is_empty() {
+                println!("No changes to publish for design '{}'", result.id);
+            } else {
+                print!("{}", design::format_publish_result(&result));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        DesignAction::Change {
+            id,
+            files,
+            add,
+            json,
+        } => {
+            let design = design::change_design(paths, &hc, &id, &files, add)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&design)?);
+            } else {
+                print!("{}", design::format_change_result(&design, &files, add));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        DesignAction::Undo { id, file, json } => {
+            let design = design::undo_design(paths, &hc, &id, &file)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&design)?);
+            } else {
+                println!(
+                    "Restored previous version of '{}' in design '{}'",
+                    file, design.id
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        DesignAction::Choose {
+            id,
+            file,
+            none,
+            json,
+        } => {
+            let target = if none { None } else { file.as_deref() };
+            let entry = design::choose_design(paths, &hc, &id, target)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&entry)?);
+            } else if let Some(chosen) = entry.file.as_deref() {
+                println!(
+                    "Chose '{}' for design '{}' (answer #{})",
+                    chosen, id, entry.n
+                );
+            } else {
+                println!("Cleared choice for design '{}' (answer #{})", id, entry.n);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        DesignAction::Wait { ids, timeout, json } => {
+            match design::wait_designs(paths, &hc, &ids, timeout)? {
+                Some(batches) => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&batches)?);
+                    } else {
+                        print!("{}", design::format_wait_batches(&batches));
+                    }
+                    Ok(ExitCode::SUCCESS)
+                }
+                None => Ok(ExitCode::from(3)),
+            }
+        }
+        DesignAction::Done { id, json } => {
+            let design = design::done_design(paths, &hc, &id)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&design)?);
+            } else {
+                println!("Marked design '{}' as done", design.id);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        DesignAction::Open { id, json } => {
+            let design = design::open_design(paths, &hc, &id)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&design)?);
+            } else {
+                println!("Reopened design '{}'", design.id);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+    }
 }
 
 fn handle_spawn(paths: &Paths, args: SpawnArgs) -> Result<()> {

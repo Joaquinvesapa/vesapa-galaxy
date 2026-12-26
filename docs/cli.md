@@ -16,6 +16,7 @@ The examples use invented names. In the JSON outputs, the paths are shortened: `
 | [`send`](#send) | Sends a message to a run |
 | [`close`](#close) | Ends a run and cleans up |
 | [`map`](#map) | Opens the live map |
+| [`design`](#design) | Manages private UI designs, artboards and review answers |
 | [`accounts`](#accounts) | Manages `agy` accounts: `add`, `list`, `usage`, `remove` |
 
 Also here: [options for every command](#options-for-every-command), [config.toml](#configtoml) and
@@ -30,7 +31,7 @@ Also here: [options for every command](#options-for-every-command), [config.toml
 | `-h`, `--help` | Help |
 | `-V`, `--version` | Version. Only without a command |
 
-The commands end with code 0 if they went well and 1 if there was an error, which is printed as `Error: ...`. Wrong options end with code 2.
+The commands end with code 0 if they went well and 1 if there was an error, which is printed as `Error: ...`. Wrong options end with code 2. `design wait` ends with code 3 when `--timeout` runs out without unread answers.
 
 When a run calls these commands from its own terminal, some are limited. See [safety.md](safety.md#who-may-touch-what).
 
@@ -500,6 +501,48 @@ vesapa-galaxy map --json        # prints the state once, without a server
 - `planet` and `alias` are `null` until the map has been opened and has given them names.
 - `closed` has the last 48 hours. The page shows only those of today.
 
+## design
+
+Manages private sets of 1 to 6 UI proposals (artboards) under `~/.config/vesapa-galaxy/designs/<id>/`. Nothing is written in project repositories.
+
+All subcommands accept `--hc-bin <bin>` (or `VESAPA_GALAXY_HC_BIN`) to check who is calling. `ls` and `show` are open to anyone; `checkout` and `publish` allow Central or the assigned designer run; every other `design` subcommand is for Central or the user only. See [safety.md](safety.md#who-may-touch-what).
+
+| Subcommand | What it does |
+|---|---|
+| `design new <id> --project <P> --brief <TEXT> [--json]` | Creates an active, empty design. The ID uses run-slug rules and must be unique, also among finished designs. `<P>` is the name of the project's `learnings/<repo>.md` file, or the folder name of its repository when it has none |
+| `design assign <id> <run> [--json]` | Sets `<run>` as the assigned designer (replacing any previous one) |
+| `design ls [--all] [--json]` | Lists active designs and how many answers wait; `--all` adds finished ones |
+| `design show <id> [--json]` | Prints one design, its folder, its artboards and its answers |
+| `design checkout <id> <dir>` | Copies the published artboards and `artboards.json` (`file`, `title`, `width`, `height`, `tradeoff`) into an empty or new folder |
+| `design publish <id> <dir> [--json]` | Checks the folder and replaces what changed. See rules below |
+| `design change <id> <file>... [--add] [--json]` | Opens those artboards for one change and keeps their current files in `.previous/`. `--add` lets the next publish add one new artboard (up to 6 total) |
+| `design undo <id> <file> [--json]` | Swaps an artboard with its saved file in `.previous/` |
+| `design choose <id> <file> [--json]` / `design choose <id> --none [--json]` | Chooses an artboard or clears the choice, recording an entry in `feedback.jsonl` |
+| `design wait [<id>...] [--timeout <SECONDS>] [--json]` | Waits until there are unread answers, prints them (indenting lines after the first) and marks them as read. With no ID, watches any active design. Exits 0 with answers, 3 on timeout |
+| `design done <id> [--json]` / `design open <id> [--json]` | Marks a design as finished or active again without deleting any files |
+
+```sh
+vesapa-galaxy design new login-new --project atlas-api --brief "Three login layouts"
+vesapa-galaxy design assign login-new login-designer
+vesapa-galaxy design publish login-new ./work-dir
+vesapa-galaxy design choose login-new 02-compact.html
+vesapa-galaxy design wait login-new --timeout 30
+vesapa-galaxy design change login-new 02-compact.html
+vesapa-galaxy design undo login-new 02-compact.html
+vesapa-galaxy design done login-new
+vesapa-galaxy design open login-new
+```
+
+**What `design publish` checks.** It refuses without changing anything when:
+
+- the design does not exist, is not active, or the calling run is not its assigned designer;
+- after the first publish, a file is new (without `--add`), renamed or missing — the error names the published file to edit in place;
+- an artboard that is not in `open_for_change` differs from the published one;
+- an entry in the folder is a symbolic link, not a regular file, not `artboards.json` or `NN-name.html`, or exceeds 512 KiB; `artboards.json` lacks a required field, has fewer than 1 or more than 6 entries, or a width/height is outside `200..=4000`;
+- an artboard contains `<script`, `<iframe`, `<object`, `<embed`, `<link`, `<base`, `<meta http-equiv`, an `on...=` attribute, or a network reference (`http:`, `https:`, `//`) in `src`, `href`, CSS `url()` or CSS `@import` (`xmlns` attributes and URLs in plain text are allowed).
+
+When `publish` succeeds, changed artboards increment `version`, update `changed_at`, and leave `open_for_change`. If the chosen artboard changed, `chosen` becomes `null`. Publishing identical files changes nothing and says so.
+
 ## accounts
 
 Antigravity (`agy`) keeps one login for each user. These commands create more, each one isolated in its own folder. How it works is in
@@ -610,4 +653,4 @@ account = "auto"      # auto, default, or an isolated account
 
 Others that it reads: `HC_TERMINAL_ID`, set by `hc`, to know who is calling; `VESAPA_GALAXY_REAL_HOME`, set by `spawn` for isolated accounts; `CLAUDE_CONFIG_DIR`, to find the last order of Central; and `XDG_CONFIG_HOME` and `XDG_DATA_HOME`.
 
-The times of the map server and external calls can be changed for tests, in milliseconds: `VESAPA_GALAXY_MAP_IDLE_MS`, `VESAPA_GALAXY_MAP_STARTUP_MS`, `VESAPA_GALAXY_MAP_DEBOUNCE_MS`, `VESAPA_GALAXY_MAP_POLL_MS`, `VESAPA_GALAXY_MAP_HEARTBEAT_MS`, `VESAPA_GALAXY_MAP_RETRY_MS`, `VESAPA_GALAXY_MAP_REQ_TIMEOUT_MS`, `VESAPA_GALAXY_MAP_SNAPSHOT_TIMEOUT_MS`, `VESAPA_GALAXY_HC_TIMEOUT_MS`, `VESAPA_GALAXY_HC_SEND_TIMEOUT_MS`, `VESAPA_GALAXY_AGY_USAGE_TIMEOUT_MS` and `VESAPA_GALAXY_HERDR_APP_TIMEOUT_MS`.
+The times of the map server, `design wait`, and external calls can be changed for tests, in milliseconds: `VESAPA_GALAXY_MAP_IDLE_MS`, `VESAPA_GALAXY_MAP_STARTUP_MS`, `VESAPA_GALAXY_MAP_DEBOUNCE_MS`, `VESAPA_GALAXY_MAP_POLL_MS`, `VESAPA_GALAXY_MAP_HEARTBEAT_MS`, `VESAPA_GALAXY_MAP_RETRY_MS`, `VESAPA_GALAXY_MAP_REQ_TIMEOUT_MS`, `VESAPA_GALAXY_MAP_SNAPSHOT_TIMEOUT_MS`, `VESAPA_GALAXY_DESIGN_WAIT_POLL_MS`, `VESAPA_GALAXY_HC_TIMEOUT_MS`, `VESAPA_GALAXY_HC_SEND_TIMEOUT_MS`, `VESAPA_GALAXY_AGY_USAGE_TIMEOUT_MS` and `VESAPA_GALAXY_HERDR_APP_TIMEOUT_MS`.

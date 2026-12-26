@@ -218,6 +218,30 @@ impl RunLock {
     }
 }
 
+/// Exclusive lock for one design, stored as `<data_dir>/locks/design.<id>.lock`.
+/// Run slugs cannot contain `.`, so this never collides with a run lock.
+pub(crate) struct DesignLock {
+    _file: File,
+}
+
+impl DesignLock {
+    pub(crate) fn wait_exclusive(paths: &Paths, id: &str) -> Result<Self> {
+        validate_slug(id).with_context(|| format!("invalid design id '{id}'"))?;
+        fs::create_dir_all(&paths.data_dir).with_context(|| {
+            format!(
+                "failed to create data directory {}",
+                paths.data_dir.display()
+            )
+        })?;
+        ensure_private_dir(&paths.locks_dir())?;
+        let path = paths.locks_dir().join(format!("design.{id}.lock"));
+        let file = open_lock_file(&path)?;
+        file.lock()
+            .with_context(|| format!("failed to lock {}", path.display()))?;
+        Ok(Self { _file: file })
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Runs on disk and in `hc`
 
@@ -822,6 +846,40 @@ pub(crate) fn check_access(
                     Access::Act => "the runs it spawned (and theirs)",
                 }
             );
+        }
+    }
+    Ok(())
+}
+
+/// Refuses when a run calls a Central-only command.
+pub(crate) fn require_central(hc: &HcClient, verb: &str) -> Result<()> {
+    if let Caller::Run(run) = resolve_caller(hc)? {
+        bail!(
+            "refusing to {verb}: this terminal is the run '{}', and only Central or the user may run this command",
+            run.slug
+        );
+    }
+    Ok(())
+}
+
+/// Checks that the resolved caller is Central/user or the run assigned as the design's designer.
+pub(crate) fn check_designer_or_central(
+    caller: &Caller,
+    verb: &str,
+    design_id: &str,
+    designer: Option<&str>,
+) -> Result<()> {
+    if let Caller::Run(run) = caller {
+        match designer {
+            Some(assigned) if assigned == run.slug => {}
+            Some(assigned) => bail!(
+                "refusing to {verb} design '{design_id}': this terminal is the run '{}', but its assigned designer is '{assigned}'",
+                run.slug
+            ),
+            None => bail!(
+                "refusing to {verb} design '{design_id}': this terminal is the run '{}', and design '{design_id}' has no assigned designer",
+                run.slug
+            ),
         }
     }
     Ok(())
