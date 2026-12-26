@@ -440,7 +440,8 @@ point or a label. `proposals` says what it found: `proposed`, `none` (the sectio
 
 ## map
 
-Opens the live map, or brings its window to the front. Its drawings are in [map.md](map.md).
+Opens the live map, or brings its window to the front. Its drawings, and the view of the [designs](#design) that are active, are
+in [map.md](map.md).
 
 ```sh
 vesapa-galaxy map
@@ -496,6 +497,28 @@ vesapa-galaxy map --json        # prints the state once, without a server
 }
 ```
 
+`designs` has one entry for each active design, and `broken_designs` the ones that cannot be read (`id`, `error`), which are also
+warned about on stderr:
+
+```json
+"designs": [
+  {
+    "id": "login-new", "project": "atlas-api", "brief": "Three login layouts", "chosen": null,
+    "designer": { "run": "login-designer", "live": true },
+    "artboards": [
+      { "file": "01-split.html", "title": "Split", "width": 1280, "height": 800, "tradeoff": "Shows more",
+        "version": 2, "has_previous": true, "is_open": false }
+    ],
+    "requests": [
+      { "n": 2, "file": "01-split.html", "text": "Tighter", "x": 42.0, "y": 45.2, "done": true }
+    ]
+  }
+]
+```
+
+`designer` is `null` without one, and `live` says whether its terminal is open. A request is `done` when its artboard was
+published after it.
+
 - `state` of a worker is `working`, `needs`, `error`, `review` or `stopped`. What each one means is in [map.md](map.md#the-state).
 - `ask` says what it needs, in the words of the agent: `permission`, `question`, `auth`, or something else.
 - `planet` and `alias` are `null` until the map has been opened and has given them names.
@@ -518,7 +541,7 @@ All subcommands accept `--hc-bin <bin>` (or `VESAPA_GALAXY_HC_BIN`) to check who
 | `design change <id> <file>... [--add] [--json]` | Opens those artboards for one change and keeps their current files in `.previous/`. `--add` lets the next publish add one new artboard (up to 6 total) |
 | `design undo <id> <file> [--json]` | Swaps an artboard with its saved file in `.previous/` |
 | `design choose <id> <file> [--json]` / `design choose <id> --none [--json]` | Chooses an artboard or clears the choice, recording an entry in `feedback.jsonl` |
-| `design wait [<id>...] [--timeout <SECONDS>] [--json]` | Waits until there are unread answers, prints them (indenting lines after the first) and marks them as read. With no ID, watches any active design. Exits 0 with answers, 3 on timeout |
+| `design wait [<id>...] [--timeout <SECONDS>] [--json]` | Waits until there are unread answers, prints them (indenting lines after the first) and marks them as read. With no ID, watches any active design, and the ones ended from the map that still have unread answers. Exits 0 with answers, 3 on timeout |
 | `design done <id> [--json]` / `design open <id> [--json]` | Marks a design as finished or active again without deleting any files |
 
 ```sh

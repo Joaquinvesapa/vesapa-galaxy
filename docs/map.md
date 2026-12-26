@@ -9,6 +9,7 @@ The texts of the map are in Spanish. They are translated here the first time the
 
 - [The visual language](#the-visual-language)
 - [Using it](#using-it)
+- [Designs](#designs)
 - [From hc to the window](#from-hc-to-the-window)
 - [The Rust side](#the-rust-side)
 - [The page](#the-page)
@@ -116,6 +117,42 @@ The map changes with the window:
 
 If the system asks for less motion (`prefers-reduced-motion`), nothing is animated, and each state appears in its place.
 
+## Designs
+
+While a [design](cli.md#design) is active, the map shows it, and only then:
+
+- Under the name of its planet, a mark with the ID of the design. It has a dot while nothing is chosen. A project with an
+  active design has a planet, also without workers.
+- In the header, the button *Designer*, with how many designs wait for a choice.
+
+Both lead to the view of the designs, which covers the window. There is one tab for each active design, of any project, and each
+one remembers its camera and what is selected. It opens on the first proposal, fitted.
+
+| You do | It does |
+|---|---|
+| Drag from anywhere, turn the wheel, slide two fingers, or use the arrows | Moves the board |
+| `ctrl` + wheel, or a pinch | Zooms where the pointer is |
+| `+`, `-`, `0` | Zoom in, out, and real size |
+| `1`, `2`, or a double click | Fits all the proposals, or the selected one |
+| `Esc` | Leaves the point you were about to mark, or goes back to the map |
+
+In the side panel you choose a proposal (*Elegir esta*) or take the choice back, ask for a change (*Pedir un cambio*), with or
+without a point marked on the drawing, see the version before the last change beside the new one (*Ver antes*), undo it
+(*Deshacer cambio*), and end the design (*Terminar este diseño*). Each of these leaves an answer for Central, which reads it
+with `design wait`. Asking for a change does not edit anything: Central opens the artboard for the designer.
+
+The panel says where a request is, from what the store and `hc` say: it arrived, the designer is on it (the artboard is open for
+change), it is done (the artboard was published after it), or there is no designer.
+
+When a proposal changes, only that one is loaded again, in its place. The camera, what you were writing and the focus stay, and
+the proposal is marked as just changed. The map underneath is not drawn while the view is open, but its state goes on: if a
+worker needs you, the header of the view says so, with a way back.
+
+The address keeps the design (`?design=<id>`), so a reload stays there. An ID that is unknown or has ended shows the map and
+says so. A design that cannot be read is left out, and the map says which one.
+
+The artboards are HTML written by an agent. How they are kept away from the rest is in [safety.md](safety.md#the-map-server).
+
 ## From hc to the window
 
 ```mermaid
@@ -126,6 +163,7 @@ flowchart LR
     snapshot["hc events<br/>first line"] --> collect
     runs["runs and their reports"] --> collect
     brain["learnings files of the brain"] --> collect
+    designs["active designs<br/>in designs.rs"] --> collect
     claude["last order<br/>in order.rs"] --> collect
     collect --> names["planets and moons<br/>in names.rs"]
     names --> same{"Is it<br/>different?"}
@@ -138,7 +176,8 @@ flowchart LR
 A line of `hc events` does not refresh at once: the server waits until `hc` has been quiet for 250 ms (2 seconds at most), so a
 burst of changes gives one refresh. A refresh reads only what changed since the one before: each `meta.json`, whether each
 report has text and Central's last order are kept with the dates and size of their file. The report of a closed run is never
-read, and a report is read only up to its first character that is not blank.
+read, and a report is read only up to its first character that is not blank. A design is read again when something was
+written in its folder.
 
 The page always receives a **complete state**, never a difference. It compares it with the one before. So a lost message does not matter: the next one
 has everything.
@@ -225,14 +264,16 @@ wakes it, and otherwise it looks around once per second. On other systems it loo
 | `GET /` and its files | The page, which is inside the binary |
 | `GET /events` | The stream of events: `state` with the whole state, and `source` when `hc` stops or comes back |
 | `POST /open` | Opens the terminal of a worker. The body is `{"slug":"login-flow"}` and nothing else |
+| `GET /design/<id>/<file>` | One artboard of an active design; `/design/<id>/previous/<file>`, the version before the last change |
+| `POST /design` | What the user does to a design: `{"id","action"}` with `action` `choose` (+ `file`), `unchoose`, `change` (+ `text`, and optionally `file`, `x`, `y`), `undo` (+ `file`) or `end` |
 
 **It is protected**, although it only listens on `127.0.0.1`, because any page in your browser can try to reach a local port:
 
 - A random token of 256 bits for each start, in a file that only you can read. Everything except the first request needs the cookie, which is `HttpOnly` and `SameSite=Strict`. Its name carries the port, so two servers on two ports never overwrite each other's.
 - The `Host` header must be `127.0.0.1` or `localhost` with the right port. This stops pages that point their own domain to your computer.
-- Opening a terminal also needs the right `Origin` and JSON content.
-- The content policy of the page allows only its own scripts and connections.
-- Limits: 8 KiB of headers, 4 KiB of body, 5 seconds for the whole request, 32 connections and 16 streams.
+- Opening a terminal and `POST /design` also need the right `Origin` and JSON content.
+- The content policy of the page allows only its own scripts, connections and frames. An artboard gets another, stricter one.
+- Limits: 8 KiB of headers, 4 KiB of body (12 KiB for `POST /design`), 5 seconds for the whole request, 32 connections and 16 streams.
 - The page sends a name and the server looks for the terminal in its own state. It never accepts an address from the page.
 
 **It survives `hc` failing.** If `hc events` ends, it tries again, waiting a bit longer each time, up to 15 seconds. The page says *Sin datos de hc por ahora* (no data from
@@ -265,11 +306,13 @@ and has buttons to make things happen.
 | `shared/galaxy.js` | The engine: state, texts, panel, list, events and the loop that moves everything | Yes |
 | `shared/layout.js` | Where each thing goes | No |
 | `shared/motion.js` | What changed, the routes of the ships, and who is on the way | No |
+| `shared/designs.js`, `designs.css` | The view of the designs | Yes |
+| `shared/board.js` | The board of a design: places, camera, and what is loaded again | No |
 | `shared/paint.js` | Planets, flames, sparks and flashes on canvas | Only the canvas it is given |
 | `shared/data.js` | Invented data for the demo. The server does not serve it | |
 | `shared/tokens.css`, `planets.css`, `galaxy.css` | Colors, palettes of the planets and style | |
 
-`layout.js` and `motion.js` only receive data and return data, so they are tested with Node, without a browser.
+`layout.js`, `motion.js` and `board.js` only receive data and return data, so they are tested with Node, without a browser.
 
 ### From data to text
 
@@ -339,7 +382,7 @@ Some decisions:
 
 - The Rust side: tests in each file and in `tests/map.rs`, with a stand-in for `hc` and real connections to the server.
 - The page without a browser: `node --test web/map/galaxy.test.mjs`. Escaping of texts, states, errands, smoothness of the routes, and that no moon is ever lost or repeated.
-- The page in a browser: `node web/map/check.mjs` opens it in Chromium, in 8 window sizes with 143 cases each, and looks for texts or bodies that overlap, and for errors.
+- The page in a browser: `node web/map/check.mjs` opens it in Chromium, in 8 window sizes with 149 cases each, and looks for texts or bodies that overlap, and for errors.
 
 How to run them is in [development.md](development.md#checks).
 
@@ -350,5 +393,6 @@ How to run them is in [development.md](development.md#checks).
 - Workers on other machines do not appear.
 - Metadata from before `parent_run`, or a run without metadata, links a worker to its leader only through the terminals of `hc`. If the terminal of the leader is gone, that worker hangs from the planet.
 - The output of `herdr-app` has no limit on the disk, in a file that nobody can see, until it ends: 5 seconds at most for each action, but a process that it leaves behind can go on for longer.
+- Artboards run no scripts, so they cannot be clicked through: they are pictures made of HTML and CSS.
 - The fonts are not included. If IBM Plex is not installed, the page uses the ones of the system.
-- It can open terminals, but not send messages or close workers. That is on purpose.
+- It can open terminals and record what you decide about a design, but not send messages or close workers. That is on purpose.
