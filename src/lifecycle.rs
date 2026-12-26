@@ -1,3 +1,4 @@
+use crate::brain;
 use crate::guard::{
     self, Access, RunLock, RunTree, Tie, check_access, get_terminal, load_run_meta, open_no_follow,
     run_terminal, set_aside_command,
@@ -675,6 +676,7 @@ pub fn close_run(paths: &Paths, hc: &HcClient, args: &CloseArgs) -> Result<Close
     check_access(paths, hc, &args.slug, "close", Access::Act)?;
     let _lock = RunLock::wait_exclusive(paths, &args.slug)?;
     check_access(paths, hc, &args.slug, "close", Access::Act)?;
+    brain::warn_old_projects(paths);
     let run_dir = paths.run_dir(&args.slug)?;
     let meta_file = run_dir.join("meta.json");
     let mut meta = load_run_meta(paths, &run_dir).with_context(|| {

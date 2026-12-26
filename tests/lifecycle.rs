@@ -1858,3 +1858,28 @@ fn test_ls_status_and_read_no_longer_name_a_learnings_file() {
     let out = env.run(&["read", "plain", "--learnings"]);
     assert!(!out.status.success());
 }
+
+#[test]
+fn test_close_says_the_old_projects_folder_is_not_read() {
+    let env = LifecycleTestEnv::new();
+    env.spawn_claude("kid", "worker", "Count the ships");
+    let projects = env.config_dir.join("projects");
+    fs::create_dir_all(&projects).unwrap();
+    fs::write(projects.join("demo-repo.md"), "old\n").unwrap();
+
+    let out = env.run(&["close", "kid"]);
+    assert!(out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr
+            .lines()
+            .filter(|l| l.contains(projects.to_str().unwrap()) && l.contains("not read"))
+            .count(),
+        1,
+        "{stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(projects.join("demo-repo.md")).unwrap(),
+        "old\n"
+    );
+}
