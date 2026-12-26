@@ -1,6 +1,7 @@
 pub mod accounts;
 pub mod brain;
 pub mod central;
+pub mod design;
 mod guard;
 pub mod hc;
 pub mod lifecycle;

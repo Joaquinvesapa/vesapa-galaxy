@@ -11,6 +11,7 @@ fn test_cli_help_lists_v2_subcommands() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     for cmd in [
         "accounts", "brain", "central", "spawn", "ls", "status", "read", "send", "close", "map",
+        "design",
     ] {
         assert!(
             stdout.contains(cmd),
@@ -108,6 +109,29 @@ fn test_cli_lifecycle_subcommands_help_list_expected_options() {
             &["--repo", "--force", "--json"],
         ),
         (&["brain", "status", "--help"], &["--json"]),
+        (
+            &["design", "--help"],
+            &[
+                "new", "assign", "ls", "show", "checkout", "publish", "change", "undo", "choose",
+                "wait", "done", "open",
+            ],
+        ),
+        (
+            &["design", "new", "--help"],
+            &["--project", "--brief", "--json", "--hc-bin"],
+        ),
+        (
+            &["design", "change", "--help"],
+            &["--add", "--json", "--hc-bin"],
+        ),
+        (
+            &["design", "choose", "--help"],
+            &["--none", "--json", "--hc-bin"],
+        ),
+        (
+            &["design", "wait", "--help"],
+            &["--timeout", "--json", "--hc-bin"],
+        ),
         (
             &["central", "--help"],
             &[

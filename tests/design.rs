@@ -1,0 +1,1561 @@
+//! End-to-end tests for `vesapa-galaxy design ...` and the public feedback API.
+
+use serde_json::{Value, json};
+use std::fs;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+use tempfile::TempDir;
+use vesapa_galaxy::design::{FeedbackKind, FeedbackPoint, record_feedback};
+use vesapa_galaxy::paths::Paths;
+
+/// Minimal stub `hc` answering `hc get <id>` from `$STUB_DIR/terms/<id>.json`.
+const STUB_HC: &str = r#"#!/usr/bin/env node
+const fs = require('fs');
+const dir = process.env.STUB_DIR;
+const [sub, ...args] = process.argv.slice(2);
+const at = (f) => `${dir}/${f}`;
+if (sub === 'get') {
+  const target = args.find((a) => !a.startsWith('-'));
+  const file = at(`terms/${target}.json`);
+  if (!fs.existsSync(file)) {
+    process.stderr.write(JSON.stringify({ error: { kind: 'not_found', message: `no terminal "${target}"` } }) + '\n');
+    process.exit(3);
+  }
+  const t = JSON.parse(fs.readFileSync(file, 'utf8'));
+  console.log(JSON.stringify({ ...t, name: t.name || null, parent: t.parent || null, status: t.status || null }));
+} else {
+  process.exit(2);
+}
+"#;
+
+struct TestEnv {
+    root: TempDir,
+    config_dir: PathBuf,
+    data_dir: PathBuf,
+    hc_bin: PathBuf,
+    stub_dir: PathBuf,
+}
+
+fn shared_stub_hc_bin() -> PathBuf {
+    static BIN: std::sync::OnceLock<(TempDir, PathBuf)> = std::sync::OnceLock::new();
+    let (_, path) = BIN.get_or_init(|| {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("hc");
+        fs::write(&path, STUB_HC).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        (dir, path)
+    });
+    path.clone()
+}
+
+impl TestEnv {
+    fn new() -> Self {
+        let root = TempDir::new().unwrap();
+        let base = fs::canonicalize(root.path()).unwrap();
+        let config_dir = base.join("config");
+        let data_dir = base.join("data");
+        let stub_dir = base.join("stub");
+        fs::create_dir_all(&config_dir).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(stub_dir.join("terms")).unwrap();
+
+        let hc_bin = shared_stub_hc_bin();
+
+        Self {
+            root,
+            config_dir,
+            data_dir,
+            hc_bin,
+            stub_dir,
+        }
+    }
+
+    fn paths(&self) -> Paths {
+        Paths::resolve(
+            Some(self.config_dir.clone()),
+            Some(self.data_dir.clone()),
+            Some(self.root.path().to_path_buf()),
+        )
+        .unwrap()
+    }
+
+    fn register_run_terminal(&self, address: &str, slug: &str, role: &str) {
+        let term = json!({
+            "address": address,
+            "name": slug,
+            "state": "live",
+            "parent": null,
+            "created_ms": 1000,
+            "labels": {
+                "galaxy": "1",
+                "slug": slug,
+                "role": role
+            }
+        });
+        fs::write(
+            self.stub_dir.join("terms").join(format!("{address}.json")),
+            serde_json::to_string(&term).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn cmd(&self, args: &[&str], hc_terminal_id: Option<&str>) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_vesapa-galaxy"));
+        cmd.arg("--config-dir")
+            .arg(&self.config_dir)
+            .arg("--data-dir")
+            .arg(&self.data_dir)
+            .args(args)
+            .env("VESAPA_GALAXY_HC_BIN", &self.hc_bin)
+            .env("STUB_DIR", &self.stub_dir)
+            .env("VESAPA_GALAXY_DESIGN_WAIT_POLL_MS", "25")
+            .env_remove("HC_TERMINAL_ID");
+        if let Some(tid) = hc_terminal_id {
+            cmd.env("HC_TERMINAL_ID", tid);
+        }
+        cmd
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.cmd(args, None).output().expect("run vesapa-galaxy")
+    }
+
+    fn run_as(&self, hc_terminal_id: &str, args: &[&str]) -> Output {
+        self.cmd(args, Some(hc_terminal_id))
+            .output()
+            .expect("run vesapa-galaxy as terminal")
+    }
+
+    fn run_ok(&self, args: &[&str]) -> String {
+        let out = self.run(args);
+        assert!(
+            out.status.success(),
+            "expected success for {args:?}, got {:?}\nstdout: {}\nstderr: {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    fn run_err(&self, args: &[&str]) -> String {
+        let out = self.run(args);
+        assert!(
+            !out.status.success(),
+            "expected failure for {args:?}, got exit 0\nstdout: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        String::from_utf8(out.stderr).unwrap()
+    }
+
+    fn run_as_ok(&self, hc_terminal_id: &str, args: &[&str]) -> String {
+        let out = self.run_as(hc_terminal_id, args);
+        assert!(
+            out.status.success(),
+            "expected success for {args:?} as {hc_terminal_id}, got {:?}\nstdout: {}\nstderr: {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    fn run_as_err(&self, hc_terminal_id: &str, args: &[&str]) -> String {
+        let out = self.run_as(hc_terminal_id, args);
+        assert!(
+            !out.status.success(),
+            "expected failure for {args:?} as {hc_terminal_id}, got exit 0\nstdout: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        String::from_utf8(out.stderr).unwrap()
+    }
+}
+
+fn write_valid_work_dir(dir: &Path, items: &[(&str, &str, u32, u32, &str, &str)]) {
+    fs::create_dir_all(dir).unwrap();
+    let mut meta = Vec::new();
+    for (file, title, width, height, tradeoff, html) in items {
+        fs::write(dir.join(file), html).unwrap();
+        meta.push(json!({
+            "file": file,
+            "title": title,
+            "width": width,
+            "height": height,
+            "tradeoff": tradeoff,
+        }));
+    }
+    fs::write(
+        dir.join("artboards.json"),
+        serde_json::to_string_pretty(&meta).unwrap(),
+    )
+    .unwrap();
+}
+
+fn sample_three(dir: &Path) {
+    write_valid_work_dir(
+        dir,
+        &[
+            (
+                "01-split.html",
+                "Split layout",
+                1280,
+                800,
+                "Balanced form and preview",
+                "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{color:#eee;}</style></head><body><h1>Split</h1><svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\"></svg><p>Docs at https://example.com</p></body></html>",
+            ),
+            (
+                "02-compact.html",
+                "Compact card",
+                1024,
+                768,
+                "Fits narrow screens with less padding",
+                "<!doctype html><html><body><h1>Compact v1</h1><a href=\"#top\">Top</a></body></html>",
+            ),
+            (
+                "03-minimal.html",
+                "Minimal focus",
+                1440,
+                900,
+                "Fewest controls, hides extra info",
+                "<!doctype html><html><body><h1>Minimal</h1><img src=\"data:image/png;base64,AAAA\"></body></html>",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn test_full_lifecycle_all_commands_and_permissions() {
+    let env = TestEnv::new();
+    env.register_run_terminal("t10", "designer-a", "worker");
+    env.register_run_terminal("t11", "designer-b", "worker");
+
+    // new
+    let created: Value = serde_json::from_str(&env.run_ok(&[
+        "design",
+        "new",
+        "login-new",
+        "--project",
+        "atlas-api",
+        "--brief",
+        "Three login screen options",
+        "--json",
+    ]))
+    .unwrap();
+    assert_eq!(created["id"], "login-new");
+    assert_eq!(created["project"], "atlas-api");
+    assert_eq!(created["active"], true);
+    assert_eq!(created["designer"], Value::Null);
+    assert_eq!(created["chosen"], Value::Null);
+    assert_eq!(created["seen"], 0);
+    assert_eq!(created["artboards"].as_array().unwrap().len(), 0);
+
+    // private permissions 0700 / 0600
+    let designs_dir = env.config_dir.join("designs");
+    let store_dir = designs_dir.join("login-new");
+    assert_eq!(
+        fs::metadata(&designs_dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::metadata(&store_dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::metadata(store_dir.join("design.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+
+    // duplicate ID refused (active)
+    let dup = env.run_err(&[
+        "design",
+        "new",
+        "login-new",
+        "--project",
+        "atlas-api",
+        "--brief",
+        "Duplicate",
+    ]);
+    assert!(dup.contains("already exists"), "{dup}");
+
+    // assign and reassign
+    env.run_ok(&["design", "assign", "login-new", "designer-a"]);
+    let assigned: Value = serde_json::from_str(&env.run_ok(&[
+        "design",
+        "assign",
+        "login-new",
+        "designer-b",
+        "--json",
+    ]))
+    .unwrap();
+    assert_eq!(assigned["designer"], "designer-b");
+
+    // publish 3 artboards as the assigned designer
+    let work = env.root.path().join("work1");
+    sample_three(&work);
+    let pub1: Value = serde_json::from_str(&env.run_as_ok(
+        "t11",
+        &[
+            "design",
+            "publish",
+            "login-new",
+            work.to_str().unwrap(),
+            "--json",
+        ],
+    ))
+    .unwrap();
+    assert_eq!(pub1["added"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        fs::metadata(store_dir.join("01-split.html"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+
+    // publishing the same again changes nothing and says so
+    let noop_txt = env.run_as_ok(
+        "t11",
+        &["design", "publish", "login-new", work.to_str().unwrap()],
+    );
+    assert!(
+        noop_txt.to_lowercase().contains("no changes"),
+        "expected noop message, got: {noop_txt}"
+    );
+
+    // checkout to a new folder as designer
+    let co_dir = env.root.path().join("checked-out");
+    env.run_as_ok(
+        "t11",
+        &["design", "checkout", "login-new", co_dir.to_str().unwrap()],
+    );
+    assert!(co_dir.join("artboards.json").is_file());
+    assert!(co_dir.join("02-compact.html").is_file());
+
+    // checkout refuses non-empty folder
+    let err_nonempty = env.run_err(&["design", "checkout", "login-new", co_dir.to_str().unwrap()]);
+    assert!(
+        err_nonempty.to_lowercase().contains("empty"),
+        "{err_nonempty}"
+    );
+
+    // choose and unchoose
+    env.run_ok(&["design", "choose", "login-new", "02-compact.html"]);
+    let shown: Value =
+        serde_json::from_str(&env.run_ok(&["design", "show", "login-new", "--json"])).unwrap();
+    assert_eq!(shown["design"]["chosen"], "02-compact.html");
+    assert_eq!(shown["waiting"], 1);
+    assert_eq!(shown["answers"].as_array().unwrap().len(), 1);
+    assert_eq!(shown["answers"][0]["kind"], "choose");
+    assert_eq!(shown["answers"][0]["file"], "02-compact.html");
+
+    // ls shows waiting count
+    let ls_active: Value = serde_json::from_str(&env.run_ok(&["design", "ls", "--json"])).unwrap();
+    assert_eq!(ls_active.as_array().unwrap().len(), 1);
+    assert_eq!(ls_active[0]["waiting"], 1);
+
+    // wait prints unread answer and marks read
+    let wait_out: Value = serde_json::from_str(&env.run_ok(&[
+        "design",
+        "wait",
+        "login-new",
+        "--timeout",
+        "2",
+        "--json",
+    ]))
+    .unwrap();
+    assert_eq!(wait_out[0]["id"], "login-new");
+    assert_eq!(wait_out[0]["answers"].as_array().unwrap().len(), 1);
+    assert_eq!(wait_out[0]["answers"][0]["n"], 1);
+
+    let shown_after_wait: Value =
+        serde_json::from_str(&env.run_ok(&["design", "show", "login-new", "--json"])).unwrap();
+    assert_eq!(shown_after_wait["design"]["seen"], 1);
+    assert_eq!(shown_after_wait["waiting"], 0);
+
+    // change second artboard -> snapshots .previous/, opens for change
+    env.run_ok(&["design", "change", "login-new", "02-compact.html"]);
+    assert!(store_dir.join(".previous/02-compact.html").is_file());
+    assert_eq!(
+        fs::metadata(store_dir.join(".previous"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+
+    // edit 02-compact.html in place and publish -> version 2, leaves open_for_change, clears chosen!
+    fs::write(
+        co_dir.join("02-compact.html"),
+        "<!doctype html><html><body><h1>Compact v2</h1></body></html>",
+    )
+    .unwrap();
+    env.run_as_ok(
+        "t11",
+        &["design", "publish", "login-new", co_dir.to_str().unwrap()],
+    );
+
+    let shown_v2: Value =
+        serde_json::from_str(&env.run_ok(&["design", "show", "login-new", "--json"])).unwrap();
+    assert_eq!(shown_v2["design"]["chosen"], Value::Null);
+    assert_eq!(
+        shown_v2["design"]["open_for_change"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(shown_v2["design"]["artboards"][1]["version"], 2);
+    assert_eq!(shown_v2["design"]["artboards"][0]["version"], 1);
+
+    // undo swaps back to v1, and second undo swaps back to v2
+    env.run_ok(&["design", "undo", "login-new", "02-compact.html"]);
+    assert!(
+        fs::read_to_string(store_dir.join("02-compact.html"))
+            .unwrap()
+            .contains("Compact v1")
+    );
+    assert!(
+        fs::read_to_string(store_dir.join(".previous/02-compact.html"))
+            .unwrap()
+            .contains("Compact v2")
+    );
+    env.run_ok(&["design", "undo", "login-new", "02-compact.html"]);
+    assert!(
+        fs::read_to_string(store_dir.join("02-compact.html"))
+            .unwrap()
+            .contains("Compact v2")
+    );
+
+    // choose --none clears chosen and records unchoose
+    env.run_ok(&["design", "choose", "login-new", "01-split.html"]);
+    env.run_ok(&["design", "choose", "login-new", "--none"]);
+    let shown_none: Value =
+        serde_json::from_str(&env.run_ok(&["design", "show", "login-new", "--json"])).unwrap();
+    assert_eq!(shown_none["design"]["chosen"], Value::Null);
+    assert_eq!(
+        shown_none["answers"].as_array().unwrap().last().unwrap()["kind"],
+        "unchoose"
+    );
+
+    // change --add allows exactly one new artboard
+    env.run_ok(&["design", "change", "login-new", "--add"]);
+    fs::write(
+        co_dir.join("04-dense.html"),
+        "<!doctype html><html><body><h1>Dense</h1></body></html>",
+    )
+    .unwrap();
+    let mut ab_json: Vec<Value> =
+        serde_json::from_str(&fs::read_to_string(co_dir.join("artboards.json")).unwrap()).unwrap();
+    ab_json.push(json!({
+        "file": "04-dense.html",
+        "title": "Dense table",
+        "width": 1280,
+        "height": 800,
+        "tradeoff": "High information density"
+    }));
+    fs::write(
+        co_dir.join("artboards.json"),
+        serde_json::to_string_pretty(&ab_json).unwrap(),
+    )
+    .unwrap();
+    env.run_as_ok(
+        "t11",
+        &["design", "publish", "login-new", co_dir.to_str().unwrap()],
+    );
+    let shown_4: Value =
+        serde_json::from_str(&env.run_ok(&["design", "show", "login-new", "--json"])).unwrap();
+    assert_eq!(shown_4["design"]["artboards"].as_array().unwrap().len(), 4);
+
+    // done hides from ls, keeps files, blocks new with same ID, blocks publish
+    env.run_ok(&["design", "done", "login-new"]);
+    let ls_empty: Value = serde_json::from_str(&env.run_ok(&["design", "ls", "--json"])).unwrap();
+    assert_eq!(ls_empty.as_array().unwrap().len(), 0);
+    let ls_all: Value =
+        serde_json::from_str(&env.run_ok(&["design", "ls", "--all", "--json"])).unwrap();
+    assert_eq!(ls_all.as_array().unwrap().len(), 1);
+    assert_eq!(ls_all[0]["active"], false);
+    assert!(store_dir.join("01-split.html").is_file());
+
+    let dup_ended = env.run_err(&[
+        "design",
+        "new",
+        "login-new",
+        "--project",
+        "paper-trail",
+        "--brief",
+        "Reuse ended id",
+    ]);
+    assert!(dup_ended.contains("already exists"), "{dup_ended}");
+
+    let pub_inactive = env.run_err(&["design", "publish", "login-new", co_dir.to_str().unwrap()]);
+    assert!(
+        pub_inactive.to_lowercase().contains("not active"),
+        "{pub_inactive}"
+    );
+
+    // open reactivates
+    env.run_ok(&["design", "open", "login-new"]);
+    let ls_reopened: Value =
+        serde_json::from_str(&env.run_ok(&["design", "ls", "--json"])).unwrap();
+    assert_eq!(ls_reopened.as_array().unwrap().len(), 1);
+    assert_eq!(ls_reopened[0]["active"], true);
+}
+
+#[test]
+fn test_publish_refusals_names_edit_in_place_and_limits() {
+    let env = TestEnv::new();
+    env.run_ok(&[
+        "design",
+        "new",
+        "login-new",
+        "--project",
+        "atlas-api",
+        "--brief",
+        "Test refusals",
+    ]);
+
+    let work = env.root.path().join("work");
+    sample_three(&work);
+
+    // 1. nonexistent design
+    let err_missing_design = env.run_err(&["design", "publish", "no-such", work.to_str().unwrap()]);
+    assert!(
+        err_missing_design.contains("no-such"),
+        "{err_missing_design}"
+    );
+
+    // Publish initial 3
+    env.run_ok(&["design", "publish", "login-new", work.to_str().unwrap()]);
+
+    // 3. Changing an artboard NOT in open_for_change is refused
+    fs::write(
+        work.join("01-split.html"),
+        "<!doctype html><html><body><h1>Edited without permission</h1></body></html>",
+    )
+    .unwrap();
+    let err_closed = env.run_err(&["design", "publish", "login-new", work.to_str().unwrap()]);
+    assert!(err_closed.contains("01-split.html"), "{err_closed}");
+    assert!(err_closed.to_lowercase().contains("open"), "{err_closed}");
+
+    // Restore 01-split.html, open 02-compact.html for change
+    sample_three(&work);
+    env.run_ok(&["design", "change", "login-new", "02-compact.html"]);
+
+    // 2a. New file added instead of editing 02-compact.html -> refused, names 02-compact.html!
+    let extra_dir = env.root.path().join("extra");
+    sample_three(&extra_dir);
+    fs::write(
+        extra_dir.join("04-compact-v2.html"),
+        "<!doctype html><html><body><h1>Compact v2</h1></body></html>",
+    )
+    .unwrap();
+    let mut ab: Vec<Value> =
+        serde_json::from_str(&fs::read_to_string(extra_dir.join("artboards.json")).unwrap())
+            .unwrap();
+    ab.push(json!({
+        "file": "04-compact-v2.html",
+        "title": "Compact v2",
+        "width": 1024,
+        "height": 768,
+        "tradeoff": "extra"
+    }));
+    fs::write(
+        extra_dir.join("artboards.json"),
+        serde_json::to_string_pretty(&ab).unwrap(),
+    )
+    .unwrap();
+    let err_new = env.run_err(&[
+        "design",
+        "publish",
+        "login-new",
+        extra_dir.to_str().unwrap(),
+    ]);
+    assert!(err_new.contains("04-compact-v2.html"), "{err_new}");
+    assert!(
+        err_new.contains("02-compact.html"),
+        "error should name the open file to edit in place: {err_new}"
+    );
+
+    // 2b. Renamed file (02-compact.html replaced by 02-compact-v2.html) -> refused, names 02-compact.html
+    let renamed_dir = env.root.path().join("renamed");
+    write_valid_work_dir(
+        &renamed_dir,
+        &[
+            (
+                "01-split.html",
+                "Split layout",
+                1280,
+                800,
+                "t",
+                "<html><body>1</body></html>",
+            ),
+            (
+                "02-compact-v2.html",
+                "Compact v2",
+                1024,
+                768,
+                "t",
+                "<html><body>2</body></html>",
+            ),
+            (
+                "03-minimal.html",
+                "Minimal focus",
+                1440,
+                900,
+                "t",
+                "<html><body>3</body></html>",
+            ),
+        ],
+    );
+    let err_rename = env.run_err(&[
+        "design",
+        "publish",
+        "login-new",
+        renamed_dir.to_str().unwrap(),
+    ]);
+    assert!(err_rename.contains("02-compact.html"), "{err_rename}");
+    assert!(err_rename.contains("02-compact-v2.html"), "{err_rename}");
+
+    // 2c. Missing file -> refused, names missing file
+    let missing_dir = env.root.path().join("missing");
+    write_valid_work_dir(
+        &missing_dir,
+        &[
+            (
+                "01-split.html",
+                "Split layout",
+                1280,
+                800,
+                "t",
+                "<html><body>1</body></html>",
+            ),
+            (
+                "03-minimal.html",
+                "Minimal focus",
+                1440,
+                900,
+                "t",
+                "<html><body>3</body></html>",
+            ),
+        ],
+    );
+    let err_miss = env.run_err(&[
+        "design",
+        "publish",
+        "login-new",
+        missing_dir.to_str().unwrap(),
+    ]);
+    assert!(err_miss.contains("02-compact.html"), "{err_miss}");
+
+    // 4. Folder/file/metadata checks on a fresh design
+    env.run_ok(&[
+        "design",
+        "new",
+        "check-four",
+        "--project",
+        "paper-trail",
+        "--brief",
+        "Check rule 4",
+    ]);
+
+    // 4a. Non-regular file (subdirectory inside publish folder)
+    let subdir_case = env.root.path().join("subdir-case");
+    sample_three(&subdir_case);
+    fs::create_dir(subdir_case.join("nested")).unwrap();
+    let err = env.run_err(&[
+        "design",
+        "publish",
+        "check-four",
+        subdir_case.to_str().unwrap(),
+    ]);
+    assert!(err.contains("nested"), "{err}");
+
+    // 4b. Bad filename
+    let badname = env.root.path().join("badname");
+    sample_three(&badname);
+    fs::write(badname.join("notes.html"), "<html></html>").unwrap();
+    let err = env.run_err(&["design", "publish", "check-four", badname.to_str().unwrap()]);
+    assert!(err.contains("notes.html"), "{err}");
+
+    // 4c. Over 512 KiB
+    let huge = env.root.path().join("huge");
+    let big_body = "a".repeat(512 * 1024 + 10);
+    write_valid_work_dir(
+        &huge,
+        &[("01-big.html", "Big", 800, 600, "too big", &big_body)],
+    );
+    let err = env.run_err(&["design", "publish", "check-four", huge.to_str().unwrap()]);
+    assert!(
+        err.contains("512") || err.contains("size") || err.contains("KiB"),
+        "{err}"
+    );
+
+    // 4d. artboards.json missing field
+    let badmeta = env.root.path().join("badmeta");
+    fs::create_dir_all(&badmeta).unwrap();
+    fs::write(badmeta.join("01-one.html"), "<html><body>ok</body></html>").unwrap();
+    fs::write(
+        badmeta.join("artboards.json"),
+        r#"[{"file":"01-one.html","title":"One","width":800,"height":600}]"#,
+    )
+    .unwrap();
+    let err = env.run_err(&["design", "publish", "check-four", badmeta.to_str().unwrap()]);
+    assert!(
+        err.contains("tradeoff") || err.contains("artboards.json"),
+        "{err}"
+    );
+
+    // 4e. width/height out of 200..=4000
+    for (w, h) in [(199, 600), (4001, 600), (800, 199), (800, 4001)] {
+        let badsize = env.root.path().join(format!("size-{w}-{h}"));
+        write_valid_work_dir(
+            &badsize,
+            &[(
+                "01-one.html",
+                "One",
+                w,
+                h,
+                "t",
+                "<html><body>ok</body></html>",
+            )],
+        );
+        let err = env.run_err(&["design", "publish", "check-four", badsize.to_str().unwrap()]);
+        assert!(err.contains("200") && err.contains("4000"), "{err}");
+    }
+
+    // 4f. More than 6 artboards refused
+    let seven = env.root.path().join("seven");
+    write_valid_work_dir(
+        &seven,
+        &[
+            ("01-a.html", "A", 800, 600, "t", "<html>1</html>"),
+            ("02-b.html", "B", 800, 600, "t", "<html>2</html>"),
+            ("03-c.html", "C", 800, 600, "t", "<html>3</html>"),
+            ("04-d.html", "D", 800, 600, "t", "<html>4</html>"),
+            ("05-e.html", "E", 800, 600, "t", "<html>5</html>"),
+            ("06-f.html", "F", 800, 600, "t", "<html>6</html>"),
+            ("07-g.html", "G", 800, 600, "t", "<html>7</html>"),
+        ],
+    );
+    let err = env.run_err(&["design", "publish", "check-four", seven.to_str().unwrap()]);
+    assert!(err.contains("6"), "{err}");
+}
+
+#[test]
+fn test_publish_refuses_unsafe_html_and_allows_xmlns_and_text_links() {
+    let env = TestEnv::new();
+    env.run_ok(&[
+        "design",
+        "new",
+        "html-safety",
+        "--project",
+        "atlas-api",
+        "--brief",
+        "HTML check",
+    ]);
+
+    let bad_cases: &[(&str, &str)] = &[
+        (
+            "script",
+            "<html><body><script>alert(1)</script></body></html>",
+        ),
+        (
+            "SCRIPT_upper",
+            "<html><body><SCRIPT src=\"x\"></SCRIPT></body></html>",
+        ),
+        (
+            "iframe",
+            "<html><body><iframe src=\"data:text/html,hi\"></iframe></body></html>",
+        ),
+        (
+            "object",
+            "<html><body><object data=\"x\"></object></body></html>",
+        ),
+        ("embed", "<html><body><embed src=\"x\"></body></html>"),
+        (
+            "link",
+            "<html><head><link rel=\"preconnect\" href=\"https://evil.test\"></head></html>",
+        ),
+        ("base", "<html><head><base href=\"/\"></head></html>"),
+        (
+            "meta_http_equiv",
+            "<html><head><meta http-equiv=\"refresh\" content=\"0\"></head></html>",
+        ),
+        (
+            "onclick",
+            "<html><body><button onclick=\"doBad()\">Hi</button></body></html>",
+        ),
+        (
+            "onerror_upper",
+            "<html><body><img ONERROR='bad()' src=\"data:image/png;base64,AA\"></body></html>",
+        ),
+        (
+            "src_https",
+            "<html><body><img src=\"https://evil.test/a.png\"></body></html>",
+        ),
+        (
+            "src_proto_rel",
+            "<html><body><img src=\"//evil.test/a.png\"></body></html>",
+        ),
+        (
+            "href_http",
+            "<html><body><a href=\"http://evil.test\">go</a></body></html>",
+        ),
+        (
+            "style_url_https",
+            "<html><head><style>.a{background:url('https://evil.test/b.png')}</style></head></html>",
+        ),
+        (
+            "inline_style_url",
+            "<html><body><div style=\"background:url(//evil.test/b.png)\"></div></body></html>",
+        ),
+        (
+            "css_import_str",
+            "<html><head><style>@import \"https://evil.test/a.css\";</style></head></html>",
+        ),
+        (
+            "css_import_url",
+            "<html><head><style>@import url(http://evil.test/a.css);</style></head></html>",
+        ),
+    ];
+
+    for (label, html) in bad_cases {
+        let dir = env.root.path().join(format!("bad-{label}"));
+        write_valid_work_dir(&dir, &[("01-test.html", "Test", 800, 600, "t", html)]);
+        let err = env.run_err(&["design", "publish", "html-safety", dir.to_str().unwrap()]);
+        assert!(!err.is_empty(), "expected refusal for {label}");
+    }
+
+    // Valid HTML with xmlns, links in plain text, data URI, and meta charset passes!
+    let good_dir = env.root.path().join("good-html");
+    write_valid_work_dir(
+        &good_dir,
+        &[(
+            "01-good.html",
+            "Good",
+            800,
+            600,
+            "clean",
+            r##"<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width">
+  <style>
+    /* reference note: https://example.com */
+    .icon { background: url("data:image/svg+xml,<svg/>"); }
+    .grad { fill: url(#mygrad); }
+  </style>
+</head>
+<body>
+  <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 10 10"></svg>
+  <p>Read more at https://example.com or http://example.org // note</p>
+  <a href="#section-1">Jump</a>
+  <img src="data:image/png;base64,iVBORw0KGgo=" alt="ok">
+</body>
+</html>"##,
+        )],
+    );
+    env.run_ok(&[
+        "design",
+        "publish",
+        "html-safety",
+        good_dir.to_str().unwrap(),
+    ]);
+}
+
+#[test]
+fn test_caller_guards_run_vs_designer_vs_central() {
+    let env = TestEnv::new();
+    env.register_run_terminal("t10", "designer-a", "worker");
+    env.register_run_terminal("t11", "other-run", "worker");
+
+    // A run cannot run Central-only commands
+    let err_new = env.run_as_err(
+        "t10",
+        &[
+            "design",
+            "new",
+            "login-new",
+            "--project",
+            "atlas-api",
+            "--brief",
+            "nope",
+        ],
+    );
+    assert!(err_new.contains("designer-a"), "{err_new}");
+
+    // Central creates it
+    env.run_ok(&[
+        "design",
+        "new",
+        "login-new",
+        "--project",
+        "atlas-api",
+        "--brief",
+        "ok",
+    ]);
+
+    let work = env.root.path().join("work");
+    sample_three(&work);
+
+    // No designer assigned yet -> run cannot publish or checkout
+    let err_unassigned = env.run_as_err(
+        "t10",
+        &["design", "publish", "login-new", work.to_str().unwrap()],
+    );
+    assert!(err_unassigned.contains("designer"), "{err_unassigned}");
+
+    // Assign designer-a
+    env.run_ok(&["design", "assign", "login-new", "designer-a"]);
+
+    // Wrong run (other-run) cannot publish or checkout
+    let err_wrong_pub = env.run_as_err(
+        "t11",
+        &["design", "publish", "login-new", work.to_str().unwrap()],
+    );
+    assert!(err_wrong_pub.contains("other-run"), "{err_wrong_pub}");
+    assert!(err_wrong_pub.contains("designer-a"), "{err_wrong_pub}");
+
+    let co_other = env.root.path().join("co-other");
+    let err_wrong_co = env.run_as_err(
+        "t11",
+        &[
+            "design",
+            "checkout",
+            "login-new",
+            co_other.to_str().unwrap(),
+        ],
+    );
+    assert!(err_wrong_co.contains("other-run"), "{err_wrong_co}");
+
+    // Assigned designer CAN publish and checkout, and ANYONE can ls and show
+    env.run_as_ok(
+        "t10",
+        &["design", "publish", "login-new", work.to_str().unwrap()],
+    );
+    let co_ok = env.root.path().join("co-ok");
+    env.run_as_ok(
+        "t10",
+        &["design", "checkout", "login-new", co_ok.to_str().unwrap()],
+    );
+    env.run_as_ok("t11", &["design", "ls"]);
+    env.run_as_ok("t11", &["design", "show", "login-new"]);
+
+    // Even the assigned designer CANNOT run Central-only commands
+    for args in [
+        &["design", "assign", "login-new", "other-run"][..],
+        &["design", "change", "login-new", "01-split.html"][..],
+        &["design", "undo", "login-new", "01-split.html"][..],
+        &["design", "choose", "login-new", "01-split.html"][..],
+        &["design", "wait", "login-new", "--timeout", "1"][..],
+        &["design", "done", "login-new"][..],
+        &["design", "open", "login-new"][..],
+    ] {
+        let err = env.run_as_err("t10", args);
+        assert!(err.contains("designer-a"), "for {args:?}: {err}");
+    }
+
+    // Unknown HC_TERMINAL_ID -> refused (no benefit of the doubt)
+    let err_unknown_tid = env.run_as_err(
+        "t999",
+        &["design", "publish", "login-new", work.to_str().unwrap()],
+    );
+    assert!(err_unknown_tid.contains("t999"), "{err_unknown_tid}");
+}
+
+#[test]
+fn test_symlinks_and_path_traversal_refused() {
+    let env = TestEnv::new();
+    env.run_ok(&[
+        "design",
+        "new",
+        "login-new",
+        "--project",
+        "atlas-api",
+        "--brief",
+        "Symlinks and traversal",
+    ]);
+
+    // ../ in ID, project, artboard filename, and record_feedback
+    assert!(
+        env.run_err(&[
+            "design",
+            "new",
+            "../escape",
+            "--project",
+            "atlas-api",
+            "--brief",
+            "bad"
+        ])
+        .contains("invalid")
+    );
+    assert!(
+        env.run_err(&[
+            "design",
+            "new",
+            "ok-id",
+            "--project",
+            "../atlas",
+            "--brief",
+            "bad"
+        ])
+        .to_lowercase()
+        .contains("project")
+    );
+
+    let trav_dir = env.root.path().join("trav");
+    fs::create_dir_all(&trav_dir).unwrap();
+    fs::write(
+        trav_dir.join("artboards.json"),
+        r#"[{"file":"../01-a.html","title":"Bad","width":800,"height":600,"tradeoff":"t"}]"#,
+    )
+    .unwrap();
+    let err_trav = env.run_err(&["design", "publish", "login-new", trav_dir.to_str().unwrap()]);
+    assert!(!err_trav.is_empty());
+
+    // Symlink in publish folder (artboard is a symlink)
+    let link_work = env.root.path().join("link-work");
+    sample_three(&link_work);
+    let outside = env.root.path().join("outside.html");
+    fs::write(&outside, "<html><body>outside</body></html>").unwrap();
+    fs::remove_file(link_work.join("01-split.html")).unwrap();
+    symlink(&outside, link_work.join("01-split.html")).unwrap();
+    let err_link_file = env.run_err(&[
+        "design",
+        "publish",
+        "login-new",
+        link_work.to_str().unwrap(),
+    ]);
+    assert!(
+        err_link_file.to_lowercase().contains("symlink")
+            || err_link_file.to_lowercase().contains("link"),
+        "{err_link_file}"
+    );
+
+    // Symlink as publish folder itself
+    let real_work = env.root.path().join("real-work");
+    sample_three(&real_work);
+    let sym_dir = env.root.path().join("sym-work");
+    symlink(&real_work, &sym_dir).unwrap();
+    let err_link_dir = env.run_err(&["design", "publish", "login-new", sym_dir.to_str().unwrap()]);
+    assert!(
+        err_link_dir.to_lowercase().contains("symlink")
+            || err_link_dir.to_lowercase().contains("link"),
+        "{err_link_dir}"
+    );
+
+    // Publish clean files first so store exists with artboards
+    env.run_ok(&[
+        "design",
+        "publish",
+        "login-new",
+        real_work.to_str().unwrap(),
+    ]);
+    env.run_ok(&["design", "change", "login-new", "01-split.html"]);
+
+    // Symlink in checkout target
+    let target_dir = env.root.path().join("real-empty");
+    fs::create_dir(&target_dir).unwrap();
+    let sym_target = env.root.path().join("sym-empty");
+    symlink(&target_dir, &sym_target).unwrap();
+    let err_co_sym = env.run_err(&[
+        "design",
+        "checkout",
+        "login-new",
+        sym_target.to_str().unwrap(),
+    ]);
+    assert!(
+        err_co_sym.to_lowercase().contains("symlink"),
+        "{err_co_sym}"
+    );
+
+    // Symlink in the store: design.json replaced by symlink
+    let store_dir = env.config_dir.join("designs/login-new");
+    let moved_json = env.root.path().join("moved-design.json");
+    fs::rename(store_dir.join("design.json"), &moved_json).unwrap();
+    symlink(&moved_json, store_dir.join("design.json")).unwrap();
+    let err_store_json = env.run_err(&["design", "show", "login-new"]);
+    assert!(
+        err_store_json.to_lowercase().contains("symlink"),
+        "{err_store_json}"
+    );
+    fs::remove_file(store_dir.join("design.json")).unwrap();
+    fs::rename(&moved_json, store_dir.join("design.json")).unwrap();
+
+    // Symlink in the store: artboard replaced by symlink
+    let moved_ab = env.root.path().join("moved-01.html");
+    fs::rename(store_dir.join("01-split.html"), &moved_ab).unwrap();
+    symlink(&moved_ab, store_dir.join("01-split.html")).unwrap();
+    let err_store_ab = env.run_err(&[
+        "design",
+        "publish",
+        "login-new",
+        real_work.to_str().unwrap(),
+    ]);
+    assert!(
+        err_store_ab.to_lowercase().contains("symlink"),
+        "{err_store_ab}"
+    );
+    fs::remove_file(store_dir.join("01-split.html")).unwrap();
+    fs::rename(&moved_ab, store_dir.join("01-split.html")).unwrap();
+
+    // Symlink in the store: designs/<id> itself is a symlink
+    let moved_store = env.root.path().join("moved-store");
+    fs::rename(&store_dir, &moved_store).unwrap();
+    symlink(&moved_store, &store_dir).unwrap();
+    let err_store_dir = env.run_err(&["design", "ls"]);
+    assert!(
+        err_store_dir.to_lowercase().contains("symlink"),
+        "{err_store_dir}"
+    );
+}
+
+#[test]
+fn test_wait_before_after_two_in_a_row_any_active_and_timeout() {
+    let env = TestEnv::new();
+    env.run_ok(&[
+        "design",
+        "new",
+        "login-new",
+        "--project",
+        "atlas-api",
+        "--brief",
+        "Wait tests",
+    ]);
+    let work = env.root.path().join("work");
+    sample_three(&work);
+    env.run_ok(&["design", "publish", "login-new", work.to_str().unwrap()]);
+
+    // Timeout returns exit code 3
+    let start = Instant::now();
+    let timeout_out = env.run(&["design", "wait", "login-new", "--timeout", "0.15"]);
+    assert_eq!(timeout_out.status.code(), Some(3));
+    assert!(start.elapsed() >= Duration::from_millis(100));
+
+    // 1. Wait starts AFTER answer already arrived
+    env.run_ok(&["design", "choose", "login-new", "01-split.html"]);
+    let after: Value = serde_json::from_str(&env.run_ok(&[
+        "design",
+        "wait",
+        "login-new",
+        "--timeout",
+        "2",
+        "--json",
+    ]))
+    .unwrap();
+    assert_eq!(after[0]["answers"].as_array().unwrap().len(), 1);
+    assert_eq!(after[0]["answers"][0]["n"], 1);
+
+    // 2. Wait is ALREADY waiting when answer arrives (with no ID = any active design)
+    let child = env
+        .cmd(&["design", "wait", "--timeout", "5", "--json"], None)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    thread::sleep(Duration::from_millis(120));
+    let paths = env.paths();
+    record_feedback(
+        &paths,
+        "login-new",
+        FeedbackKind::Change,
+        Some("02-compact.html"),
+        "Make the header tighter",
+        Some(FeedbackPoint { x: 42.5, y: 18.0 }),
+    )
+    .unwrap();
+
+    let live_out = child.wait_with_output().unwrap();
+    assert!(
+        live_out.status.success(),
+        "wait failed: {}",
+        String::from_utf8_lossy(&live_out.stderr)
+    );
+    let live: Value = serde_json::from_slice(&live_out.stdout).unwrap();
+    assert_eq!(live[0]["id"], "login-new");
+    assert_eq!(live[0]["answers"].as_array().unwrap().len(), 1);
+    assert_eq!(live[0]["answers"][0]["n"], 2);
+    assert_eq!(live[0]["answers"][0]["text"], "Make the header tighter");
+    assert_eq!(live[0]["answers"][0]["x"], 42.5);
+    assert_eq!(live[0]["answers"][0]["y"], 18.0);
+
+    // 3. Two answers in a row: both printed and marked read, then next wait times out
+    record_feedback(
+        &paths,
+        "login-new",
+        FeedbackKind::Change,
+        Some("02-compact.html"),
+        "First comment",
+        None,
+    )
+    .unwrap();
+    record_feedback(
+        &paths,
+        "login-new",
+        FeedbackKind::Choose,
+        Some("03-minimal.html"),
+        "Actually prefer minimal",
+        None,
+    )
+    .unwrap();
+
+    let two: Value = serde_json::from_str(&env.run_ok(&[
+        "design",
+        "wait",
+        "login-new",
+        "--timeout",
+        "2",
+        "--json",
+    ]))
+    .unwrap();
+    let answers = two[0]["answers"].as_array().unwrap();
+    assert_eq!(answers.len(), 2);
+    assert_eq!(answers[0]["n"], 3);
+    assert_eq!(answers[0]["text"], "First comment");
+    assert_eq!(answers[1]["n"], 4);
+    assert_eq!(answers[1]["kind"], "choose");
+    assert_eq!(answers[1]["file"], "03-minimal.html");
+
+    // Nothing left unread now
+    let empty_wait = env.run(&["design", "wait", "login-new", "--timeout", "0.1"]);
+    assert_eq!(empty_wait.status.code(), Some(3));
+
+    // 4. Two answers sequentially across two waits: neither lost nor duplicated
+    record_feedback(
+        &paths,
+        "login-new",
+        FeedbackKind::Change,
+        Some("01-split.html"),
+        "Sequential one",
+        None,
+    )
+    .unwrap();
+    let seq1: Value = serde_json::from_str(&env.run_ok(&[
+        "design",
+        "wait",
+        "login-new",
+        "--timeout",
+        "2",
+        "--json",
+    ]))
+    .unwrap();
+    assert_eq!(seq1[0]["answers"].as_array().unwrap().len(), 1);
+    assert_eq!(seq1[0]["answers"][0]["n"], 5);
+
+    record_feedback(
+        &paths,
+        "login-new",
+        FeedbackKind::Change,
+        Some("01-split.html"),
+        "Sequential two",
+        None,
+    )
+    .unwrap();
+    let seq2: Value = serde_json::from_str(&env.run_ok(&[
+        "design",
+        "wait",
+        "login-new",
+        "--timeout",
+        "2",
+        "--json",
+    ]))
+    .unwrap();
+    assert_eq!(seq2[0]["answers"].as_array().unwrap().len(), 1);
+    assert_eq!(seq2[0]["answers"][0]["n"], 6);
+}
+
+#[test]
+fn test_record_feedback_public_api_validation() {
+    let env = TestEnv::new();
+    env.run_ok(&[
+        "design",
+        "new",
+        "login-new",
+        "--project",
+        "atlas-api",
+        "--brief",
+        "Feedback validation",
+    ]);
+    let work = env.root.path().join("work");
+    sample_three(&work);
+    env.run_ok(&["design", "publish", "login-new", work.to_str().unwrap()]);
+
+    let paths = env.paths();
+
+    // Unknown ID
+    assert!(
+        record_feedback(
+            &paths,
+            "missing-id",
+            FeedbackKind::Choose,
+            Some("01-split.html"),
+            "",
+            None
+        )
+        .is_err()
+    );
+
+    // Traversal in ID or file
+    assert!(
+        record_feedback(
+            &paths,
+            "../bad",
+            FeedbackKind::Choose,
+            Some("01-split.html"),
+            "",
+            None
+        )
+        .is_err()
+    );
+    assert!(
+        record_feedback(
+            &paths,
+            "login-new",
+            FeedbackKind::Change,
+            Some("../01-split.html"),
+            "nope",
+            None
+        )
+        .is_err()
+    );
+
+    // Unknown file
+    assert!(
+        record_feedback(
+            &paths,
+            "login-new",
+            FeedbackKind::Choose,
+            Some("99-unknown.html"),
+            "",
+            None
+        )
+        .is_err()
+    );
+
+    // Text over 2000 characters
+    let too_long = "x".repeat(2001);
+    assert!(
+        record_feedback(
+            &paths,
+            "login-new",
+            FeedbackKind::Change,
+            Some("01-split.html"),
+            &too_long,
+            None
+        )
+        .is_err()
+    );
+
+    // Exactly 2000 characters is allowed
+    let exact_2000 = "x".repeat(2000);
+    let ok_2000 = record_feedback(
+        &paths,
+        "login-new",
+        FeedbackKind::Change,
+        Some("01-split.html"),
+        &exact_2000,
+        Some(FeedbackPoint { x: 0.0, y: 100.0 }),
+    )
+    .unwrap();
+    assert_eq!(ok_2000.n, 1);
+    assert_eq!(ok_2000.x, Some(0.0));
+    assert_eq!(ok_2000.y, Some(100.0));
+
+    // Control characters rejected
+    for bad_text in [
+        "hello\x00world",
+        "ansi\x1b[31mred",
+        "line1\nline2",
+        "tab\there",
+    ] {
+        assert!(
+            record_feedback(
+                &paths,
+                "login-new",
+                FeedbackKind::Change,
+                Some("01-split.html"),
+                bad_text,
+                None
+            )
+            .is_err(),
+            "expected control char rejection for {bad_text:?}"
+        );
+    }
+
+    // Out-of-range or non-finite point rejected
+    for (x, y) in [
+        (-0.1, 50.0),
+        (50.0, 100.1),
+        (f64::NAN, 10.0),
+        (10.0, f64::INFINITY),
+    ] {
+        assert!(
+            record_feedback(
+                &paths,
+                "login-new",
+                FeedbackKind::Change,
+                Some("01-split.html"),
+                "pin",
+                Some(FeedbackPoint { x, y })
+            )
+            .is_err(),
+            "expected point rejection for ({x}, {y})"
+        );
+    }
+
+    // Done feedback works without file
+    let done_fb = record_feedback(
+        &paths,
+        "login-new",
+        FeedbackKind::Done,
+        None,
+        "All set",
+        None,
+    )
+    .unwrap();
+    assert_eq!(done_fb.kind, FeedbackKind::Done);
+    assert_eq!(done_fb.file, None);
+}
+
+#[test]
+fn test_two_concurrent_publishes_serialize_cleanly() {
+    let env = TestEnv::new();
+    env.run_ok(&[
+        "design",
+        "new",
+        "race-test",
+        "--project",
+        "atlas-api",
+        "--brief",
+        "Concurrent publish test",
+    ]);
+    let base = env.root.path().join("base");
+    sample_three(&base);
+    env.run_ok(&["design", "publish", "race-test", base.to_str().unwrap()]);
+    env.run_ok(&["design", "change", "race-test", "02-compact.html"]);
+
+    let dir_a = env.root.path().join("pub-a");
+    let dir_b = env.root.path().join("pub-b");
+    sample_three(&dir_a);
+    sample_three(&dir_b);
+    fs::write(
+        dir_a.join("02-compact.html"),
+        "<!doctype html><html><body><h1>Version A</h1></body></html>",
+    )
+    .unwrap();
+    fs::write(
+        dir_b.join("02-compact.html"),
+        "<!doctype html><html><body><h1>Version B</h1></body></html>",
+    )
+    .unwrap();
+
+    let c1 = env
+        .cmd(
+            &["design", "publish", "race-test", dir_a.to_str().unwrap()],
+            None,
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let c2 = env
+        .cmd(
+            &["design", "publish", "race-test", dir_b.to_str().unwrap()],
+            None,
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let o1 = c1.wait_with_output().unwrap();
+    let o2 = c2.wait_with_output().unwrap();
+
+    // Exactly one wins the single open change slot; the second waits on the lock,
+    // sees 02-compact.html is no longer open_for_change, and refuses cleanly.
+    assert_ne!(
+        o1.status.success(),
+        o2.status.success(),
+        "expected exactly one winner:\n1: {:?} {}\n2: {:?} {}",
+        o1.status.code(),
+        String::from_utf8_lossy(&o1.stderr),
+        o2.status.code(),
+        String::from_utf8_lossy(&o2.stderr),
+    );
+
+    // Store is valid JSON with version 2 and consistent content
+    let shown: Value =
+        serde_json::from_str(&env.run_ok(&["design", "show", "race-test", "--json"])).unwrap();
+    assert_eq!(shown["design"]["artboards"][1]["version"], 2);
+    assert_eq!(
+        shown["design"]["open_for_change"].as_array().unwrap().len(),
+        0
+    );
+    let content =
+        fs::read_to_string(env.config_dir.join("designs/race-test/02-compact.html")).unwrap();
+    assert!(
+        content.contains("Version A") || content.contains("Version B"),
+        "{content}"
+    );
+}
+
+#[test]
+fn test_add_limits_chosen_preservation_and_undo_without_previous() {
+    let env = TestEnv::new();
+    env.run_ok(&[
+        "design",
+        "new",
+        "edge-cases",
+        "--project",
+        "paper-trail",
+        "--brief",
+        "Edge cases",
+    ]);
+    let work = env.root.path().join("work");
+    sample_three(&work);
+    env.run_ok(&["design", "publish", "edge-cases", work.to_str().unwrap()]);
+
+    // undo without .previous/ refuses
+    let err_undo = env.run_err(&["design", "undo", "edge-cases", "01-split.html"]);
+    assert!(err_undo.contains("no previous"), "{err_undo}");
+
+    // choose 01-split.html, change only 02-compact.html -> chosen stays 01-split.html
+    env.run_ok(&["design", "choose", "edge-cases", "01-split.html"]);
+    env.run_ok(&["design", "change", "edge-cases", "02-compact.html"]);
+    fs::write(
+        work.join("02-compact.html"),
+        "<!doctype html><html><body><h1>Compact updated</h1></body></html>",
+    )
+    .unwrap();
+    env.run_ok(&["design", "publish", "edge-cases", work.to_str().unwrap()]);
+    let shown: Value =
+        serde_json::from_str(&env.run_ok(&["design", "show", "edge-cases", "--json"])).unwrap();
+    assert_eq!(shown["design"]["chosen"], "01-split.html");
+
+    // --add allows at most ONE new artboard (two new artboards refused)
+    env.run_ok(&["design", "change", "edge-cases", "--add"]);
+    fs::write(work.join("04-d.html"), "<html><body>D</body></html>").unwrap();
+    fs::write(work.join("05-e.html"), "<html><body>E</body></html>").unwrap();
+    let mut ab: Vec<Value> =
+        serde_json::from_str(&fs::read_to_string(work.join("artboards.json")).unwrap()).unwrap();
+    ab.push(json!({"file":"04-d.html","title":"D","width":800,"height":600,"tradeoff":"t"}));
+    ab.push(json!({"file":"05-e.html","title":"E","width":800,"height":600,"tradeoff":"t"}));
+    fs::write(
+        work.join("artboards.json"),
+        serde_json::to_string_pretty(&ab).unwrap(),
+    )
+    .unwrap();
+    let err_two_new = env.run_err(&["design", "publish", "edge-cases", work.to_str().unwrap()]);
+    assert!(err_two_new.contains("at most one"), "{err_two_new}");
+}
