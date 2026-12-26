@@ -68,7 +68,14 @@
       if (q.get("pasos")) v.steps = [4, 6];
     }
     const busy = new Set(list.map((w) => w.project));
+    // disenos=N: invented designs on the first projects, in the shape the server sends. Every other one is chosen.
+    const ids = ["login-nuevo", "panel-ventas", "portada", "alta-de-cuenta-con-nombre-largo", "tablero", "ajustes"];
+    const rawDesigns = Array.from({ length: count ? Math.min(6, Number(q.get("disenos")) || 0) : 0 }, (_, i) => ({
+      id: ids[i], project: names[(i % count) % 12] + (i % count > 11 ? `-${i % count}` : ""), brief: "Un pedido inventado", chosen: i % 2 ? "01-a.html" : null,
+      designer: null, artboards: [{ file: "01-a.html", title: "Una", width: 1280, height: 800, tradeoff: "Inventada", version: 1 }], requests: [],
+    }));
     return {
+      rawDesigns,
       label: "A medida", central: q.get("central") === "0" ? { open: false, state: "no está abierta", order: "" } : { state: n ? "escuchando" : "en reposo", order: (q.get("orden") || order).replace(/[<>&"]/g, ""), ago: "hace 48 min" },
       projects: Array.from({ length: count }, (_, i) => { const id = names[i % 12] + (i > 11 ? `-${i}` : ""), [hours, ago] = ages[i % 4]; return { id, planet: planets[i] || "", hours: busy.has(id) ? 0 : hours, ago }; }),
       workers: list,

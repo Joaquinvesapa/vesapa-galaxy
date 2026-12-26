@@ -107,7 +107,7 @@ web/map/index.html?proyectos=8&workers=5&lider=1
 | `orden` | Text of the last order |
 | `vista` | Forces `wide`, `tall` or `small` |
 
-**The layout check.** `node web/map/check.mjs` opens the page in Chromium, without a window, in 8 sizes with 143 cases each: 1144 in total. In each one it advances the movement and looks for texts or bodies that overlap, and for errors. A text filters the cases, `-v` shows them all, and
+**The layout check.** `node web/map/check.mjs` opens the page in Chromium, without a window, in 8 sizes with 149 cases each: 1192 in total. In each one it advances the movement and looks for texts or bodies that overlap, and for errors. A text filters the cases, `-v` shows them all, and
 `--lists` says which ones ended as a list.
 
 ```sh

@@ -1,4 +1,6 @@
 pub mod assets;
+pub mod design_routes;
+pub mod designs;
 pub mod http;
 pub mod memo;
 pub mod names;
@@ -13,6 +15,7 @@ use crate::paths::{Paths, validate_slug};
 use crate::spawn::{RunMeta, format_unix_secs_rfc3339};
 use anyhow::Result;
 use clap::Args;
+use designs::{BrokenDesign, DesignCache, DesignEntry, attach_designs, scan_designs};
 use memo::{Memo, ReadStats, Stamp};
 use names::NameBook;
 use order::{
@@ -81,13 +84,19 @@ pub enum MapCommandOutput {
     Served,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MapState {
     pub generated_at: String,
     pub centrals: Vec<CentralEntry>,
     pub projects: Vec<ProjectEntry>,
     pub workers: Vec<WorkerEntry>,
     pub closed: Vec<ClosedEntry>,
+    /// The designs that are being worked on.
+    #[serde(default)]
+    pub designs: Vec<DesignEntry>,
+    /// Active designs that are left out because they cannot be read.
+    #[serde(default)]
+    pub broken_designs: Vec<BrokenDesign>,
 }
 
 impl MapState {
@@ -97,6 +106,8 @@ impl MapState {
             && self.projects == other.projects
             && self.workers == other.workers
             && self.closed == other.closed
+            && self.designs == other.designs
+            && self.broken_designs == other.broken_designs
     }
 }
 
@@ -195,6 +206,7 @@ pub struct RefreshCache {
     metas: Memo<Option<RunMeta>>,
     reports: Memo<bool>,
     transcripts: TranscriptCache,
+    designs: DesignCache,
     stats: ReadStats,
 }
 
@@ -239,14 +251,18 @@ pub fn collect_map_state_cached(
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
 
-    Ok(build_map_state(&MapInput {
+    let mut state = build_map_state(&MapInput {
         now_unix_secs,
         brain_dir,
         brain_projects,
         terminals,
         disk_runs,
         central_orders,
-    }))
+    });
+    let (stored, broken) = scan_designs(paths, &mut cache.designs);
+    attach_designs(&mut state, stored);
+    state.broken_designs = broken;
+    Ok(state)
 }
 
 /// Pure projection from collected inputs to the map state.
@@ -498,6 +514,8 @@ pub fn build_map_state(input: &MapInput) -> MapState {
         projects,
         workers,
         closed,
+        designs: Vec::new(),
+        broken_designs: Vec::new(),
     }
 }
 
@@ -507,6 +525,12 @@ pub fn run_map_command(paths: &Paths, args: &MapArgs) -> Result<MapCommandOutput
         let mut state = collect_map_state(paths, &hc)?;
         // Read only: names are assigned by the server, when there is a map to show them.
         NameBook::load(paths).fill(&mut state);
+        for broken in &state.broken_designs {
+            eprintln!(
+                "warning: design '{}' is left out of the map: {}",
+                broken.id, broken.error
+            );
+        }
         return Ok(MapCommandOutput::Json(state));
     }
     if args.serve {

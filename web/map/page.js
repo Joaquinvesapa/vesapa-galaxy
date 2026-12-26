@@ -104,7 +104,7 @@
       // Every text is measured before anything is placed, so the layout knows how much room each one takes.
       const asks = [{ html: centralLabel(c.central, c.workers), cls: "central-label central side-b" }];
       const ask = (html, cls, big, urgent) => asks.push({ html, cls, big, urgent }) - 1;
-      const rocks = c.projects.filter((p) => !p.planet && !c.workers.some((w) => w._rawProject === p._rawId));
+      const rocks = c.projects.filter((p) => !p.planet && !p.designs?.length && !c.workers.some((w) => w._rawProject === p._rawId));
       const crowd = new Set(c.workers.map((w) => w._rawProject)).size, growth = c.mini ? [1] : GROWTH[crowd] || FIT;
       const plans = c.projects.filter((p) => !rocks.includes(p)).map((p) => {
         const all = c.workers.filter((w) => w._rawProject === p._rawId), ws = shown(all);

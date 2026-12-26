@@ -48,6 +48,7 @@ flowchart TB
     life --> guard
     life --> worktree
     design --> guard
+    map --> design
     guard --> hc
     map --> hc
 ```
@@ -135,7 +136,7 @@ of the system (`eaccess`), so groups and access lists count.
 **Owns** who may touch each run, which run is below which, and the locks. The ideas are in [safety.md](safety.md).
 
 - `RunLock`: the lock of a run, with `try_exclusive`, `wait_exclusive` and `wait_shared`, and the one for all the worktrees, `worktrees`.
-- `DesignLock`: exclusive lock `locks/design.<id>.lock` for one design, and `locks/design.<id>.wait.lock` for whoever prints its answers.
+- `DesignLock`: exclusive lock `locks/design.<id>.lock` for one design (`exclusive_within` gives up after a time limit, for the map), and `locks/design.<id>.wait.lock` for whoever prints its answers.
 - `Caller` and `resolve_caller`: who is calling, from `HC_TERMINAL_ID` and the labels of that terminal.
 - `require_central` and `check_designer_or_central`: caller rules for `design` commands.
 - `check_access` with `Access::Look` or `Access::Act`: may the caller read, or act on, this run?
@@ -247,11 +248,11 @@ free, so that the advice works as written. Removing a terminal from `hc` is trie
 
 **Owns** the private design store under `<config_dir>/designs/<id>/` and every `vesapa-galaxy design ...` command.
 
-- `design/mod.rs`: what `spawn` needs (`active_design`, `pending_requests`, `take_designer`, `restore_designer`); `DesignAction`, data types (`Design`, `Artboard`, `ArtboardMeta`, `FeedbackEntry`, `FeedbackKind`, `FeedbackPoint`), lifecycle commands (`new_design`, `assign_design`, `list_designs`, `show_design`, `choose_design`, `wait_designs`, `done_design`, `open_design`), and the public `record_feedback` function shared by `design choose` and the map server. `wait_designs` receives the function that prints the answers.
+- `design/mod.rs`: what `spawn` needs (`active_design`, `pending_requests`, `take_designer`, `restore_designer`); `DesignAction`, data types (`Design`, `Artboard`, `ArtboardMeta`, `FeedbackEntry`, `FeedbackKind` with `undo`, `FeedbackPoint`), lifecycle commands (`new_design`, `assign_design`, `list_designs`, `show_design`, `choose_design`, `wait_designs`, `done_design`, `open_design`), and the public `record_feedback` function behind `design choose`. `wait_designs` receives the function that prints the answers.
 - `design/publish.rs`: `checkout_design`, `publish_design`, `change_design`, `undo_design`, the check of the folders of `checkout` and `publish`, and `checkout_into_run` for whoever prepares the folder of a new run (`spawn --design`).
 - `design/read.rs`: `read_artboard`, one version of an artboard of an active design.
 - `design/chosen.rs`: `read_chosen`, the chosen artboard, also of a finished design.
-- `design/user.rs`: `user_action`, what the user does from the map.
+- `design/user.rs`: `user_action`, what the user does from the map (choose, unchoose, change, undo, end): no caller to check, a limit for the lock, and each action leaves an answer.
 - `design/store.rs`: symlink checks, private directory creation, the `Record` that `design.json` holds, and `commit`, the only way to change a design: new artboard files first (`0600`, synced), then one rename of `design.json`, then removal of the files that nothing names.
 - `design/check.rs`: validation of project names, briefs, `NN-name.html` filenames, `artboards.json` entries (`200..=4000`), feedback text (at most 2000 characters, allowing `\n` with CRLF normalized to LF and refusing other control characters) and points (`0..=100`), plus the hand-written HTML/CSS safety scan.
 - `design/format.rs`: human-readable tables and summaries.
@@ -260,7 +261,7 @@ free, so that the advice works as written. Removing a terminal from `hc` is trie
 
 **Refuses** symbolic links in both the store and the publish and checkout folders, those folders inside the brain or the data folder (see [cli.md](cli.md#design-folders)), traversal in names, wrong callers, new/renamed/missing artboards after the first publish (unless `--add` allows one new file), edits to artboards outside `open_for_change`, files over 512 KiB, and forbidden HTML/CSS constructs.
 
-**Used by** `main.rs` (and `record_feedback` is public for the map server). **Tests:** unit tests in `design/check.rs`, `design/mod.rs` (including a failure before the rename) and `design/kill_tests.rs` (a kill at every step of every change), and integration tests in `tests/design.rs`.
+**Used by** `main.rs` and `map/`. **Tests:** unit tests in `design/check.rs`, `design/mod.rs` (including a failure before the rename) and `design/kill_tests.rs` (a kill at every step of every change), and integration tests in `tests/design.rs`.
 
 ## The map
 
@@ -268,12 +269,26 @@ How it works as a whole is in [map.md](map.md). Here, file by file.
 
 ### map/mod.rs
 
-**Owns** the state of the map. `MapState` contains `CentralEntry`, `ProjectEntry`, `WorkerEntry` and `ClosedEntry`. `collect_map_state` gathers the data and `build_map_state` turns it into the state, without touching anything. `classify_worker_state` decides the state of a worker, and
+**Owns** the state of the map. `MapState` contains `CentralEntry`, `ProjectEntry`, `WorkerEntry`, `ClosedEntry`, and the active designs. `collect_map_state` gathers the data and `build_map_state` turns it into the state, without touching anything. `classify_worker_state` decides the state of a worker, and
 `parse_progress` reads its steps. `run_map_command` decides between printing, serving and opening.
 
 **Tolerates** almost everything: a damaged `meta.json` does not stop the map. It only fails if `hc` does not answer.
 
 **Tests:** in the same file, with one case for each rule, and `tests/map.rs`.
+
+### map/designs.rs
+
+**Owns** the designs as the map shows them. `scan_designs` reads the active ones through `show_design` and `read_artboard`, again only when something was written in the folder of one, and names the ones that cannot be read. `attach_designs` adds their projects, their requests and whether the designer is there.
+
+**Tests:** `test_map_json_carries_the_active_designs_*` and `test_map_post_design_*` in `tests/map.rs`.
+
+### map/design_routes.rs
+
+**Owns** `POST /design` and the artboards: which body each action takes, and the answers for the user. It only calls `src/design/`.
+
+**Refuses** unknown or extra fields, and any path that is not an artboard of an active design. An artboard that the scan of `publish` refuses is answered with a fixed page instead.
+
+**Tests:** `test_map_serves_only_listed_artboards_*` and `test_map_post_design_*` in `tests/map.rs`.
 
 ### map/order.rs
 

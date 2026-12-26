@@ -155,16 +155,72 @@ pub(crate) fn normalize_and_validate_feedback_payload(
     Ok(normalized)
 }
 
+/// Tags refused wherever their `<name` is written.
+const FORBIDDEN_TAGS: [&str; 10] = [
+    "script",
+    "iframe",
+    "object",
+    "embed",
+    "link",
+    "base",
+    "frame",
+    "frameset",
+    "portal",
+    "fencedframe",
+];
+
+/// Looks at the raw text, before anything is read as HTML: a browser and this scan do not agree on
+/// where a comment or a title ends, so a forbidden tag is refused also inside one, and inside
+/// `textarea`, `style` or quotes. The name must end there (white space, `/`, `>` or the end of the
+/// file), so `<linear` and `<basefont` are other words; `&lt;link` is how to show one as text.
+fn refuse_forbidden_tags(file: &str, html: &str) -> Result<()> {
+    let bytes = html.as_bytes();
+    let after_name = |at: usize, name: &str| {
+        let end = at + name.len();
+        let named = bytes
+            .get(at..end)
+            .is_some_and(|b| b.eq_ignore_ascii_case(name.as_bytes()));
+        let ends = bytes
+            .get(end)
+            .is_none_or(|&b| b.is_ascii_whitespace() || b == b'/' || b == b'>');
+        (named && ends).then_some(end)
+    };
+    for (at, _) in html.match_indices('<') {
+        for tag in FORBIDDEN_TAGS {
+            if after_name(at + 1, tag).is_some() {
+                bail!(
+                    "refusing artboard '{file}': forbidden <{tag}> tag, also inside a comment or a text (remove it, or write &lt;{tag} to show it as text)"
+                );
+            }
+        }
+        if let Some(end) = after_name(at + 1, "meta") {
+            let tag = bytes[end..]
+                .split(|&b| b == b'>')
+                .next()
+                .unwrap_or_default();
+            if tag
+                .windows(b"http-equiv".len())
+                .any(|w| w.eq_ignore_ascii_case(b"http-equiv"))
+            {
+                bail!(
+                    "refusing artboard '{file}': forbidden <meta http-equiv> tag, also inside a comment or a text (remove http-equiv, or write &lt;meta to show it as text)"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Scans an HTML artboard for forbidden tags, event handlers, and network references.
 ///
 /// Refuses:
-/// - `<script`, `<iframe`, `<object`, `<embed`, `<link`, `<base`
-/// - `<meta http-equiv ...>`
+/// - the [`FORBIDDEN_TAGS`] and `<meta http-equiv ...>`, wherever written ([`refuse_forbidden_tags`])
 /// - any `on...=` attribute
 /// - `http:`, `https:`, or `//` in `src`, `href` (or `xlink:href`), CSS `url()`, or CSS `@import`
 ///
 /// Allows `xmlns` attributes, plain-text URLs, `data:` URIs, and fragment `#...` references.
 pub(crate) fn scan_html_safety(file: &str, html: &str) -> Result<()> {
+    refuse_forbidden_tags(file, html)?;
     let bytes = html.as_bytes();
     let len = bytes.len();
     let mut i = 0;
@@ -213,15 +269,6 @@ pub(crate) fn scan_html_safety(file: &str, html: &str) -> Result<()> {
             i += 1;
         }
         let tag = html[name_start..i].to_ascii_lowercase();
-
-        if matches!(
-            tag.as_str(),
-            "script" | "iframe" | "object" | "embed" | "link" | "base"
-        ) {
-            bail!(
-                "refusing artboard '{file}': forbidden <{tag}> tag (remove <{tag}>; artboards must be static HTML/CSS)"
-            );
-        }
 
         // Parse attributes until unquoted '>' or EOF
         let mut self_closing = false;
@@ -558,5 +605,50 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn test_scan_refuses_forbidden_tags_wherever_they_are_written() {
+        let refused = [
+            // Read otherwise by a browser: a short comment, a `--!>` one, and a comment in a title.
+            r#"<!--><link rel="prerender" href="x">"#,
+            r#"<!--x--!><link rel="prerender" href="x">"#,
+            r#"<title><!--</title><link rel="prerender" href="x">"#,
+            "<!-- <link> -->",
+            "<textarea><link></textarea>",
+            "<style>a::after { content: \"<link>\" }</style>",
+            r#"<p data-x="<link>">"#,
+            "<LiNk rel=x>",
+            "<p><link",
+            "<link\nrel=x>",
+            "<link\trel=x>",
+            "<link\r\nrel=x>",
+            "<link/rel=x>",
+            "<!--><SCRIPT>",
+            "<!--><iframe>",
+            "<!--><object>",
+            "<!--><embed>",
+            "<!--><base href=x>",
+            "<!--><frame>",
+            "<!--><frameset>",
+            "<!--><portal>",
+            "<!--><fencedframe>",
+            r#"<!--><meta http-equiv="refresh" content="0">"#,
+            "<!--><META\nHTTP-EQUIV=refresh>",
+            "<!--><meta http-equiv=refresh",
+        ];
+        for html in refused {
+            let err = scan_html_safety("01-bad.html", html).expect_err(html);
+            assert!(err.to_string().contains("&lt;"), "{html}: {err}");
+        }
+        // Text written as text, names that only start alike, and a plain meta.
+        for html in [
+            "<p>&lt;link rel=x&gt; &lt;script&gt; &lt;meta http-equiv&gt;</p>",
+            "<p>a <linear gradient, <basefont>, <framed>, <scripts> and < link</p>",
+            r#"<meta charset="utf-8"><p>http-equiv</p>"#,
+            "<metadata http-equiv></metadata>",
+        ] {
+            assert!(scan_html_safety("01-ok.html", html).is_ok(), "{html}");
+        }
     }
 }

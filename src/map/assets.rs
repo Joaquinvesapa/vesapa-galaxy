@@ -11,6 +11,9 @@ const LAYOUT_JS: &str = include_str!("../../web/map/shared/layout.js");
 const MOTION_JS: &str = include_str!("../../web/map/shared/motion.js");
 const PAINT_JS: &str = include_str!("../../web/map/shared/paint.js");
 const GALAXY_JS: &str = include_str!("../../web/map/shared/galaxy.js");
+const BOARD_JS: &str = include_str!("../../web/map/shared/board.js");
+const DESIGNS_JS: &str = include_str!("../../web/map/shared/designs.js");
+const DESIGNS_CSS: &str = include_str!("../../web/map/shared/designs.css");
 
 pub struct StaticAsset {
     pub content_type: &'static str,
@@ -67,6 +70,18 @@ pub fn asset_for_path(path: &str) -> Option<StaticAsset> {
             content_type: "application/javascript; charset=utf-8",
             body: Cow::Borrowed(PAINT_JS),
         }),
+        "/shared/board.js" => Some(StaticAsset {
+            content_type: "application/javascript; charset=utf-8",
+            body: Cow::Borrowed(BOARD_JS),
+        }),
+        "/shared/designs.js" => Some(StaticAsset {
+            content_type: "application/javascript; charset=utf-8",
+            body: Cow::Borrowed(DESIGNS_JS),
+        }),
+        "/shared/designs.css" => Some(StaticAsset {
+            content_type: "text/css; charset=utf-8",
+            body: Cow::Borrowed(DESIGNS_CSS),
+        }),
         "/shared/galaxy.js" => Some(StaticAsset {
             content_type: "application/javascript; charset=utf-8",
             body: Cow::Borrowed(GALAXY_JS),
@@ -110,5 +125,6 @@ mod tests {
         assert!(asset_for_path("/shared/tokens.css").is_some());
         assert!(asset_for_path("/shared/planets.css").is_some());
         assert!(asset_for_path("/shared/galaxy.css").is_some());
+        assert!(asset_for_path("/shared/designs.css").is_some());
     }
 }

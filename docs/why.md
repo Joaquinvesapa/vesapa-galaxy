@@ -122,8 +122,12 @@ on disk, which took several attempts to get right.
 Seeing everything at a glance needs a window, and a live window needs a server. It starts when you open the map and exits
 soon after you close it. It stores no state of its own, except which planet belongs to each project.
 
-*Given up:* the map cannot do much. It shows, and it opens a terminal. It does not send messages or close workers, which keeps
-the server small and its risks low.
+Designs made it write. Choosing a proposal or asking for a change is easier looking at it, so the view of a design records that
+in the store of the design, and Central reads it with `design wait`. Nothing is typed into a terminal: a bug in the page must not
+become an order for an agent. The designs are HTML of an agent, so they are shown without scripts.
+
+*Given up:* the map cannot do much. It shows, it opens a terminal and it records decisions about designs. It does not send
+messages or close workers, which keeps the server small and its risks low. And an artboard cannot be tried by clicking in it.
 
 ### Refuse first, explain how to go on
 
