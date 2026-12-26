@@ -2672,6 +2672,13 @@ fn store(tmp: &Path, id: &str) -> PathBuf {
     tmp.join("config/designs").join(id)
 }
 
+/// The answers that `login-new` keeps for Central.
+fn answers(tmp: &Path) -> Vec<Value> {
+    let raw = fs::read_to_string(store(tmp, "login-new").join("design.json")).unwrap();
+    let record: Value = serde_json::from_str(&raw).unwrap();
+    record["answers"].as_array().cloned().unwrap_or_default()
+}
+
 #[test]
 fn test_map_json_carries_the_active_designs_and_leaves_out_the_damaged_ones() {
     let tmp = TempDir::new().unwrap();
@@ -2857,7 +2864,7 @@ fn test_map_serves_only_listed_artboards_of_active_designs_in_a_sandbox() {
     }
 
     // Never through a link.
-    let listed = store(tmp.path(), "login-new").join("02-b.html");
+    let listed = store(tmp.path(), "login-new").join("artboards/02-b.1.html");
     fs::remove_file(&listed).unwrap();
     std::os::unix::fs::symlink(tmp.path().join("work/02-b.html"), &listed).unwrap();
     assert_eq!(status_of(&client.get("/design/login-new/02-b.html")), "404");
@@ -2925,11 +2932,7 @@ fn test_map_post_design_has_every_guard() {
         status_of(&client.post(&serde_json::json!({"id": "../x", "action": "end"}))),
         "404"
     );
-    assert!(
-        !store(tmp.path(), "login-new")
-            .join("feedback.jsonl")
-            .exists()
-    );
+    assert_eq!(answers(tmp.path()), Vec::<Value>::new());
     // 2000 characters of four bytes each: more than the 4 KiB of the other routes.
     let long = client.post(&change("\u{1F6F0}".repeat(2000)));
     assert_eq!(status_of(&long), "200", "{long}");
@@ -2992,8 +2995,9 @@ fn test_map_post_design_does_each_action_and_the_stream_shows_it() {
     act(serde_json::json!({"id": "login-new", "action": "end"}));
     next_state(&|s| s["designs"].as_array().unwrap().is_empty());
 
-    let log = fs::read_to_string(store(tmp.path(), "login-new").join("feedback.jsonl")).unwrap();
-    for kind in ["choose", "unchoose", "change", "undo", "done"] {
-        assert!(log.contains(&format!(r#""kind":"{kind}""#)), "{log}");
-    }
+    let kinds: Vec<Value> = answers(tmp.path())
+        .iter()
+        .map(|a| a["kind"].clone())
+        .collect();
+    assert_eq!(kinds, ["choose", "unchoose", "change", "undo", "done"]);
 }

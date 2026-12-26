@@ -136,7 +136,7 @@ of the system (`eaccess`), so groups and access lists count.
 **Owns** who may touch each run, which run is below which, and the locks. The ideas are in [safety.md](safety.md).
 
 - `RunLock`: the lock of a run, with `try_exclusive`, `wait_exclusive` and `wait_shared`, and the one for all the worktrees, `worktrees`.
-- `DesignLock`: exclusive lock `locks/design.<id>.lock` for one design; `exclusive_within` gives up after a time limit, for the map.
+- `DesignLock`: exclusive lock `locks/design.<id>.lock` for one design (`exclusive_within` gives up after a time limit, for the map), and `locks/design.<id>.wait.lock` for whoever prints its answers.
 - `Caller` and `resolve_caller`: who is calling, from `HC_TERMINAL_ID` and the labels of that terminal.
 - `require_central` and `check_designer_or_central`: caller rules for `design` commands.
 - `check_access` with `Access::Look` or `Access::Act`: may the caller read, or act on, this run?
@@ -247,19 +247,20 @@ free, so that the advice works as written. Removing a terminal from `hc` is trie
 
 **Owns** the private design store under `<config_dir>/designs/<id>/` and every `vesapa-galaxy design ...` command.
 
-- `design/mod.rs`: `DesignAction`, data types (`Design`, `Artboard`, `ArtboardMeta`, `FeedbackEntry`, `FeedbackKind` with `undo`, `FeedbackPoint`), lifecycle commands (`new_design`, `assign_design`, `list_designs`, `show_design`, `choose_design`, `wait_designs`, `done_design`, `open_design`), and the public `record_feedback` function behind `design choose`.
-- `design/user.rs`: `user_action`, what the user does from the map (choose, unchoose, change, undo, end). No caller to check, a limit for the lock, and each action leaves an answer in `feedback.jsonl`.
-- `design/read.rs`: `read_artboard`, the bytes and version of an artboard (current or previous) of an active design.
-- `design/publish.rs`: `checkout_design`, `publish_design`, `change_design` and `undo_design`.
-- `design/store.rs`: symlink checks, private directory creation, `design.json` / `feedback.jsonl` I/O, and `commit_atomic_batch`, which stages every file as `0600`, renames `design.json` last, and rolls back earlier renames if any step fails.
+- `design/mod.rs`: `DesignAction`, data types (`Design`, `Artboard`, `ArtboardMeta`, `FeedbackEntry`, `FeedbackKind` with `undo`, `FeedbackPoint`), lifecycle commands (`new_design`, `assign_design`, `list_designs`, `show_design`, `choose_design`, `wait_designs`, `done_design`, `open_design`), and the public `record_feedback` function behind `design choose`. `wait_designs` receives the function that prints the answers.
+- `design/publish.rs`: `checkout_design`, `publish_design`, `change_design`, `undo_design`, the check of the folders of `checkout` and `publish`, and `checkout_into_run` for whoever prepares the folder of a new run.
+- `design/read.rs`: `read_artboard`, one version of an artboard of an active design.
+- `design/chosen.rs`: `read_chosen`, the chosen artboard, also of a finished design.
+- `design/user.rs`: `user_action`, what the user does from the map (choose, unchoose, change, undo, end): no caller to check, a limit for the lock, and each action leaves an answer.
+- `design/store.rs`: symlink checks, private directory creation, the `Record` that `design.json` holds, and `commit`, the only way to change a design: new artboard files first (`0600`, synced), then one rename of `design.json`, then removal of the files that nothing names.
 - `design/check.rs`: validation of project names, briefs, `NN-name.html` filenames, `artboards.json` entries (`200..=4000`), feedback text (at most 2000 characters, allowing `\n` with CRLF normalized to LF and refusing other control characters) and points (`0..=100`), plus the hand-written HTML/CSS safety scan.
 - `design/format.rs`: human-readable tables and summaries.
 
-**How it works.** Every write takes `DesignLock::wait_exclusive` for that design ID. `publish` validates the entire folder and reads every artboard into memory before touching the store, then stages and renames atomically with rollback on error. `wait` peeks for unread answers (`n > seen`), takes the design lock to mark them read in `design.json`, and returns them without dropping concurrent answers.
+**How it works.** Every write takes the lock of its design and ends in `commit`. Reads take none: `design.json` is always whole, and a reader that loses an artboard to a change reads it again. `publish` validates the entire folder and reads every artboard into memory before touching the store. `wait` claims the unread answers (`n > seen`) of each design, prints them, and only then marks them as read.
 
-**Refuses** symbolic links in both the store and the publish folder, traversal in names, wrong callers, new/renamed/missing artboards after the first publish (unless `--add` allows one new file), edits to artboards outside `open_for_change`, files over 512 KiB, and forbidden HTML/CSS constructs.
+**Refuses** symbolic links in both the store and the publish and checkout folders, those folders inside the brain or the data folder (see [cli.md](cli.md#design-folders)), traversal in names, wrong callers, new/renamed/missing artboards after the first publish (unless `--add` allows one new file), edits to artboards outside `open_for_change`, files over 512 KiB, and forbidden HTML/CSS constructs.
 
-**Used by** `main.rs` and `map/`. **Tests:** unit tests in `design/check.rs` and `design/mod.rs` (including halfway failure rollback), and integration tests in `tests/design.rs`.
+**Used by** `main.rs` and `map/`. **Tests:** unit tests in `design/check.rs`, `design/mod.rs` (including a failure before the rename) and `design/kill_tests.rs` (a kill at every step of every change), and integration tests in `tests/design.rs`.
 
 ## The map
 

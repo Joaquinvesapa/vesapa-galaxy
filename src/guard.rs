@@ -247,6 +247,22 @@ impl DesignLock {
         id: &str,
         limit: std::time::Duration,
     ) -> Result<Option<Self>> {
+        Self::within(paths, id, &format!("design.{id}.lock"), limit)
+    }
+
+    /// Held by a `design wait` while it prints the answers of one design, so that two do not print
+    /// the same ones. `None` while another holds it.
+    pub(crate) fn delivery(paths: &Paths, id: &str) -> Result<Option<Self>> {
+        let name = format!("design.{id}.wait.lock");
+        Self::within(paths, id, &name, std::time::Duration::ZERO)
+    }
+
+    fn within(
+        paths: &Paths,
+        id: &str,
+        name: &str,
+        limit: std::time::Duration,
+    ) -> Result<Option<Self>> {
         validate_slug(id).with_context(|| format!("invalid design id '{id}'"))?;
         fs::create_dir_all(&paths.data_dir).with_context(|| {
             format!(
@@ -255,7 +271,7 @@ impl DesignLock {
             )
         })?;
         ensure_private_dir(&paths.locks_dir())?;
-        let path = paths.locks_dir().join(format!("design.{id}.lock"));
+        let path = paths.locks_dir().join(name);
         let file = open_lock_file(&path)?;
         let deadline = std::time::Instant::now() + limit;
         loop {

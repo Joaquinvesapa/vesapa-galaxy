@@ -61,8 +61,8 @@ pub struct BrokenDesign {
     pub error: String,
 }
 
-/// What a refresh keeps: each design, by the version of its folder it was read at. The store writes
-/// by renaming into that folder, so every change shows there.
+/// What a refresh keeps: each design, by the version of its folder it was read at. Every change of
+/// a design ends by renaming a file into that folder, so it shows there.
 #[derive(Debug, Default)]
 pub struct DesignCache {
     designs: Memo<Result<Option<StoredDesign>, String>>,
@@ -73,8 +73,6 @@ pub struct DesignCache {
 pub struct StoredDesign {
     design: Design,
     answers: Vec<FeedbackEntry>,
-    /// The artboards that have a previous version.
-    previous: Vec<String>,
 }
 
 /// Reads the active designs of the store, and names the ones that cannot be read.
@@ -153,18 +151,14 @@ fn read_one(paths: &Paths, id: &str) -> Result<Option<StoredDesign>> {
     }
     validate_project_name(&design.project)?;
 
-    let mut previous = Vec::new();
+    // A design with an artboard that cannot be read is damaged.
     for ab in &design.artboards {
         read_artboard(paths, id, &ab.file, Which::Current)?;
-        if read_artboard(paths, id, &ab.file, Which::Previous).is_ok() {
-            previous.push(ab.file.clone());
-        }
     }
 
     Ok(Some(StoredDesign {
         design,
         answers: shown.answers,
-        previous,
     }))
 }
 
@@ -211,7 +205,7 @@ pub fn attach_designs(state: &mut MapState, designs: Vec<StoredDesign>) {
             .artboards
             .into_iter()
             .map(|ab| ArtboardEntry {
-                has_previous: stored.previous.contains(&ab.file),
+                has_previous: ab.has_previous,
                 is_open: design.open_for_change.contains(&ab.file),
                 file: ab.file,
                 title: ab.title,
