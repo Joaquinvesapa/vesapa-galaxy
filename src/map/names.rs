@@ -200,7 +200,12 @@ impl Names {
                 .retain(|slug, _| alive_probes.contains(slug.as_str()));
         }
 
-        // Projects with workers choose first, then the most recent ones.
+        // Projects with workers or an active design choose first, then the most recent ones.
+        let busy: BTreeSet<&str> = workers
+            .keys()
+            .copied()
+            .chain(state.designs.iter().map(|d| d.project.as_str()))
+            .collect();
         let mut waiting: Vec<&str> = state
             .projects
             .iter()
@@ -209,15 +214,15 @@ impl Names {
             .collect();
         waiting.sort_by_key(|id| {
             (
-                !workers.contains_key(id),
+                !busy.contains(id),
                 std::cmp::Reverse(activity.get(id).copied()),
                 *id,
             )
         });
         for id in waiting {
             let planet = self.free_planet().or_else(|| {
-                if workers.contains_key(id) {
-                    self.take_quietest(&workers, &activity)
+                if busy.contains(id) {
+                    self.take_quietest(&busy, &activity)
                 } else {
                     None
                 }
@@ -273,16 +278,16 @@ impl Names {
             .map(str::to_string)
     }
 
-    /// Frees the planet of the project without workers that has been quiet the longest.
+    /// Frees the planet of the project without workers or design that has been quiet the longest.
     fn take_quietest(
         &mut self,
-        workers: &ProjectWorkers<'_>,
+        busy: &BTreeSet<&str>,
         activity: &HashMap<&str, i64>,
     ) -> Option<String> {
         let id = self
             .projects
             .keys()
-            .filter(|id| !workers.contains_key(id.as_str()))
+            .filter(|id| !busy.contains(id.as_str()))
             .min_by_key(|id| activity.get(id.as_str()).copied().unwrap_or(i64::MIN))?
             .clone();
         self.projects.remove(&id).map(|p| p.planet)
@@ -431,6 +436,8 @@ mod tests {
                 })
                 .collect(),
             closed: Vec::new(),
+            designs: Vec::new(),
+            broken_designs: Vec::new(),
         }
     }
 
@@ -454,6 +461,33 @@ mod tests {
             .iter()
             .find(|w| w.slug == slug)
             .and_then(|w| w.alias.as_deref())
+    }
+
+    #[test]
+    fn test_a_project_with_a_design_takes_a_planet_as_one_with_workers() {
+        let tmp = TempDir::new().unwrap();
+        let mut book = book(&tmp);
+        // Eight recent projects, and a ninth one that is older than all of them.
+        let ids: Vec<String> = (0..8).map(|i| format!("quiet-{i}")).collect();
+        let mut projects: Vec<(&str, u32)> = ids.iter().map(|id| (id.as_str(), 20)).collect();
+        let mut s = state(&projects, &[]);
+        book.apply(&mut s);
+        projects.push(("designed", 1));
+        let mut s = state(&projects, &[]);
+        book.apply(&mut s);
+        assert_eq!(planet(&s, "designed"), None);
+
+        s.designs.push(crate::map::designs::DesignEntry {
+            id: "login-new".to_string(),
+            project: "designed".to_string(),
+            brief: String::new(),
+            chosen: None,
+            designer: None,
+            artboards: Vec::new(),
+            requests: Vec::new(),
+        });
+        book.apply(&mut s);
+        assert!(planet(&s, "designed").is_some());
     }
 
     #[test]

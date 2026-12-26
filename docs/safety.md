@@ -44,7 +44,7 @@ Each command finds out who is calling. `hc` gives every program in its terminals
 | `read`, `status` | Any run | Itself, and the runs below it |
 | `send`, `close` | Any run | Only the runs below it, not itself |
 | `spawn` | Anything | Only a leader. Only workers and verifiers. Only in its own repository. `--task-file` only from its own folder |
-| `design new`, `assign`, `change`, `undo`, `choose`, `wait`, `done`, `open` | Any design | Refused |
+| `design new`, `assign`, `change`, `undo`, `choose`, `wait`, `done`, `open` | Any design | Refused (the [map](#the-map-server) does `choose`, `undo` and `done` for you) |
 | `design checkout`, `publish` | Any design | Only the run named in `designer` for that design |
 | `ls`, `map`, `brain`, `accounts`, `central`, `design ls`, `design show` | Anything | Not restricted |
 
@@ -241,8 +241,39 @@ Limits:
 ## The map server
 
 It listens only on `127.0.0.1`, asks for a random token, checks where each request comes from, and has limits for size, time and number of
-connections. The page cannot send text to an agent, run commands or close anything. It can only ask to open the terminal of a worker that it already shows.
-Details in [map.md](map.md#the-local-server).
+connections. Details in [map.md](map.md#the-local-server).
+
+**What it can do.** Ask to open the terminal of a worker that it already shows, and record what you decide about an active design
+(`POST /design`): choose or unchoose an artboard, leave a comment of up to 2000 characters, swap an artboard with its previous
+version, or end the design. It writes only in the store of that design, through the same code as the `design` commands.
+
+**What it cannot do.** Type in a terminal, send a message to an agent, run a command for a design, create or publish a design,
+open an artboard for change, or close a run. A comment reaches Central only as the output of `design wait`, not as something you
+typed. Since the token is what stands for you here, a run that gets it (from `map-server.json`, or with `map --no-open`) could
+decide in your name; that is the hostile process of the [first section](#what-this-is-and-what-it-is-not), which can also edit
+the files.
+
+**Artboards are HTML written by an agent**, so they are never trusted:
+
+- They are served only for a file that an active design lists, behind the cookie, from the store, never through a link.
+- Each one is shown in an `<iframe sandbox="">`: no scripts, no access to the map, no forms. `allow-scripts` and
+  `allow-same-origin` are never added; a test fails if one appears.
+- Its answer replaces the policy of the map with `sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:;
+  font-src data:; form-action 'none'; base-uri 'none'; frame-ancestors 'self'`, which holds also when the address is opened by itself.
+- The page allows only frames of its own origin, so an artboard cannot navigate its frame elsewhere.
+
+- Before it is served, it goes through the scan of `design publish` again. One that the scan refuses is not sent: a small fixed
+  page, with the same policy, says that the proposal has something that is not allowed. The tags that could reach outside, `<link`
+  among them, are refused wherever they are written, also inside comments or text, because a browser and the scan do not agree on
+  where those end. It is one more layer; the sandbox and the policy stay the wall.
+
+**What still gets out.** Tried with Chromium, with hostile artboards written straight into a scratch store: `<link rel="prerender">`
+in plain HTML, after `<!-->`, after a comment closed with `--!>` and after `<!--` inside a `<title>`, besides scripts and
+`<meta http-equiv>`. None was served, and no server got a request from one. The policy alone does not stop `rel="prerender"`: it
+sends one request without cookies. So if an artboard ever got past the scan, it could tell an outside server that it was opened,
+with text that its author already wrote; it could not read anything from the map.
+`<meta http-equiv>` is looked for only up to the next `>`, so one with a `>` in an earlier value, written after `<!-->`, gets
+through; a refresh sent nothing when it was tried, because the sandbox stops it.
 
 ## Known limits
 

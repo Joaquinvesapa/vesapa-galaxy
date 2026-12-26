@@ -117,6 +117,32 @@
     return [done, total];
   };
 
+  // The designs of a state, escaped once. File names are also kept raw, for URLs and requests.
+  const adaptDesigns = (raw) => {
+    const num = (n) => (typeof n === "number" && Number.isFinite(n) ? n : null);
+    const list = (x) => (Array.isArray(x) ? x : []);
+    const text = (x) => (x == null ? "" : String(x));
+    return list(raw).filter((d) => d && d.id && d.project).map((d) => {
+      const chosen = d.chosen ? String(d.chosen) : null;
+      const artboards = list(d.artboards).map((a) => ({
+        _rawFile: text(a.file), _rawTitle: text(a.title), file: escapeHtml(text(a.file)), title: escapeHtml(text(a.title)), tradeoff: escapeHtml(text(a.tradeoff)),
+        width: num(a.width) || 800, height: num(a.height) || 600, version: num(a.version) || 0, hasPrevious: a.has_previous === true, isOpen: a.is_open === true,
+      }));
+      return {
+        _rawId: text(d.id), _rawProject: text(d.project), id: escapeHtml(d.id), project: escapeHtml(d.project), brief: escapeHtml(text(d.brief)), chosen, artboards,
+        wait: !chosen && artboards.length > 0,
+        designer: d.designer ? { run: escapeHtml(text(d.designer.run)), live: d.designer.live === true } : null,
+        requests: list(d.requests).map((r) => ({ n: num(r.n) || 0, _rawFile: r.file ? String(r.file) : null, text: escapeHtml(text(r.text)), x: num(r.x), y: num(r.y), done: r.done === true })),
+      };
+    });
+  };
+  // Gives a scene its designs, and each project the marks of its own.
+  const withDesigns = (sc, designs) => {
+    sc.designs = designs;
+    sc.projects.forEach((p) => { p.designs = designs.filter((d) => d._rawProject === p._rawId); });
+    return sc;
+  };
+
   // Every string from live state is escaped here once before it reaches any HTML template.
   const adaptLiveState = (raw, nowMs = Date.now()) => {
     const rawWorkers = Array.isArray(raw && raw.workers) ? raw.workers : [];
@@ -158,6 +184,8 @@
       };
     });
 
+    const designs = adaptDesigns(raw && raw.designs);
+    const brokenDesigns = (Array.isArray(raw && raw.broken_designs) ? raw.broken_designs : []).map((b) => escapeHtml((b && b.id) || "?"));
     const activeProjects = new Set(workers.map((w) => w._rawProject).filter(Boolean));
     const projectMap = new Map();
     rawProjects.forEach((rp) => {
@@ -213,7 +241,7 @@
       closedAtMs: parseTs(rc && rc.closed_at),
     }));
 
-    return { central, projects, workers, closed };
+    return withDesigns({ central, projects, workers, closed, brokenDesigns }, designs);
   };
 
   /* ── App state ──────────────────────────────────────────────────────── */
@@ -236,6 +264,7 @@
     projects: [],
     workers: [],
     closed: [],
+    designs: [],
   });
   const live = () => IS_LIVE || !!S.liveScene; // in the demo, from the first button that changes something
   const scene = () => S.liveScene || (IS_LIVE ? emptyLiveScene() : DATA.scenarios[S.scenario]);
@@ -251,6 +280,7 @@
   // The demo data is trusted and has no raw ids nor timestamps: give it the ones live data has, so the map reads only one shape.
   if (DATA) Object.values(DATA.scenarios).forEach((sc) => {
     sc.projects.forEach((p) => { p._rawId = p.id; });
+    if (sc.rawDesigns) withDesigns(sc, adaptDesigns(sc.rawDesigns));
     sc.workers.forEach((w) => Object.assign(w, { _rawId: w.id, _rawProject: w.project, _rawParent: w.parent || "", _rawReviews: w.reviews || "", createdAtMs: bornAt - w.minutes * 60000, now: w.now || "" }));
   });
   const clock = (min) => {
@@ -490,6 +520,7 @@
       <section class="l-central"><svg width="28" height="28" viewBox="-14 -14 28 28" aria-hidden="true"><circle r="9" class="sun"/><circle r="13" class="corona"/></svg>
         <div>${centralBody}</div></section>
       ${rows ? `<section class="rows" aria-label="Workers">${rows}</section>` : '<p class="calm">Todo en calma.</p>'}
+      ${sc.designs?.length ? `<section class="sleep designs"><h2>Diseños</h2><ul>${sc.designs.map((d) => `<li data-project="${d.project}">${designMarks([d])} <span class="slug">${d.project}</span></li>`).join("")}</ul></section>` : ""}
       ${quiet ? `<section class="sleep"><h2>Proyectos quietos</h2><ul>${quiet}</ul></section>` : ""}</div>`;
   };
 
@@ -515,6 +546,10 @@
     } else if (S.sourceUnavailable) {
       notice.className = "notice notice-warn";
       notice.textContent = "Sin datos de hc por ahora. Reintentando…";
+      notice.hidden = false;
+    } else if (scene().brokenDesigns?.length) {
+      notice.className = "notice notice-warn";
+      notice.innerHTML = `Diseño dañado, no se muestra: ${scene().brokenDesigns.join(", ")}`;
       notice.hidden = false;
     } else {
       notice.hidden = true;
@@ -724,7 +759,8 @@
     ${attn(w) && w.reason ? `<span class="l-reason">${w.reason}</span>` : ""}`;
   const agoSpan = (ms, text) => (ms != null ? `<span data-ago-ms="${ms}">${formatAgo(ms)}</span>` : `<span>${text}</span>`);
   const planetLabel = (p, n) =>
-    `<span class="p-name">${p.id}</span><span class="p-meta">${p.planet ? `<i class="alias">${p.planet}</i>` : ""}${n ? `<span>${n} ${n === 1 ? "worker" : "workers"}</span>` : agoSpan(p.lastActivityMs, p.ago)}</span>`;
+    `<span class="p-name">${p.id}</span><span class="p-meta">${p.planet ? `<i class="alias">${p.planet}</i>` : ""}${n ? `<span>${n} ${n === 1 ? "worker" : "workers"}</span>` : agoSpan(p.lastActivityMs, p.ago)}</span>${designMarks(p.designs)}`;
+  const designMarks = (designs) => (designs || []).map((d) => `<button class="p-design${d.wait ? " wait" : ""}" type="button" data-design="${d.id}">${d.id}</button>`).join("");
   const beltLabel = (n) => `<span class="p-name">Cinturón de asteroides</span><span class="p-meta"><span>${n} ${n === 1 ? "proyecto" : "proyectos"}</span></span>`;
   const dockLabel = (n) => (n > 1 ? `${n} terminaron` : "terminó");
   const moreLabel = (n) => `<span class="l-name">+${n} más</span>`;
@@ -955,7 +991,7 @@
   /* ── From the last drawing to the new one ───────────────────────────── */
   /* A new state is drawn at once where everything belongs. Then each thing starts from where it was seen and glides to its
    * place: every distance, size and color fades with the same curve, so whatever belongs together stays together. */
-  const GLIDE = 1.7, SOON = 0.6, quiet = () => !MOTION || calm.matches || document.hidden || pickMode() === "small";
+  const GLIDE = 1.7, SOON = 0.6, quiet = () => !MOTION || calm.matches || document.hidden || paused || pickMode() === "small";
   let glide = null, fades = [], leaving = [], bare = false; // bare: while drawing and measuring, everything is where it belongs
   const leftover = () => (glide && !bare ? 1 - MOTION.smooth(MOTION.clamp((T - glide.t) / GLIDE)) : 0);
   // Everything whose strength or color may change between two drawings.
@@ -1283,6 +1319,7 @@
       if (el.hasAttribute("data-open-terminal")) return { area: "panel", key: "open-terminal" };
       return { area: "panel", key: "title" };
     }
+    if (el.matches("[data-design]")) return { area: "design", key: el.dataset.design };
     if (el.matches("[data-open]")) return { area: "row", key: el.dataset.open };
     if (el.matches("[data-more]")) return { area: "more", key: el.dataset.more };
     if (el.matches("[data-map]")) return { area: "map" };
@@ -1299,6 +1336,8 @@
       if (saved.key === "close") target = panel.querySelector("[data-close]");
       else if (saved.key === "open-terminal") target = panel.querySelector("[data-open-terminal]");
       if (!target) target = panel.querySelector("#panel-title");
+    } else if (saved.area === "design") {
+      target = [...labels.querySelectorAll("[data-design]")].find((n) => n.dataset.design === saved.key) || null;
     } else if (saved.area === "row") {
       target = findRowById(saved.key);
     } else if (saved.area === "filter") {
@@ -1383,7 +1422,18 @@
   };
 
   /* errands: what happened since the last drawing. snap: nothing glides (first drawing, a new window size, another scenario). */
+  // While the designer view covers the map nothing of it is drawn, but its state goes on.
+  let paused = false;
+  const pause = (on) => {
+    paused = on;
+    if (on) motion();
+    else render({ snap: true });
+  };
+  const tellDesigns = () => global.GalaxyDesigns?.update(scene(), { disconnected: S.disconnected, ready: !IS_LIVE || !!S.liveScene });
+
   const render = ({ errands = [], snap = false } = {}) => {
+    tellDesigns();
+    if (paused) return;
     const from = placed && !snap && M.sky && root.dataset.mode !== "small" && !quiet() ? M : null, was = from && new Map(faces().map((e) => [e.key, look(e.n)]));
     const prevList = labels.querySelector(".list"), listScroll = prevList ? prevList.scrollTop : 0, panelScroll = panel.scrollTop;
     const focused = captureFocus();
@@ -1422,7 +1472,7 @@
   let drawn = "";
   const signature = () => {
     const sc = scene();
-    return JSON.stringify([root.dataset.mode, stage.clientWidth, stage.clientHeight, sc.central.open, !!sc.central.order, sc.projects.map((p) => [p._rawId, p.planet, band(p)]),
+    return JSON.stringify([root.dataset.mode, stage.clientWidth, stage.clientHeight, sc.central.open, !!sc.central.order, sc.projects.map((p) => [p._rawId, p.planet, band(p), (p.designs || []).map((d) => [d._rawId, d.wait])]),
       sc.workers.map((w) => [w._rawId, w._rawProject, w._rawParent, w._rawReviews, w.kind, w.state, w.alias]), closedStars().map((t) => t.id)]);
   };
   const setText = (n, html) => {
@@ -1446,6 +1496,8 @@
     return ok.every(Boolean);
   };
   const update = (errands = []) => {
+    tellDesigns();
+    if (paused) return;
     const notices = notice.hidden; updateNotice();
     if (root.dataset.mode === "small" || notices !== notice.hidden || signature() !== drawn || !retext()) { render({ errands }); return; }
     const focused = captureFocus(), scroll = panel.scrollTop;
@@ -1531,7 +1583,7 @@
   };
 
   const tickClocks = () => {
-    if (document.hidden || !root) return;
+    if (document.hidden || paused || !root) return;
     // Time alone can move a project to a further orbit, turn the day, or make a text outgrow its room.
     if (live() && root.dataset.mode !== "small" && (signature() !== drawn || !retext())) render();
     const nowMs = Date.now();
@@ -1571,7 +1623,7 @@
 
   const api = {
     mount, cluster, shown, workerLabel, planetLabel, DRIFT, moreLabel, beltLabel, dockLabel, centralLabel, belt, place, glow, mark, stateText, sorted, attn, f, rad, shapeOf, scatter, PLANETS,
-    escapeHtml, adaptLiveState, formatDuration, formatAgo, isSameLocalDay, countClosedToday, liveTitle, postJson,
+    escapeHtml, adaptLiveState, adaptDesigns, designMarks, pause, formatDuration, formatAgo, isSameLocalDay, countClosedToday, liveTitle, postJson,
     renderTotalsHtml, renderFilterButtonsHtml, renderFilterOptionsHtml, renderListHtml, renderPanelHtml, renderLegendHtml, summary,
     STATE,
     get closed() { return IS_LIVE ? (S.liveScene ? S.liveScene.closed : []) : (DATA ? DATA.closedToday : []); },
