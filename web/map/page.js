@@ -155,7 +155,7 @@
         }
         if (plan.trouble >= closed.plan.trouble) { plan = closed.plan; grown = closed.grown; rings = v.rings; }
       }
-      const r = r0 * k, dock = () => dockAt(k, r);
+      const r = r0 * k, dock = () => dockAt(k, r), clear = r * Math.max(Layout.starReach(k) + 0.05, k > 1 ? 1.5 : 0);
       plans.forEach(({ p, ws }) => { const s = plan.out.get(p._rawId); cluster(ws.length ? { ...c, u: c.u * grown, big: grown >= 1.3 } : c, p, (d) => on(p.band, s.angle, d), s.form.spec); });
       if (rocks.length) belt(c, on(3, plan.out.get(BELT).angle), rocks.length);
       const body = drawSun(k, r);
@@ -163,7 +163,7 @@
       const svg = rings.map((_, i) => `<ellipse class="orbit ${i ? "far" : ""}" cx="${f(sun.x)}" cy="${f(sun.y)}" rx="${f(rx(i))}" ry="${f(ry(i))}"/>`).join("");
       const near = [...Array(120).keys()].map((k) => v.bandAt + (k % 2 ? -1 : 1) * Math.ceil(k / 2) * 3);
       // Only a drawing that is kept is remembered; a failed attempt must not move anybody later.
-      return { svg, defs: SUN_DEFS, keep: () => Layout.remember(memory.angles, plan), tight: plan.trouble > 0, sun: body, star: { ...sun, r }, dock, bands: rings.map((_, i) => near.map((a) => on(i, a))) };
+      return { svg, defs: SUN_DEFS, keep: () => Layout.remember(memory.angles, plan), tight: plan.trouble > 0, sun: body, star: { ...sun, r, clear }, dock, bands: rings.map((_, i) => near.map((a) => on(i, a))) };
     },
   });
 })();

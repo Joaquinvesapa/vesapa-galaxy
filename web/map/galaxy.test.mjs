@@ -964,3 +964,46 @@ test("star goes first, shrinks to the largest size that fits, and never drops be
   assert.equal(tall.star, 1.4, "80 - 50*1.6 = 0 (< 2), while 80 - 50*1.4 = 10 (>= 2)");
   assert.equal(tall.plan.trouble, 0);
 });
+
+test("closed task stars never land under the sun and move out if the sun grows over their old spot", () => {
+  const W = 1600, H = 900;
+  const star = { x: 848, y: 450, r: 80, clear: 120 };
+  const stars = Array.from({ length: 30 }, (_, i) => ({ id: `task-${i}`, name: `task-${i}`, at: "12:00" }));
+  const spots = Galaxy.scatter({ W, H }, stars, undefined, { busy: [], star, homes: new Map() });
+  assert.equal(spots.length, 30);
+  for (const s of spots) {
+    assert.ok(
+      Math.hypot(s.x - star.x, s.y - star.y) >= star.clear + 24,
+      `closed star ${s.star.id} at (${s.x}, ${s.y}) landed inside the sun clearance`
+    );
+  }
+
+  // A star remembered inside the larger sun's disc/halo must be evicted rather than kept underneath it.
+  const homes = new Map([["under-sun", { x: (star.x + 30) / W, y: (star.y - 20) / H }]]);
+  const moved = Galaxy.scatter({ W, H }, [{ id: "under-sun", name: "under-sun", at: "12:00" }], undefined, { busy: [], star, homes });
+  assert.equal(moved.length, 1);
+  assert.ok(Math.hypot(moved[0].x - star.x, moved[0].y - star.y) >= star.clear + 24);
+
+  // Without `clear`, scatter still falls back to `r * 1.75 + 24` around the star.
+  const fallbackStar = { x: 848, y: 450, r: 80 };
+  const fallback = Galaxy.scatter({ W, H }, [{ id: "under-sun", name: "under-sun", at: "12:00" }], undefined, { busy: [], star: fallbackStar, homes });
+  assert.equal(fallback.length, 1);
+  assert.ok(Math.hypot(fallback[0].x - fallbackStar.x, fallback[0].y - fallbackStar.y) >= fallbackStar.r * 1.75 + 24);
+});
+
+test("strict arrange stops at the first item that cannot fit without changing cases that fit at once", () => {
+  const W = 800, H = 600, on = () => ({ x: 400, y: 300 });
+  const taken = [{ x: 300, r: 500, y: 200, b: 400 }];
+  const make = (id) => ({ id, band: 0, weight: 1, pad: 0, forms: [{ key: "r", cost: () => 0, boxes: [{ x: -40, r: 40, y: -40, b: 40 }] }] });
+  const failing = Layout.arrange([make("a"), make("b"), make("c")], { W, H, on, want: [[0]], taken, memory: new Map(), strict: true });
+  assert.ok(failing.trouble > 0);
+  assert.equal(failing.out.size, 1, "gives up on the first colliding item instead of placing the rest");
+
+  const okOn = (_, a) => ({ x: 400 + 240 * Math.cos((a * Math.PI) / 180), y: 300 + 180 * Math.sin((a * Math.PI) / 180) });
+  const opts = { W, H, on: okOn, want: [[0, 180]], taken, memory: new Map() };
+  const normal = Layout.arrange([make("a"), make("b")], opts);
+  const strict = Layout.arrange([make("a"), make("b")], { ...opts, strict: true });
+  assert.equal(strict.trouble, 0);
+  assert.equal(strict.out.get("a").angle, normal.out.get("a").angle);
+  assert.equal(strict.out.get("b").angle, normal.out.get("b").angle);
+});

@@ -141,8 +141,9 @@
 
   /* Finds the angle of every project on its orbit.
    * items: [{ id, band, forms: [{ key, boxes, cost(P) }], pad }], on(band, angle) = point, want[band] = angles we like, in order.
-   * memory: Map id -> { band, angle, key }. Who already has a place keeps it while nothing is in the way. */
-  const arrange = (items, { W, H, on, want, taken, memory }) => {
+   * memory: Map id -> { band, angle, key }. Who already has a place keeps it while nothing is in the way.
+   * strict: stop at the first item that cannot fit without overlapping, used to discard larger star sizes quickly. */
+  const arrange = (items, { W, H, on, want, taken, memory, strict = false }) => {
     const solve = (list, keep) => {
       const out = new Map(), others = (it) => [...out].filter(([id]) => id !== it.id).map(([, s]) => s);
       // Where a box can be: at its place, or swaying along the orbit.
@@ -150,10 +151,19 @@
         const P = on(it.band, angle), A = on(it.band, angle, it.drift || 0), dx = Math.abs(A.x - P.x) + it.pad, dy = Math.abs(A.y - P.y) + it.pad;
         return form.boxes.map((b) => ({ x: P.x + b.x - dx, r: P.x + b.r + dx, y: P.y + b.y - dy, b: P.y + b.b + dy }));
       };
-      const hit = (boxes, busy) => boxes.reduce((sum, m) => {
-        const all = (m.r - m.x) * (m.b - m.y);
-        return busy.reduce((n, o) => n + cross(m, o), sum + all - cross(m, { x: 2, y: 2, r: W - 2, b: H - 2 }));
-      }, 0);
+      const hit = (boxes, busy, stop = false) => {
+        let sum = 0;
+        for (const m of boxes) {
+          const all = (m.r - m.x) * (m.b - m.y);
+          sum += all - cross(m, { x: 2, y: 2, r: W - 2, b: H - 2 });
+          if (stop && sum) return sum;
+          for (const o of busy) {
+            sum += cross(m, o);
+            if (stop && sum) return sum;
+          }
+        }
+        return sum;
+      };
       const busyFor = (it) => [...taken, ...others(it).flatMap((s) => s.boxes)];
       const settle = (it, form, angle, over) => out.set(it.id, { band: it.band, angle, key: form.key, form, boxes: reachOf(it, form, angle), over });
       const search = (it) => {
@@ -161,13 +171,19 @@
         const target = likes.find((a) => !near.some((s) => s.band === it.band && apart(s.angle, a) < 24)) ?? likes[0];
         let best = null;
         for (let d = 0; d < 360; d += 4) {
-          const angle = target + (d % 8 ? -1 : 1) * Math.ceil(d / 8) * 4;
+          const dist = Math.ceil(d / 8) * 4;
+          if (best && !best.over && dist / 10 > best.cost + 1e-9) break;
+          const angle = target + (d % 8 ? -1 : 1) * dist, P = on(it.band, angle), nearCost = apart(angle, target) / 10;
           for (const form of it.forms) {
-            const over = hit(reachOf(it, form, angle), busy), cost = (over ? 1e5 + over : 0) + apart(angle, target) / 10 + form.cost(on(it.band, angle));
+            const baseCost = nearCost + form.cost(P);
+            if (best && !best.over && baseCost >= best.cost) continue;
+            const over = hit(reachOf(it, form, angle), busy, strict || !!(best && !best.over));
+            const cost = (over ? 1e5 + over : 0) + baseCost;
             if (!best || cost < best.cost) best = { cost, form, angle, over };
           }
         }
         settle(it, best.form, best.angle, best.over);
+        return best.over;
       };
       if (keep) {
         // Whoever changed the least goes first: if someone has to move, it is the one that grew.
@@ -175,11 +191,16 @@
         const change = new Map(list.filter((it) => memory.get(it.id)?.band === it.band).map((it) => [it, Math.abs(area(formOf(it).boxes) / memory.get(it.id).area - 1)]));
         [...change.keys()].sort((a, b) => change.get(a) - change.get(b)).forEach((it) => {
           const m = memory.get(it.id), form = formOf(it), busy = busyFor(it);
-          const first = [form, ...it.forms.filter((x) => x !== form)].find((x) => !hit(reachOf(it, x, m.angle), busy));
+          const first = [form, ...it.forms.filter((x) => x !== form)].find((x) => !hit(reachOf(it, x, m.angle), busy, true));
           if (first) settle(it, first, m.angle, 0);
         });
       }
-      list.filter((it) => !out.has(it.id)).forEach(search);
+      for (const it of list) {
+        if (out.has(it.id)) continue;
+        const over = search(it);
+        if (strict && over) return { out, trouble: over };
+      }
+      if (strict) return { out, trouble: 0 };
       // Someone is still on top of someone: everybody involved looks again, now that the rest is in place.
       const touching = (it) => hit(out.get(it.id).boxes, busyFor(it));
       const total = () => list.reduce((n, it) => n + touching(it), 0);
@@ -194,6 +215,7 @@
     };
     const big = [...items].sort((a, b) => b.weight - a.weight);
     let best = solve(big, true);
+    if (strict) return best;
     // No room with everyone in their old place: start again, trying other orders.
     for (const list of [big, [...big].reverse(), [...big.slice(1), ...big.slice(0, 1)]]) {
       if (!best.trouble) break;
@@ -224,7 +246,7 @@
       const cap = Math.max(1, star * 0.62);
       for (const grown of star > 1 ? full : growth) {
         if (star > 1 && grown > cap) continue;
-        const plan = arrange(itemsOf(grown), { W, H, on, want, taken: busy, memory });
+        const plan = arrange(itemsOf(grown), { W, H, on, want, taken: busy, memory, strict: star > 1 });
         best = { star, grown, plan };
         if (!plan.trouble) return best;
       }
