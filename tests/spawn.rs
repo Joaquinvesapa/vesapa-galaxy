@@ -4718,3 +4718,236 @@ fn test_a_verifier_does_not_start_without_its_rules_against_editing() {
     assert!(!env.data_dir.join("runs/check").exists());
     assert!(!git_branch_exists(&env.repo_dir, "orq/check"));
 }
+
+// ---------------------------------------------------------------------------------------------
+// A spawn that does not happen leaves things as they were
+
+/// Every file of a run folder with its content, without `tmp/`.
+fn run_folder(dir: &Path) -> std::collections::BTreeMap<PathBuf, String> {
+    let mut files = std::collections::BTreeMap::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(folder) = pending.pop() {
+        for entry in fs::read_dir(&folder).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.strip_prefix(dir).unwrap().to_path_buf();
+            if name == Path::new("tmp") {
+                continue;
+            }
+            if path.is_dir() {
+                files.insert(name, String::new());
+                pending.push(path);
+            } else {
+                files.insert(name, fs::read_to_string(&path).unwrap());
+            }
+        }
+    }
+    files
+}
+
+#[test]
+fn test_a_failed_spawn_on_the_name_of_a_closed_run_puts_its_files_back() {
+    let env = SpawnTestEnv::new();
+    let claude: &[&str] = &["--runtime", "claude"];
+    let agy: &[&str] = &["--runtime", "agy", "--account", "default"];
+    let claude_check: &[&str] = &["--runtime", "claude", "--reviews", "impl"];
+    let agy_check: &[&str] = &[
+        "--runtime",
+        "agy",
+        "--account",
+        "default",
+        "--reviews",
+        "impl",
+    ];
+    spawn_child(&env, "impl", claude);
+    let repo = env.repo_dir.to_string_lossy().into_owned();
+    let cases = [
+        ("same", agy, agy, false),
+        ("other-role", agy, agy_check, false),
+        ("to-claude", agy, claude_check, false),
+        ("to-agy", claude, agy_check, false),
+        ("no-role-file", claude, agy, true),
+    ];
+    for (name, before, after, older_run) in cases {
+        spawn_child(&env, name, before);
+        let closed = env.run(&["close", name]);
+        assert!(
+            closed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&closed.stderr)
+        );
+        git_stdout(
+            &env.repo_dir,
+            &env.real_home,
+            &["branch", "-D", &format!("orq/{name}")],
+        );
+        let run_dir = env.data_dir.join(format!("runs/{name}"));
+        if older_run {
+            fs::remove_file(run_dir.join("role.md")).unwrap();
+        }
+        let was = run_folder(&run_dir);
+
+        fs::write(env.hc_state_dir.join("fail-run"), "1").unwrap();
+        let mut args = vec![
+            "spawn",
+            "--name",
+            name,
+            "--repo",
+            &repo,
+            "--task",
+            "Another task",
+        ];
+        args.extend_from_slice(after);
+        let out = env.run(&args);
+        assert!(!out.status.success(), "{name}");
+        assert_eq!(run_folder(&run_dir), was, "{name}");
+        fs::remove_file(env.hc_state_dir.join("fail-run")).unwrap();
+
+        // And one that works leaves nothing of the earlier one aside
+        spawn_child(&env, name, after);
+        let names: Vec<PathBuf> = run_folder(&run_dir).into_keys().collect();
+        assert!(
+            !names.iter().any(|n| n.to_string_lossy().contains(".bak")),
+            "{name}: {names:?}"
+        );
+    }
+}
+
+#[test]
+fn test_broken_account_settings_stop_a_verifier_before_anything_is_created() {
+    let env = SpawnTestEnv::new();
+    add_account(&env, "acct-broken");
+    let repo = env.repo_dir.to_string_lossy().into_owned();
+    let outside = env._root.path().join("impl-wt");
+    spawn_child(
+        &env,
+        "impl",
+        &[
+            "--runtime",
+            "claude",
+            "--worktree-dir",
+            outside.to_str().unwrap(),
+        ],
+    );
+    let exclude = env.repo_dir.join(".git/info/exclude");
+    let was = fs::read_to_string(&exclude).unwrap_or_default();
+    assert!(!env.repo_dir.join(".orq").exists());
+
+    for settings in ["not json", r#"{"permissions":{"deny":"all"}}"#] {
+        write_agy_state(
+            &env.data_dir.join("agy-accounts/acct-broken"),
+            "settings.json",
+            settings,
+        );
+        let out = env.run(&[
+            "spawn",
+            "--name",
+            "check",
+            "--repo",
+            &repo,
+            "--runtime",
+            "agy",
+            "--account",
+            "acct-broken",
+            "--reviews",
+            "impl",
+            "--task",
+            "Check it",
+        ]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{err}");
+        assert!(err.contains("settings.json"), "{err}");
+        assert!(!env.repo_dir.join(".orq").exists(), "{settings}");
+        assert_eq!(fs::read_to_string(&exclude).unwrap_or_default(), was);
+        assert!(!env.data_dir.join("runs/check").exists());
+        assert!(!git_branch_exists(&env.repo_dir, "orq/check"));
+    }
+}
+
+#[test]
+fn test_a_relative_data_dir_reaches_the_agents_as_an_absolute_path() {
+    let env = SpawnTestEnv::new();
+    spawn_child(&env, "impl", &["--runtime", "claude"]);
+    let root = fs::canonicalize(env._root.path()).unwrap();
+    let data = root.join("data");
+    let spawn = |name: &str, runtime: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_vesapa-galaxy"))
+            .current_dir(&root)
+            .env("HOME", &env.real_home)
+            .env("VESAPA_GALAXY_HC_BIN", &env.fake_hc)
+            .env("VESAPA_GALAXY_AGY_BIN", &env.fake_agy)
+            .env("VESAPA_GALAXY_CLAUDE_BIN", &env.fake_claude)
+            .env("FAKE_HC_STATE_DIR", &env.hc_state_dir)
+            .env_remove("VESAPA_GALAXY_REAL_HOME")
+            .env_remove("HC_TERMINAL_ID")
+            .arg("--config-dir")
+            .arg(&env.config_dir)
+            .args(["--data-dir", "data", "spawn", "--name", name, "--repo"])
+            .arg(&env.repo_dir)
+            .args([
+                "--reviews",
+                "impl",
+                "--no-auto-trust",
+                "--task",
+                "Check",
+                "--json",
+            ])
+            .args(runtime)
+            .output()
+            .unwrap();
+        let meta = spawn_json(&out);
+        let hc_args = env.read_hc_run_args();
+        let sep = hc_args.iter().position(|a| a == "--").unwrap();
+        (meta, hc_args[sep + 1..].to_vec())
+    };
+
+    let (meta, argv) = spawn("cl", &["--runtime", "claude"]);
+    let run_dir = data.join("runs/cl");
+    assert_eq!(
+        value_after(&argv, "--append-system-prompt-file"),
+        run_dir.join("role.md").to_str()
+    );
+    let settings: Value = serde_json::from_str(value_after(&argv, "--settings").unwrap()).unwrap();
+    assert_eq!(
+        settings["permissions"]["allow"][0],
+        format!("Edit(/{}/**)", run_dir.display())
+    );
+    assert_eq!(
+        meta["report_file"].as_str(),
+        run_dir.join("report.md").to_str()
+    );
+    let prompt = argv.last().unwrap();
+    assert!(prompt.contains(&format!("`{}`", run_dir.join("report.md").display())));
+
+    let (_, argv) = spawn("ag", &["--runtime", "agy", "--account", "default"]);
+    let run_dir = data.join("runs/ag");
+    assert_eq!(value_after(&argv, "--add-dir"), run_dir.to_str());
+    let settings: Value = serde_json::from_str(value_after(&argv, "--settings").unwrap()).unwrap();
+    let allow = settings["permissions"]["allow"].as_array().unwrap();
+    assert!(allow.contains(&Value::from(format!("write_file({})", run_dir.display()))));
+}
+
+#[test]
+fn test_the_verifier_rules_ask_for_effort_in_proportion_to_the_risk() {
+    let env = SpawnTestEnv::new();
+    assert!(env.run(&["brain", "init"]).status.success());
+    let rules = fs::read_to_string(env.config_dir.join("roles/verifier.md")).unwrap();
+    let lines: Vec<&str> = rules.lines().collect();
+    let first = lines
+        .iter()
+        .position(|l| l.starts_with("- Match the effort to the risk that the task names."))
+        .unwrap_or_else(|| panic!("{rules}"));
+    assert!(
+        lines[first].contains("check what was asked and stop"),
+        "{rules}"
+    );
+    assert!(
+        lines[first].contains("try to break it: odd inputs"),
+        "{rules}"
+    );
+    assert!(
+        lines[first + 1].starts_with("- If you find something serious,")
+            && lines[first + 1].contains("report what you have"),
+        "{rules}"
+    );
+    assert!(!rules.contains("\n- Try to break it"), "{rules}");
+}

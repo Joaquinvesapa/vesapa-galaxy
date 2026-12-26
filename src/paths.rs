@@ -44,6 +44,10 @@ impl Paths {
                 .join("vesapa-galaxy"),
         };
 
+        // Agents start in their worktree, where a relative path would point elsewhere
+        let data_dir = std::path::absolute(&data_dir)
+            .with_context(|| format!("invalid data directory {:?}", data_dir.display()))?;
+
         Ok(Self {
             real_home,
             config_dir,

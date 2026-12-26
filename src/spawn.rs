@@ -47,7 +47,8 @@ pub(crate) const DEFAULT_VERIFIER_ROLE: &str = r#"You are a **verifier**: you ch
 - Each point gets PASS or FAIL with evidence: a command and its output, or `file:line`. What you could not check is "not checked", never a PASS.
 - Run the real thing and compare it with what was expected. Green tests are not enough.
 - Check that the new tests fail without the change, in a scratch copy.
-- Try to break it: odd inputs, empty and huge ones, two things at once, interruptions, what the tests do not cover.
+- Match the effort to the risk that the task names. For something visual or small, check what was asked and stop. When permissions, data or money are at stake, try to break it: odd inputs, empty and huge ones, two things at once, interruptions, what the tests do not cover.
+- If you find something serious, or you are far over the time that the task names, report what you have instead of looking for more of the same.
 - Never edit, commit, push or merge. Experiments go in a copy inside your `tmp/`.
 - With real data of the user, only read. End every process that you started, and put a time limit on what may wait.
 - Do not start other agents.
@@ -333,6 +334,70 @@ impl RotatedReport {
     }
 }
 
+/// What `spawn` writes in the folder of a run besides the report.
+const SPAWN_FILES: [&str; 3] = ["prompt.md", "role.md", ".agents"];
+
+/// The `SPAWN_FILES` of a closed run of the same name, set aside while the new ones are written.
+struct StagedFiles {
+    /// Each path that this spawn may write, and where what was there is now, if anything was.
+    entries: Vec<(PathBuf, Option<PathBuf>)>,
+}
+
+impl StagedFiles {
+    /// A link is moved, not followed. A folder where a file goes is left, so the write fails.
+    fn stage(run_dir: &Path) -> Result<Self> {
+        let mut staged = Self {
+            entries: Vec::new(),
+        };
+        for name in SPAWN_FILES {
+            let path = run_dir.join(name);
+            let backup = match fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_dir() && name != ".agents" => continue,
+                Ok(_) => {
+                    let backup = pick_backup_path(run_dir, name);
+                    if let Err(err) = fs::rename(&path, &backup) {
+                        staged.restore();
+                        return Err(err)
+                            .with_context(|| format!("failed to set aside {}", path.display()));
+                    }
+                    Some(backup)
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+                Err(err) => {
+                    staged.restore();
+                    return Err(err)
+                        .with_context(|| format!("failed to inspect {}", path.display()));
+                }
+            };
+            staged.entries.push((path, backup));
+        }
+        Ok(staged)
+    }
+
+    fn commit(self) {
+        for backup in self.entries.into_iter().filter_map(|(_, backup)| backup) {
+            remove_entry(&backup);
+        }
+    }
+
+    fn restore(self) {
+        for (path, backup) in self.entries {
+            remove_entry(&path);
+            if let Some(backup) = backup {
+                let _ = fs::rename(backup, path);
+            }
+        }
+    }
+}
+
+/// Removes a file, a link or a folder with what is in it, never following a link.
+fn remove_entry(path: &Path) {
+    let _ = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => fs::remove_dir_all(path),
+        _ => fs::remove_file(path),
+    };
+}
+
 struct RollbackGuard<'a> {
     paths: &'a Paths,
     hc: &'a HcClient,
@@ -343,6 +408,7 @@ struct RollbackGuard<'a> {
     created_worktree: bool,
     created_run_dir: bool,
     rotated_report: Option<RotatedReport>,
+    staged_files: Option<StagedFiles>,
     /// Address of the launched terminal. Not its name: that could be another terminal's address.
     launched: Option<String>,
     /// True when `hc run` failed and we could not confirm every terminal of this slug ended.
@@ -357,6 +423,9 @@ impl<'a> RollbackGuard<'a> {
         self.armed = false;
         if let Some(rotated) = self.rotated_report.take() {
             rotated.commit();
+        }
+        if let Some(staged) = self.staged_files.take() {
+            staged.commit();
         }
     }
 
@@ -423,6 +492,13 @@ impl<'a> RollbackGuard<'a> {
                 rotated.commit();
             } else {
                 rotated.restore();
+            }
+        }
+        if let Some(staged) = self.staged_files.take() {
+            if self.terminal_may_be_running {
+                staged.commit();
+            } else {
+                staged.restore();
             }
         }
 
@@ -571,6 +647,17 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
         RuntimeKind::Claude => (None, Vec::new()),
     };
 
+    // Where the rules of an `agy` verifier go must be readable before anything is created
+    if role == RoleKind::Verifier
+        && let Some(acct) = resolved_account.as_deref()
+    {
+        let home = accounts::account_home(paths, acct);
+        let limits = Limits::new(&run_dir, &repo_ctx.repo_root, &[]);
+        if agy_settings_for_child(&home, &slug, None, role, Some(&limits)).is_none() {
+            return Err(no_limits_error(&home));
+        }
+    }
+
     // 6. Compute worktree & branch paths and verify no collision
     let branch = format!("orq/{slug}");
     if git_branch_exists(&repo_ctx.repo_root, &branch)? {
@@ -674,6 +761,7 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
         created_worktree: true,
         created_run_dir: false,
         rotated_report: None,
+        staged_files: None,
         launched: None,
         terminal_may_be_running: false,
         keep: None,
@@ -687,6 +775,8 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
     if !created_run_dir {
         rollback.rotated_report =
             rotate_previous_report(&run_dir).map_err(|err| rollback.fail(err))?;
+        rollback.staged_files =
+            Some(StagedFiles::stage(&run_dir).map_err(|err| rollback.fail(err))?);
     }
 
     let tmp_dir = run_dir.join("tmp");
@@ -749,11 +839,8 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
         _ => None,
     };
     if let (Some(acct), Some(_), None) = (resolved_account.as_deref(), &limits, &agy_settings) {
-        let file = accounts::settings_path(&accounts::account_home(paths, acct));
-        return Err(rollback.fail(anyhow::anyhow!(
-            "not starting the verifier: the rules that keep it from editing cannot be added to {}; repair that file, or use --runtime claude",
-            file.display()
-        )));
+        // Again, in case the file changed since it was checked
+        return Err(rollback.fail(no_limits_error(&accounts::account_home(paths, acct))));
     }
     let child_argv = build_child_argv(
         paths,
@@ -1637,7 +1724,7 @@ fn rotate_previous_report(run_dir: &Path) -> Result<Option<RotatedReport>> {
                     previous_path.display()
                 );
             }
-            let backup = pick_report_backup_path(run_dir);
+            let backup = pick_backup_path(run_dir, "report.previous.md");
             fs::rename(&previous_path, &backup).with_context(|| {
                 format!(
                     "failed to stage previous report {} -> {}",
@@ -1674,7 +1761,7 @@ fn rotate_previous_report(run_dir: &Path) -> Result<Option<RotatedReport>> {
     }))
 }
 
-fn pick_report_backup_path(run_dir: &Path) -> PathBuf {
+fn pick_backup_path(run_dir: &Path, name: &str) -> PathBuf {
     let pid = std::process::id();
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1682,9 +1769,9 @@ fn pick_report_backup_path(run_dir: &Path) -> PathBuf {
         .unwrap_or(0);
     for attempt in 0u32.. {
         let candidate = if attempt == 0 {
-            run_dir.join(format!(".report.previous.md.bak.{pid}.{nanos}"))
+            run_dir.join(format!(".{name}.bak.{pid}.{nanos}"))
         } else {
-            run_dir.join(format!(".report.previous.md.bak.{pid}.{nanos}.{attempt}"))
+            run_dir.join(format!(".{name}.bak.{pid}.{nanos}.{attempt}"))
         };
         if fs::symlink_metadata(&candidate).is_err() {
             return candidate;
@@ -1776,6 +1863,13 @@ pub(crate) fn write_file_atomic_0600(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn no_limits_error(account_home: &Path) -> anyhow::Error {
+    anyhow::anyhow!(
+        "not starting the verifier: the rules that keep it from editing cannot be added to {}; repair that file, or use --runtime claude",
+        accounts::settings_path(account_home).display()
+    )
+}
+
 /// `--reviews` alone means verifier, and no other role goes with it. `default` is what the caller
 /// gets when it names neither.
 fn resolve_role(
@@ -1833,22 +1927,8 @@ fn write_role_files(
     let role_file = run_dir.join("role.md");
     write_file_atomic_0600(&role_file, rules.as_bytes())?;
 
-    // A closed run of this name may have left an agent of another role. A link is removed, not
-    // followed.
-    let dot_agents = run_dir.join(".agents");
-    let removed = match fs::symlink_metadata(&dot_agents) {
-        Ok(meta) if meta.is_dir() => fs::remove_dir_all(&dot_agents),
-        Ok(_) => fs::remove_file(&dot_agents),
-        Err(err) => Err(err),
-    };
-    match removed {
-        Err(err) if err.kind() != io::ErrorKind::NotFound => {
-            return Err(err).with_context(|| format!("failed to remove {}", dot_agents.display()));
-        }
-        _ => {}
-    }
-
     if runtime == RuntimeKind::Agy {
+        let dot_agents = run_dir.join(".agents");
         let agents = dot_agents.join("agents");
         ensure_private_dir(&dot_agents)?;
         ensure_private_dir(&agents)?;
