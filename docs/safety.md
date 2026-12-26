@@ -10,6 +10,7 @@ covers the local server of the map, in short.
 - [What close refuses](#what-close-refuses)
 - [What spawn refuses](#what-spawn-refuses)
 - [Verifiers](#verifiers)
+- [Designers](#designers)
 - [Files and credentials](#files-and-credentials)
 - [The map server](#the-map-server)
 - [Known limits](#known-limits)
@@ -43,9 +44,9 @@ Each command finds out who is calling. `hc` gives every program in its terminals
 |---|---|---|
 | `read`, `status` | Any run | Itself, and the runs below it |
 | `send`, `close` | Any run | Only the runs below it, not itself |
-| `spawn` | Anything | Only a leader. Only workers and verifiers. Only in its own repository. `--task-file` only from its own folder |
+| `spawn` | Anything | Only a leader. Only workers and verifiers, never a designer. Only in its own repository. `--task-file` only from its own folder |
 | `design new`, `assign`, `change`, `undo`, `choose`, `wait`, `done`, `open` | Any design | Refused (the [map](#the-map-server) does `choose`, `undo` and `done` for you) |
-| `design checkout`, `publish` | Any design | Only the run named in `designer` for that design |
+| `design checkout`, `publish`, `capture` | Any design | Only the run named in `designer` for that design |
 | `ls`, `map`, `brain`, `accounts`, `central`, `design ls`, `design show` | Anything | Not restricted |
 
 "Below it" means the runs that it started, the ones those started, and so on.
@@ -192,6 +193,11 @@ those commands to check that they work.
 - a leader that is closed, or whose terminal has ended;
 - a verifier for a run that does not exist, or belongs to another repository;
 - `--role verifier` without `--reviews`, or `--reviews` with another role;
+- a designer for a design that does not exist, is finished, belongs to another project or has a designer at work, or one asked
+  for by a run;
+- `--role designer` without `--design`, `--design` with another role, `--reviews`, `--builds` or `--on`;
+- `--builds` for a design with no chosen proposal or of another project, with `--reviews` or with `--on`;
+- an `agy` designer whose rules cannot be added to the settings of its account;
 - an `agy` verifier with `--on`, or one whose rules against editing cannot be added to the settings of its account;
 - Claude Code in a repository that it does not trust yet;
 - a repository without commits, or a starting point that is not a commit;
@@ -219,6 +225,31 @@ Limits:
   written another way (`git -c ... commit`, or inside a script) is not matched.
 - Only the folders known when it starts are covered: not the worktree of a third run that lives outside the repository.
 - **The verdict does not block anything.** `close` does not look for a `PASS`. Central or you decide.
+
+## Designers
+
+A designer has the limits of a verifier: its editing tools cannot touch the main checkout or a worktree, the plain git commands
+that change history are denied, and it writes in the folder of its run. It may run without asking:
+
+- `design show <its design>`, with or without `--json`;
+- `design checkout`, `design publish` and `design capture` of its design on `tmp/v1` to `tmp/v30` of its run.
+
+The rules are the whole command, so that none takes a further option such as `--hc-bin <program>`: in Claude Code a `*` in a
+rule matches any text. The one rule with a `*` is `design capture`, whose file name varies, and that command refuses every
+option after it. The requests of the user in the first message are text that the user typed in the map.
+
+`design capture` is how the designer looks at what it made. The HTML is not opened before it is checked: the command runs the
+scan of `publish`, copies the checked bytes to a private folder that it deletes, and opens that copy with a headless chromium
+that has its own empty profile, resolves no name (`--host-resolver-rules`), sends what goes by address to a closed proxy, is
+ended with its process group after 30 seconds, and writes only the PNG beside the file. It may be used by whoever may
+`checkout`, in the same folders. It is not a wall either: the agent can still start a browser from its terminal, which asks
+for approval.
+
+A design has one designer at work: `spawn --design` refuses while the run that the design names is running, and `close` takes
+a run off the designs that name it, so that a later run of the same name gets nothing.
+
+`--builds` adds one rule to a `claude` run: to read its copy of the proposal. The run can change that copy, and its verifier gets
+it as it is.
 
 ## Files and credentials
 

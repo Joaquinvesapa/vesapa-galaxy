@@ -2103,3 +2103,205 @@ fn test_the_chosen_artboard_can_be_read_after_the_design_is_done() {
     symlink(env.root.path().join("work-a/01-a.html"), &listed).unwrap();
     assert!(read_chosen(&paths, "a").is_err());
 }
+
+// ---------------------------------------------------------------------------------------------
+// design capture
+
+/// A stand-in for chromium: notes how it was called and what it was asked to open, and writes the
+/// screenshot. With `STUB_HANG` it leaves a child behind and never ends.
+const STUB_CHROMIUM: &str = r#"#!/usr/bin/env node
+const fs = require('fs');
+const { spawn } = require('child_process');
+const dir = process.env.STUB_DIR;
+const args = process.argv.slice(2);
+fs.writeFileSync(`${dir}/chromium-args.json`, JSON.stringify(args));
+fs.copyFileSync(args[args.length - 1], `${dir}/chromium-opened.html`);
+if (process.env.STUB_HANG) {
+  const child = spawn('sleep', ['60'], { stdio: 'ignore' });
+  fs.writeFileSync(`${dir}/chromium-child.pid`, String(child.pid));
+  setInterval(() => {}, 1000);
+} else {
+  const shot = args.find((a) => a.startsWith('--screenshot=')).slice('--screenshot='.length);
+  fs.writeFileSync(shot, 'PNG-BYTES');
+}
+"#;
+
+fn stub_chromium() -> PathBuf {
+    static BIN: std::sync::OnceLock<(TempDir, PathBuf)> = std::sync::OnceLock::new();
+    let (_, path) = BIN.get_or_init(|| {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("chromium");
+        fs::write(&path, STUB_CHROMIUM).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        (dir, path)
+    });
+    path.clone()
+}
+
+/// A design `shot` with its designer `des`, and a work folder in that run.
+fn capture_setup(env: &TestEnv) -> PathBuf {
+    env.run_ok(&[
+        "design",
+        "new",
+        "shot",
+        "--project",
+        "atlas-api",
+        "--brief",
+        "b",
+    ]);
+    env.run_ok(&["design", "assign", "shot", "des"]);
+    env.register_run_terminal("t9", "des", "designer");
+    let dir = env.data_dir.join("runs/des/tmp/v1");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("01-a.html"), "<p>hello</p>").unwrap();
+    fs::write(
+        dir.join("artboards.json"),
+        r#"[{"file":"01-a.html","title":"A","width":640,"height":360,"tradeoff":"t"}]"#,
+    )
+    .unwrap();
+    dir
+}
+
+fn capture(env: &TestEnv, args: &[&str], envs: &[(&str, &str)]) -> Output {
+    let mut all = vec!["design", "capture"];
+    all.extend_from_slice(args);
+    let mut cmd = env.cmd(&all, Some("t9"));
+    cmd.env("VESAPA_GALAXY_CHROMIUM_BIN", stub_chromium());
+    for (key, value) in envs {
+        cmd.env(key, value);
+    }
+    cmd.output().expect("run design capture")
+}
+
+#[test]
+fn test_capture_scans_first_and_runs_chromium_at_the_size_without_network() {
+    let env = TestEnv::new();
+    let dir = capture_setup(&env);
+    let at = dir.to_str().unwrap();
+    // A link where the picture goes is replaced, never followed
+    let elsewhere = env.root.path().join("precious");
+    fs::write(&elsewhere, "precious").unwrap();
+    symlink(&elsewhere, dir.join("01-a.png")).unwrap();
+
+    let out = capture(&env, &["shot", at, "01-a.html"], &[]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read(dir.join("01-a.png")).unwrap(), b"PNG-BYTES");
+    assert!(dir.join("01-a.png").symlink_metadata().unwrap().is_file());
+    assert_eq!(fs::read_to_string(&elsewhere).unwrap(), "precious");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("01-a.png"));
+
+    let args: Vec<String> =
+        serde_json::from_slice(&fs::read(env.stub_dir.join("chromium-args.json")).unwrap())
+            .unwrap();
+    for wanted in [
+        "--headless",
+        "--window-size=640,360",
+        "--host-resolver-rules=MAP * ~NOTFOUND",
+        "--proxy-server=127.0.0.1:9",
+        "--proxy-bypass-list=<-loopback>",
+    ] {
+        assert!(args.iter().any(|a| a == wanted), "{wanted}: {args:?}");
+    }
+    let profile = args
+        .iter()
+        .find_map(|a| a.strip_prefix("--user-data-dir="))
+        .expect("a profile of its own");
+    assert!(!Path::new(profile).exists(), "profile left: {profile}");
+    // What it opens is a copy of the very bytes that were checked
+    assert_ne!(
+        args.last().unwrap(),
+        dir.join("01-a.html").to_str().unwrap()
+    );
+    assert_eq!(
+        fs::read_to_string(env.stub_dir.join("chromium-opened.html")).unwrap(),
+        "<p>hello</p>"
+    );
+    // The captures stay beside the files and do not stop a publish
+    env.run_ok(&["design", "publish", "shot", at]);
+}
+
+#[test]
+fn test_capture_refusals_never_start_chromium() {
+    let env = TestEnv::new();
+    let dir = capture_setup(&env);
+    let at = dir.to_str().unwrap().to_string();
+    let refused = |args: &[&str], envs: &[(&str, &str)], needle: &str| {
+        let out = capture(&env, args, envs);
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(!out.status.success(), "{args:?}");
+        assert!(err.contains(needle), "{args:?}: {err}");
+        assert!(
+            !env.stub_dir.join("chromium-args.json").exists(),
+            "{args:?}"
+        );
+        assert!(!dir.join("01-a.png").exists(), "{args:?}");
+    };
+    // A further option could name the program that says who is calling
+    refused(
+        &["shot", &at, "01-a.html", "--hc-bin", "/bin/true"],
+        &[],
+        "takes no options",
+    );
+    refused(&["shot", &at, "02-b.html"], &[], "artboards.json");
+    refused(
+        &["shot", &at, "../01-a.html"],
+        &[],
+        "invalid artboard filename",
+    );
+    let outside = env.root.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    refused(
+        &["shot", outside.to_str().unwrap(), "01-a.html"],
+        &[],
+        "artboards.json",
+    );
+    let other = env.data_dir.join("runs/other/tmp");
+    fs::create_dir_all(&other).unwrap();
+    refused(
+        &["shot", other.to_str().unwrap(), "01-a.html"],
+        &[],
+        "inside the data folder",
+    );
+    refused(
+        &["shot", &at, "01-a.html"],
+        &[("VESAPA_GALAXY_CHROMIUM_BIN", "/nowhere/chromium")],
+        "chromium is not installed",
+    );
+    fs::write(dir.join("01-a.html"), "<script>fetch(1)</script>").unwrap();
+    refused(&["shot", &at, "01-a.html"], &[], "<script");
+    env.run_ok(&["design", "assign", "shot", "someone-else"]);
+    refused(&["shot", &at, "01-a.html"], &[], "someone-else");
+}
+
+#[test]
+fn test_capture_ends_a_chromium_that_does_not_end_and_its_group() {
+    let env = TestEnv::new();
+    let dir = capture_setup(&env);
+    let started = Instant::now();
+    let out = capture(
+        &env,
+        &["shot", dir.to_str().unwrap(), "01-a.html"],
+        &[
+            ("STUB_HANG", "1"),
+            ("VESAPA_GALAXY_CAPTURE_TIMEOUT_MS", "1500"),
+        ],
+    );
+    assert!(!out.status.success());
+    assert!(started.elapsed() < Duration::from_secs(20));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("did not finish"), "{err}");
+    let pid = fs::read_to_string(env.stub_dir.join("chromium-child.pid")).unwrap();
+    // Gone, or a zombie that its new parent has not reaped yet
+    let ended = || {
+        fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |stat| stat.contains(") Z "))
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !ended() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(ended(), "the child {pid} of chromium is still running");
+}
