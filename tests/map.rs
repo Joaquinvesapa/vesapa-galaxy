@@ -2805,6 +2805,11 @@ fn test_map_serves_only_listed_artboards_of_active_designs_in_a_sandbox() {
     assert!(page.contains("frame-src 'self'"));
     assert!(page.contains("frame-ancestors 'none'"));
 
+    // A reload keeps the place: the page, still behind the cookie.
+    assert_eq!(status_of(&client.get("/?design=login-new")), "200");
+    assert_eq!(status_of(&client.get("/?design=login-new&k=x")), "200");
+    assert_eq!(status_of(&client.get("/?other=1")), "403");
+
     let artboard = client.get("/design/login-new/01-a.html?v=2");
     assert_eq!(status_of(&artboard), "200", "{artboard}");
     assert!(artboard.ends_with("<p>a2</p>"));
@@ -2831,6 +2836,7 @@ fn test_map_serves_only_listed_artboards_of_active_designs_in_a_sandbox() {
         port,
         cookie: String::new(),
     };
+    assert_eq!(status_of(&no_cookie.get("/?design=login-new")), "403");
     assert_eq!(
         status_of(&no_cookie.get("/design/login-new/01-a.html")),
         "403"

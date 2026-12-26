@@ -1034,3 +1034,96 @@ test("fitStar still reaches 2x when only another placement order or dropping sta
   assert.equal(grownBack.star, 2);
   assert.equal(grownBack.plan.trouble, 0);
 });
+
+/* ── Designs ───────────────────────────────────────────────────────── */
+const Board = require("./shared/board.js");
+const art = (file, width = 800, height = 600, version = 1, hasPrevious = false) => ({ file, width, height, version, hasPrevious });
+
+test("artboards stand in a row, and the version before a change beside its own one", () => {
+  const list = [art("01-a.html", 800, 600, 2, true), art("02-b.html", 400, 700)];
+  assert.deepEqual(Board.places(list, null).map((p) => [p.file, p.was, p.x]), [["01-a.html", false, 0], ["02-b.html", false, 960]]);
+  assert.deepEqual(Board.places(list, "01-a.html").map((p) => [p.file, p.was, p.x]), [["01-a.html", true, 0], ["01-a.html", false, 880], ["02-b.html", false, 1840]]);
+  assert.equal(Board.places(list, "02-b.html").length, 2, "without a previous version there is nothing to show");
+});
+
+test("the camera fits what it is asked for, inside the board, and never past 150%", () => {
+  const places = Board.places([art("01-a.html", 1280, 800), art("02-b.html", 390, 844)], null);
+  for (const [W, H] of [[1200, 800], [760, 500], [3000, 2000]]) {
+    for (const some of [places, [places[1]]]) {
+      const c = Board.fit(some, W, H);
+      assert.ok(c.s <= 1.5);
+      for (const p of some) {
+        assert.ok(c.x + p.x * c.s >= 39 && c.x + (p.x + p.w) * c.s <= W - 39, `${W}x${H} width`);
+        assert.ok(c.y >= 30 && c.y + p.h * c.s <= H - 60, `${W}x${H} height`);
+      }
+    }
+  }
+  assert.equal(Board.fit([{ x: 0, w: 200, h: 200 }], 3000, 3000).s, 1.5);
+  assert.deepEqual(Board.fit([], 800, 600), { x: 0, y: 0, s: 1 });
+});
+
+test("zooming keeps what is under the pointer, within limits; panning only moves", () => {
+  const cam = { x: 40, y: -20, s: 0.5 }, world = (c, x, y) => [(x - c.x) / c.s, (y - c.y) / c.s];
+  for (const k of [1.25, 0.8, 3, 0.01, 1000]) {
+    const next = Board.zoomAt(cam, k, 300, 200);
+    assert.ok(next.s >= Board.MIN && next.s <= Board.MAX);
+    world(next, 300, 200).forEach((v, i) => assert.ok(Math.abs(v - world(cam, 300, 200)[i]) < 1e-6));
+  }
+  assert.deepEqual(Board.pan(cam, 10, -5), { x: 50, y: -25, s: 0.5 });
+  assert.ok(Board.wheelFactor(-100) > 1 && Board.wheelFactor(100) < 1);
+  assert.equal(Board.wheelFactor(10000), Board.wheelFactor(120), "one notch never jumps too far");
+  assert.deepEqual(Board.pointAt({ left: 100, top: 50, width: 400, height: 200 }, 200, 100), { x: 25, y: 25 });
+  assert.deepEqual(Board.pointAt({ left: 100, top: 50, width: 400, height: 200 }, 0, 999), { x: 0, y: 100 });
+});
+
+test("only what changed is loaded again", () => {
+  const before = [art("01-a.html"), art("02-b.html", 800, 600, 1, true)];
+  const loaded = new Map([["01-a.html", 1], ["02-b.html", 1]]);
+  assert.deepEqual(Board.frames(loaded, Board.places(before, null), before), { load: [], drop: [] });
+  const after = [art("01-a.html"), art("02-b.html", 800, 600, 2, true)];
+  assert.deepEqual(Board.frames(loaded, Board.places(after, null), after), { load: ["02-b.html"], drop: [] });
+  assert.deepEqual(Board.frames(loaded, Board.places(after, "02-b.html"), after), { load: ["was:02-b.html", "02-b.html"], drop: [] });
+  assert.deepEqual(Board.frames(new Map([...loaded, ["was:02-b.html", 1]]), Board.places(before, null), before), { load: [], drop: ["was:02-b.html"] });
+  assert.deepEqual(Board.changed(new Map(loaded), after), ["02-b.html"]);
+  assert.deepEqual(Board.changed(new Map(), after), [], "the first sight of a design is not a change");
+  assert.deepEqual(Board.changed(new Map(loaded), [...before, art("03-c.html")]), []);
+  assert.equal(Board.frameUrl("login-new", "01-a.html", 3, false), "/design/login-new/01-a.html?v=3");
+  assert.equal(Board.frameUrl("login-new", "01-a.html", 3, true), "/design/login-new/previous/01-a.html?v=3");
+});
+
+test("what is happening with a request comes from the state", () => {
+  const design = (live, isOpen) => ({ designer: live === null ? null : { live }, artboards: [{ _rawFile: "01-a.html", isOpen }] });
+  const asked = { _rawFile: "01-a.html", done: false };
+  assert.equal(Board.progress(design(true, false), asked), "arrived");
+  assert.equal(Board.progress(design(true, true), asked), "working");
+  assert.equal(Board.progress(design(false, true), asked), "no-designer");
+  assert.equal(Board.progress(design(null, false), asked), "no-designer");
+  assert.equal(Board.progress(design(null, false), { ...asked, done: true }), "done");
+});
+
+test("every text of a design is escaped once, and only active ones leave marks", () => {
+  const hostile = '"><img src=x onerror=alert(1)> &';
+  const sc = Galaxy.adaptLiveState({
+    projects: [{ id: hostile }],
+    designs: [{ id: hostile, project: hostile, brief: hostile, designer: { run: hostile, live: true }, artboards: [{ file: hostile, title: hostile, tradeoff: hostile, width: "9", version: 2 }], requests: [{ n: 1, file: hostile, text: hostile, x: "1", y: 2, done: false }] }],
+    broken_designs: [{ id: hostile }],
+  });
+  const [d] = sc.designs, once = Galaxy.escapeHtml(hostile);
+  for (const text of [d.id, d.project, d.brief, d.designer.run, d.artboards[0].file, d.artboards[0].title, d.artboards[0].tradeoff, d.requests[0].text, sc.brokenDesigns[0]]) assert.equal(text, once);
+  assert.equal(d._rawId, hostile);
+  assert.equal(d.requests[0].x, null, "a point that is not a number is no point");
+  assert.equal(sc.projects[0].designs.length, 1);
+  const marks = Galaxy.designMarks(sc.projects[0].designs);
+  assert.ok(!marks.includes("<img") && marks.includes('class="p-design wait"'));
+  assert.equal(Galaxy.designMarks(Galaxy.adaptLiveState({ projects: [{ id: "a" }] }).projects[0].designs), "");
+});
+
+test("the frames of the artboards never get scripts or the origin of the map", () => {
+  const dir = path.dirname(fileURLToPath(import.meta.url));
+  const files = ["index.html", "page.js", ...fs.readdirSync(path.join(dir, "shared")).map((f) => `shared/${f}`)];
+  for (const file of files) assert.doesNotMatch(fs.readFileSync(path.join(dir, file), "utf8"), /allow-(scripts|same-origin)/, file);
+  const view = fs.readFileSync(path.join(dir, "shared/designs.js"), "utf8");
+  const frames = view.match(/createElement\("iframe"\)|<iframe[^>]*>/g), sandboxes = view.match(/setAttribute\("sandbox", ""\)|<iframe sandbox="">/g);
+  assert.ok(frames.length && sandboxes.length === frames.length, "every frame is sandboxed");
+  assert.doesNotMatch(view, /srcdoc|\.sandbox\b|removeAttribute\("sandbox"\)/);
+});

@@ -943,7 +943,12 @@ fn handle_connection(mut stream: TcpStream, ctx: &Arc<ServerContext>) {
     }
 
     // First-request token exchange: ONLY `GET /?k=<token>` sets cookie and redirects to `/`.
-    if req.path == "/" && req.query.is_some() {
+    // `/?design=<id>` is the page itself, on the design that it showed before a reload.
+    let place = req
+        .query
+        .as_deref()
+        .is_some_and(|q| q.starts_with("design="));
+    if req.path == "/" && req.query.is_some() && !place {
         if req.method != "GET" {
             let _ = write_plain_error(
                 &mut stream,
