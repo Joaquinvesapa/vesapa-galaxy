@@ -977,11 +977,15 @@ fn test_h3_close_during_spawn_waits_and_sees_the_child() {
 }
 
 #[test]
-fn test_m7_concurrent_closes_capture_once_and_the_second_says_so() {
+fn test_m7_concurrent_closes_print_once_and_the_second_says_so() {
     for round in 0..5 {
         let env = Env::new();
         env.lead("lead");
-        fs::write(env.path("data/runs/lead/learnings.md"), "- learned\n").unwrap();
+        fs::write(
+            env.path("data/runs/lead/report.md"),
+            "## Learnings\n\n- learned\n",
+        )
+        .unwrap();
         let both = [
             env.start(None, &["close", "lead"]),
             env.start(None, &["close", "lead"]),
@@ -993,8 +997,8 @@ fn test_m7_concurrent_closes_capture_once_and_the_second_says_so() {
             1,
             "{outputs:?}"
         );
-        let learned = fs::read_to_string(env.path("config/projects/demo.learnings.md")).unwrap();
-        assert_eq!(learned.matches("- learned").count(), 1, "{learned}");
+        let printed = outputs.concat();
+        assert_eq!(printed.matches("- learned").count(), 1, "{printed}");
         assert_eq!(env.calls("kill"), 1);
     }
 }
@@ -2467,18 +2471,17 @@ fn test_a_run_is_not_reached_by_its_address_or_by_another_name() {
     assert_eq!(env.calls("send") + env.calls("read") + env.calls("kill"), 0);
 }
 
-/// An agent may leave its notes read-only: they are still captured, as before the FIFO guard.
+/// An agent may leave its report read-only: it is still read, as before the FIFO guard.
 #[test]
-fn test_read_only_learnings_are_still_captured() {
+fn test_read_only_report_is_still_read() {
     let env = Env::new();
     env.spawn(None, "kid", &[]);
-    let learnings = env.path("data/runs/kid/learnings.md");
-    fs::write(&learnings, "- a lesson\n").unwrap();
-    fs::set_permissions(&learnings, fs::Permissions::from_mode(0o444)).unwrap();
-    env.ok(&["close", "kid"]);
+    let report = env.path("data/runs/kid/report.md");
+    fs::write(&report, "## Learnings\n\n- a lesson\n").unwrap();
+    fs::set_permissions(&report, fs::Permissions::from_mode(0o444)).unwrap();
+    let out = env.ok(&["close", "kid"]);
     assert!(env.is_closed("kid"));
-    let captured = fs::read_to_string(env.path("config/projects/demo.learnings.md")).unwrap();
-    assert!(captured.contains("- a lesson"), "{captured}");
+    assert!(out.contains("- a lesson"), "{out}");
 }
 
 #[test]

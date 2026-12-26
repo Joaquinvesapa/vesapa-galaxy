@@ -162,11 +162,12 @@ fails and there is no token, its folder is deleted.
 
 ## brain.rs
 
-**Owns** the folder of the brain: its settings, its notes and the built-in texts.
+**Owns** the folder of the brain: its settings, the learnings of each project and the built-in texts.
 
 - `BrainConfig`, `CentralConfig` and `DefaultsConfig`, with `load_config`: the file `config.toml`.
 - `init_brain` and `add_project`: create the files. Those that already exist stay as they are, unless `--force` is used.
-- `brain_status`: sizes, pending learnings and open items.
+- `brain_status`: the size and the entries of each learnings file, and which are over 8 KB.
+- `learnings_for`: the learnings of the repository that `spawn` works on.
 - `DEFAULT_ORCHESTRATOR_MD`: the instructions of Central. The built-in rules of the roles are in `spawn.rs`.
 
 **How it works.** It checks all the files first and writes later, so a problem with one does not leave the others half done. Tokens are estimated as one for every four characters. It is a rough figure, not a measure.
@@ -182,7 +183,7 @@ fails and there is no token, its folder is deleted.
 - `run_central`: prepares the command and runs it, or only shows it with `--dry-run`.
 - `CentralLaunchPlan` and `CentralLaunchResult`: what would be run, and what happened.
 
-**How it works.** It joins `ORCHESTRATOR.md` with an index of the projects and passes both to `claude` with `--append-system-prompt`. The folder is that of the brain, which is also how the map recognizes Central. It opens a tab with
+**How it works.** It joins `ORCHESTRATOR.md` with an index of the learnings files and passes both to `claude` with `--append-system-prompt`. The folder is that of the brain, which is also how the map recognizes Central. It opens a tab with
 `herdr-app do tab.new` (with a 10-second limit), or uses the current terminal with `--here` or when no window of `herdr-app` is open on this machine.
 
 **Refuses** to start without `ORCHESTRATOR.md`, unless `--init` is used; empty options; and combinations that make no sense, such as `--here` with `--space`.
@@ -224,7 +225,8 @@ of adding to them, so the function reads them first and adds its own.
 - `open_child_blockers`: children and live terminals below the run.
 - `nested_checkout_blockers`: other repositories inside its worktree.
 - `check_worktree_removable`: everything that Git would refuse later.
-- `capture_learnings` and `prune_tmp_dir`: the notes, and the cleaning of `tmp/`.
+- `learnings_section`: finds the "Learnings" section of a report, which `close` prints.
+- `prune_tmp_dir`: the cleaning of `tmp/`.
 
 **How it works.** `close_run` has two halves. The first one only reads and collects reasons to refuse, with the advice for each. The second one acts. In between there is no way back, so the first one asks everything that could stop the second. `save_command` and `refuge` build commands with names that are
 free, so that the advice works as written. Removing a terminal from `hc` is tried up to six times, because it may take a moment to end.

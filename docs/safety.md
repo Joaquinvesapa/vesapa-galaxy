@@ -97,11 +97,11 @@ The map has its own lock, `map-server.lock`, so that two launches share one serv
 
 ## What close refuses
 
-All of this is checked **before touching anything**. If `close` refuses, the terminal, the files, the branch and the notes are as they were.
+All of this is checked **before touching anything**. If `close` refuses, the terminal, the files and the branch are as they were.
 
 The agent works until its terminal ends, so the checks on the worktree run once more after that, before the worktree is removed. If something
-appeared meanwhile, such as a commit on a detached `HEAD`, `close` stops there and says what: the terminal was ended (and the learnings and `tmp/`
-handled), but the worktree and the branch were not touched and the run is not marked closed, so running `close` again goes on once it is settled.
+appeared meanwhile, such as a commit on a detached `HEAD`, `close` stops there and says what: the terminal was ended (and `tmp/`
+cleaned), but the worktree and the branch were not touched and the run is not marked closed, so running `close` again goes on once it is settled.
 A run without `meta.json` (for example, after setting a damaged one aside) is found only through its terminal, so `close` cannot find it again
 after that: the message then ends with the commands that remove its worktree and branch by hand, to run once its work is saved. If what
 appeared is another run that owns the worktree, there are no such commands: the worktree is left to that run. If that run owns only the
@@ -191,7 +191,9 @@ those commands to check that they work.
 - an `agy` verifier with `--on`, or one whose rules against editing cannot be added to the settings of its account;
 - Claude Code in a repository that it does not trust yet;
 - a repository without commits, or a starting point that is not a commit;
-- a `config.toml` with mistakes or unknown keys.
+- a `config.toml` with mistakes or unknown keys;
+- a linked `learnings/` folder, or a `learnings/<folder of the repository>.md` that is linked or cannot be read. Another
+  project's file with that problem gives a warning.
 
 ## Verifiers
 
@@ -217,9 +219,13 @@ Limits:
 ## Files and credentials
 
 - Folders with private state have mode `0700`, and files written by the program `0600`.
-- Symbolic links are refused, not followed, in the folder of the brain, the runs, the accounts, the locks, the reports and the notes.
-  A lock file or a file of notes that is replaced by a link while it is being opened is refused too: a new file is created only if
-  nothing is there, and an existing one must still be the same file once it is open.
+- Symbolic links are refused, not followed, in the folder of the brain, the runs, the accounts, the locks, the reports and the learnings.
+  A lock file, or a report that `close` reads, replaced by a link while it is being opened is refused too: a new file is created
+  only if nothing is there, and an existing one must still be the same file once it is open. `close` does not fail on a report it
+  cannot read: it says so and leaves it there.
+- The learnings of a project go in the first message of every agent that works on it, so only what Central decides to write
+  should be there. The program never writes entries: `close` prints what a report proposes, without control characters. This is
+  not a barrier against an agent: one that may write in your home folder can edit these files.
 - Isolated accounts have links to your `.ssh` and `.gitconfig`. Nothing is copied. `accounts remove` deletes the links, not what they point to.
 - `accounts remove` refuses if there is a saved login or conversations, unless you pass `--force`.
 - A prompt is visible to other programs of your user: it is in `prompt.md`, and also in the arguments of the process. **Do not write

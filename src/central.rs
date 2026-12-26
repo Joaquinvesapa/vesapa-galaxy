@@ -438,49 +438,32 @@ fn render_central_system_prompt(
         status.total_est_tokens
     );
 
-    let projects_dir = paths.projects_dir();
     if status.projects.is_empty() {
         let _ = writeln!(
             out,
-            "- Projects: none yet (run `vesapa-galaxy brain add-project <name>` to scaffold project docs)."
+            "- Learnings: none yet (run `vesapa-galaxy brain add-project <name> --repo <path>` to add a project)."
         );
     } else {
         let _ = writeln!(
             out,
-            "- Read relevant `projects/*.md` files once to warm your 1h prompt cache:"
+            "- Learnings of each project, which only you write. Read the relevant ones once to warm your 1h prompt cache:"
         );
         for p in &status.projects {
-            let main_path = projects_dir.join(format!("{}.md", p.name));
-            let learning_word = if p.learnings_entries == 1 {
-                "learning"
+            let entry_word = if p.entries == 1 { "entry" } else { "entries" };
+            let over = if p.over_limit {
+                ", over 8 KB: cut it"
             } else {
-                "learnings"
+                ""
             };
-            let open_word = if p.open_items == 1 { "item" } else { "items" };
-            if p.has_main_md {
-                let _ = writeln!(
-                    out,
-                    "  - `{}`: `{}` (~{} tokens, {} pending {}, {} open {})",
-                    p.name,
-                    main_path.display(),
-                    p.main_est_tokens,
-                    p.learnings_entries,
-                    learning_word,
-                    p.open_items,
-                    open_word
-                );
-            } else {
-                let _ = writeln!(
-                    out,
-                    "  - `{}`: (no `{}` yet; {} pending {}, {} open {})",
-                    p.name,
-                    main_path.display(),
-                    p.learnings_entries,
-                    learning_word,
-                    p.open_items,
-                    open_word
-                );
-            }
+            let _ = writeln!(
+                out,
+                "  - `{}`: `{}` ({} bytes, ~{} tokens, {} {entry_word}{over})",
+                p.name,
+                p.path.display(),
+                p.bytes,
+                p.est_tokens,
+                p.entries
+            );
         }
     }
 

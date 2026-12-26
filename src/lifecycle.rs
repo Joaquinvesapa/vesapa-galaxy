@@ -1,10 +1,11 @@
+use crate::brain;
 use crate::guard::{
     self, Access, RunLock, RunTree, Tie, check_access, get_terminal, load_run_meta, open_no_follow,
     run_terminal, set_aside_command,
 };
 use crate::hc::{HcClient, HcTerminalDetail, HcTerminalStatus, HcTerminalSummary, is_not_found};
 use crate::paths::{Paths, validate_slug};
-use crate::spawn::{RoleKind, RunMeta, create_dir, utc_now_rfc3339, write_file_atomic_0600};
+use crate::spawn::{RoleKind, RunMeta, utc_now_rfc3339, write_file_atomic_0600};
 use crate::worktree::{self, WorktreeEntry, quote};
 use anyhow::{Context, Result, bail};
 use clap::Args;
@@ -12,8 +13,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read as _, Write as _};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::io::{self, Read as _};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -57,15 +58,11 @@ pub struct ReadArgs {
     pub slug: String,
 
     /// Read `runs/<slug>/report.md`
-    #[arg(long, conflicts_with_all = ["learnings", "screen"])]
+    #[arg(long, conflicts_with = "screen")]
     pub report: bool,
 
-    /// Read `runs/<slug>/learnings.md`
-    #[arg(long, conflicts_with_all = ["report", "screen"])]
-    pub learnings: bool,
-
     /// Read live terminal screen via `hc read`
-    #[arg(long, conflicts_with_all = ["report", "learnings"])]
+    #[arg(long, conflicts_with = "report")]
     pub screen: bool,
 
     /// Number of lines to read from the live terminal screen (`--screen` or fallback)
@@ -134,7 +131,6 @@ pub struct RunListEntry {
     pub hc_state: String,
     pub hc_status: Option<String>,
     pub has_report: bool,
-    pub has_learnings: bool,
     pub closed_at: Option<String>,
 }
 
@@ -175,7 +171,6 @@ pub struct RunStatus {
     pub hc: Option<HcStatusInfo>,
     pub git: Option<GitWorktreeStatus>,
     pub report: ArtifactStatus,
-    pub learnings: ArtifactStatus,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -184,8 +179,13 @@ pub struct CloseResult {
     pub closed_at: String,
     /// The run was closed before and there was nothing left to do.
     pub already_closed: bool,
-    pub learnings_captured: bool,
-    pub learnings_target: Option<PathBuf>,
+    /// What the report proposes under "Learnings"; `close` keeps none of it.
+    pub proposed_learnings: Option<String>,
+    pub proposals: Proposals,
+    pub report_file: PathBuf,
+    /// The `learnings.md` of a run of an earlier version, which stays where it is.
+    pub old_learnings: Option<String>,
+    pub old_learnings_file: Option<PathBuf>,
     pub pruned_files: usize,
     pub kept_files: usize,
     /// Checkouts and bare repositories in `tmp/`, left whole.
@@ -225,7 +225,7 @@ pub fn list_runs(paths: &Paths, hc: &HcClient, all: bool) -> Result<Vec<RunListE
             None
         };
 
-        let (runtime, account, role, repo_name, branch, worktree, closed_at, report_p, learnings_p) =
+        let (runtime, account, role, repo_name, branch, worktree, closed_at, report_p) =
             if let Some(m) = meta {
                 (
                     Some(m.runtime.as_str().to_string()),
@@ -236,7 +236,6 @@ pub fn list_runs(paths: &Paths, hc: &HcClient, all: bool) -> Result<Vec<RunListE
                     Some(m.worktree),
                     m.closed_at,
                     Some(m.report_file),
-                    Some(m.learnings_file),
                 )
             } else {
                 let labels = detail.as_ref().map(|d| &d.labels);
@@ -262,17 +261,8 @@ pub fn list_runs(paths: &Paths, hc: &HcClient, all: bool) -> Result<Vec<RunListE
                             .map(PathBuf::from)
                     });
                 let report_p = valid_run_dir.as_ref().map(|d| d.join("report.md"));
-                let learnings_p = valid_run_dir.as_ref().map(|d| d.join("learnings.md"));
                 (
-                    runtime,
-                    account,
-                    role,
-                    repo_name,
-                    branch,
-                    worktree,
-                    None,
-                    report_p,
-                    learnings_p,
+                    runtime, account, role, repo_name, branch, worktree, None, report_p,
                 )
             };
 
@@ -296,7 +286,6 @@ pub fn list_runs(paths: &Paths, hc: &HcClient, all: bool) -> Result<Vec<RunListE
             hc_state,
             hc_status,
             has_report: report_p.as_deref().is_some_and(file_is_non_empty),
-            has_learnings: learnings_p.as_deref().is_some_and(file_is_non_empty),
             closed_at,
         };
 
@@ -378,7 +367,6 @@ fn append_disk_runs(paths: &Paths, by_slug: &mut BTreeMap<String, RunListEntry>)
                 hc_state: "gone".to_string(),
                 hc_status: None,
                 has_report: file_is_non_empty(&run_meta.report_file),
-                has_learnings: file_is_non_empty(&run_meta.learnings_file),
                 closed_at: run_meta.closed_at,
             },
         );
@@ -389,18 +377,10 @@ fn append_disk_runs(paths: &Paths, by_slug: &mut BTreeMap<String, RunListEntry>)
 
 pub fn format_runs_table(entries: &[RunListEntry]) -> String {
     let headers = [
-        "SLUG",
-        "RUNTIME",
-        "ACCOUNT",
-        "ROLE",
-        "STATE",
-        "STATUS",
-        "BRANCH",
-        "REPORT",
-        "LEARNINGS",
+        "SLUG", "RUNTIME", "ACCOUNT", "ROLE", "STATE", "STATUS", "BRANCH", "REPORT",
     ];
 
-    let rows: Vec<[String; 9]> = entries
+    let rows: Vec<[String; 8]> = entries
         .iter()
         .map(|e| {
             let status = e
@@ -417,7 +397,6 @@ pub fn format_runs_table(entries: &[RunListEntry]) -> String {
                 status.to_string(),
                 e.branch.clone().unwrap_or_else(|| "-".to_string()),
                 if e.has_report { "yes" } else { "no" }.to_string(),
-                if e.has_learnings { "yes" } else { "no" }.to_string(),
             ]
         })
         .collect();
@@ -434,7 +413,7 @@ pub fn format_runs_table(entries: &[RunListEntry]) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "{:<w0$}  {:<w1$}  {:<w2$}  {:<w3$}  {:<w4$}  {:<w5$}  {:<w6$}  {:<w7$}  {}",
+        "{:<w0$}  {:<w1$}  {:<w2$}  {:<w3$}  {:<w4$}  {:<w5$}  {:<w6$}  {}",
         headers[0],
         headers[1],
         headers[2],
@@ -443,7 +422,6 @@ pub fn format_runs_table(entries: &[RunListEntry]) -> String {
         headers[5],
         headers[6],
         headers[7],
-        headers[8],
         w0 = widths[0],
         w1 = widths[1],
         w2 = widths[2],
@@ -451,13 +429,12 @@ pub fn format_runs_table(entries: &[RunListEntry]) -> String {
         w4 = widths[4],
         w5 = widths[5],
         w6 = widths[6],
-        w7 = widths[7],
     );
 
     for row in &rows {
         let _ = writeln!(
             out,
-            "{:<w0$}  {:<w1$}  {:<w2$}  {:<w3$}  {:<w4$}  {:<w5$}  {:<w6$}  {:<w7$}  {}",
+            "{:<w0$}  {:<w1$}  {:<w2$}  {:<w3$}  {:<w4$}  {:<w5$}  {:<w6$}  {}",
             row[0],
             row[1],
             row[2],
@@ -466,7 +443,6 @@ pub fn format_runs_table(entries: &[RunListEntry]) -> String {
             row[5],
             row[6],
             row[7],
-            row[8],
             w0 = widths[0],
             w1 = widths[1],
             w2 = widths[2],
@@ -474,7 +450,6 @@ pub fn format_runs_table(entries: &[RunListEntry]) -> String {
             w4 = widths[4],
             w5 = widths[5],
             w6 = widths[6],
-            w7 = widths[7],
         );
     }
 
@@ -507,11 +482,6 @@ pub fn status_run(paths: &Paths, hc: &HcClient, slug: &str) -> Result<RunStatus>
         .as_ref()
         .map(|m| m.report_file.clone())
         .unwrap_or_else(|| run_dir.join("report.md"));
-    let learnings_path = meta
-        .as_ref()
-        .map(|m| m.learnings_file.clone())
-        .unwrap_or_else(|| run_dir.join("learnings.md"));
-
     let hc_info = hc_detail.map(|d| HcStatusInfo {
         address: d.address,
         name: d.name,
@@ -526,11 +496,14 @@ pub fn status_run(paths: &Paths, hc: &HcClient, slug: &str) -> Result<RunStatus>
         run_dir,
         worktree,
         worktree_exists,
-        meta,
+        // Nothing reads the `learnings.md` of an older run but `close`
+        meta: meta.map(|m| RunMeta {
+            learnings_file: None,
+            ..m
+        }),
         hc: hc_info,
         git,
         report: inspect_artifact(&report_path),
-        learnings: inspect_artifact(&learnings_path),
     })
 }
 
@@ -627,22 +600,10 @@ pub fn format_status_summary(status: &RunStatus) -> String {
         status.report.bytes,
         status.report.path.display()
     );
-    let _ = writeln!(
-        out,
-        "  learnings.md: {} ({} bytes) — {}",
-        if status.learnings.exists {
-            "present"
-        } else {
-            "missing"
-        },
-        status.learnings.bytes,
-        status.learnings.path.display()
-    );
-
     out
 }
 
-/// Reads a child's `report.md`, `learnings.md`, or live `hc read` screen.
+/// Reads a child's `report.md` or live `hc read` screen.
 pub fn read_run(paths: &Paths, hc: &HcClient, args: &ReadArgs) -> Result<String> {
     validate_slug(&args.slug)?;
     if args.lines == 0 {
@@ -653,13 +614,9 @@ pub fn read_run(paths: &Paths, hc: &HcClient, args: &ReadArgs) -> Result<String>
     let run_dir = paths.run_dir(&args.slug)?;
 
     let report_path = run_dir.join("report.md");
-    let learnings_path = run_dir.join("learnings.md");
 
     if args.report {
         return read_regular_file(&report_path, "report");
-    }
-    if args.learnings {
-        return read_regular_file(&learnings_path, "learnings");
     }
     if args.screen {
         return hc.read(&terminal_address(hc, &args.slug)?, args.lines);
@@ -706,7 +663,7 @@ pub fn send_message(paths: &Paths, hc: &HcClient, args: &SendArgs) -> Result<()>
 ///    `--keep-worktree` skips only the worktree checks).
 /// 3. Everything git would refuse later (uncommitted changes, lock, submodules, unmerged branch),
 ///    also BEFORE any mutation.
-/// 4. Capture learnings.md -> <config_dir>/projects/<repo>.learnings.md (idempotent).
+/// 4. Nothing is written in the brain: what the report proposes as learnings is printed, after 6.
 /// 5. Prune heavy/binary files from runs/<slug>/tmp/ without following symlinks, preserving tmp/.keep.
 /// 6. Stop & remove hc terminal (`hc kill` + retry `hc rm`).
 /// 7. Check the worktree again as in 2 and 3, since the agent was alive until 6, and stop there
@@ -719,6 +676,7 @@ pub fn close_run(paths: &Paths, hc: &HcClient, args: &CloseArgs) -> Result<Close
     check_access(paths, hc, &args.slug, "close", Access::Act)?;
     let _lock = RunLock::wait_exclusive(paths, &args.slug)?;
     check_access(paths, hc, &args.slug, "close", Access::Act)?;
+    brain::warn_old_projects(paths);
     let run_dir = paths.run_dir(&args.slug)?;
     let meta_file = run_dir.join("meta.json");
     let mut meta = load_run_meta(paths, &run_dir).with_context(|| {
@@ -751,24 +709,6 @@ pub fn close_run(paths: &Paths, hc: &HcClient, args: &CloseArgs) -> Result<Close
         .map(|m| m.repo_root.clone())
         .or_else(|| worktree.as_deref().and_then(derive_repo_root_from_worktree));
 
-    let repo_name = meta
-        .as_ref()
-        .map(|m| m.repo_name.clone())
-        .or_else(|| {
-            hc_detail
-                .as_ref()
-                .and_then(|d| d.labels.get("repo"))
-                .cloned()
-        })
-        .or_else(|| {
-            repo_root
-                .as_deref()
-                .and_then(|r| r.file_name())
-                .and_then(|n| n.to_str())
-                .map(str::to_string)
-        })
-        .unwrap_or_else(|| "unknown".to_string());
-
     let branch = meta
         .as_ref()
         .map(|m| m.branch.clone())
@@ -779,17 +719,6 @@ pub fn close_run(paths: &Paths, hc: &HcClient, args: &CloseArgs) -> Result<Close
                 .cloned()
         })
         .unwrap_or_else(|| format!("orq/{}", args.slug));
-
-    let runtime_str = meta
-        .as_ref()
-        .map(|m| m.runtime.as_str().to_string())
-        .or_else(|| {
-            hc_detail
-                .as_ref()
-                .and_then(|d| d.labels.get("runtime"))
-                .cloned()
-        })
-        .unwrap_or_else(|| "unknown".to_string());
 
     let role_str = meta
         .as_ref()
@@ -802,11 +731,6 @@ pub fn close_run(paths: &Paths, hc: &HcClient, args: &CloseArgs) -> Result<Close
         })
         .unwrap_or_else(|| "unknown".to_string());
 
-    let learnings_file = meta
-        .as_ref()
-        .map(|m| m.learnings_file.clone())
-        .unwrap_or_else(|| run_dir.join("learnings.md"));
-
     let tmp_dir = meta
         .as_ref()
         .map(|m| m.tmp_dir.clone())
@@ -818,7 +742,6 @@ pub fn close_run(paths: &Paths, hc: &HcClient, args: &CloseArgs) -> Result<Close
     // Nothing left to do: somebody (maybe the command we waited for) already closed it
     if let Some(closed_at) = meta.as_ref().and_then(|m| m.closed_at.clone())
         && hc_detail.is_none()
-        && !file_is_non_empty(&learnings_file)
         && (args.keep_worktree || git.as_ref().is_ok_and(|g| g.worktree_is_gone()))
         && !(args.delete_branch
             && repo_root
@@ -829,8 +752,11 @@ pub fn close_run(paths: &Paths, hc: &HcClient, args: &CloseArgs) -> Result<Close
             slug: args.slug.clone(),
             closed_at,
             already_closed: true,
-            learnings_captured: false,
-            learnings_target: None,
+            proposed_learnings: None,
+            proposals: Proposals::NotRead,
+            report_file: run_dir.join("report.md"),
+            old_learnings: None,
+            old_learnings_file: None,
             pruned_files: 0,
             kept_files: 0,
             kept_repositories: Vec::new(),
@@ -913,17 +839,6 @@ pub fn close_run(paths: &Paths, hc: &HcClient, args: &CloseArgs) -> Result<Close
         check_worktree_removable(args, git, &branch)?;
     }
     drop(worktrees_lock);
-
-    // 3. Capture learnings (idempotent-safe)
-    let learnings_target = capture_learnings(
-        paths,
-        &learnings_file,
-        &repo_name,
-        &args.slug,
-        &runtime_str,
-        &role_str,
-    )?;
-    let learnings_captured = learnings_target.is_some();
 
     // 4. Prune heavy/binary files from runs/<slug>/tmp/
     let pruned = prune_tmp_dir(&tmp_dir)?;
@@ -1030,6 +945,17 @@ pub fn close_run(paths: &Paths, hc: &HcClient, args: &CloseArgs) -> Result<Close
     }
     drop(worktrees_lock);
 
+    // Read now that the agent is gone, so that it is all of what it wrote
+    let report_file = run_dir.join("report.md");
+    let (proposals, proposed_learnings) = read_proposals(&report_file);
+    // Without meta.json it cannot be told apart from a run of this version; show it
+    let old_file = run_dir.join("learnings.md");
+    let old_learnings = meta
+        .as_ref()
+        .is_none_or(|m| m.learnings_file.is_some())
+        .then(|| read_old_learnings(&old_file))
+        .flatten();
+
     // 8. Record closed_at in meta.json
     let closed_at = utc_now_rfc3339();
     if let Some(ref mut m) = meta {
@@ -1043,8 +969,11 @@ pub fn close_run(paths: &Paths, hc: &HcClient, args: &CloseArgs) -> Result<Close
         slug: args.slug.clone(),
         closed_at,
         already_closed: false,
-        learnings_captured,
-        learnings_target,
+        proposed_learnings,
+        proposals,
+        report_file,
+        old_learnings_file: old_learnings.is_some().then_some(old_file),
+        old_learnings,
         pruned_files: pruned.pruned,
         kept_files: pruned.kept,
         kept_repositories: pruned.repositories,
@@ -1068,11 +997,7 @@ pub fn format_close_summary(res: &CloseResult) -> String {
         return out;
     }
     let _ = writeln!(out, "Closed '{}' at {}", res.slug, res.closed_at);
-    if let Some(target) = res.learnings_target.as_deref() {
-        let _ = writeln!(out, "  learnings: captured -> {}", target.display());
-    } else {
-        let _ = writeln!(out, "  learnings: none");
-    }
+    write_proposals(&mut out, res);
     let _ = writeln!(
         out,
         "  tmp:       pruned {} file(s), kept {} file(s)",
@@ -2098,205 +2023,232 @@ fn git_stdout_opt(dir: &Path, args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-fn capture_learnings(
-    paths: &Paths,
-    learnings_file: &Path,
-    repo_name: &str,
-    slug: &str,
-    runtime: &str,
-    role: &str,
-) -> Result<Option<PathBuf>> {
-    match fs::symlink_metadata(learnings_file) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                bail!(
-                    "refusing to capture symlinked learnings file: {}",
-                    learnings_file.display()
-                );
-            }
-            if !meta.is_file() {
-                return Ok(None);
-            }
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => {
-            return Err(err).with_context(|| {
-                format!(
-                    "failed to inspect learnings file {}",
-                    learnings_file.display()
-                )
-            });
-        }
-    }
+/// What `close` found of learnings in the report.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum Proposals {
+    /// The run was closed before.
+    NotRead,
+    NoReport,
+    Unreadable,
+    NoSection,
+    /// The section says there are none.
+    None,
+    Proposed,
+}
 
-    let mut content = String::new();
+/// Longest piece of an agent's file that `close` prints.
+const PRINT_LIMIT: usize = 8 * 1024;
+
+/// The text of a file the agent wrote, never through a link and never waiting on a FIFO. `None`
+/// when it does not exist.
+fn read_agent_file(path: &Path, what: &str) -> Result<Option<String>> {
     // Also for writing, though nothing is written: opening a FIFO only to read waits for a writer.
     // A file the agent made read-only is opened to read, with the same checks, so the guard
     // against a FIFO holds only for writable files.
-    let open =
-        |options: &OpenOptions| open_no_follow(learnings_file, options, false, "learnings file");
-    let Some(mut source) = (match open(OpenOptions::new().read(true).write(true)) {
+    let open = |options: &OpenOptions| open_no_follow(path, options, false, what);
+    let Some(source) = (match open(OpenOptions::new().read(true).write(true)) {
         Err(err) if is_permission_denied(&err) => open(OpenOptions::new().read(true)),
         other => other,
     })?
     else {
         return Ok(None);
     };
+    let mut bytes = Vec::new();
     source
-        .read_to_string(&mut content)
-        .with_context(|| format!("failed to read learnings file {}", learnings_file.display()))?;
-    let trimmed = content.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
+        .take(1024 * 1024)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("failed to read {what} {}", path.display()))?;
+    Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+}
+
+/// An agent's text as it can go to a terminal: no control characters, and not endless.
+fn printable(text: &str) -> String {
+    let mut out: String = text
+        .trim()
+        .chars()
+        .filter(|c| *c == '\n' || *c == '\t' || !c.is_control())
+        .collect();
+    if out.len() > PRINT_LIMIT {
+        let end = (0..=PRINT_LIMIT)
+            .rev()
+            .find(|i| out.is_char_boundary(*i))
+            .unwrap_or(0);
+        out.truncate(end);
+        out.push_str("\n[cut here; the file has more]");
     }
+    out
+}
 
-    validate_project_filename_stem(repo_name)?;
-    ensure_config_projects_dir(paths)?;
+/// The learnings that the report proposes. A report that cannot be read does not stop `close`,
+/// which leaves it where it is.
+fn read_proposals(report: &Path) -> (Proposals, Option<String>) {
+    let text = match read_agent_file(report, "report") {
+        Ok(Some(text)) if !text.trim().is_empty() => text,
+        Ok(_) => return (Proposals::NoReport, None),
+        Err(err) => {
+            eprintln!("warning: {err:#}");
+            return (Proposals::Unreadable, None);
+        }
+    };
+    match learnings_section(&text) {
+        None => (Proposals::NoSection, None),
+        Some(section) if says_none(&section) => (Proposals::None, None),
+        Some(section) => (Proposals::Proposed, Some(printable(&section))),
+    }
+}
 
-    let target_path = paths
-        .projects_dir()
-        .join(format!("{repo_name}.learnings.md"));
-    let today = &utc_now_rfc3339()[..10];
-    let entry = format_learnings_entry(today, slug, runtime, role, trimmed);
-
-    let mut file = open_no_follow(
-        &target_path,
-        OpenOptions::new().read(true).append(true),
-        true,
-        "project learnings file",
-    )?
-    .with_context(|| {
-        format!(
-            "failed to open project learnings file {} for appending",
-            target_path.display()
-        )
-    })?;
-    let mut existing_bytes = Vec::new();
-    file.read_to_end(&mut existing_bytes).with_context(|| {
-        format!(
-            "failed to read project learnings file {}",
-            target_path.display()
-        )
-    })?;
-
-    if !existing_bytes.is_empty() {
-        if existing_bytes.ends_with(b"\n\n") {
-            // already separated by a blank line
-        } else if existing_bytes.ends_with(b"\n") {
-            file.write_all(b"\n")?;
-        } else {
-            file.write_all(b"\n\n")?;
+fn read_old_learnings(file: &Path) -> Option<String> {
+    match read_agent_file(file, "learnings file") {
+        Ok(text) => text.map(|t| printable(&t)).filter(|t| !t.is_empty()),
+        Err(err) => {
+            eprintln!("warning: {err:#}");
+            None
         }
     }
-    file.write_all(entry.as_bytes())
-        .with_context(|| format!("failed to append learnings to {}", target_path.display()))?;
-    file.flush().with_context(|| {
-        format!(
-            "failed to flush project learnings file {}",
-            target_path.display()
-        )
-    })?;
+}
 
-    let captured_path = learnings_file.with_file_name("learnings.captured.md");
-    fs::rename(learnings_file, &captured_path).with_context(|| {
-        format!(
-            "failed to mark learnings captured ({} -> {})",
-            learnings_file.display(),
-            captured_path.display()
-        )
-    })?;
+/// The level of a Markdown heading (`## Title` is 2) and its title.
+fn heading(line: &str) -> Option<(usize, &str)> {
+    let level = line.bytes().take_while(|b| *b == b'#').count();
+    let title = line[level..].strip_prefix(' ')?;
+    (level > 0).then(|| (level, title.trim()))
+}
 
-    Ok(Some(target_path))
+/// The number of a `4.` or `4)` item, and what follows it.
+fn numbered(line: &str) -> Option<(u32, &str)> {
+    let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+    let rest = line[digits..].strip_prefix(['.', ')'])?;
+    Some((line[..digits].parse().ok()?, rest.trim_start()))
+}
+
+/// Where a "Learnings" section ends.
+#[derive(Clone, Copy)]
+enum SectionEnd {
+    Heading(usize),
+    Item(u32),
+    Label,
+}
+
+/// Whether `line` starts the section: a heading, a numbered point or a label, in the ways agents
+/// write "4. Learnings". Returns how it ends and the text on the same line.
+fn section_start(line: &str) -> Option<(SectionEnd, &str)> {
+    let (end, title) = match heading(line) {
+        Some((level, title)) => (
+            SectionEnd::Heading(level),
+            numbered(title).map_or(title, |(_, rest)| rest),
+        ),
+        None => match numbered(line) {
+            Some((number, rest)) => (SectionEnd::Item(number), rest),
+            None => (SectionEnd::Label, line),
+        },
+    };
+    let title = title.trim_start_matches('*');
+    let word = title.get(.."learning".len())?;
+    if !word.eq_ignore_ascii_case("learning") {
+        return None;
+    }
+    let mut rest = &title[word.len()..];
+    rest = rest.strip_prefix(['s', 'S']).unwrap_or(rest);
+    rest = rest.trim_start_matches('*').trim_start();
+    // "Learnings are copied by close" is a sentence, not the section
+    let is_heading = matches!(end, SectionEnd::Heading(_));
+    if !is_heading && !(rest.is_empty() || rest.starts_with([':', '(', ',', '-', '\u{2014}'])) {
+        return None;
+    }
+    // "(0 to 3): text"
+    let inline = match rest.split_once(':') {
+        Some((_, after)) => after,
+        None if is_heading || rest.starts_with(['(', ',']) => "",
+        None => rest.trim_start_matches(['-', '\u{2014}']),
+    };
+    Some((end, inline.trim_start_matches('*').trim()))
+}
+
+fn section_ends(end: SectionEnd, line: &str) -> bool {
+    match (end, heading(line)) {
+        (SectionEnd::Heading(level), Some((other, _))) => other <= level,
+        (SectionEnd::Heading(_), None) => false,
+        (_, Some(_)) => true,
+        (SectionEnd::Item(number), None) => numbered(line).is_some_and(|(n, _)| n == number + 1),
+        (SectionEnd::Label, None) => line.starts_with("**"),
+    }
+}
+
+/// The text of the "Learnings" section of a report, or of all of them.
+fn learnings_section(report: &str) -> Option<String> {
+    let mut sections: Vec<String> = Vec::new();
+    let mut open: Option<SectionEnd> = None;
+    let mut fenced = false;
+    for line in report.lines() {
+        let fence = line.trim_start().starts_with("```");
+        if !fenced && !fence {
+            if open.is_some_and(|end| section_ends(end, line)) {
+                open = None;
+            }
+            if open.is_none()
+                && let Some((end, inline)) = section_start(line)
+            {
+                open = Some(end);
+                sections.push(inline.to_string());
+                continue;
+            }
+        }
+        fenced ^= fence;
+        if open.is_some()
+            && let Some(section) = sections.last_mut()
+        {
+            section.push('\n');
+            section.push_str(line);
+        }
+    }
+    (!sections.is_empty()).then(|| sections.join("\n").trim().to_string())
+}
+
+fn says_none(section: &str) -> bool {
+    let said = section
+        .trim_matches(|c: char| c.is_whitespace() || "-*_.()".contains(c))
+        .to_ascii_lowercase();
+    matches!(said.as_str(), "" | "none" | "nothing" | "n/a" | "0")
+}
+
+fn write_proposals(out: &mut String, res: &CloseResult) {
+    let report = res.report_file.display();
+    let block = |out: &mut String, text: &str| {
+        for line in text.lines() {
+            let _ = writeln!(out, "    {line}");
+        }
+    };
+    let _ = match res.proposals {
+        Proposals::Proposed => writeln!(
+            out,
+            "  learnings proposed in {report} (nothing was saved; Central decides):"
+        ),
+        Proposals::None => writeln!(out, "  learnings: the report says none ({report})"),
+        Proposals::NoSection => {
+            writeln!(out, "  learnings: no \"Learnings\" section in {report}")
+        }
+        Proposals::NoReport => writeln!(out, "  learnings: no report at {report}"),
+        Proposals::Unreadable => writeln!(out, "  learnings: {report} could not be read"),
+        Proposals::NotRead => Ok(()),
+    };
+    if let Some(text) = res.proposed_learnings.as_deref() {
+        block(out, text);
+    }
+    if let (Some(file), Some(text)) = (&res.old_learnings_file, res.old_learnings.as_deref()) {
+        let _ = writeln!(
+            out,
+            "  learnings.md of an earlier version, left at {}:",
+            file.display()
+        );
+        block(out, text);
+    }
 }
 
 fn is_permission_denied(err: &anyhow::Error) -> bool {
     err.chain()
         .filter_map(|cause| cause.downcast_ref::<io::Error>())
         .any(|cause| cause.kind() == io::ErrorKind::PermissionDenied)
-}
-
-fn format_learnings_entry(date: &str, slug: &str, runtime: &str, role: &str, body: &str) -> String {
-    format!("## {date} — {slug} ({runtime}/{role})\n\n{body}\n")
-}
-
-fn validate_project_filename_stem(repo_name: &str) -> Result<()> {
-    if repo_name.is_empty()
-        || repo_name == "."
-        || repo_name == ".."
-        || repo_name.contains('/')
-        || repo_name.contains('\\')
-        || repo_name.contains('\0')
-    {
-        bail!("invalid repository name for project learnings file: '{repo_name}'");
-    }
-    Ok(())
-}
-
-fn ensure_config_projects_dir(paths: &Paths) -> Result<()> {
-    if let Ok(meta) = fs::symlink_metadata(&paths.config_dir) {
-        if meta.file_type().is_symlink() {
-            bail!(
-                "refusing to use symlinked config directory: {}",
-                paths.config_dir.display()
-            );
-        }
-        if !meta.is_dir() {
-            bail!(
-                "config path exists and is not a directory: {}",
-                paths.config_dir.display()
-            );
-        }
-    } else {
-        fs::create_dir_all(&paths.config_dir).with_context(|| {
-            format!(
-                "failed to create config directory {}",
-                paths.config_dir.display()
-            )
-        })?;
-    }
-
-    let projects_dir = paths.projects_dir();
-    match fs::symlink_metadata(&projects_dir) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                bail!(
-                    "refusing to use symlinked projects directory: {}",
-                    projects_dir.display()
-                );
-            }
-            if !meta.is_dir() {
-                bail!(
-                    "projects path exists and is not a directory: {}",
-                    projects_dir.display()
-                );
-            }
-            Ok(())
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            // Another run may be closing at the same time
-            create_dir(&projects_dir, 0o700).with_context(|| {
-                format!(
-                    "failed to create projects directory {}",
-                    projects_dir.display()
-                )
-            })?;
-            fs::set_permissions(&projects_dir, fs::Permissions::from_mode(0o700)).with_context(
-                || {
-                    format!(
-                        "failed to set 0700 permissions on {}",
-                        projects_dir.display()
-                    )
-                },
-            )?;
-            Ok(())
-        }
-        Err(err) => Err(err).with_context(|| {
-            format!(
-                "failed to inspect projects directory {}",
-                projects_dir.display()
-            )
-        }),
-    }
 }
 
 #[derive(Debug, Default)]
@@ -2545,21 +2497,14 @@ mod tests {
         use std::time::Duration;
 
         let tmp = TempDir::new().unwrap();
-        let paths = Paths {
-            real_home: tmp.path().join("home"),
-            config_dir: tmp.path().join("config"),
-            data_dir: tmp.path().join("data"),
-        };
-        let run_dir = tmp.path().join("run");
-        fs::create_dir_all(&run_dir).unwrap();
-        let learnings = run_dir.join("learnings.md");
+        let learnings = tmp.path().join("learnings.md");
         fs::write(&learnings, "- a lesson\n").unwrap();
         let fifo = tmp.path().join("fifo");
         let made = Command::new("mkfifo").arg(&fifo).status().unwrap();
         assert!(made.success());
         link_before_open(&learnings, &fifo);
 
-        // The seam is per thread: the capture runs here, a watchdog unblocks it from another one
+        // The seam is per thread: the read runs here, a watchdog unblocks it from another one
         let (done, wait) = mpsc::channel::<()>();
         let hung = Arc::new(AtomicBool::new(false));
         let watchdog = {
@@ -2571,7 +2516,7 @@ mod tests {
                 }
             })
         };
-        let result = capture_learnings(&paths, &learnings, "atlas-api", "kid", "claude", "worker");
+        let result = read_agent_file(&learnings, "learnings file");
         let _ = done.send(());
         watchdog.join().unwrap();
         assert!(
@@ -2580,57 +2525,54 @@ mod tests {
         );
         let err = format!("{:#}", result.unwrap_err());
         assert!(err.contains("symlink"), "{err}");
-        assert!(!paths.projects_dir().exists(), "nothing was captured");
     }
 
     #[test]
-    fn test_learnings_refuse_a_link_put_in_after_the_check() {
+    fn test_report_refuses_a_link_put_in_after_the_check() {
         let tmp = TempDir::new().unwrap();
-        let paths = Paths {
-            real_home: tmp.path().join("home"),
-            config_dir: tmp.path().join("config"),
-            data_dir: tmp.path().join("data"),
-        };
-        let run_dir = tmp.path().join("run");
-        fs::create_dir_all(&run_dir).unwrap();
-        let learnings = run_dir.join("learnings.md");
-        let capture = |paths: &Paths| {
-            capture_learnings(paths, &learnings, "atlas-api", "kid", "claude", "worker")
-        };
-
-        // The project file is replaced by a link: its target is not written
-        fs::write(&learnings, "- a lesson\n").unwrap();
-        fs::create_dir_all(paths.projects_dir()).unwrap();
-        let project = paths.projects_dir().join("atlas-api.learnings.md");
-        fs::write(&project, "old\n").unwrap();
-        let victim = tmp.path().join("victim.md");
-        fs::write(&victim, "victim\n").unwrap();
-        link_before_open(&project, &victim);
-        let err = format!("{:#}", capture(&paths).unwrap_err());
-        assert!(err.contains("symlink"), "{err}");
-        assert_eq!(fs::read_to_string(&victim).unwrap(), "victim\n");
-        assert!(
-            learnings.is_file(),
-            "learnings must stay to be captured again"
-        );
-
-        // The run's file is replaced by a link: what it points to is not copied
-        fs::remove_file(&project).unwrap();
+        let report = tmp.path().join("report.md");
+        fs::write(&report, "## Learnings\n\n- a lesson\n").unwrap();
         let secret = tmp.path().join("secret.txt");
-        fs::write(&secret, "secret\n").unwrap();
-        link_before_open(&learnings, &secret);
-        let err = format!("{:#}", capture(&paths).unwrap_err());
-        assert!(err.contains("symlink"), "{err}");
-        assert!(
-            fs::symlink_metadata(&project).is_err(),
-            "nothing was captured"
-        );
+        fs::write(&secret, "## Learnings\n\nsecret\n").unwrap();
+        link_before_open(&report, &secret);
+        assert_eq!(read_proposals(&report), (Proposals::Unreadable, None));
+    }
 
-        // Nothing in between: captured
-        fs::remove_file(&learnings).unwrap();
-        fs::write(&learnings, "- a lesson\n").unwrap();
-        assert_eq!(capture(&paths).unwrap(), Some(project.clone()));
-        assert!(fs::read_to_string(&project).unwrap().contains("- a lesson"));
+    #[test]
+    fn test_learnings_section_is_found_as_agents_write_it() {
+        for (report, expected) in [
+            ("## Learnings\n\n- a\n## Next\nb\n", Some("- a")),
+            (
+                "## 4. Learnings\n- a\n### Sub\n- b\n",
+                Some("- a\n### Sub\n- b"),
+            ),
+            ("### Learnings (0 to 3)\n\n1. a\n2. b\n", Some("1. a\n2. b")),
+            ("4. **Learnings:** a\n5. Doubts\n", Some("a")),
+            ("**Learnings**\n- a\n**Doubts**\n- b\n", Some("- a")),
+            ("4. Learnings, 0 to 3: a\n", Some("a")),
+            ("Learnings: none\n", Some("none")),
+            (
+                "```\n## Learnings\n```\n## Learnings\n```sh\n# not a heading\n```\n",
+                Some("```sh\n# not a heading\n```"),
+            ),
+            ("Learnings are copied by close.\n", None),
+            ("## What changed\n- learnings are printed\n", None),
+        ] {
+            assert_eq!(learnings_section(report).as_deref(), expected, "{report:?}");
+        }
+        for none in ["", "none", "None.", "- None", "**None**", "n/a"] {
+            assert!(says_none(none), "{none:?}");
+        }
+        for some in ["None, but run it twice", "- none of the tests run alone"] {
+            assert!(!says_none(some), "{some:?}");
+        }
+    }
+
+    #[test]
+    fn test_printable_drops_control_characters_and_cuts_long_text() {
+        assert_eq!(printable("\x1b[2Ja\r\n\tb\u{7}"), "[2Ja\n\tb");
+        let long = printable(&"é".repeat(PRINT_LIMIT));
+        assert!(long.len() < PRINT_LIMIT + 100 && long.ends_with("the file has more]"));
     }
 
     #[test]
@@ -2660,22 +2602,8 @@ mod tests {
 
         let parsed: RunMeta = serde_json::from_str(legacy_json).unwrap();
         assert_eq!(parsed.slug, "legacy-run");
+        assert!(parsed.learnings_file.is_some());
         assert_eq!(parsed.closed_at, None);
-    }
-
-    #[test]
-    fn test_format_learnings_entry_matches_expected_markdown() {
-        let formatted = format_learnings_entry(
-            "2026-12-17",
-            "auth-fix",
-            "agy",
-            "worker",
-            "- Token refresh requires mutex",
-        );
-        assert_eq!(
-            formatted,
-            "## 2026-12-17 — auth-fix (agy/worker)\n\n- Token refresh requires mutex\n"
-        );
     }
 
     #[test]

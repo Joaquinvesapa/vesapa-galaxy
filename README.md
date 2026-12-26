@@ -14,7 +14,7 @@ happening.
 
 **Care for context.** Every time you send a message to an agent, it reads its whole conversation again. One session
 that investigates, writes code, runs tests and reads logs for five tasks soon carries a lot of text that no longer
-matters. Here, Central keeps the heavy knowledge: the notes about each project, loaded once and kept in the prompt
+matters. Here, Central keeps the heavy knowledge: what each project has taught, loaded once and kept in the prompt
 cache. Each worker receives only its task and the few rules it needs. Its logs and failed attempts stay in its own
 session, and Central reads a short report.
 
@@ -67,7 +67,7 @@ flowchart TB
 ```
 
 There is no process of its own running in the background and no database. The list of live agents is what `hc` says.
-The rest is plain files: one folder per task, and Markdown notes about your projects.
+The rest is plain files: one folder per task, and one Markdown file for each project with what it has taught.
 [docs/architecture.md](docs/architecture.md) explains the pieces.
 
 ## One task, from the order to the merge
@@ -109,7 +109,7 @@ vesapa-galaxy spawn --name login-flow-check --repo ~/work/atlas-api --reviews lo
 vesapa-galaxy send login-flow "Sessions never expire when the clock changes. Fix it and add a test."
 ```
 
-**6. Central merges the branch and closes both.** `close` keeps what the worker learned, stops the terminal and removes
+**6. Central merges the branch and closes both.** `close` prints what the worker proposes to remember, stops the terminal and removes
 the worktree. The branch stays, unless you ask to delete it.
 
 ```sh
@@ -192,7 +192,7 @@ src/                 the program
   worktree.rs        what spawn and close ask Git
   hc.rs              the only place that talks to hc
   accounts.rs        isolated agy accounts and quota
-  brain.rs           config.toml and the Markdown notes
+  brain.rs           config.toml and the learnings of each project
   central.rs         starting Central
   paths.rs           folders and valid names
   map/               state, names, local server, opening windows
@@ -210,8 +210,8 @@ optional: without it, Central runs in your terminal, and the map cannot open the
 ```sh
 cargo install --path . --locked
 
-vesapa-galaxy brain init                                             # config.toml, notes and role files
-vesapa-galaxy brain add-project atlas-api --repo ~/work/atlas-api    # notes about a project: fill them in
+vesapa-galaxy brain init                                             # config.toml, learnings and role files
+vesapa-galaxy brain add-project atlas-api --repo ~/work/atlas-api    # what a project has taught, for every agent
 vesapa-galaxy central                                                # Central in a herdr-app tab
 vesapa-galaxy central --here                                         # or in this terminal
 vesapa-galaxy map                                                    # the map

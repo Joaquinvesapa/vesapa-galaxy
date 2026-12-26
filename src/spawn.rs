@@ -1,4 +1,5 @@
 use crate::accounts;
+use crate::brain;
 use crate::guard::{self, Caller, RunLock, RunTree, Tie};
 use crate::hc::{HcClient, HcRunSpec, is_not_found};
 use crate::paths::{Paths, validate_slug};
@@ -71,7 +72,7 @@ Rules:
 - Write any temporary or scratch files inside your assigned `tmp/` directory (shared build and package caches stay in their standard system locations).
 - Never `git push`, open a PR, or merge into the main checkout or branch unless the task explicitly authorizes it (merging your own children's `orq/<child>` branches into your assigned branch inside your assigned worktree is part of delegating).
 - Before finishing, write a concise structured final report to your assigned `report.md` path summarizing changes, verification evidence, and remaining risks.
-- Record reusable codebase discoveries, architecture notes, or automation ideas in your assigned `learnings.md` path for Central triage.
+- In a "Learnings" section of your report, propose 0 to 3 things that are true, will be useful again in this project and are not visible in the code: Central decides what to keep.
 - When finished or blocked, notify your parent terminal using the exact command in the "Parent terminal" line of your first message. Do NOT use `$HC_TERMINAL_ID`, which refers to your own child terminal.
 
 Delegating to `vesapa-galaxy` workers:
@@ -278,7 +279,9 @@ pub struct RunMeta {
     pub reviews: Option<String>,
     pub prompt_file: PathBuf,
     pub report_file: PathBuf,
-    pub learnings_file: PathBuf,
+    /// Only in runs of earlier versions, which gave the child a `learnings.md` to write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub learnings_file: Option<PathBuf>,
     pub tmp_dir: PathBuf,
 }
 
@@ -568,7 +571,7 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
     let task_text = resolve_task_text(args.task.as_deref(), task_file.as_deref())?;
 
     // Flags win over `[defaults]` in config.toml, which falls back to built-in defaults
-    let defaults = crate::brain::load_config(paths)?.defaults;
+    let defaults = brain::load_config(paths)?.defaults;
     let runtime = args.runtime.unwrap_or(defaults.runtime);
     let role = resolve_role(
         args.role,
@@ -680,6 +683,19 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
     // Read the rules of the role before mutating git so read errors fail cleanly
     let rules = load_role_rules(paths, role)?;
     warn_old_templates(paths);
+    brain::warn_old_projects(paths);
+    let learnings = brain::learnings_for(paths, &repo_ctx.repo_root, &repo_ctx.repo_name)?;
+    if let Some(found) = learnings.as_ref()
+        && found.bytes > brain::LEARNINGS_LIMIT
+    {
+        eprintln!(
+            "warning: {} is {} bytes, over the {} (8 KB) limit: cut it. The child gets all of it",
+            found.path.display(),
+            found.bytes,
+            brain::LEARNINGS_LIMIT
+        );
+    }
+    let learnings = learnings.map(|l| l.text).filter(|text| !text.is_empty());
 
     // Resolve the base commit before mutating git, always as seen from the `--repo` checkout:
     // `--base-ref`, or the reviewed run's branch, or the commit that checkout is on.
@@ -782,7 +798,6 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
     let tmp_dir = run_dir.join("tmp");
     let prompt_file = run_dir.join("prompt.md");
     let report_file = run_dir.join("report.md");
-    let learnings_file = run_dir.join("learnings.md");
     let meta_file = run_dir.join("meta.json");
 
     let env_parent_terminal = guard::caller_terminal_id();
@@ -806,7 +821,7 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
         task_text: &task_text,
         tmp_dir: &tmp_dir,
         report_file: &report_file,
-        learnings_file: &learnings_file,
+        learnings: learnings.as_deref(),
         parent_terminal: env_parent_terminal.as_deref(),
         review: review_ctx,
     });
@@ -929,7 +944,7 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
         reviews: reviewed_run.map(|r| r.slug),
         prompt_file,
         report_file,
-        learnings_file,
+        learnings_file: None,
         tmp_dir,
     };
 
@@ -983,7 +998,6 @@ pub fn format_spawn_summary(output: &SpawnOutput) -> String {
     let _ = writeln!(out, "  worktree:  {}", m.worktree.display());
     let _ = writeln!(out, "  prompt:    {}", m.prompt_file.display());
     let _ = writeln!(out, "  report:    {}", m.report_file.display());
-    let _ = writeln!(out, "  learnings: {}", m.learnings_file.display());
     let _ = writeln!(out, "  tmp:       {}", m.tmp_dir.display());
     if m.runtime == RuntimeKind::Agy {
         let _ = writeln!(
@@ -1060,6 +1074,11 @@ fn resolve_repo(repo: &Path) -> Result<RepoContext> {
         git_dir,
         git_common_dir,
     })
+}
+
+/// The main checkout of the repository that `path` is in; `None` if it is in none.
+pub(crate) fn main_repo_root(path: &Path) -> Option<PathBuf> {
+    resolve_repo(path).ok().map(|repo| repo.repo_root)
 }
 
 /// A leader spawns only in the repository it works on.
@@ -2022,7 +2041,7 @@ struct PromptContext<'a> {
     task_text: &'a str,
     tmp_dir: &'a Path,
     report_file: &'a Path,
-    learnings_file: &'a Path,
+    learnings: Option<&'a str>,
     parent_terminal: Option<&'a str>,
     review: Option<ReviewContext<'a>>,
 }
@@ -2032,6 +2051,17 @@ fn render_prompt(ctx: &PromptContext<'_>) -> String {
     let _ = writeln!(out, "# Task: {}", ctx.slug);
     let _ = writeln!(out);
     let _ = writeln!(out, "{}", ctx.task_text.trim_end());
+    if let Some(learnings) = ctx.learnings {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "## Learnings of this project");
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "Facts learned before in this project. If the task disagrees with one, the task wins. If one is false, say so in your report."
+        );
+        let _ = writeln!(out);
+        let _ = writeln!(out, "{}", learnings.trim_end());
+    }
     if let Some(review) = &ctx.review {
         let _ = writeln!(out);
         let _ = writeln!(out, "## Verification Scope");
@@ -2094,11 +2124,6 @@ fn render_prompt(ctx: &PromptContext<'_>) -> String {
     let _ = writeln!(out, "- Final report file: `{}`", ctx.report_file.display());
     let _ = writeln!(
         out,
-        "- Optional learnings file: `{}`",
-        ctx.learnings_file.display()
-    );
-    let _ = writeln!(
-        out,
         "- Progress: once you have a plan of 3 or more steps, report `0/N` and each finished step with `hc label {} progress=3/7` (counts completed steps, not a percentage; not needed for small tasks)",
         ctx.slug
     );
@@ -2133,7 +2158,7 @@ const LEADER_AGY_PERMISSION_RULES: &[&str] = &[
     r#"command(regex:^vesapa-galaxy spawn( +(--name( +|=)[a-z0-9][a-z0-9_-]{0,31}|--repo( +|=)([A-Za-z0-9._/][A-Za-z0-9._/-]*|"[^"$`\\\r\n-][^"$`\\\r\n]*")|--runtime( +|=)(agy|claude)|--role( +|=)(worker|verifier)|--account( +|=)[a-z0-9][a-z0-9_-]{0,31}|--model( +|=)[A-Za-z0-9][A-Za-z0-9._:-]*|--effort( +|=)(low|medium|high|xhigh|max)|--base-ref( +|=)[A-Za-z0-9._/][A-Za-z0-9._/-]*|--reviews( +|=)[a-z0-9][a-z0-9_-]{0,31}|--no-notify|--no-auto-trust|--json))* +--task-file( +|=)([A-Za-z0-9._/][A-Za-z0-9._/-]*|"[^"$`\\\r\n-][^"$`\\\r\n]*")( +(--name( +|=)[a-z0-9][a-z0-9_-]{0,31}|--repo( +|=)([A-Za-z0-9._/][A-Za-z0-9._/-]*|"[^"$`\\\r\n-][^"$`\\\r\n]*")|--runtime( +|=)(agy|claude)|--role( +|=)(worker|verifier)|--account( +|=)[a-z0-9][a-z0-9_-]{0,31}|--model( +|=)[A-Za-z0-9][A-Za-z0-9._:-]*|--effort( +|=)(low|medium|high|xhigh|max)|--base-ref( +|=)[A-Za-z0-9._/][A-Za-z0-9._/-]*|--reviews( +|=)[a-z0-9][a-z0-9_-]{0,31}|--no-notify|--no-auto-trust|--json))*$)"#,
     r#"command(regex:^vesapa-galaxy ls( +(--all|--json))*$)"#,
     r#"command(regex:^vesapa-galaxy status( +--json)? +[a-z0-9][a-z0-9_-]{0,31}( +--json)?$)"#,
-    r#"command(regex:^vesapa-galaxy read( +(--report|--learnings|--screen|--lines( +|=)[0-9]+))* +[a-z0-9][a-z0-9_-]{0,31}( +(--report|--learnings|--screen|--lines( +|=)[0-9]+))*$)"#,
+    r#"command(regex:^vesapa-galaxy read( +(--report|--screen|--lines( +|=)[0-9]+))* +[a-z0-9][a-z0-9_-]{0,31}( +(--report|--screen|--lines( +|=)[0-9]+))*$)"#,
     r#"command(regex:^vesapa-galaxy send +[a-z0-9][a-z0-9_-]{0,31} +MESSAGE$)"#,
     r#"command(regex:^vesapa-galaxy close( +(--keep-worktree|--json))* +[a-z0-9][a-z0-9_-]{0,31}( +(--keep-worktree|--json))*$)"#,
     r#"command(regex:^hc wait( +(--json|--timeout( +|=)[0-9]+))* +--children( +|=)(any|all)( +(--json|--timeout( +|=)[0-9]+))*$)"#,
@@ -2590,7 +2615,7 @@ mod tests {
             // read
             "vesapa-galaxy read kid-1",
             "vesapa-galaxy read kid-1 --report",
-            "vesapa-galaxy read kid-1 --learnings",
+            "vesapa-galaxy read kid-1 --report",
             "vesapa-galaxy read kid-1 --screen --lines 200",
             "vesapa-galaxy read --screen --lines=50 kid-1",
             // send
@@ -2825,7 +2850,7 @@ if (failures.length > 0) {
             task_text: "Fix parent notification",
             tmp_dir: Path::new("/tmp/runs/parent-notify/tmp"),
             report_file: Path::new("/tmp/runs/parent-notify/report.md"),
-            learnings_file: Path::new("/tmp/runs/parent-notify/learnings.md"),
+            learnings: None,
             parent_terminal,
             review: None,
         };
