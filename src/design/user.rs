@@ -3,12 +3,9 @@
 //! `design wait`.
 
 use crate::design::check::{normalize_and_validate_feedback_payload, validate_artboard_filename};
-use crate::design::publish::plan_undo;
-use crate::design::store::{
-    DESIGN_JSON, PlannedWrite, commit_atomic_batch, existing_design_dir, read_design_file,
-    serialize_design,
-};
-use crate::design::{Design, FeedbackEntry, FeedbackKind, FeedbackPoint, plan_feedback};
+use crate::design::publish::apply_undo;
+use crate::design::store::{Record, commit, existing_design_dir, read_record};
+use crate::design::{FeedbackEntry, FeedbackKind, FeedbackPoint, add_answer};
 use crate::guard::DesignLock;
 use crate::paths::Paths;
 use anyhow::anyhow;
@@ -92,27 +89,27 @@ pub fn user_action(
         validate_artboard_filename(file).map_err(ActionError::Invalid)?;
     }
 
-    let (dir, _, _) = active_design(paths, id)?;
+    active_design(paths, id)?;
     let _lock = DesignLock::exclusive_within(paths, id, lock_limit)
         .map_err(ActionError::Failed)?
         .ok_or(ActionError::Busy)?;
     // Read again: it may have changed while we waited for it.
-    let (_, mut design, orig_json) = active_design(paths, id)?;
+    let (dir, mut design) = active_design(paths, id)?;
     if let Some(file) = file
-        && !design.artboards.iter().any(|a| a.file == file)
+        && design.artboard(file).is_none()
     {
         return Err(ActionError::NoArtboard);
     }
 
-    let (entry, answer) =
-        plan_feedback(&dir, &design, kind, file, text, point).map_err(ActionError::Failed)?;
-    let mut writes = vec![answer];
+    // The version that a change asks about is the one from before whatever this action does.
+    let entry = add_answer(&mut design, kind, file, text, point);
+    let mut new_files = Vec::new();
     match action {
         UserAction::Choose { file } => design.chosen = Some(file.clone()),
         UserAction::Unchoose => design.chosen = None,
         UserAction::Change { .. } => {}
         UserAction::Undo { file } => {
-            writes.extend(plan_undo(&dir, &mut design, file).map_err(|err| {
+            new_files.push(apply_undo(&dir, &mut design, file).map_err(|err| {
                 if err.to_string().starts_with("no previous version") {
                     ActionError::NoPrevious
                 } else {
@@ -122,22 +119,15 @@ pub fn user_action(
         }
         UserAction::End => design.active = false,
     }
-    if !matches!(action, UserAction::Change { .. }) {
-        writes.push(PlannedWrite {
-            dest: dir.join(DESIGN_JSON),
-            new_bytes: serialize_design(&design).map_err(ActionError::Failed)?,
-            orig_bytes: Some(orig_json),
-        });
-    }
-    commit_atomic_batch(&writes).map_err(ActionError::Failed)?;
+    commit(&dir, &design, &new_files).map_err(ActionError::Failed)?;
     Ok(entry)
 }
 
-fn active_design(paths: &Paths, id: &str) -> Result<(PathBuf, Design, Vec<u8>), ActionError> {
+fn active_design(paths: &Paths, id: &str) -> Result<(PathBuf, Record), ActionError> {
     let dir = existing_design_dir(paths, id).map_err(|_| ActionError::NoDesign)?;
-    let (design, raw) = read_design_file(&dir).map_err(ActionError::Failed)?;
-    if !design.active {
+    let record = read_record(&dir).map_err(ActionError::Failed)?;
+    if !record.active {
         return Err(ActionError::NoDesign);
     }
-    Ok((dir, design, raw))
+    Ok((dir, record))
 }

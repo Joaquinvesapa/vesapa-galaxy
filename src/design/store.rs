@@ -1,27 +1,155 @@
-//! Private filesystem store operations, symlink checks, and atomic rollback commits.
+//! The design store on disk: symlink checks, `design.json` and the artboard files.
+//!
+//! `design.json` is the only thing that makes a change firm. A change writes its new artboard files
+//! (`artboards/NN-name.<version>.html`, never overwritten) and syncs them, renames the new
+//! `design.json` into place, and only then removes the files that nothing names. A process that
+//! dies in between leaves the design as it was before or as it is after.
 
-use crate::design::{Design, FeedbackEntry};
+use crate::design::check::{MAX_ARTBOARD_BYTES, validate_artboard_filename};
+use crate::design::{Artboard, Design, FeedbackEntry};
 use crate::paths::{Paths, validate_design_id};
-use crate::spawn::{ensure_private_dir, write_file_atomic_0600};
+use crate::spawn::ensure_private_dir;
 use anyhow::{Context, Result, bail};
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(crate) const DESIGN_JSON: &str = "design.json";
-pub(crate) const FEEDBACK_JSONL: &str = "feedback.jsonl";
-pub(crate) const PREVIOUS_DIR: &str = ".previous";
+/// The next `design.json`, before it is renamed into place.
+const DESIGN_TMP: &str = ".design.json.tmp";
+pub(crate) const ARTBOARDS_DIR: &str = "artboards";
 
+/// A test can end the process here, as a kill between two steps would.
 #[cfg(test)]
-fn check_commit_seam(step: usize, dest: &Path) -> Result<()> {
-    seam::check(step, dest)
+pub(crate) fn kill_point(step: &str) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static PASSED: AtomicUsize = AtomicUsize::new(0);
+    let Ok(at) = std::env::var("VESAPA_GALAXY_TEST_KILL_AT") else {
+        return;
+    };
+    if at.parse() == Ok(PASSED.fetch_add(1, Ordering::SeqCst) + 1) {
+        eprintln!("killed: {step}");
+        std::process::exit(86);
+    }
 }
 
 #[cfg(not(test))]
-fn check_commit_seam(_step: usize, _dest: &Path) -> Result<()> {
-    Ok(())
+pub(crate) fn kill_point(_step: &str) {}
+
+/// A test can make a change fail, as a full disk would, with everything written but `design.json`
+/// not yet replaced.
+#[cfg(test)]
+pub(crate) mod seam {
+    use std::cell::Cell;
+
+    thread_local! {
+        static FAIL: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(crate) fn fail_before_rename(fail: bool) {
+        FAIL.set(fail);
+    }
+
+    pub(crate) fn check() -> anyhow::Result<()> {
+        anyhow::ensure!(!FAIL.get(), "simulated disk failure");
+        Ok(())
+    }
+}
+
+/// Everything `design.json` holds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Record {
+    pub id: String,
+    pub project: String,
+    pub brief: String,
+    pub active: bool,
+    pub since: String,
+    pub designer: Option<String>,
+    pub chosen: Option<String>,
+    pub artboards: Vec<StoredArtboard>,
+    pub open_for_change: Vec<String>,
+    pub allow_add: bool,
+    /// The last answer that `design wait` printed.
+    pub seen: u64,
+    pub answers: Vec<FeedbackEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct StoredArtboard {
+    pub file: String,
+    pub current: Version,
+    /// What `undo` goes back to. It may be the current one, right after `change`.
+    pub previous: Option<Version>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Version {
+    pub version: u32,
+    pub title: String,
+    pub width: u32,
+    pub height: u32,
+    pub tradeoff: String,
+    pub changed_at: String,
+}
+
+/// The name under `artboards/` of one version of `file`.
+pub(crate) fn version_file_name(file: &str, version: u32) -> String {
+    let stem = file.strip_suffix(".html").unwrap_or(file);
+    format!("{stem}.{version}.html")
+}
+
+impl Record {
+    pub(crate) fn artboard(&self, file: &str) -> Option<&StoredArtboard> {
+        self.artboards.iter().find(|a| a.file == file)
+    }
+
+    pub(crate) fn waiting(&self) -> usize {
+        self.answers.iter().filter(|a| a.n > self.seen).count()
+    }
+
+    /// The design as the commands show it, without the answers.
+    pub(crate) fn design(&self) -> Design {
+        Design {
+            id: self.id.clone(),
+            project: self.project.clone(),
+            brief: self.brief.clone(),
+            active: self.active,
+            since: self.since.clone(),
+            designer: self.designer.clone(),
+            chosen: self.chosen.clone(),
+            artboards: self
+                .artboards
+                .iter()
+                .map(|a| Artboard {
+                    file: a.file.clone(),
+                    title: a.current.title.clone(),
+                    width: a.current.width,
+                    height: a.current.height,
+                    tradeoff: a.current.tradeoff.clone(),
+                    version: a.current.version,
+                    changed_at: a.current.changed_at.clone(),
+                    has_previous: a.previous.is_some(),
+                })
+                .collect(),
+            open_for_change: self.open_for_change.clone(),
+            allow_add: self.allow_add,
+            seen: self.seen,
+        }
+    }
+
+    fn named_files(&self) -> BTreeSet<String> {
+        self.artboards
+            .iter()
+            .flat_map(|a| {
+                std::iter::once(&a.current)
+                    .chain(&a.previous)
+                    .map(|v| version_file_name(&a.file, v.version))
+            })
+            .collect()
+    }
 }
 
 /// Checks that `path` is not a symlink; if it exists, it must be a directory.
@@ -76,12 +204,24 @@ pub(crate) fn ensure_designs_root(paths: &Paths, create: bool) -> Result<bool> {
     Ok(true)
 }
 
-/// Verifies `<config_dir>/designs/<id>` exists as a real directory (never a symlink) and returns it.
+/// Whether `dir` holds a design: a folder without `design.json` is what a killed `new` leaves, and
+/// does not count.
+pub(crate) fn holds_design(dir: &Path) -> Result<bool> {
+    let path = dir.join(DESIGN_JSON);
+    match fs::symlink_metadata(&path) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err).with_context(|| format!("failed to inspect {}", path.display())),
+    }
+}
+
+/// Verifies `<config_dir>/designs/<id>` holds a design in a real directory (never a symlink) and
+/// returns it.
 pub(crate) fn existing_design_dir(paths: &Paths, id: &str) -> Result<PathBuf> {
     validate_design_id(id)?;
     let _ = ensure_designs_root(paths, false)?;
     let dir = paths.design_dir(id)?;
-    if !inspect_dir_no_symlink(&dir, "design directory")? {
+    if !inspect_dir_no_symlink(&dir, "design directory")? || !holds_design(&dir)? {
         bail!(
             "design '{id}' does not exist at {}; create it with `vesapa-galaxy design new {id} --project <project> --brief <text>`",
             dir.display()
@@ -90,59 +230,22 @@ pub(crate) fn existing_design_dir(paths: &Paths, id: &str) -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// Creates a brand new private `<config_dir>/designs/<id>` directory (mode `0700`), refusing if
-/// anything already exists there (even a finished design or a symlink).
+/// The private folder for a new design `id`. Refuses when a design is there (even a finished one);
+/// a folder without `design.json` is used.
 pub(crate) fn create_new_design_dir(paths: &Paths, id: &str) -> Result<PathBuf> {
     validate_design_id(id)?;
     ensure_designs_root(paths, true)?;
     let dir = paths.design_dir(id)?;
-    match fs::symlink_metadata(&dir) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                bail!(
-                    "refusing to use symlinked design directory: {}",
-                    dir.display()
-                );
-            }
-            bail!(
-                "design '{id}' already exists at {}; pick another ID or reopen it with `vesapa-galaxy design open {id}`",
-                dir.display()
-            );
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => {
-            return Err(err)
-                .with_context(|| format!("failed to inspect design directory {}", dir.display()));
-        }
+    if inspect_dir_no_symlink(&dir, "design directory")? && holds_design(&dir)? {
+        bail!(
+            "design '{id}' already exists at {}; pick another ID or reopen it with `vesapa-galaxy design open {id}`",
+            dir.display()
+        );
     }
-    DirBuilder::new()
-        .mode(0o700)
-        .create(&dir)
-        .with_context(|| format!("failed to create design directory {}", dir.display()))?;
     ensure_private_dir(&dir)?;
+    sync_dir(&paths.designs_dir())?;
+    kill_point("design folder created");
     Ok(dir)
-}
-
-/// Checks that `path` is not a symlink and (if it exists) is a regular file.
-pub(crate) fn ensure_regular_or_missing(path: &Path, what: &str) -> Result<bool> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                bail!("refusing to use symlinked {what}: {}", path.display());
-            }
-            if !meta.is_file() {
-                bail!(
-                    "{what} path exists and is not a regular file: {}",
-                    path.display()
-                );
-            }
-            Ok(true)
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(err) => {
-            Err(err).with_context(|| format!("failed to inspect {what} {}", path.display()))
-        }
-    }
 }
 
 /// Reads a regular file without following symlinks, verifying device+inode after opening and
@@ -207,156 +310,144 @@ pub(crate) fn read_regular_file_no_follow(
     Ok(buf)
 }
 
-pub(crate) fn read_design_file(design_dir: &Path) -> Result<(Design, Vec<u8>)> {
-    let path = design_dir.join(DESIGN_JSON);
-    let raw = read_regular_file_no_follow(&path, "design metadata", Some(512 * 1024))?;
-    let design: Design = serde_json::from_slice(&raw)
+/// The record of the design in `dir`. No size limit: the answers grow with use.
+pub(crate) fn read_record(dir: &Path) -> Result<Record> {
+    let path = dir.join(DESIGN_JSON);
+    let raw = read_regular_file_no_follow(&path, "design metadata", None)?;
+    let record: Record = serde_json::from_slice(&raw)
         .with_context(|| format!("failed to parse {}", path.display()))?;
-    Ok((design, raw))
-}
-
-pub(crate) fn read_feedback_file(design_dir: &Path) -> Result<(Vec<FeedbackEntry>, Vec<u8>)> {
-    let path = design_dir.join(FEEDBACK_JSONL);
-    if !ensure_regular_or_missing(&path, "feedback file")? {
-        return Ok((Vec::new(), Vec::new()));
+    if dir.file_name().and_then(|n| n.to_str()) != Some(record.id.as_str()) {
+        bail!("{} says it is design '{}'", path.display(), record.id);
     }
-    let raw = read_regular_file_no_follow(&path, "feedback file", None)?;
-    let text = std::str::from_utf8(&raw)
-        .with_context(|| format!("feedback file {} is not valid UTF-8", path.display()))?;
-    let mut entries = Vec::new();
-    for (idx, line) in text.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let entry: FeedbackEntry = serde_json::from_str(trimmed)
-            .with_context(|| format!("failed to parse line {} of {}", idx + 1, path.display()))?;
-        entries.push(entry);
+    // The names become paths.
+    for artboard in &record.artboards {
+        validate_artboard_filename(&artboard.file)
+            .with_context(|| format!("invalid artboard in {}", path.display()))?;
     }
-    Ok((entries, raw))
+    Ok(record)
 }
 
-pub(crate) fn serialize_design(design: &Design) -> Result<Vec<u8>> {
-    let mut bytes = serde_json::to_vec_pretty(design).context("failed to serialize design.json")?;
-    bytes.push(b'\n');
-    Ok(bytes)
+/// The record of design `id`, and its folder.
+pub(crate) fn load(paths: &Paths, id: &str) -> Result<(PathBuf, Record)> {
+    let dir = existing_design_dir(paths, id)?;
+    let record = read_record(&dir)?;
+    Ok((dir, record))
 }
 
-/// One planned atomic file replacement in a multi-file commit.
-pub(crate) struct PlannedWrite {
-    pub dest: PathBuf,
-    pub new_bytes: Vec<u8>,
-    /// Original bytes of `dest` before the commit, or `None` if `dest` did not exist.
-    pub orig_bytes: Option<Vec<u8>>,
+/// The bytes of one version of `file`.
+pub(crate) fn read_version(dir: &Path, file: &str, version: u32) -> Result<Vec<u8>> {
+    let artboards = dir.join(ARTBOARDS_DIR);
+    inspect_dir_no_symlink(&artboards, "artboards directory")?;
+    read_regular_file_no_follow(
+        &artboards.join(version_file_name(file, version)),
+        "published artboard",
+        Some(MAX_ARTBOARD_BYTES),
+    )
 }
 
-/// Stages all writes into `0600` temp files and renames them into place in order.
-/// If any write or rename fails halfway, every already-replaced file is restored to its
-/// original content (and newly created files are removed) so the store is left as it was.
-pub(crate) fn commit_atomic_batch(writes: &[PlannedWrite]) -> Result<()> {
-    let pid = std::process::id();
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(0);
+/// One version of an artboard that a change adds.
+pub(crate) struct NewFile {
+    pub file: String,
+    pub version: u32,
+    pub bytes: Vec<u8>,
+}
 
-    // Phase 1: verify destinations are not symlinks and stage all temp files
-    let mut staged: Vec<PathBuf> = Vec::with_capacity(writes.len());
-    for (idx, w) in writes.iter().enumerate() {
-        ensure_regular_or_missing(&w.dest, "store file")?;
-        let parent = w
-            .dest
-            .parent()
-            .with_context(|| format!("path has no parent: {}", w.dest.display()))?;
-        let name = w
-            .dest
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("file");
-        let tmp = parent.join(format!(".{name}.stage.{pid}.{nanos}.{idx}"));
-        let stage_res: Result<()> = (|| {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&tmp)
-                .with_context(|| format!("failed to create staged file {}", tmp.display()))?;
-            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))
-                .with_context(|| format!("failed to set 0600 mode on {}", tmp.display()))?;
-            file.write_all(&w.new_bytes)
-                .with_context(|| format!("failed to write staged file {}", tmp.display()))?;
-            file.flush()
-                .with_context(|| format!("failed to flush staged file {}", tmp.display()))?;
-            Ok(())
-        })();
-        if let Err(err) = stage_res {
-            let _ = fs::remove_file(&tmp);
-            for prev in &staged {
-                let _ = fs::remove_file(prev);
-            }
-            return Err(err);
-        }
-        staged.push(tmp);
-    }
+fn sync_dir(dir: &Path) -> Result<()> {
+    File::open(dir)
+        .and_then(|d| d.sync_all())
+        .with_context(|| format!("failed to sync directory {}", dir.display()))
+}
 
-    // Phase 2: rename staged files into place; rollback everything on any error
-    for (idx, (w, tmp)) in writes.iter().zip(staged.iter()).enumerate() {
-        let step_res = check_commit_seam(idx, &w.dest).and_then(|()| {
-            fs::rename(tmp, &w.dest)
-                .with_context(|| format!("failed to atomically replace {}", w.dest.display()))
-        });
-        if let Err(err) = step_res {
-            // Remove all remaining staged temp files
-            for leftover in &staged[idx..] {
-                let _ = fs::remove_file(leftover);
-            }
-            // Restore already-committed files in reverse order
-            for prev in writes[..idx].iter().rev() {
-                match &prev.orig_bytes {
-                    Some(old) => {
-                        let _ = write_file_atomic_0600(&prev.dest, old);
-                    }
-                    None => {
-                        let _ = fs::remove_file(&prev.dest);
-                    }
-                }
-            }
-            return Err(err);
+/// Writes a `0600` file that does not exist yet, and syncs it. Whatever is at `path` is a leftover
+/// of a killed change, which nothing names: it goes first, so no link is ever written through.
+fn write_new_synced(path: &Path, bytes: &[u8]) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err).with_context(|| format!("failed to remove {}", path.display()));
         }
     }
+    let written = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        file.write_all(bytes)?;
+        file.sync_all()
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(path);
+    }
+    written.with_context(|| format!("failed to write {}", path.display()))
+}
 
+/// Makes `record` the design in `dir`, with the `new` versions of artboards it names. The caller
+/// holds the lock of the design.
+pub(crate) fn commit(dir: &Path, record: &Record, new: &[NewFile]) -> Result<()> {
+    let artboards = dir.join(ARTBOARDS_DIR);
+    let tmp = dir.join(DESIGN_TMP);
+    let mut written = Vec::new();
+    let prepared = (|| {
+        if !new.is_empty() {
+            inspect_dir_no_symlink(&artboards, "artboards directory")?;
+            ensure_private_dir(&artboards)?;
+            for file in new {
+                let path = artboards.join(version_file_name(&file.file, file.version));
+                write_new_synced(&path, &file.bytes)?;
+                written.push(path);
+                kill_point("artboard written");
+            }
+            sync_dir(&artboards)?;
+        }
+        let mut bytes =
+            serde_json::to_vec_pretty(record).context("failed to serialize design.json")?;
+        bytes.push(b'\n');
+        write_new_synced(&tmp, &bytes)?;
+        kill_point("design.json written beside");
+        #[cfg(test)]
+        seam::check()?;
+        let path = dir.join(DESIGN_JSON);
+        fs::rename(&tmp, &path)
+            .with_context(|| format!("failed to atomically replace {}", path.display()))
+    })();
+    if let Err(err) = prepared {
+        for path in written.iter().chain([&tmp]) {
+            let _ = fs::remove_file(path);
+        }
+        return Err(err);
+    }
+    kill_point("design.json renamed");
+
+    // The change is firm: what follows may fail without undoing it.
+    if let Err(err) = sync_dir(dir) {
+        eprintln!("warning: {err:#}");
+    }
+    sweep(&artboards, record);
     Ok(())
 }
 
-/// Test-only fault-injection hook invoked right before each file rename in `commit_atomic_batch`.
-#[cfg(test)]
-pub(crate) mod seam {
-    use std::cell::RefCell;
-    use std::path::Path;
-
-    type Hook = Box<dyn FnMut(usize, &Path) -> anyhow::Result<()>>;
-
-    thread_local! {
-        static BEFORE_COMMIT: RefCell<Option<Hook>> = const { RefCell::new(None) };
+/// Removes the artboard files that `record` does not name.
+fn sweep(artboards: &Path, record: &Record) {
+    if !inspect_dir_no_symlink(artboards, "artboards directory").unwrap_or(false) {
+        return;
     }
-
-    pub(crate) fn set_before_commit(
-        hook: impl FnMut(usize, &Path) -> anyhow::Result<()> + 'static,
-    ) {
-        BEFORE_COMMIT.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
-    }
-
-    pub(crate) fn clear_before_commit() {
-        BEFORE_COMMIT.with(|h| *h.borrow_mut() = None);
-    }
-
-    pub(crate) fn check(step: usize, dest: &Path) -> anyhow::Result<()> {
-        BEFORE_COMMIT.with(|h| {
-            if let Some(hook) = h.borrow_mut().as_mut() {
-                hook(step, dest)
-            } else {
-                Ok(())
-            }
-        })
+    let Ok(entries) = fs::read_dir(artboards) else {
+        return;
+    };
+    let named = record.named_files();
+    for entry in entries.flatten() {
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| named.contains(name))
+        {
+            continue;
+        }
+        if fs::remove_file(entry.path()).is_ok() {
+            kill_point("unnamed file removed");
+        }
     }
 }

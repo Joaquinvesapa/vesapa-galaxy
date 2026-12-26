@@ -1,5 +1,6 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use vesapa_galaxy::accounts;
@@ -410,17 +411,23 @@ fn handle_design(paths: &Paths, hc_bin: String, action: DesignAction) -> Result<
             Ok(ExitCode::SUCCESS)
         }
         DesignAction::Wait { ids, timeout, json } => {
-            match design::wait_designs(paths, &hc, &ids, timeout)? {
-                Some(batches) => {
-                    if json {
-                        println!("{}", serde_json::to_string_pretty(&batches)?);
-                    } else {
-                        print!("{}", design::format_wait_batches(&batches));
-                    }
-                    Ok(ExitCode::SUCCESS)
-                }
-                None => Ok(ExitCode::from(3)),
-            }
+            // The answers count as read only if this succeeds, so no `print!`, which panics.
+            let answered = design::wait_designs(paths, &hc, &ids, timeout, |batches| {
+                let text = if json {
+                    serde_json::to_string_pretty(batches)? + "\n"
+                } else {
+                    design::format_wait_batches(batches)
+                };
+                let mut out = std::io::stdout().lock();
+                out.write_all(text.as_bytes())
+                    .and_then(|()| out.flush())
+                    .context("failed to print the answers, so they stay unread")
+            })?;
+            Ok(if answered {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(3)
+            })
         }
         DesignAction::Done { id, json } => {
             let design = design::done_design(paths, &hc, &id)?;
