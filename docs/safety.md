@@ -187,6 +187,8 @@ those commands to check that they work.
   from outside its folder;
 - a leader that is closed, or whose terminal has ended;
 - a verifier for a run that does not exist, or belongs to another repository;
+- `--role verifier` without `--reviews`, or `--reviews` with another role;
+- an `agy` verifier with `--on`, or one whose rules against editing cannot be added to the settings of its account;
 - Claude Code in a repository that it does not trust yet;
 - a repository without commits, or a starting point that is not a commit;
 - a `config.toml` with mistakes or unknown keys.
@@ -196,12 +198,20 @@ those commands to check that they work.
 An agent that checks its own work tends to agree with itself. A verifier is another session, with no memory of how the code was written. It receives the
 request and what has to be true, starts from the same commits, and gives a verdict with evidence.
 
-It is told not to fix anything. If it fixed things, nobody would be checking its changes.
+It is told not to fix anything. If it fixed things, nobody would be checking its changes. Its permissions also deny it:
 
-Two limits:
+- editing, with the editing tools of its agent, the main checkout, its own worktree (and every other one under `.orq/`) and the
+  worktree of the run that it reviews;
+- the plain commands `git commit`, `push`, `merge`, `rebase` and `cherry-pick`, also in its scratch copies.
 
-- **It is an instruction, not a wall.** A verifier has its own worktree and could edit it. Its branch is separate, so nothing arrives at the reviewed
-  branch by itself.
+It can write in the folder of its run: the report and copies to try things. For `claude` the rules go in `--settings`, which adds to
+yours; for `agy`, in the `--settings` of the session, after the permissions of the account.
+
+Limits:
+
+- **It is not a wall.** A command in the terminal can still write anywhere, and so can an MCP tool that writes files. A `git` command
+  written another way (`git -c ... commit`, or inside a script) is not matched.
+- Only the folders known when it starts are covered: not the worktree of a third run that lives outside the repository.
 - **The verdict does not block anything.** `close` does not look for a `PASS`. Central or you decide.
 
 ## Files and credentials

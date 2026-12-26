@@ -38,7 +38,8 @@ When a run calls these commands from its own terminal, some are limited. See [sa
 
 ### brain init
 
-Creates `config.toml`, `ORCHESTRATOR.md`, the two templates and the folder `projects/`. Files that already exist stay as they are.
+Creates `config.toml`, `ORCHESTRATOR.md`, the three role files in `roles/` and the folder `projects/`. Files that already exist stay as they are.
+An old `templates/` folder is not read any more: it says so and leaves it as it is.
 
 ```sh
 vesapa-galaxy brain init
@@ -46,7 +47,7 @@ vesapa-galaxy brain init
 
 | Option | Meaning |
 |---|---|
-| `--force` | Overwrites `config.toml`, `ORCHESTRATOR.md` and the templates with the built-in ones. Your changes to them are lost. The notes of the projects are not touched |
+| `--force` | Overwrites `config.toml`, `ORCHESTRATOR.md` and the role files with the built-in ones. Your changes to them are lost. The notes of the projects are not touched |
 | `--json` | Output: `config_dir`, `created` and `skipped`, the last two as lists of paths |
 
 ### brain add-project
@@ -75,8 +76,9 @@ $ vesapa-galaxy brain status
 Brain: /brain
   config.toml:              present
   ORCHESTRATOR.md:          present (4985 bytes, ~1247 tokens)
-  templates/worker.md:      present
-  templates/sub-orch...md:  present
+  roles/worker.md:          present
+  roles/verifier.md:        present
+  roles/sub-orch...md:      present
   Central cache footprint:  ~1354 tokens (ORCHESTRATOR.md + main projects/*.md)
 
 PROJECT    MAIN.MD  MAIN_BYTES  EST_TOKENS  LEARNINGS  OPEN_ITEMS
@@ -94,8 +96,9 @@ With `--json`:
   "has_orchestrator_md": true,
   "orchestrator_bytes": 4985,
   "orchestrator_est_tokens": 1247,
-  "has_worker_template": true,
-  "has_sub_orchestrator_template": true,
+  "has_worker_role": true,
+  "has_verifier_role": true,
+  "has_sub_orchestrator_role": true,
   "projects": [
     {
       "name": "atlas-api",
@@ -175,13 +178,13 @@ vesapa-galaxy spawn --name login-flow-check --repo ~/work/atlas-api --reviews lo
 | `--task <text>` | The task. Either this or `--task-file` is required |
 | `--task-file <path>` | File with the task |
 | `--runtime <agy or claude>` | Which agent. Default: `[defaults].runtime` |
-| `--role <worker or sub-orchestrator>` | Worker or leader. Default: `[defaults].role` |
+| `--role <worker, verifier or sub-orchestrator>` | Worker, verifier or leader. Default: `verifier` with `--reviews`, else `[defaults].role` |
 | `--account <name>` | Account of `agy`: `default`, `auto`, or an isolated one. Default: `[defaults].account`. Not with `--runtime claude` |
 | `--model <model>` | Model, passed to the agent as it is |
 | `--effort <level>` | Reasoning effort, passed as it is: `low`, `medium`, `high`, `xhigh` or `max` |
 | `--mode <mode>` | Permission mode, such as `accept-edits`, `auto` or `plan`. For Claude Code, `accept-edits` is translated to its own name |
 | `--base-ref <ref>` | Where the branch starts. Default: the commit that `--repo` is on, or the branch of the reviewed run |
-| `--reviews <slug>` | Makes it the verifier of that run. Only for workers |
+| `--reviews <slug>` | Makes it the verifier of that run. Not with `--role worker` or `--role sub-orchestrator`, and `--role verifier` needs it. An `agy` verifier cannot use `--on` |
 | `--worktree-dir <dir>` | Another folder for the worktree. Default: `<repository>/.orq/<slug>` |
 | `--on <machine>` | Runs the terminal on another machine of `hc`. The worktree and the folder of the run are still created on this one |
 | `--no-notify` | `hc` does not write its own notices in the terminal of the parent |
@@ -578,7 +581,7 @@ name = "Central"
 
 [defaults]
 runtime = "agy"       # agy or claude
-role = "worker"       # worker or sub-orchestrator
+role = "worker"       # worker or sub-orchestrator; a verifier needs --reviews
 account = "auto"      # auto, default, or an isolated account
 ```
 

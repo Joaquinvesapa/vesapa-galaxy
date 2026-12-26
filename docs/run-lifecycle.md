@@ -59,7 +59,7 @@ vesapa-galaxy spawn --name login-flow --repo ~/work/atlas-api --task-file ./logi
 **It checks:**
 
 1. The name is valid.
-2. Who is calling. If a run is calling, it must be a leader, working in its own repository, starting a worker.
+2. Who is calling. If a run is calling, it must be a leader, working in its own repository, starting a worker or a verifier.
    See [safety.md](safety.md#who-may-touch-what).
 3. The task is there and is not empty. Exactly one of `--task` and `--task-file`.
 4. The options make sense together. Those that are missing come from `config.toml`, and then from the built-in values.
@@ -78,8 +78,8 @@ vesapa-galaxy spawn --name login-flow --repo ~/work/atlas-api --task-file ./logi
 
 1. `.orq/` in the repository, and its line in `.git/info/exclude`.
 2. The branch and the worktree, with `git worktree add`.
-3. The folder of the run, with `tmp/` and `prompt.md`. When reusing the folder of a closed run, any old `report.md` is moved to `report.previous.md` (replacing an older one) before the terminal starts.
-4. The terminal, with `hc run --bg` and the labels. The agent starts with the whole prompt as its first message.
+3. The folder of the run, with `tmp/`, `prompt.md` and the rules of the role. When reusing the folder of a closed run, any old `report.md` is moved to `report.previous.md` (replacing an older one) before the terminal starts.
+4. The terminal, with `hc run --bg` and the labels. The agent starts with the rules of its role as instructions, and `prompt.md` as its first message.
 5. `meta.json`.
 
 For `agy`, it then watches for up to four seconds in case it asks "Trust this folder?", and accepts once. `agy` asks this for each new folder,
@@ -89,8 +89,9 @@ If the worktree given in `--repo` has uncommitted changes, `spawn` warns: the ne
 
 ## 2. Work
 
-The agent works in its worktree, on its branch. Its rules, from the template of its role, tell a worker to stay within the task,
-not to start other agents, not to touch the main checkout, to use its own `tmp/`, and not to push or merge unless the task says so.
+The agent works in its worktree, on its branch. Its rules, from the file of its role, tell a worker to stay within the task,
+not to start other agents, to work only in its worktree, to use its own `tmp/`, and never to push or merge.
+[architecture.md](architecture.md#what-an-agent-is-given) says how they are passed.
 
 These are instructions to a model, not walls. What the program itself enforces is in [safety.md](safety.md).
 
@@ -149,8 +150,9 @@ vesapa-galaxy spawn --name login-flow-check --repo ~/work/atlas-api \
 What `--reviews` adds:
 
 - The new run starts from the branch of the reviewed one, unless `--base-ref` says something else.
-- Its prompt names the run, the branch and the commits to review. It asks not to fix anything, and to start the report with `PASS` or `FAIL`
-  and then the evidence.
+- It gets the role `verifier`. Its rules ask it not to fix anything, and to start the report with `PASS` or `FAIL` and then the
+  evidence. Its first message names the run, the branch and the commits to review.
+- Its editing tools cannot change the code. See [safety.md](safety.md#verifiers).
 - It does not point to the report of the other agent, so the verifier looks at the code and not at somebody's explanation of it.
 - The map shows it as a probe around the moon that it reviews.
 
@@ -286,7 +288,7 @@ another one, it refuses `--delete-branch` and says why. The commands to finish b
 
 ## Runs with workers of their own
 
-A leader is a run with the role `sub-orchestrator`. Its task is bigger, and it may start workers:
+A leader is a run with the role `sub-orchestrator`. Its task is bigger, and it may start workers and verifiers:
 
 ```mermaid
 sequenceDiagram

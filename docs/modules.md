@@ -167,7 +167,7 @@ fails and there is no token, its folder is deleted.
 - `BrainConfig`, `CentralConfig` and `DefaultsConfig`, with `load_config`: the file `config.toml`.
 - `init_brain` and `add_project`: create the files. Those that already exist stay as they are, unless `--force` is used.
 - `brain_status`: sizes, pending learnings and open items.
-- `DEFAULT_ORCHESTRATOR_MD`: the instructions of Central. The templates of the roles are in `spawn.rs`.
+- `DEFAULT_ORCHESTRATOR_MD`: the instructions of Central. The built-in rules of the roles are in `spawn.rs`.
 
 **How it works.** It checks all the files first and writes later, so a problem with one does not leave the others half done. Tokens are estimated as one for every four characters. It is a rough figure, not a measure.
 
@@ -195,9 +195,11 @@ fails and there is no token, its folder is deleted.
 
 - `spawn`: the whole process. `SpawnArgs` has its options and `SpawnOutput` its result.
 - `RunMeta`: the content of `meta.json`, which other modules also read.
-- `RuntimeKind` and `RoleKind`: `agy` or `claude`, `worker` or `sub-orchestrator`.
+- `RuntimeKind` and `RoleKind`: `agy` or `claude`; `worker`, `verifier` or `sub-orchestrator`.
 - `RollbackGuard`: remembers what has been created. If it is dropped before the end, it undoes it.
-- `render_prompt`: writes `prompt.md`. `load_role_template` picks the template of the brain or the built-in one.
+- `render_prompt`: writes `prompt.md`, the first message, without rules.
+- `load_role_rules` picks the role file of the brain or the built-in text, and `write_role_files` keeps it in the folder of the run, with the agent definition for `agy`.
+- `Limits`: what a verifier may write and what it may not, as permission rules of each runtime.
 - `agy_settings_for_child` with `LEADER_AGY_PERMISSION_RULES`: the commands that an `agy` agent may run without asking.
 - `check_claude_repo_trust`: does Claude Code already trust this repository?
 - `check_slug_is_free`: is the name free, also in old runs with open children?
