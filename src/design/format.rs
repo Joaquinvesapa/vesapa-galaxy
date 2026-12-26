@@ -1,12 +1,10 @@
 //! Human-readable output formatters for `vesapa-galaxy design ...`.
 
-use crate::design::store::PREVIOUS_DIR;
 use crate::design::{
     Design, DesignFeedbackBatch, DesignShow, DesignSummary, FeedbackEntry, FeedbackKind,
     PublishResult,
 };
 use std::fmt::Write as _;
-use std::fs;
 
 pub fn format_designs_table(list: &[DesignSummary], all: bool) -> String {
     if list.is_empty() {
@@ -90,8 +88,7 @@ pub fn format_design_show(shown: &DesignShow) -> String {
             if d.open_for_change.iter().any(|f| f == &ab.file) {
                 tags.push("open");
             }
-            let prev_path = shown.dir.join(PREVIOUS_DIR).join(&ab.file);
-            if fs::symlink_metadata(&prev_path).is_ok_and(|m| m.is_file()) {
+            if ab.has_previous {
                 tags.push("has previous");
             }
             let suffix = if tags.is_empty() {
@@ -149,7 +146,10 @@ pub fn format_change_result(design: &Design, files: &[String], add: bool) -> Str
         let _ = writeln!(out, "  opened:    {} (previous saved)", files.join(", "));
     }
     if add {
-        let _ = writeln!(out, "  allow_add: yes (next publish may add one artboard)");
+        let _ = writeln!(
+            out,
+            "  allow_add: yes (the next publish that changes something may add one artboard)"
+        );
     }
     out
 }

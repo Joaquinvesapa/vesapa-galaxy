@@ -1,13 +1,8 @@
-//! The proposal the user chose in a design, for the one who builds it. A design is normally built
-//! after it ended, so it does not have to be active.
+//! The proposal that the user chose, which is what gets built.
 
-use crate::design::check::MAX_ARTBOARD_BYTES;
-use crate::design::show_design;
-use crate::design::store::read_regular_file_no_follow;
+use crate::design::read::read_named;
 use crate::paths::Paths;
-use anyhow::{Result, bail};
-use std::fs;
-use std::io;
+use anyhow::{Context, Result};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChosenArtboard {
@@ -20,43 +15,33 @@ pub struct ChosenArtboard {
     pub bytes: Vec<u8>,
 }
 
-/// The chosen proposal of design `id`, active or ended, and never through a link.
+/// The chosen artboard of design `id`, also when the design is done: the user ends it and then it
+/// is built. Never through a link.
 pub fn read_chosen(paths: &Paths, id: &str) -> Result<ChosenArtboard> {
-    let dir = paths.design_dir(id)?;
-    if fs::symlink_metadata(&dir).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
-        bail!(
-            "design '{id}' does not exist: create it with `vesapa-galaxy design new {id} --project <project> --brief <text>`, or see `vesapa-galaxy design ls --all`"
-        );
-    }
-    let shown = show_design(paths, id)?;
-    let chosen = shown.design.chosen.as_deref();
-    let Some(board) = shown
-        .design
-        .artboards
-        .iter()
-        .find(|a| Some(a.file.as_str()) == chosen)
-    else {
-        let open = if shown.design.active {
+    let (bytes, artboard, chosen) = read_named(paths, id, |record| {
+        let reopen = if record.active {
             String::new()
         } else {
-            format!("`vesapa-galaxy design open {id}`, then ")
+            format!("`vesapa-galaxy design open {id}` and then ")
         };
-        bail!(
-            "design '{id}' has no chosen proposal yet: the user chooses it in the map, or, when they said which, run {open}`vesapa-galaxy design choose {id} <file>`"
-        );
-    };
-    let bytes = read_regular_file_no_follow(
-        &shown.dir.join(&board.file),
-        "chosen proposal",
-        Some(MAX_ARTBOARD_BYTES),
-    )?;
+        let artboard = record
+            .chosen
+            .as_deref()
+            .and_then(|file| record.artboard(file))
+            .with_context(|| {
+                format!(
+                    "design '{id}' has no chosen artboard; choose one in the map, or with {reopen}`vesapa-galaxy design choose {id} <file>`"
+                )
+            })?;
+        Ok((artboard.clone(), artboard.current.clone()))
+    })?;
     Ok(ChosenArtboard {
-        file: board.file.clone(),
-        title: board.title.clone(),
-        width: board.width,
-        height: board.height,
-        tradeoff: board.tradeoff.clone(),
-        version: board.version,
+        file: artboard.file,
+        title: chosen.title,
+        width: chosen.width,
+        height: chosen.height,
+        tradeoff: chosen.tradeoff,
+        version: chosen.version,
         bytes,
     })
 }

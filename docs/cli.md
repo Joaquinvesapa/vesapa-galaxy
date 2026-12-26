@@ -509,16 +509,16 @@ All subcommands accept `--hc-bin <bin>` (or `VESAPA_GALAXY_HC_BIN`) to check who
 
 | Subcommand | What it does |
 |---|---|
-| `design new <id> --project <P> --brief <TEXT> [--json]` | Creates an active, empty design. The ID uses run-slug rules and must be unique, also among finished designs. `<P>` is the name of the project's `learnings/<repo>.md` file, or the folder name of its repository when it has none |
+| `design new <id> --project <P> --brief <TEXT> [--json]` | Creates an active, empty design. The ID uses run-slug rules and must be unique, also among finished designs; a folder without `design.json` is not a design and is used. `<P>` is the name of the project's `learnings/<repo>.md` file, or the folder name of its repository when it has none |
 | `design assign <id> <run> [--json]` | Sets `<run>` as the assigned designer (replacing any previous one) |
-| `design ls [--all] [--json]` | Lists active designs and how many answers wait; `--all` adds finished ones |
+| `design ls [--all] [--json]` | Lists active designs and how many answers wait; `--all` adds finished ones. A damaged design is named in a warning and left out |
 | `design show <id> [--json]` | Prints one design, its folder, its artboards and its answers |
-| `design checkout <id> <dir>` | Copies the published artboards and `artboards.json` (`file`, `title`, `width`, `height`, `tradeoff`) into an empty or new folder |
-| `design publish <id> <dir> [--json]` | Checks the folder and replaces what changed. See rules below |
-| `design change <id> <file>... [--add] [--json]` | Opens those artboards for one change and keeps their current files in `.previous/`. `--add` lets the next publish add one new artboard (up to 6 total) |
-| `design undo <id> <file> [--json]` | Swaps an artboard with its saved file in `.previous/` |
-| `design choose <id> <file> [--json]` / `design choose <id> --none [--json]` | Chooses an artboard or clears the choice, recording an entry in `feedback.jsonl` |
-| `design wait [<id>...] [--timeout <SECONDS>] [--json]` | Waits until there are unread answers, prints them (indenting lines after the first) and marks them as read. With no ID, watches any active design. Exits 0 with answers, 3 on timeout |
+| `design checkout <id> <dir>` | Copies the published artboards and `artboards.json` (`file`, `title`, `width`, `height`, `tradeoff`) into an empty or new folder ([where](#design-folders)) |
+| `design publish <id> <dir> [--json]` | Checks the folder ([where](#design-folders)) and replaces what changed. See rules below |
+| `design change <id> <file>... [--add] [--json]` | Opens those artboards for one change and keeps their current version as the previous one. `--add` lets the next publish that changes something add one new artboard (up to 6 total); that publish uses it up whether it adds one or not |
+| `design undo <id> <file> [--json]` | Swaps an artboard with its previous version: content, title, size and trade-off. `version` goes up |
+| `design choose <id> <file> [--json]` / `design choose <id> --none [--json]` | Chooses an artboard or clears the choice, recording an answer |
+| `design wait [<id>...] [--timeout <SECONDS>] [--json]` | Waits until there are unread answers, prints them (indenting lines after the first) and then marks them as read. With no ID, watches any design with unread answers. Exits 0 with answers, 3 on timeout. See [below](#answers-and-design-wait) |
 | `design done <id> [--json]` / `design open <id> [--json]` | Marks a design as finished or active again without deleting any files |
 
 ```sh
@@ -533,7 +533,27 @@ vesapa-galaxy design done login-new
 vesapa-galaxy design open login-new
 ```
 
-**What `design publish` checks.** It refuses without changing anything when:
+### Answers and `design wait`
+
+An answer is marked as read only after it was printed and flushed. If printing fails (a full disk, a closed pipe), `wait` ends with
+code 1 and the answers stay unread. If `wait` is killed or cannot mark them after printing, they come again: the same answer twice is
+better than one lost, so whoever reads them must accept a repeat (`#n` tells them apart).
+
+`--timeout` also limits the wait for a design that another command holds: its answers stay unread for a later `wait`, and the other
+designs are delivered. After printing, marking may take up to one more second. A damaged design is named in a warning, once, and the
+others go on; when every ID given is damaged, `wait` fails.
+
+### Design folders
+
+The folder given to `checkout` or `publish` cannot be reached through a symbolic link, in the folder itself or in any of its
+parents, with or without a slash at the end. It cannot be inside the brain or the data folder either, except:
+
+- a run may use its own run folder, `<data>/runs/<run>/`;
+- Central and the user may `publish` (which only reads) from any run folder, but `checkout` into none.
+
+### What `design publish` checks
+
+It refuses without changing anything when:
 
 - the design does not exist, is not active, or the calling run is not its assigned designer;
 - after the first publish, a file is new (without `--add`), renamed or missing — the error names the published file to edit in place;

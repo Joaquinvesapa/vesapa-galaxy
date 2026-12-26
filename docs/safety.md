@@ -87,7 +87,8 @@ nothing blocked.
 |---|---|---|
 | `<slug>.lock` of the run | `close`, alone. `spawn`, alone, for the name it is creating | Two commands closing or creating the same run |
 | `<slug>.lock` of the parent | `spawn`, shared with other `spawn` | Closing a leader while it is starting a worker |
-| `design.<id>.lock` | Any writing `design` command, `checkout`, `wait` (when marking read) and `record_feedback`, alone | Two publishes or feedback writes racing on the same design |
+| `design.<id>.lock` | Any writing `design` command, `checkout`, `wait` (when reading and when marking read) and `record_feedback`, alone | Two publishes or feedback writes racing on the same design |
+| `design.<id>.wait.lock` | `design wait`, from reading the answers to marking them read | Two waits printing the same answers |
 | `.worktrees.lock` | `spawn` and `close`, while they look at or change worktrees | Git failing because a worktree disappeared while it was looking |
 
 If `close` arrives while a leader is starting a worker, it waits, and then sees the worker and refuses. If `spawn` arrives while
@@ -230,6 +231,8 @@ Limits:
   should be there. The program never writes entries: `close` prints what a report proposes, without control characters. This is
   not a barrier against an agent: one that may write in your home folder can edit these files.
 - `design publish` also refuses scripts, frames, embedded objects, `<link>`, `<base>`, `<meta http-equiv`, `on...=` event attributes and network URLs in `src`, `href`, `url()` or `@import` as an early check for designers; the actual isolation wall belongs to the map server.
+- `design checkout` and `design publish` refuse a folder reached through a symbolic link, and one inside the brain or the data folder other than a run folder ([which](cli.md#design-folders)), so a designer cannot write into another design.
+- A kill in the middle of a `design` command leaves the design as before or as after it ([how](architecture.md#files-on-disk)), and `design wait` marks an answer as read only after printing it.
 - Isolated accounts have links to your `.ssh` and `.gitconfig`. Nothing is copied. `accounts remove` deletes the links, not what they point to.
 - `accounts remove` refuses if there is a saved login or conversations, unless you pass `--force`.
 - A prompt is visible to other programs of your user: it is in `prompt.md`, and also in the arguments of the process. **Do not write

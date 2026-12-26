@@ -3,7 +3,8 @@
 pub(crate) mod check;
 mod chosen;
 mod format;
-mod into_run;
+#[cfg(test)]
+mod kill_tests;
 mod publish;
 mod read;
 pub(crate) mod store;
@@ -14,7 +15,7 @@ pub use format::{
     format_change_result, format_design_show, format_designs_table, format_publish_result,
     format_wait_batches,
 };
-pub(crate) use into_run::checkout_into_run;
+pub(crate) use publish::checkout_into_run;
 pub use publish::{change_design, checkout_design, publish_design, undo_design};
 pub use read::{Which, read_artboard};
 pub use user::{ActionError, UserAction, user_action};
@@ -24,24 +25,25 @@ use crate::design::check::{
     validate_project_name,
 };
 use crate::design::store::{
-    DESIGN_JSON, FEEDBACK_JSONL, PlannedWrite, commit_atomic_batch, create_new_design_dir,
-    ensure_designs_root, ensure_regular_or_missing, existing_design_dir, read_design_file,
-    read_feedback_file, serialize_design,
+    Record, commit, create_new_design_dir, ensure_designs_root, existing_design_dir, holds_design,
+    inspect_dir_no_symlink, kill_point, load, read_record,
 };
 use crate::guard::{self, DesignLock};
 use crate::hc::HcClient;
 use crate::paths::{Paths, validate_design_id, validate_slug};
-use crate::spawn::{utc_now_rfc3339, write_file_atomic_0600};
+use crate::spawn::utc_now_rfc3339;
 use anyhow::{Context, Result, bail};
 use clap::Subcommand;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 
 pub(crate) const ARTBOARDS_JSON: &str = "artboards.json";
 const DEFAULT_WAIT_POLL_MS: u64 = 100;
+const MARK_GRACE: Duration = Duration::from_secs(1);
 const WAIT_POLL_ENV: &str = "VESAPA_GALAXY_DESIGN_WAIT_POLL_MS";
 
 #[derive(Debug, Subcommand)]
@@ -104,20 +106,20 @@ pub enum DesignAction {
         #[arg(long)]
         json: bool,
     },
-    /// Open specific artboards for one change (saving `.previous/`) or allow adding one artboard
+    /// Open specific artboards for one change (keeping their previous version) or allow adding one
     Change {
         /// Design ID
         id: String,
         /// Artboard files to open for change
         files: Vec<String>,
-        /// Allow the next publish to add one new artboard (up to 6 total)
+        /// Allow the next publish that changes something to add one artboard (up to 6 total)
         #[arg(long)]
         add: bool,
         /// Output JSON
         #[arg(long)]
         json: bool,
     },
-    /// Swap an artboard with its previous version in `.previous/`
+    /// Swap an artboard with its previous version
     Undo {
         /// Design ID
         id: String,
@@ -127,7 +129,7 @@ pub enum DesignAction {
         #[arg(long)]
         json: bool,
     },
-    /// Choose an artboard (or clear the choice with `--none`), recording it in `feedback.jsonl`
+    /// Choose an artboard (or clear the choice with `--none`), recording the answer
     Choose {
         /// Design ID
         id: String,
@@ -179,6 +181,9 @@ pub struct Artboard {
     pub tradeoff: String,
     pub version: u32,
     pub changed_at: String,
+    /// Whether there is a version for `undo` to go back to.
+    #[serde(default)]
+    pub has_previous: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -301,7 +306,7 @@ pub fn new_design(
     let _lock = DesignLock::wait_exclusive(paths, id)?;
     let dir = create_new_design_dir(paths, id)?;
 
-    let design = Design {
+    let record = Record {
         id: id.to_string(),
         project: project.to_string(),
         brief: brief.trim().to_string(),
@@ -313,13 +318,10 @@ pub fn new_design(
         open_for_change: Vec::new(),
         allow_add: false,
         seen: 0,
+        answers: Vec::new(),
     };
-    let bytes = serialize_design(&design)?;
-    if let Err(err) = write_file_atomic_0600(&dir.join(DESIGN_JSON), &bytes) {
-        let _ = fs::remove_dir_all(&dir);
-        return Err(err);
-    }
-    Ok(design)
+    commit(&dir, &record, &[])?;
+    Ok(record.design())
 }
 
 /// Assigns `run` as the designer of design `id` (replacing any previous designer).
@@ -329,16 +331,10 @@ pub fn assign_design(paths: &Paths, hc: &HcClient, id: &str, run: &str) -> Resul
     validate_slug(run).with_context(|| format!("invalid designer run name '{run}'"))?;
 
     let _lock = DesignLock::wait_exclusive(paths, id)?;
-    let dir = existing_design_dir(paths, id)?;
-    let (mut design, orig_json) = read_design_file(&dir)?;
-    design.designer = Some(run.to_string());
-    let new_json = serialize_design(&design)?;
-    commit_atomic_batch(&[PlannedWrite {
-        dest: dir.join(DESIGN_JSON),
-        new_bytes: new_json,
-        orig_bytes: Some(orig_json),
-    }])?;
-    Ok(design)
+    let (dir, mut record) = load(paths, id)?;
+    record.designer = Some(run.to_string());
+    commit(&dir, &record, &[])?;
+    Ok(record.design())
 }
 
 /// Design `id`, or how to create it.
@@ -386,13 +382,12 @@ pub(crate) fn pending_requests(shown: &DesignShow) -> Vec<&FeedbackEntry> {
 /// Makes `run` the designer of the active design `id`, and returns who was before.
 pub(crate) fn take_designer(paths: &Paths, id: &str, run: &str) -> Result<Option<String>> {
     let _lock = DesignLock::wait_exclusive(paths, id)?;
-    let dir = existing_design_dir(paths, id)?;
-    let (mut design, orig_json) = read_design_file(&dir)?;
-    if !design.active {
+    let (dir, mut record) = load(paths, id)?;
+    if !record.active {
         bail!("design '{id}' is not active; run `vesapa-galaxy design open {id}` first");
     }
-    let previous = design.designer.replace(run.to_string());
-    write_design(&dir, &design, orig_json)?;
+    let previous = record.designer.replace(run.to_string());
+    commit(&dir, &record, &[])?;
     Ok(previous)
 }
 
@@ -404,25 +399,17 @@ pub(crate) fn restore_designer(
     previous: Option<String>,
 ) -> Result<()> {
     let _lock = DesignLock::wait_exclusive(paths, id)?;
-    let dir = existing_design_dir(paths, id)?;
-    let (mut design, orig_json) = read_design_file(&dir)?;
-    if design.designer.as_deref() != Some(run) {
+    let (dir, mut record) = load(paths, id)?;
+    if record.designer.as_deref() != Some(run) {
         return Ok(());
     }
-    design.designer = previous;
-    write_design(&dir, &design, orig_json)
+    record.designer = previous;
+    commit(&dir, &record, &[])
 }
 
-fn write_design(dir: &std::path::Path, design: &Design, orig_json: Vec<u8>) -> Result<()> {
-    commit_atomic_batch(&[PlannedWrite {
-        dest: dir.join(DESIGN_JSON),
-        new_bytes: serialize_design(design)?,
-        orig_bytes: Some(orig_json),
-    }])
-}
-
-/// Lists active designs, or all designs when `all` is true.
-pub fn list_designs(paths: &Paths, all: bool) -> Result<Vec<DesignSummary>> {
+/// The IDs of the folders of the store that hold a design, or that are damaged in a way that keeps
+/// us from telling: whoever reads one of those finds out.
+fn design_ids(paths: &Paths) -> Result<Vec<String>> {
     if !ensure_designs_root(paths, false)? {
         return Ok(Vec::new());
     }
@@ -433,46 +420,61 @@ pub fn list_designs(paths: &Paths, all: bool) -> Result<Vec<DesignSummary>> {
     let mut ids = Vec::new();
     for entry in entries {
         let entry = entry.with_context(|| format!("failed to read entry in {}", root.display()))?;
-        let path = entry.path();
-        let meta = fs::symlink_metadata(&path)
-            .with_context(|| format!("failed to inspect {}", path.display()))?;
-        if meta.file_type().is_symlink() {
-            bail!(
-                "refusing to use symlinked entry in designs store: {}",
-                path.display()
-            );
-        }
-        if !meta.is_dir() {
-            continue;
-        }
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
-        if validate_design_id(&name).is_ok() {
+        if validate_design_id(&name).is_err() {
+            continue;
+        }
+        let empty = fs::symlink_metadata(entry.path()).is_ok_and(|m| {
+            !m.file_type().is_symlink()
+                && (!m.is_dir() || holds_design(&entry.path()).is_ok_and(|holds| !holds))
+        });
+        if !empty {
             ids.push(name);
         }
     }
     ids.sort();
+    Ok(ids)
+}
 
+/// Like [`load`], but a damaged design is an error that names what is wrong with it.
+fn load_listed(paths: &Paths, id: &str) -> Result<(PathBuf, Record)> {
+    let dir = paths.design_dir(id)?;
+    inspect_dir_no_symlink(&dir, "design directory")?;
+    let record = read_record(&dir)?;
+    Ok((dir, record))
+}
+
+fn warn_damaged(id: &str, err: &anyhow::Error) {
+    eprintln!("warning: design '{id}' is damaged and was left out: {err:#}");
+}
+
+/// Lists active designs, or all designs when `all` is true. A damaged design is named in a warning
+/// and left out.
+pub fn list_designs(paths: &Paths, all: bool) -> Result<Vec<DesignSummary>> {
     let mut out = Vec::new();
-    for id in ids {
-        let dir = paths.design_dir(&id)?;
-        let (design, _) = read_design_file(&dir)?;
-        if !all && !design.active {
+    for id in design_ids(paths)? {
+        let (dir, record) = match load_listed(paths, &id) {
+            Ok(found) => found,
+            Err(err) => {
+                warn_damaged(&id, &err);
+                continue;
+            }
+        };
+        if !all && !record.active {
             continue;
         }
-        let (answers, _) = read_feedback_file(&dir)?;
-        let waiting = answers.iter().filter(|a| a.n > design.seen).count();
         out.push(DesignSummary {
-            id: design.id,
-            project: design.project,
-            active: design.active,
-            since: design.since,
-            designer: design.designer,
-            chosen: design.chosen,
-            artboards: design.artboards.len(),
-            waiting,
-            answers: answers.len(),
+            waiting: record.waiting(),
+            answers: record.answers.len(),
+            artboards: record.artboards.len(),
+            id: record.id,
+            project: record.project,
+            active: record.active,
+            since: record.since,
+            designer: record.designer,
+            chosen: record.chosen,
             dir,
         });
     }
@@ -481,20 +483,17 @@ pub fn list_designs(paths: &Paths, all: bool) -> Result<Vec<DesignSummary>> {
 
 /// Loads one design, its store folder, and its answers.
 pub fn show_design(paths: &Paths, id: &str) -> Result<DesignShow> {
-    let dir = existing_design_dir(paths, id)?;
-    let (design, _) = read_design_file(&dir)?;
-    let (answers, _) = read_feedback_file(&dir)?;
-    let waiting = answers.iter().filter(|a| a.n > design.seen).count();
+    let (dir, record) = load(paths, id)?;
     Ok(DesignShow {
-        design,
+        design: record.design(),
         dir,
-        waiting,
-        answers,
+        waiting: record.waiting(),
+        answers: record.answers,
     })
 }
 
-/// Chooses an artboard (`Some(file)`) or clears the choice (`None`), recording the answer in
-/// `feedback.jsonl` via [`record_feedback`].
+/// Chooses an artboard (`Some(file)`) or clears the choice (`None`), recording the answer via
+/// [`record_feedback`].
 pub fn choose_design(
     paths: &Paths,
     hc: &HcClient,
@@ -508,8 +507,8 @@ pub fn choose_design(
     }
 }
 
-/// Public API for adding a user answer to `<config_dir>/designs/<id>/feedback.jsonl` (used by
-/// both `vesapa-galaxy design choose` and the map server).
+/// Public API for adding a user answer to a design (used by both `vesapa-galaxy design choose` and
+/// the map server).
 ///
 /// Validates:
 /// - `id` is a valid existing active design (and the store contains no symlinks);
@@ -574,63 +573,39 @@ pub fn record_feedback(
     }
 
     let _lock = DesignLock::wait_exclusive(paths, id)?;
-    let store_dir = existing_design_dir(paths, id)?;
-    let (mut design, orig_json) = read_design_file(&store_dir)?;
+    let (dir, mut record) = load(paths, id)?;
 
-    if !design.active {
+    if !record.active {
         bail!("design '{id}' is not active; run `vesapa-galaxy design open {id}` first");
     }
 
     if let Some(f) = file
-        && !design.artboards.iter().any(|ab| ab.file == f)
+        && record.artboard(f).is_none()
     {
         bail!("artboard '{f}' is not part of design '{id}'");
     }
 
-    let (entry, write) = plan_feedback(&store_dir, &design, kind, file, normalized_text, point)?;
-    let mut writes = vec![write];
-
     match kind {
-        FeedbackKind::Choose => {
-            design.chosen = file.map(str::to_string);
-            writes.push(PlannedWrite {
-                dest: store_dir.join(DESIGN_JSON),
-                new_bytes: serialize_design(&design)?,
-                orig_bytes: Some(orig_json),
-            });
-        }
-        FeedbackKind::Unchoose => {
-            design.chosen = None;
-            writes.push(PlannedWrite {
-                dest: store_dir.join(DESIGN_JSON),
-                new_bytes: serialize_design(&design)?,
-                orig_bytes: Some(orig_json),
-            });
-        }
+        FeedbackKind::Choose => record.chosen = file.map(str::to_string),
+        FeedbackKind::Unchoose => record.chosen = None,
         FeedbackKind::Change | FeedbackKind::Done | FeedbackKind::Undo => {}
     }
-
-    commit_atomic_batch(&writes)?;
+    let entry = add_answer(&mut record, kind, file, normalized_text, point);
+    commit(&dir, &record, &[])?;
     Ok(entry)
 }
 
-/// The next line of `feedback.jsonl` and the write that adds it. The caller holds the lock of the
-/// design and commits the write, alone or with others.
-fn plan_feedback(
-    store_dir: &Path,
-    design: &Design,
+/// Adds the next answer to `record`. The caller holds the lock of the design and commits it,
+/// together with whatever else the answer does.
+fn add_answer(
+    record: &mut Record,
     kind: FeedbackKind,
     file: Option<&str>,
     text: String,
     point: Option<FeedbackPoint>,
-) -> Result<(FeedbackEntry, PlannedWrite)> {
-    let fb_path = store_dir.join(FEEDBACK_JSONL);
-    let had_fb_file = ensure_regular_or_missing(&fb_path, "feedback file")?;
-    let (existing_entries, orig_fb_bytes) = read_feedback_file(store_dir)?;
-    let next_n = existing_entries.last().map_or(1, |e| e.n + 1);
-
+) -> FeedbackEntry {
     let entry = FeedbackEntry {
-        n: next_n,
+        n: record.answers.last().map_or(1, |e| e.n + 1),
         at: utc_now_rfc3339(),
         kind,
         file: file.map(str::to_string),
@@ -638,43 +613,24 @@ fn plan_feedback(
         x: point.map(|p| p.x),
         y: point.map(|p| p.y),
         version: (kind == FeedbackKind::Change)
-            .then(|| {
-                design
-                    .artboards
-                    .iter()
-                    .find(|a| Some(a.file.as_str()) == file)
-            })
+            .then(|| file.and_then(|f| record.artboard(f)))
             .flatten()
-            .map(|a| a.version),
+            .map(|a| a.current.version),
     };
-
-    let mut new_fb_bytes = orig_fb_bytes.clone();
-    if !new_fb_bytes.is_empty() && !new_fb_bytes.ends_with(b"\n") {
-        new_fb_bytes.push(b'\n');
-    }
-    let line = serde_json::to_string(&entry).context("failed to serialize feedback entry")?;
-    new_fb_bytes.extend_from_slice(line.as_bytes());
-    new_fb_bytes.push(b'\n');
-
-    Ok((
-        entry,
-        PlannedWrite {
-            dest: fb_path,
-            new_bytes: new_fb_bytes,
-            orig_bytes: had_fb_file.then_some(orig_fb_bytes),
-        },
-    ))
+    record.answers.push(entry.clone());
+    entry
 }
 
 /// Waits until unread answers exist for any of `ids` (or any active design when `ids` is empty),
-/// marks them as read in `design.json`, and returns them. Returns `Ok(None)` when `timeout_secs`
-/// elapses without unread answers.
+/// hands them to `deliver`, and only when it succeeds marks them as read: an answer may come twice,
+/// but is never lost. Returns `Ok(false)` when `timeout_secs` elapses without unread answers.
 pub fn wait_designs(
     paths: &Paths,
     hc: &HcClient,
     ids: &[String],
     timeout_secs: Option<f64>,
-) -> Result<Option<Vec<DesignFeedbackBatch>>> {
+    deliver: impl FnOnce(&[DesignFeedbackBatch]) -> Result<()>,
+) -> Result<bool> {
     guard::require_central(hc, "wait for design answers")?;
 
     if let Some(secs) = timeout_secs
@@ -686,7 +642,10 @@ pub fn wait_designs(
     let mut watched_ids = Vec::new();
     for id in ids {
         validate_design_id(id)?;
-        let _ = existing_design_dir(paths, id)?;
+        // A damaged one is named in the warning of the loop, and does not stop the others.
+        if !design_ids(paths)?.contains(id) {
+            existing_design_dir(paths, id)?;
+        }
         if !watched_ids.contains(id) {
             watched_ids.push(id.clone());
         }
@@ -699,70 +658,113 @@ pub fn wait_designs(
         .clamp(10, 5_000);
     let poll_interval = Duration::from_millis(poll_ms);
     let deadline = timeout_secs.map(|s| Instant::now() + Duration::from_secs_f64(s));
+    let time_left = || deadline.map(|end| end.saturating_duration_since(Instant::now()));
 
-    loop {
+    let mut warned = BTreeSet::new();
+    // The claims keep another `wait` from printing the same answers meanwhile.
+    let (batches, _claims) = loop {
         let candidates = if watched_ids.is_empty() {
-            // A design that the user ended in the map has one last answer to deliver.
-            list_designs(paths, true)?
-                .into_iter()
-                .filter(|d| d.active || d.waiting > 0)
-                .map(|d| d.id)
-                .collect::<Vec<_>>()
+            // Finished ones too: a design that the user ended in the map has one last answer.
+            design_ids(paths)?
         } else {
             watched_ids.clone()
         };
 
         let mut batches = Vec::new();
+        let mut claims = Vec::new();
+        let mut damaged = 0;
         for id in &candidates {
-            if !has_unseen_peek(paths, id)? {
+            let mut read = || match load_listed(paths, id) {
+                Ok((_, record)) => Some(record),
+                Err(err) => {
+                    if warned.insert(id.clone()) {
+                        warn_damaged(id, &err);
+                    }
+                    None
+                }
+            };
+            // Without the lock first: `design.json` is always whole.
+            let Some(peek) = read() else {
+                damaged += 1;
+                continue;
+            };
+            if peek.waiting() == 0 {
                 continue;
             }
-            let _lock = DesignLock::wait_exclusive(paths, id)?;
-            let dir = existing_design_dir(paths, id)?;
-            let (mut design, orig_json) = read_design_file(&dir)?;
-            let (answers, _) = read_feedback_file(&dir)?;
-            let unseen: Vec<FeedbackEntry> =
-                answers.into_iter().filter(|a| a.n > design.seen).collect();
+            let Some(claim) = DesignLock::delivery(paths, id)? else {
+                continue;
+            };
+            // A design that another command holds is looked at again in the next round.
+            let limit = time_left().map_or(poll_interval, |left| left.min(poll_interval));
+            let Some(_lock) = DesignLock::exclusive_within(paths, id, limit)? else {
+                continue;
+            };
+            let Some(record) = read() else {
+                continue;
+            };
+            let unseen: Vec<FeedbackEntry> = record
+                .answers
+                .into_iter()
+                .filter(|a| a.n > record.seen)
+                .collect();
             if unseen.is_empty() {
                 continue;
             }
-            if let Some(last) = unseen.last() {
-                design.seen = last.n;
-            }
-            commit_atomic_batch(&[PlannedWrite {
-                dest: dir.join(DESIGN_JSON),
-                new_bytes: serialize_design(&design)?,
-                orig_bytes: Some(orig_json),
-            }])?;
+            claims.push(claim);
             batches.push(DesignFeedbackBatch {
-                id: design.id,
-                project: design.project,
+                id: record.id,
+                project: record.project,
                 answers: unseen,
             });
         }
 
         if !batches.is_empty() {
-            return Ok(Some(batches));
+            break (batches, claims);
+        }
+        if !watched_ids.is_empty() && damaged == watched_ids.len() {
+            bail!(
+                "none of the designs to watch can be read: {}",
+                watched_ids.join(", ")
+            );
         }
 
-        match deadline {
-            Some(end) => {
-                let now = Instant::now();
-                if now >= end {
-                    return Ok(None);
-                }
-                thread::sleep(poll_interval.min(end - now));
-            }
+        match time_left() {
+            Some(Duration::ZERO) => return Ok(false),
+            Some(left) => thread::sleep(poll_interval.min(left)),
             None => thread::sleep(poll_interval),
         }
+    };
+
+    deliver(&batches)?;
+    kill_point("answers printed");
+
+    for batch in &batches {
+        let last = batch.answers.last().map_or(0, |a| a.n);
+        if let Err(err) = mark_read(paths, &batch.id, last, time_left()) {
+            eprintln!(
+                "warning: the answers of design '{}' were printed but not marked as read, so they will come again: {err:#}",
+                batch.id
+            );
+        }
+        kill_point("answers marked as read");
     }
+    Ok(true)
 }
 
-fn has_unseen_peek(paths: &Paths, id: &str) -> Result<bool> {
-    let dir = existing_design_dir(paths, id)?;
-    let (design, _) = read_design_file(&dir)?;
-    let (answers, _) = read_feedback_file(&dir)?;
-    Ok(answers.iter().any(|a| a.n > design.seen))
+/// Marks the answers of design `id` up to `last` as read, waiting for it at most `limit`.
+fn mark_read(paths: &Paths, id: &str, last: u64, limit: Option<Duration>) -> Result<()> {
+    let _lock = match limit {
+        // The answers are out already: a short grace spares printing them again.
+        Some(limit) => DesignLock::exclusive_within(paths, id, limit.max(MARK_GRACE))?
+            .context("another command is using the design")?,
+        None => DesignLock::wait_exclusive(paths, id)?,
+    };
+    let (dir, mut record) = load(paths, id)?;
+    if record.seen < last {
+        record.seen = last;
+        commit(&dir, &record, &[])?;
+    }
+    Ok(())
 }
 
 /// Marks a design as done (`active = false`) without deleting any files.
@@ -771,17 +773,12 @@ pub fn done_design(paths: &Paths, hc: &HcClient, id: &str) -> Result<Design> {
     validate_design_id(id)?;
 
     let _lock = DesignLock::wait_exclusive(paths, id)?;
-    let dir = existing_design_dir(paths, id)?;
-    let (mut design, orig_json) = read_design_file(&dir)?;
-    if design.active {
-        design.active = false;
-        commit_atomic_batch(&[PlannedWrite {
-            dest: dir.join(DESIGN_JSON),
-            new_bytes: serialize_design(&design)?,
-            orig_bytes: Some(orig_json),
-        }])?;
+    let (dir, mut record) = load(paths, id)?;
+    if record.active {
+        record.active = false;
+        commit(&dir, &record, &[])?;
     }
-    Ok(design)
+    Ok(record.design())
 }
 
 /// Reopens a finished design (`active = true`).
@@ -790,28 +787,24 @@ pub fn open_design(paths: &Paths, hc: &HcClient, id: &str) -> Result<Design> {
     validate_design_id(id)?;
 
     let _lock = DesignLock::wait_exclusive(paths, id)?;
-    let dir = existing_design_dir(paths, id)?;
-    let (mut design, orig_json) = read_design_file(&dir)?;
-    if !design.active {
-        design.active = true;
-        design.since = utc_now_rfc3339();
-        commit_atomic_batch(&[PlannedWrite {
-            dest: dir.join(DESIGN_JSON),
-            new_bytes: serialize_design(&design)?,
-            orig_bytes: Some(orig_json),
-        }])?;
+    let (dir, mut record) = load(paths, id)?;
+    if !record.active {
+        record.active = true;
+        record.since = utc_now_rfc3339();
+        commit(&dir, &record, &[])?;
     }
-    Ok(design)
+    Ok(record.design())
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use crate::design::store::{PREVIOUS_DIR, seam};
+    use crate::design::store::{ARTBOARDS_DIR, DESIGN_JSON, seam};
     use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
     use tempfile::TempDir;
 
-    fn test_paths(tmp: &TempDir) -> Paths {
+    pub(super) fn test_paths(tmp: &TempDir) -> Paths {
         Paths::resolve(
             Some(tmp.path().join("cfg")),
             Some(tmp.path().join("data")),
@@ -823,7 +816,7 @@ mod tests {
     /// Stub `hc` that always identifies the caller as Central/user (no `galaxy=1` label),
     /// even when the test runner itself runs inside an `hc` worker terminal.
     /// Written once to avoid Linux `ETXTBSY` when parallel test threads fork while writing.
-    fn central_hc() -> HcClient {
+    pub(super) fn central_hc() -> HcClient {
         static BIN: std::sync::OnceLock<(TempDir, PathBuf)> = std::sync::OnceLock::new();
         let (_, bin) = BIN.get_or_init(|| {
             let dir = TempDir::new().unwrap();
@@ -839,7 +832,7 @@ mod tests {
         HcClient::new(bin.to_string_lossy().to_string())
     }
 
-    fn write_dir(dir: &Path, items: &[(&str, &str, &str)]) {
+    pub(super) fn write_dir(dir: &Path, items: &[(&str, &str, &str)]) {
         fs::create_dir_all(dir).unwrap();
         let metas: Vec<ArtboardMeta> = items
             .iter()
@@ -859,6 +852,28 @@ mod tests {
             serde_json::to_string_pretty(&metas).unwrap(),
         )
         .unwrap();
+    }
+
+    /// Every file of the store folder of a design, and its content.
+    fn snapshot(dir: &Path) -> Vec<(String, Vec<u8>)> {
+        let mut out = Vec::new();
+        for sub in ["", ARTBOARDS_DIR] {
+            let Ok(entries) = fs::read_dir(dir.join(sub)) else {
+                continue;
+            };
+            for entry in entries.map(Result::unwrap) {
+                if entry.path().is_file() {
+                    let name = format!("{sub}/{}", entry.file_name().to_string_lossy());
+                    out.push((name, fs::read(entry.path()).unwrap()));
+                }
+            }
+        }
+        out.sort();
+        assert!(
+            out.iter()
+                .any(|(name, _)| name == &format!("/{DESIGN_JSON}"))
+        );
+        out
     }
 
     #[test]
@@ -888,9 +903,7 @@ mod tests {
         .unwrap();
 
         let store_dir = paths.design_dir("login-new").unwrap();
-        let before_json = fs::read(store_dir.join(DESIGN_JSON)).unwrap();
-        let before_a = fs::read(store_dir.join("01-a.html")).unwrap();
-        let before_b = fs::read(store_dir.join("02-b.html")).unwrap();
+        let before = snapshot(&store_dir);
 
         let dir2 = tmp.path().join("v2");
         write_dir(
@@ -901,25 +914,13 @@ mod tests {
             ],
         );
 
-        // Fail after 01-a.html is renamed into place, before 02-b.html and design.json
-        seam::set_before_commit(|step, _dest| {
-            if step == 1 {
-                bail!("simulated halfway disk failure");
-            }
-            Ok(())
-        });
+        // Fail after both artboards are written, before design.json is replaced
+        seam::fail_before_rename(true);
         let err = publish_design(&paths, &hc, "login-new", &dir2).unwrap_err();
-        seam::clear_before_commit();
-        assert!(format!("{err:#}").contains("simulated halfway disk failure"));
+        seam::fail_before_rename(false);
+        assert!(format!("{err:#}").contains("simulated disk failure"));
 
-        assert_eq!(fs::read(store_dir.join(DESIGN_JSON)).unwrap(), before_json);
-        assert_eq!(fs::read(store_dir.join("01-a.html")).unwrap(), before_a);
-        assert_eq!(fs::read(store_dir.join("02-b.html")).unwrap(), before_b);
-
-        for entry in fs::read_dir(&store_dir).unwrap() {
-            let name = entry.unwrap().file_name().to_string_lossy().to_string();
-            assert!(!name.contains(".stage."), "leftover temp file: {name}");
-        }
+        assert_eq!(snapshot(&store_dir), before);
     }
 
     #[test]
@@ -939,29 +940,17 @@ mod tests {
         publish_design(&paths, &hc, "login-new", &dir2).unwrap();
 
         let store_dir = paths.design_dir("login-new").unwrap();
-        let before_cur = fs::read(store_dir.join("01-a.html")).unwrap();
-        let before_prev = fs::read(store_dir.join(PREVIOUS_DIR).join("01-a.html")).unwrap();
-        let before_json = fs::read(store_dir.join(DESIGN_JSON)).unwrap();
+        let before = snapshot(&store_dir);
 
-        seam::set_before_commit(|step, _dest| {
-            if step == 2 {
-                bail!("simulated design.json failure during undo");
-            }
-            Ok(())
-        });
+        seam::fail_before_rename(true);
         assert!(undo_design(&paths, &hc, "login-new", "01-a.html").is_err());
-        seam::clear_before_commit();
+        seam::fail_before_rename(false);
 
-        assert_eq!(fs::read(store_dir.join("01-a.html")).unwrap(), before_cur);
-        assert_eq!(
-            fs::read(store_dir.join(PREVIOUS_DIR).join("01-a.html")).unwrap(),
-            before_prev
-        );
-        assert_eq!(fs::read(store_dir.join(DESIGN_JSON)).unwrap(), before_json);
+        assert_eq!(snapshot(&store_dir), before);
     }
 
     #[test]
-    fn test_record_feedback_halfway_failure_rolls_back_feedback_jsonl() {
+    fn test_record_feedback_halfway_failure_leaves_no_answer() {
         let tmp = TempDir::new().unwrap();
         let paths = test_paths(&tmp);
         let hc = central_hc();
@@ -972,14 +961,9 @@ mod tests {
         publish_design(&paths, &hc, "login-new", &dir1).unwrap();
 
         let store_dir = paths.design_dir("login-new").unwrap();
-        let before_json = fs::read(store_dir.join(DESIGN_JSON)).unwrap();
+        let before = snapshot(&store_dir);
 
-        seam::set_before_commit(|step, _dest| {
-            if step == 1 {
-                bail!("simulated design.json write failure");
-            }
-            Ok(())
-        });
+        seam::fail_before_rename(true);
         assert!(
             record_feedback(
                 &paths,
@@ -991,9 +975,33 @@ mod tests {
             )
             .is_err()
         );
-        seam::clear_before_commit();
+        seam::fail_before_rename(false);
 
-        assert_eq!(fs::read(store_dir.join(DESIGN_JSON)).unwrap(), before_json);
-        assert!(!store_dir.join(FEEDBACK_JSONL).exists());
+        assert_eq!(snapshot(&store_dir), before);
+    }
+
+    #[test]
+    fn test_checkout_into_run_writes_only_into_the_folder_of_that_run() {
+        let tmp = TempDir::new().unwrap();
+        let paths = test_paths(&tmp);
+        let hc = central_hc();
+        new_design(&paths, &hc, "login-new", "atlas-api", "Spawn").unwrap();
+        let work = tmp.path().join("v1");
+        write_dir(&work, &[("01-a.html", "A", "<p>a</p>")]);
+        publish_design(&paths, &hc, "login-new", &work).unwrap();
+
+        let own = paths.run_dir("designer-a").unwrap().join("tmp/v1");
+        crate::design::publish::checkout_into_run(&paths, "login-new", "designer-a", &own).unwrap();
+        assert!(own.join("01-a.html").is_file());
+
+        let other = paths.run_dir("designer-b").unwrap().join("tmp/v1");
+        let err =
+            crate::design::publish::checkout_into_run(&paths, "login-new", "designer-a", &other)
+                .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("inside the data folder"),
+            "{err:#}"
+        );
+        assert!(!other.exists());
     }
 }
