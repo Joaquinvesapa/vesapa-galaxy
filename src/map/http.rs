@@ -324,6 +324,12 @@ pub fn is_json_content_type(req: &HttpRequest) -> bool {
     media_type.eq_ignore_ascii_case("application/json")
 }
 
+/// Whether the body is a JSON object. A derived `Deserialize` also reads a struct from an array,
+/// and no route takes one.
+pub fn is_json_object(body: &[u8]) -> bool {
+    body.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{')
+}
+
 /// Extracts `k=<token>` only when the query string is strictly `k=<value>` with no extra params.
 pub fn query_token(req: &HttpRequest) -> Option<&str> {
     let q = req.query.as_deref()?;

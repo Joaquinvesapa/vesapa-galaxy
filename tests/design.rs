@@ -713,8 +713,13 @@ fn test_publish_refusals_names_edit_in_place_and_limits() {
         "{err}"
     );
 
-    // 4e. width/height out of 200..=4000
-    for (w, h) in [(199, 600), (4001, 600), (800, 199), (800, 4001)] {
+    // 4e. width out of 200..=4000, height out of 200..=12000
+    for (w, h, limit) in [
+        (199, 600, "4000"),
+        (4001, 600, "4000"),
+        (800, 199, "12000"),
+        (800, 12001, "12000"),
+    ] {
         let badsize = env.root.path().join(format!("size-{w}-{h}"));
         write_valid_work_dir(
             &badsize,
@@ -728,7 +733,7 @@ fn test_publish_refusals_names_edit_in_place_and_limits() {
             )],
         );
         let err = env.run_err(&["design", "publish", "check-four", badsize.to_str().unwrap()]);
-        assert!(err.contains("200") && err.contains("4000"), "{err}");
+        assert!(err.contains("200") && err.contains(limit), "{err}");
     }
 
     // 4f. More than 6 artboards refused

@@ -2900,6 +2900,26 @@ fn test_map_post_design_has_every_guard() {
         );
     }
     assert_eq!(status_of(&client.get("/design")), "405");
+    // A body of the right values in the wrong shape.
+    for body in [
+        r#"["login-new","end",null,null,null,null]"#,
+        r#"  ["login-new","choose","02-b.html",null,null,null]"#,
+    ] {
+        let resp = client.post_with(&host, &client.cookie, &origin, json, body);
+        assert_eq!(status_of(&resp), "400", "{body}\n{resp}");
+    }
+    assert!(answers(tmp.path()).is_empty());
+    let open = r#"["login-new"]"#;
+    let resp = send_raw_http(
+        port,
+        format!(
+            "POST /open HTTP/1.1\r\nHost: {host}\r\nCookie: {}\r\nOrigin: {origin}\r\nContent-Type: {json}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{open}",
+            client.cookie,
+            open.len()
+        )
+        .as_bytes(),
+    );
+    assert_eq!(status_of(&resp), "400", "{resp}");
 
     for body in [
         "not json",
@@ -3025,5 +3045,43 @@ fn test_map_does_not_serve_an_artboard_that_the_publish_scan_refuses() {
         for leaked in ["<link", "<script", "secret words", "/opened"] {
             assert!(!resp.contains(leaked), "{path} leaked {leaked}");
         }
+    }
+}
+
+#[test]
+fn test_map_every_answer_under_design_has_the_policy_of_artboards() {
+    let tmp = TempDir::new().unwrap();
+    let (client, _guard) = design_server(tmp.path());
+    let port = client.port;
+    let request = |method: &str, path: &str, host: &str, cookie: &str| {
+        send_raw_http(
+            port,
+            format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+    };
+    let host = format!("127.0.0.1:{port}");
+    let file = "/design/login-new/01-a.html";
+    for (response, status) in [
+        (request("GET", file, &host, &client.cookie), "200"),
+        (request("GET", file, &host, ""), "403"),
+        (request("GET", file, "evil.test:80", &client.cookie), "403"),
+        (
+            request("GET", "/design/login-new/09-z.html", &host, &client.cookie),
+            "404",
+        ),
+        (request("GET", "/design/", &host, &client.cookie), "404"),
+        (request("POST", file, &host, &client.cookie), "405"),
+    ] {
+        assert_eq!(status_of(&response), status, "{response}");
+        let policies: Vec<&str> = response
+            .lines()
+            .filter(|l| l.starts_with("Content-Security-Policy:"))
+            .collect();
+        assert_eq!(policies.len(), 1, "{response}");
+        assert!(
+            policies[0].contains("sandbox; default-src 'none';"),
+            "{response}"
+        );
     }
 }

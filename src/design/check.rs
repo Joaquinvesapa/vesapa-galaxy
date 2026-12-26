@@ -6,7 +6,10 @@ use anyhow::{Result, bail};
 pub(crate) const MAX_ARTBOARDS: usize = 6;
 pub(crate) const MAX_ARTBOARD_BYTES: u64 = 512 * 1024;
 pub(crate) const MIN_ARTBOARD_DIM: u32 = 200;
+/// The widest an artboard can be.
 pub(crate) const MAX_ARTBOARD_DIM: u32 = 4000;
+/// The tallest: a long page is shown whole, as it scrolls.
+pub(crate) const MAX_ARTBOARD_HEIGHT: u32 = 12000;
 pub(crate) const MAX_FEEDBACK_CHARS: usize = 2000;
 
 /// Validates a project name as used by the map (`atlas-api`, `paper-trail`, etc.).
@@ -115,13 +118,13 @@ pub(crate) fn validate_artboard_meta(meta: &ArtboardMeta) -> Result<()> {
             MAX_ARTBOARD_DIM
         );
     }
-    if !(MIN_ARTBOARD_DIM..=MAX_ARTBOARD_DIM).contains(&meta.height) {
+    if !(MIN_ARTBOARD_DIM..=MAX_ARTBOARD_HEIGHT).contains(&meta.height) {
         bail!(
             "invalid artboards.json entry for '{}': height {} must be between {} and {}",
             meta.file,
             meta.height,
             MIN_ARTBOARD_DIM,
-            MAX_ARTBOARD_DIM
+            MAX_ARTBOARD_HEIGHT
         );
     }
     Ok(())
@@ -211,16 +214,118 @@ fn refuse_forbidden_tags(file: &str, html: &str) -> Result<()> {
     Ok(())
 }
 
+/// The attributes that make a browser go somewhere or load something. An artboard may write them
+/// only empty or with a `#` (a place in itself) in the first two, and as `data:` in the others.
+/// `attributeName` is there because an SVG animation can write an `href` later.
+const LINK_ATTRIBUTES: [&str; 6] = [
+    "href",
+    "xlink:href",
+    "src",
+    "poster",
+    "srcset",
+    "attributeName",
+];
+
+/// A list of what is allowed, looked for in the raw text like the tags: nothing is decoded, so
+/// `&#104;ttp:` is refused as any other value, and no comment or title hides one. A link can be
+/// followed with the keyboard, which gets a name resolved and a connection opened even where the
+/// policy then blocks the page.
+fn refuse_links(file: &str, html: &str) -> Result<()> {
+    let bytes = html.as_bytes();
+    let skip_space = |mut i: usize| {
+        while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i += 1;
+        }
+        i
+    };
+    for at in 1..bytes.len() {
+        // What can stand before the name of an attribute.
+        let before = bytes[at - 1];
+        if !(before.is_ascii_whitespace() || matches!(before, b'/' | b'"' | b'\'')) {
+            continue;
+        }
+        for name in LINK_ATTRIBUTES {
+            let end = at + name.len();
+            if !bytes
+                .get(at..end)
+                .is_some_and(|b| b.eq_ignore_ascii_case(name.as_bytes()))
+            {
+                continue;
+            }
+            let equals = skip_space(end);
+            if bytes.get(equals) != Some(&b'=') {
+                continue;
+            }
+            let mut start = skip_space(equals + 1);
+            let quote = bytes
+                .get(start)
+                .copied()
+                .filter(|&b| b == b'"' || b == b'\'');
+            start += usize::from(quote.is_some());
+            let length = bytes[start..]
+                .iter()
+                .position(|&b| match quote {
+                    Some(quote) => b == quote,
+                    None => b.is_ascii_whitespace() || b == b'>',
+                })
+                .unwrap_or(bytes.len() - start);
+            // Both ends are next to ASCII bytes or at the end, so they are char boundaries.
+            let value = &html[start..start + length];
+            let allowed = match name {
+                "href" | "xlink:href" => value.is_empty() || value.starts_with('#'),
+                "srcset" => value.starts_with("data:") && every_candidate_is_data(value),
+                "attributeName" => {
+                    !value.contains('&') && !value.to_ascii_lowercase().contains("href")
+                }
+                _ => value.starts_with("data:"),
+            };
+            if !allowed {
+                let shown: String = value.chars().take(80).collect();
+                bail!(
+                    "refusing artboard '{file}': {name}=\"{shown}\" is not allowed: href and xlink:href may only be empty or start with '#', src, poster and srcset only start with 'data:', written as such with nothing before, and attributeName may not name an href (to show it as text, write {name}&#61;)"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether every URL of a `srcset` is `data:`, reading the list as a browser does: a URL ends at
+/// white space, and what follows up to the next comma describes it.
+fn every_candidate_is_data(value: &str) -> bool {
+    let mut rest = value;
+    loop {
+        rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ',');
+        if rest.is_empty() {
+            return true;
+        }
+        let end = rest
+            .find(|c: char| c.is_ascii_whitespace())
+            .unwrap_or(rest.len());
+        let (url, after) = rest.split_at(end);
+        if !url.starts_with("data:") {
+            return false;
+        }
+        rest = if url.ends_with(',') {
+            after
+        } else {
+            after.split_once(',').map_or("", |(_, next)| next)
+        };
+    }
+}
+
 /// Scans an HTML artboard for forbidden tags, event handlers, and network references.
 ///
 /// Refuses:
 /// - the [`FORBIDDEN_TAGS`] and `<meta http-equiv ...>`, wherever written ([`refuse_forbidden_tags`])
 /// - any `on...=` attribute
-/// - `http:`, `https:`, or `//` in `src`, `href` (or `xlink:href`), CSS `url()`, or CSS `@import`
+/// - any `href`, `xlink:href`, `src`, `poster` or `srcset` that is not in the list of [`refuse_links`]
+/// - `http:`, `https:`, or `//` in CSS `url()` or CSS `@import`
 ///
 /// Allows `xmlns` attributes, plain-text URLs, `data:` URIs, and fragment `#...` references.
 pub(crate) fn scan_html_safety(file: &str, html: &str) -> Result<()> {
     refuse_forbidden_tags(file, html)?;
+    refuse_links(file, html)?;
     let bytes = html.as_bytes();
     let len = bytes.len();
     let mut i = 0;
@@ -347,14 +452,6 @@ pub(crate) fn scan_html_safety(file: &str, html: &str) -> Result<()> {
             if has_eq && attr_name.starts_with("on") && attr_name.len() > 2 {
                 bail!(
                     "refusing artboard '{file}': forbidden event handler attribute '{attr_name}=' (remove inline JS handlers)"
-                );
-            }
-
-            if matches!(attr_name.as_str(), "src" | "href" | "xlink:href")
-                && is_network_url(attr_val)
-            {
-                bail!(
-                    "refusing artboard '{file}': network reference in {attr_name}=\"{attr_val}\" (use data: URIs or local fragments instead)"
                 );
             }
 
@@ -650,5 +747,66 @@ mod tests {
         ] {
             assert!(scan_html_safety("01-ok.html", html).is_ok(), "{html}");
         }
+    }
+
+    #[test]
+    fn test_scan_allows_only_links_to_the_page_itself_and_data() {
+        let refused = [
+            r#"<a href="&#104;ttp://h.test/x">"#,
+            r#"<a href="&#47;&#47;h.test">"#,
+            r#"<a href="ht&#9;tp://h.test">"#,
+            r##"<a href="&#35;top">"##,
+            r##"<a href=" #top">"##,
+            r#"<a href="other.html">"#,
+            r#"<A HREF=javascript:x>"#,
+            "<a href\n=\n'x'>",
+            r#"<a/href=x>"#,
+            r#"<a title="t"href=x>"#,
+            r#"<!--><a href="http://h.test">"#,
+            r#"<title><!--</title><a href="x">"#,
+            r#"<svg><a xlink:href="http://h.test">"#,
+            r#"<img src="a.png">"#,
+            r#"<img src="&#100;ata:image/png;base64,AA">"#,
+            r##"<img src="#a">"##,
+            r#"<video poster="a.png">"#,
+            r#"<img srcset="http://h.test/a 2x">"#,
+            r#"<img srcset="data:image/png;base64,AA 1x, http://h.test/a 2x">"#,
+            r#"<img srcset="data:image/png;base64,AA 1x,&#104;ttp://h.test/a 2x">"#,
+            // SVG can write an `href` later, by animating it.
+            r##"<svg><a href="#"><animate attributeName="href" values="http://h.test"/></a></svg>"##,
+            r##"<svg><a href="#"><set attributeName=xlink:href to="http://h.test"/></a></svg>"##,
+            r##"<svg><a href="#"><animate ATTRIBUTENAME="&#104;ref" to="http://h.test"/></a></svg>"##,
+        ];
+        for html in refused {
+            let err = scan_html_safety("01-bad.html", html).expect_err(html);
+            assert!(err.to_string().contains("data:"), "{html}: {err}");
+        }
+        for html in [
+            "<a href>x</a>",
+            r#"<a href="">x</a>"#,
+            r##"<a href="#top">x</a><a href=#end>y</a><svg><use xlink:href="#i"/></svg>"##,
+            r#"<img src="data:image/png;base64,AA" srcset="data:image/png;base64,AA 1x, data:image/png;base64,BB 2x">"#,
+            r#"<video poster="data:image/png;base64,AA"></video>"#,
+            r#"<div data-src="x" xhref="y">see https://h.test</div>"#,
+            r#"<style>a[href^="http"] { color: red }</style>"#,
+            r#"<svg><circle r="4"><animate attributeName="opacity" values="0;1" dur="1s"/></circle></svg>"#,
+        ] {
+            assert!(scan_html_safety("01-ok.html", html).is_ok(), "{html}");
+        }
+    }
+
+    #[test]
+    fn test_artboard_sizes_let_a_page_be_long_but_not_wide() {
+        let meta = |width, height| ArtboardMeta {
+            file: "01-a.html".to_string(),
+            title: "t".to_string(),
+            width,
+            height,
+            tradeoff: "t".to_string(),
+        };
+        assert!(validate_artboard_meta(&meta(1440, 9000)).is_ok());
+        assert!(validate_artboard_meta(&meta(4000, 12000)).is_ok());
+        assert!(validate_artboard_meta(&meta(1440, 12001)).is_err());
+        assert!(validate_artboard_meta(&meta(4001, 900)).is_err());
     }
 }
