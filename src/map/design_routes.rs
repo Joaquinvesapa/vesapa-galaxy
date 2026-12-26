@@ -1,6 +1,7 @@
 //! The two design routes of the map server: serving one artboard, and `POST /design`. Both only
 //! call `src/design/`, and neither runs a program or types in a terminal.
 
+use crate::design::check::scan_html_safety;
 use crate::design::{ActionError, FeedbackPoint, UserAction, Which, read_artboard, user_action};
 use crate::paths::Paths;
 use serde::Deserialize;
@@ -8,6 +9,9 @@ use std::time::Duration;
 
 /// The longest a click waits for a command that is using the design, such as a `publish`.
 const LOCK_LIMIT: Duration = Duration::from_secs(3);
+
+/// What an artboard that the scan of `publish` refuses is answered with, in place of its HTML.
+const REFUSED_PAGE: &str = "<!doctype html><meta charset=\"utf-8\"><style>body{margin:0;height:100vh;display:grid;place-items:center;padding:0 24px;box-sizing:border-box;background:#fff;color:#22201c;font:28px/1.5 system-ui,sans-serif;text-align:center}</style><p>Esta propuesta tiene algo que no está permitido y no se mostró.</p>";
 
 /// The body of `POST /design`.
 #[derive(Debug, Deserialize)]
@@ -84,7 +88,9 @@ pub fn post_design(paths: &Paths, body: &[u8]) -> Answer {
     }
 }
 
-/// The artboard at `/design/<id>/<file>` or `/design/<id>/previous/<file>`, if there is one.
+/// The artboard at `/design/<id>/<file>` or `/design/<id>/previous/<file>`, if there is one. The
+/// scan of `publish` runs again here, one more layer under the sandbox and its policy, for what was
+/// written into the store by hand.
 pub fn artboard_for_path(paths: &Paths, path: &str) -> Option<Vec<u8>> {
     let parts: Vec<&str> = path.strip_prefix("/design/")?.split('/').collect();
     let (id, file, which) = match parts.as_slice() {
@@ -92,7 +98,12 @@ pub fn artboard_for_path(paths: &Paths, path: &str) -> Option<Vec<u8>> {
         [id, "previous", file] => (id, file, Which::Previous),
         _ => return None,
     };
-    read_artboard(paths, id, file, which)
-        .ok()
-        .map(|(bytes, _)| bytes)
+    let (bytes, _) = read_artboard(paths, id, file, which).ok()?;
+    let allowed =
+        std::str::from_utf8(&bytes).is_ok_and(|html| scan_html_safety(file, html).is_ok());
+    Some(if allowed {
+        bytes
+    } else {
+        REFUSED_PAGE.as_bytes().to_vec()
+    })
 }

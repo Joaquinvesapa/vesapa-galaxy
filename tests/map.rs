@@ -3001,3 +3001,29 @@ fn test_map_post_design_does_each_action_and_the_stream_shows_it() {
         .collect();
     assert_eq!(kinds, ["choose", "unchoose", "change", "undo", "done"]);
 }
+
+#[test]
+fn test_map_does_not_serve_an_artboard_that_the_publish_scan_refuses() {
+    let tmp = TempDir::new().unwrap();
+    let (client, _guard) = design_server(tmp.path());
+    // Written straight into the store, so that `publish` does not stop it.
+    let hostile = r#"<link rel="prerender" href="http://127.0.0.1:1/opened"><p>secret words</p>"#;
+    let files = store(tmp.path(), "login-new").join("artboards");
+    fs::write(files.join("01-a.2.html"), hostile).unwrap();
+    fs::write(files.join("01-a.1.html"), "<script>x()</script>").unwrap();
+    fs::write(files.join("02-b.1.html"), [b'<', b'p', b'>', 0xff]).unwrap();
+
+    for path in [
+        "/design/login-new/01-a.html",
+        "/design/login-new/previous/01-a.html",
+        "/design/login-new/02-b.html",
+    ] {
+        let resp = client.get(path);
+        assert_eq!(status_of(&resp), "200", "{path}");
+        assert!(resp.contains("Content-Security-Policy: sandbox; default-src 'none';"));
+        assert!(resp.contains("no está permitido y no se mostró"), "{resp}");
+        for leaked in ["<link", "<script", "secret words", "/opened"] {
+            assert!(!resp.contains(leaked), "{path} leaked {leaked}");
+        }
+    }
+}

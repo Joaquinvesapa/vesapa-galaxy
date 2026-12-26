@@ -285,7 +285,7 @@ How it works as a whole is in [map.md](map.md). Here, file by file.
 
 **Owns** `POST /design` and the artboards: which body each action takes, and the answers for the user. It only calls `src/design/`.
 
-**Refuses** unknown or extra fields, and any path that is not an artboard of an active design.
+**Refuses** unknown or extra fields, and any path that is not an artboard of an active design. An artboard that the scan of `publish` refuses is answered with a fixed page instead.
 
 **Tests:** `test_map_serves_only_listed_artboards_*` and `test_map_post_design_*` in `tests/map.rs`.
 

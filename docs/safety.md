@@ -262,10 +262,16 @@ the files.
   font-src data:; form-action 'none'; base-uri 'none'; frame-ancestors 'self'`, which holds also when the address is opened by itself.
 - The page allows only frames of its own origin, so an artboard cannot navigate its frame elsewhere.
 
-**What still gets out.** With `<link>` hints, an artboard written straight into the store can make the browser open a connection
-to another server, and with `rel="prerender"` also send it one request without cookies (tried with Chromium). So it can tell an
-outside server that it was opened, with text that its author already wrote; it cannot read anything from the map. `design publish`
-refuses `<link>`, which is a courtesy and not the wall.
+- Before it is served, it goes through the scan of `design publish` again. One that the scan refuses is not sent: a small fixed
+  page, with the same policy, says that the proposal has something that is not allowed. It is one more layer, not the wall.
+
+**What still gets out.** Tried with Chromium, with hostile artboards written straight into a scratch store. The ones with
+`<link rel="prerender">`, scripts or `<meta http-equiv>` in plain HTML were not served, and no server got a request. The scan reads
+HTML more simply than a browser does, and three ways got past it: after `<!-->`, after a comment closed with `--!>`, and after
+`<!--` inside a `<title>`. Each of those artboards was served, and its `rel="prerender"` sent one request without cookies to
+another server. `design publish` uses the same scan, so it lets them in too. Sandbox and policy still held: no script ran, the
+store did not change, and nothing was read from the map. What such an artboard can do is tell an outside server that it was
+opened, with text that its author already wrote.
 
 ## Known limits
 
