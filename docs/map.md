@@ -125,7 +125,7 @@ flowchart LR
     server --> collect["collect state<br/>in mod.rs"]
     snapshot["hc events<br/>first line"] --> collect
     runs["runs and their reports"] --> collect
-    brain["projects of the brain"] --> collect
+    brain["learnings files of the brain"] --> collect
     claude["last order<br/>in order.rs"] --> collect
     collect --> names["planets and moons<br/>in names.rs"]
     names --> same{"Is it<br/>different?"}
@@ -176,6 +176,12 @@ from the process of the terminal — or, for `central --here`, from the child of
 from workers.
 
 These files are internal to Claude Code. If anything is not as expected, there is simply no order on the map. Nothing else depends on it.
+
+### Which projects
+
+A project is shown if the brain has its `learnings/<name>.md`, or if a run of it is on disk or alive. A `projects/` folder of
+an earlier version is not read, so a project that only had notes there is not shown until it has a learnings file or a run.
+Its planet stays in `map-names.json` and comes back with it, unless another project had to take it meanwhile.
 
 ### The names
 

@@ -120,7 +120,7 @@ does not look like `2/5` is ignored. Reaching `4/4` does not mean that the run f
 
 ## 4. Report
 
-When it finishes, the agent commits, writes `report.md`, writes `learnings.md` if it found something worth remembering, and sends one line to
+When it finishes, the agent commits, writes `report.md`, with what it learned in a "Learnings" section, and sends one line to
 whoever started it:
 
 ```sh
@@ -205,7 +205,7 @@ flowchart TB
     own -- yes --> refuse
     own -- no --> dirty{"Unsaved work of its own,<br/>and no --force?"}
     dirty -- yes --> refuse
-    dirty -- no --> act["Learnings, tmp, terminal,<br/>worktree, date"]
+    dirty -- no --> act["tmp, terminal,<br/>worktree, date"]
 ```
 
 The caller is checked twice: first without waiting, and again once the lock is held, because while `close` waited the run may have
@@ -213,8 +213,8 @@ been closed and started again by someone the caller may not touch.
 
 Once everything is checked, it works in this order:
 
-1. **Learnings.** The text of `learnings.md` is added to `projects/atlas-api.learnings.md` in the brain, with the date and the slug. The file is
-   renamed to `learnings.captured.md`, so closing again does not add it twice.
+1. **Brain.** Nothing is written in it. What the report proposes as learnings is printed at the end, once the agent is gone,
+   for Central to decide.
 2. **`tmp/`.** Binary files and files over 64 KiB are deleted, along with symbolic links (never what they point to). Small text files stay.
    So does `tmp/.keep`, whether it is a file or a folder, and any Git repository in there, whole.
 3. **Terminal.** It is stopped and removed from `hc`.
@@ -233,11 +233,11 @@ waits and then says that it is already closed.
 
 | Moment | Repository | Folder of the run | `hc` | Brain |
 |---|---|---|---|---|
-| Before | Nothing | Nothing | Nothing | Notes of the project |
+| Before | Nothing | Nothing | Nothing | Learnings of the project |
 | After `spawn` | Branch and worktree | `prompt.md`, `role.md`, `.agents/agents/` (only `agy`), `meta.json`, empty `tmp/` | Live terminal with labels | The same |
 | Working | Commits on the branch | Files in `tmp/` | Label `progress`, if it reports steps | The same |
-| Finished | The same | `report.md`, maybe `learnings.md` | Terminal alive, not working | The same |
-| After `close` | Branch, no worktree | `report.md`, `learnings.captured.md`, small text files in `tmp/`, `closed_at` in `meta.json` | Nothing | Inbox with the new learnings |
+| Finished | The same | `report.md` | Terminal alive, not working | The same |
+| After `close` | Branch, no worktree | `report.md`, small text files in `tmp/`, `closed_at` in `meta.json` | Nothing | The same, until Central writes |
 
 The lock file `locks/login-flow.lock` appears with the first command about the run and is never deleted. It is empty.
 
