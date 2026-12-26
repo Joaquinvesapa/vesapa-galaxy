@@ -120,6 +120,17 @@ pub(crate) fn read_central_order(
     resolve_central_order_cached(claude_dir, terminal_pid, read_proc_children, cache)
 }
 
+/// Best-effort lookup of Central's last user prompt when `parent_pid` is a foreground launcher
+/// (such as `vesapa-galaxy central --here`) whose child process is Claude Code. Never checks
+/// `parent_pid` itself so a stale session on a reused PID cannot match.
+pub(crate) fn read_central_order_from_child(
+    claude_dir: &Path,
+    parent_pid: u32,
+    cache: &mut TranscriptCache,
+) -> Option<CentralOrder> {
+    resolve_central_order_from_depth(claude_dir, parent_pid, 1, read_proc_children, cache)
+}
+
 #[cfg(test)]
 pub(crate) fn resolve_central_order_with<F>(
     claude_dir: &Path,
@@ -146,17 +157,32 @@ pub(crate) fn resolve_central_order_cached<F>(
 where
     F: Fn(u32) -> Vec<u32>,
 {
-    if terminal_pid == 0 {
+    resolve_central_order_from_depth(claude_dir, terminal_pid, 0, children_of, cache)
+}
+
+pub(crate) fn resolve_central_order_from_depth<F>(
+    claude_dir: &Path,
+    root_pid: u32,
+    min_depth: usize,
+    children_of: F,
+    cache: &mut TranscriptCache,
+) -> Option<CentralOrder>
+where
+    F: Fn(u32) -> Vec<u32>,
+{
+    if root_pid == 0 {
         return None;
     }
 
     let mut queue = VecDeque::new();
     let mut visited = HashSet::new();
-    queue.push_back((terminal_pid, 0usize));
-    visited.insert(terminal_pid);
+    queue.push_back((root_pid, 0usize));
+    visited.insert(root_pid);
 
     while let Some((pid, depth)) = queue.pop_front() {
-        if let Some(session_id) = read_session_id(claude_dir, pid) {
+        if depth >= min_depth
+            && let Some(session_id) = read_session_id(claude_dir, pid)
+        {
             let transcript = cache.transcript_for(claude_dir, &session_id)?;
             let meta = fs::symlink_metadata(&transcript).ok()?;
             if !meta.file_type().is_file() {
@@ -183,14 +209,26 @@ where
 }
 
 fn read_proc_children(pid: u32) -> Vec<u32> {
-    let path = format!("/proc/{pid}/task/{pid}/children");
-    let Ok(raw) = fs::read_to_string(path) else {
+    let task_dir = format!("/proc/{pid}/task");
+    let Ok(entries) = fs::read_dir(&task_dir) else {
         return Vec::new();
     };
-    raw.split_whitespace()
-        .filter_map(|tok| tok.parse::<u32>().ok())
-        .filter(|&p| p > 0)
-        .collect()
+    let mut children = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(raw) = fs::read_to_string(entry.path().join("children")) else {
+            continue;
+        };
+        for tok in raw.split_whitespace() {
+            if let Ok(child) = tok.parse::<u32>()
+                && child > 0
+            {
+                children.push(child);
+            }
+        }
+    }
+    children.sort_unstable();
+    children.dedup();
+    children
 }
 
 fn read_session_id(claude_dir: &Path, pid: u32) -> Option<String> {
@@ -666,5 +704,42 @@ mod tests {
         assert_eq!(order.text, "Recent order");
         // Matching user entry was before the 1 MiB tail, so `at` must be None
         assert_eq!(order.at, None);
+    }
+
+    #[test]
+    fn test_central_order_from_child_skips_parent_pid_and_uses_child() {
+        let tmp = TempDir::new().unwrap();
+        let stale = r#"{"type":"last-prompt","lastPrompt":"Stale parent session"}"#;
+        let child = concat!(
+            r#"{"type":"user","origin":{"kind":"human"},"timestamp":"2026-12-17T12:00:00Z","message":{"role":"user","content":"Child session order"}}"#,
+            "\n",
+            r#"{"type":"last-prompt","lastPrompt":"Child session order"}"#,
+            "\n"
+        );
+        write_session_and_transcript(tmp.path(), 200, "sess-stale", stale);
+        write_session_and_transcript(tmp.path(), 201, "sess-child", child);
+
+        let tree = HashMap::from([(200u32, vec![201u32])]);
+        let mut cache = TranscriptCache::default();
+        let order = resolve_central_order_from_depth(
+            tmp.path(),
+            200,
+            1,
+            |p| tree.get(&p).cloned().unwrap_or_default(),
+            &mut cache,
+        )
+        .unwrap();
+        assert_eq!(order.text, "Child session order");
+        assert_eq!(order.at.as_deref(), Some("2026-12-17T12:00:00Z"));
+
+        // If the child has no session, must return None rather than the parent's stale session.
+        let missing = resolve_central_order_from_depth(
+            tmp.path(),
+            200,
+            1,
+            |_| vec![999u32],
+            &mut TranscriptCache::default(),
+        );
+        assert_eq!(missing, None);
     }
 }

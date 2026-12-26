@@ -6,14 +6,19 @@ pub mod open;
 pub mod order;
 pub mod server;
 
-use crate::hc::{DEFAULT_EVENTS_SNAPSHOT_TIMEOUT, HcClient, HcEventTerminal};
+use crate::hc::{
+    DEFAULT_EVENTS_SNAPSHOT_TIMEOUT, HcClient, HcEventTerminal, parse_central_here_argv,
+};
 use crate::paths::{Paths, validate_slug};
 use crate::spawn::{RunMeta, format_unix_secs_rfc3339};
 use anyhow::Result;
 use clap::Args;
 use memo::{Memo, ReadStats, Stamp};
 use names::NameBook;
-use order::{CentralOrder, TranscriptCache, claude_config_dir, read_central_order, truncate_chars};
+use order::{
+    CentralOrder, TranscriptCache, claude_config_dir, read_central_order,
+    read_central_order_from_child, truncate_chars,
+};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -210,13 +215,21 @@ pub fn collect_map_state_cached(
     let mut central_orders = BTreeMap::new();
     cache.transcripts.turn();
     for term in &terminals {
-        if is_central_terminal(term, &brain_dir)
-            && let Some(pid) = term
-                .pid
-                .and_then(|p| u32::try_from(p).ok())
-                .filter(|&p| p > 0)
-            && let Some(order) = read_central_order(&claude_dir, pid, &mut cache.transcripts)
-        {
+        let Some(kind) = central_kind(term, &brain_dir) else {
+            continue;
+        };
+        let order = match kind {
+            CentralKind::ByCwd => positive_pid(term.pid)
+                .and_then(|pid| read_central_order(&claude_dir, pid, &mut cache.transcripts)),
+            CentralKind::ByForeground => term
+                .foreground
+                .as_ref()
+                .and_then(|fg| positive_pid(fg.pid))
+                .and_then(|pid| {
+                    read_central_order_from_child(&claude_dir, pid, &mut cache.transcripts)
+                }),
+        };
+        if let Some(order) = order {
             central_orders.insert(term.address.clone(), order);
         }
     }
@@ -513,15 +526,65 @@ fn is_live_terminal(term: &HcEventTerminal) -> bool {
     term.state.as_deref() == Some("live")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CentralKind {
+    ByCwd,
+    ByForeground,
+}
+
+fn positive_pid(pid: Option<i64>) -> Option<u32> {
+    pid.and_then(|p| u32::try_from(p).ok()).filter(|&p| p > 0)
+}
+
+fn config_dir_matches_brain(
+    raw: &str,
+    fg_cwd: Option<&str>,
+    term_cwd: Option<&str>,
+    brain_dir: &Path,
+) -> bool {
+    if raw.is_empty() {
+        return false;
+    }
+    let path = Path::new(raw);
+    let resolved = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Some(base) = fg_cwd.or(term_cwd).filter(|s| !s.is_empty()) {
+        Path::new(base).join(path)
+    } else {
+        return false;
+    };
+    let candidate = fs::canonicalize(&resolved).unwrap_or(resolved);
+    let brain = fs::canonicalize(brain_dir).unwrap_or_else(|_| brain_dir.to_path_buf());
+    candidate == brain
+}
+
+fn central_kind(term: &HcEventTerminal, brain_dir: &Path) -> Option<CentralKind> {
+    if !is_local_terminal(term)
+        || !is_live_terminal(term)
+        || term.labels.contains_key("galaxy")
+        || term.status.as_ref().and_then(|s| s.app.as_deref()) != Some("claude-code")
+    {
+        return None;
+    }
+    if let Some(fg) = term.foreground.as_ref()
+        && let Some(cmd) = parse_central_here_argv(&fg.argv)
+    {
+        let matches_brain = match cmd.config_dir {
+            None => true,
+            Some(raw) => {
+                config_dir_matches_brain(raw, fg.cwd.as_deref(), term.cwd.as_deref(), brain_dir)
+            }
+        };
+        return matches_brain.then_some(CentralKind::ByForeground);
+    }
+    term.cwd
+        .as_deref()
+        .is_some_and(|cwd| Path::new(cwd) == brain_dir)
+        .then_some(CentralKind::ByCwd)
+}
+
 fn is_central_terminal(term: &HcEventTerminal, brain_dir: &Path) -> bool {
-    is_local_terminal(term)
-        && is_live_terminal(term)
-        && !term.labels.contains_key("galaxy")
-        && term.status.as_ref().and_then(|s| s.app.as_deref()) == Some("claude-code")
-        && term
-            .cwd
-            .as_deref()
-            .is_some_and(|cwd| Path::new(cwd) == brain_dir)
+    central_kind(term, brain_dir).is_some()
 }
 
 fn terminal_slug(term: &HcEventTerminal) -> String {
@@ -921,7 +984,7 @@ fn file_is_non_blank(path: &Path, stats: &mut ReadStats) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hc::HcEventStatus;
+    use crate::hc::{HcEventForeground, HcEventStatus};
     use crate::spawn::{RoleKind, RuntimeKind};
     use tempfile::TempDir;
 
@@ -1940,5 +2003,84 @@ mod tests {
                 "refresh runs={runs}: fresh {fresh:?}, server {kept:?} ({per_refresh} bytes read), hc events alone {snapshot:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_central_here_recognition_and_config_dir_resolution() {
+        let tmp = TempDir::new().unwrap();
+        let brain = tmp.path().join("brain");
+        let other_brain = tmp.path().join("other-brain");
+        let work = tmp.path().join("project");
+        fs::create_dir_all(&brain).unwrap();
+        fs::create_dir_all(&other_brain).unwrap();
+        fs::create_dir_all(&work).unwrap();
+        let brain_canon = fs::canonicalize(&brain).unwrap();
+
+        let make_fg_term = |addr: &str, cwd: &Path, argv: &[&str]| HcEventTerminal {
+            address: addr.to_string(),
+            cwd: Some(cwd.to_string_lossy().into_owned()),
+            state: Some("live".to_string()),
+            status: Some(HcEventStatus {
+                app: Some("claude-code".to_string()),
+                state: Some("working".to_string()),
+                kind: None,
+                msg: None,
+            }),
+            foreground: Some(HcEventForeground {
+                pid: Some(42),
+                cwd: Some(cwd.to_string_lossy().into_owned()),
+                argv: argv.iter().map(|s| (*s).to_string()).collect(),
+            }),
+            ..Default::default()
+        };
+
+        // `central --here` from another folder (no --config-dir) -> ByForeground
+        let t_here = make_fg_term("t1", &work, &["vesapa-galaxy", "central", "--here"]);
+        assert_eq!(
+            central_kind(&t_here, &brain_canon),
+            Some(CentralKind::ByForeground)
+        );
+
+        // Relative `--config-dir ../brain` resolves against foreground.cwd -> ByForeground
+        let t_rel = make_fg_term(
+            "t2",
+            &work,
+            &[
+                "vesapa-galaxy",
+                "central",
+                "--here",
+                "--config-dir",
+                "../brain",
+            ],
+        );
+        assert_eq!(
+            central_kind(&t_rel, &brain_canon),
+            Some(CentralKind::ByForeground)
+        );
+
+        // Relative `--config-dir ../other-brain` -> rejected
+        let t_other_rel = make_fg_term(
+            "t3",
+            &work,
+            &[
+                "vesapa-galaxy",
+                "--config-dir",
+                "../other-brain",
+                "central",
+                "--here",
+            ],
+        );
+        assert_eq!(central_kind(&t_other_rel, &brain_canon), None);
+
+        // With `galaxy` label -> rejected
+        let mut t_worker = make_fg_term("t4", &work, &["vesapa-galaxy", "central", "--here"]);
+        t_worker
+            .labels
+            .insert("galaxy".to_string(), "1".to_string());
+        assert_eq!(central_kind(&t_worker, &brain_canon), None);
+
+        // Tab opened directly in brain without `--here` -> ByCwd
+        let t_cwd = make_central_terminal("t5", &brain_canon.to_string_lossy(), "idle");
+        assert_eq!(central_kind(&t_cwd, &brain_canon), Some(CentralKind::ByCwd));
     }
 }

@@ -2287,3 +2287,319 @@ fn test_map_clicks_leave_no_threads_behind_when_herdr_app_leaves_a_process() {
         .collect();
     assert!(names.is_empty(), "files left behind: {names:?}");
 }
+
+struct ChildCleanupGuard {
+    child: std::process::Child,
+}
+
+impl Drop for ChildCleanupGuard {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn write_fake_claude_session(claude: &Path, pid: u32, session_id: &str, text: &str, at: &str) {
+    fs::create_dir_all(claude.join("sessions")).unwrap();
+    fs::create_dir_all(claude.join("projects/demo-brain")).unwrap();
+    fs::write(
+        claude.join(format!("sessions/{pid}.json")),
+        format!(r#"{{"sessionId":"{session_id}"}}"#),
+    )
+    .unwrap();
+    let transcript = format!(
+        "{}\n{}\n",
+        serde_json::json!({
+            "type": "user",
+            "origin": { "kind": "human" },
+            "timestamp": at,
+            "message": { "role": "user", "content": text }
+        }),
+        serde_json::json!({
+            "type": "last-prompt",
+            "lastPrompt": text
+        })
+    );
+    fs::write(
+        claude.join(format!("projects/demo-brain/{session_id}.jsonl")),
+        transcript,
+    )
+    .unwrap();
+}
+
+#[test]
+fn test_map_central_here_from_other_folder_with_workers_and_child_order() {
+    let tmp = TempDir::new().unwrap();
+    let claude = tmp.path().join("claude");
+    let other_dir = tmp.path().join("demo-app");
+    fs::create_dir_all(&other_dir).unwrap();
+
+    // Real process tree under this test process (playing the shell):
+    //   test process (term.pid)
+    //     |-- sibling_claude (unrelated session; must never be picked)
+    //     +-- fg_parent (foreground.pid, plays `vesapa-galaxy central --here`)
+    //           +-- fg_child (plays `claude`; holds the real Central session)
+    let sibling = Command::new("sleep")
+        .arg("30")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let sibling_pid = sibling.id();
+    let _sibling_guard = ChildCleanupGuard { child: sibling };
+
+    let mut fg_parent = Command::new("sh")
+        .args(["-c", "sleep 30 & echo $!; wait"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let fg_parent_pid = fg_parent.id();
+    let mut fg_stdout = BufReader::new(fg_parent.stdout.take().unwrap());
+    let mut child_pid_line = String::new();
+    fg_stdout.read_line(&mut child_pid_line).unwrap();
+    let fg_child_pid: u32 = child_pid_line.trim().parse().unwrap();
+    let _fg_parent_guard = ChildCleanupGuard { child: fg_parent };
+    let _fg_child_guard = PidCleanupGuard { pid: fg_child_pid };
+
+    // Wait until /proc reflects fg_child under fg_parent.
+    assert!(wait_until(Duration::from_secs(2), || {
+        fs::read_to_string(format!(
+            "/proc/{fg_parent_pid}/task/{fg_parent_pid}/children"
+        ))
+        .unwrap_or_default()
+        .split_whitespace()
+        .any(|tok| tok.parse::<u32>().ok() == Some(fg_child_pid))
+    }));
+
+    write_fake_claude_session(
+        &claude,
+        sibling_pid,
+        "sess-sibling",
+        "Wrong sibling session",
+        "2026-12-17T09:00:00Z",
+    );
+    write_fake_claude_session(
+        &claude,
+        fg_parent_pid,
+        "sess-stale-parent",
+        "Stale reused pid session",
+        "2026-12-17T09:30:00Z",
+    );
+    write_fake_claude_session(
+        &claude,
+        fg_child_pid,
+        "sess-central-here",
+        "Ship central-here support",
+        "2026-12-17T12:10:00Z",
+    );
+
+    let snapshot = serde_json::json!({
+        "seq": 1,
+        "terminals": [
+            {
+                "address": "t10",
+                "name": null,
+                "pid": std::process::id(),
+                "cwd": other_dir.to_string_lossy(),
+                "labels": {},
+                "state": "live",
+                "status": { "app": "claude-code", "state": "working" },
+                "foreground": {
+                    "pid": fg_parent_pid,
+                    "cwd": other_dir.to_string_lossy(),
+                    "name": "vesapa-galaxy",
+                    "argv": ["/usr/local/bin/vesapa-galaxy", "central", "--name", "Central", "--here"]
+                },
+                "turn": 5
+            },
+            {
+                "address": "t11",
+                "name": "task-a",
+                "parent": "t10",
+                "labels": { "galaxy": "1", "repo": "demo-app", "role": "worker", "runtime": "agy" },
+                "state": "live",
+                "status": { "app": "antigravity", "state": "working" },
+                "turn": 1
+            },
+            {
+                "address": "t12",
+                "name": "task-b",
+                "parent": "t11",
+                "labels": { "galaxy": "1", "repo": "demo-app", "role": "worker", "runtime": "agy" },
+                "state": "live",
+                "status": { "app": "antigravity", "state": "working" },
+                "turn": 1
+            }
+        ]
+    });
+
+    let hc = write_executable(
+        tmp.path(),
+        "stub-hc-central-here",
+        &format!("#!/usr/bin/env sh\nprintf '%s\\n' '{}'\n", snapshot),
+    );
+
+    let output = run_map_json(tmp.path(), &hc);
+    assert!(
+        output.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let parsed: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let centrals = parsed["centrals"].as_array().unwrap();
+    assert_eq!(centrals.len(), 1, "expected one Central: {parsed}");
+    assert_eq!(centrals[0]["terminal"], "t10");
+    assert_eq!(centrals[0]["state"], "working");
+    assert_eq!(centrals[0]["order"]["text"], "Ship central-here support");
+    assert_eq!(centrals[0]["order"]["at"], "2026-12-17T12:10:00Z");
+
+    let workers = parsed["workers"].as_array().unwrap();
+    assert_eq!(workers.len(), 2);
+    assert_eq!(workers[0]["slug"], "task-a");
+    assert_eq!(workers[0]["central"], "t10");
+    assert_eq!(workers[1]["slug"], "task-b");
+    assert_eq!(workers[1]["central"], "t10");
+
+    // When the child session is missing, Central is still shown without an order (never the
+    // sibling shell session or a stale session on foreground.pid).
+    fs::remove_file(claude.join(format!("sessions/{fg_child_pid}.json"))).unwrap();
+    let output_missing = run_map_json(tmp.path(), &hc);
+    assert!(output_missing.status.success());
+    let parsed_missing: Value = serde_json::from_slice(&output_missing.stdout).unwrap();
+    assert_eq!(parsed_missing["centrals"].as_array().unwrap().len(), 1);
+    assert_eq!(parsed_missing["centrals"][0]["terminal"], "t10");
+    assert_eq!(parsed_missing["centrals"][0]["order"], Value::Null);
+}
+
+#[test]
+fn test_map_central_here_config_dir_plain_claude_and_ended() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = tmp.path().join("config");
+    let other_cfg = tmp.path().join("other-brain");
+    let other_dir = tmp.path().join("demo-app");
+    fs::create_dir_all(&cfg).unwrap();
+    fs::create_dir_all(&other_cfg).unwrap();
+    fs::create_dir_all(&other_dir).unwrap();
+
+    let snapshot = serde_json::json!({
+        "seq": 1,
+        "terminals": [
+            // Valid: --config-dir before `central` pointing to THIS brain
+            {
+                "address": "t20",
+                "cwd": other_dir.to_string_lossy(),
+                "labels": {},
+                "state": "live",
+                "status": { "app": "claude-code", "state": "idle" },
+                "foreground": {
+                    "pid": 1001,
+                    "cwd": other_dir.to_string_lossy(),
+                    "argv": ["vesapa-galaxy", "--config-dir", cfg.to_string_lossy(), "central", "--here"]
+                }
+            },
+            // Rejected: --config-dir pointing to ANOTHER brain (before `central`)
+            {
+                "address": "t21",
+                "cwd": other_dir.to_string_lossy(),
+                "labels": {},
+                "state": "live",
+                "status": { "app": "claude-code", "state": "idle" },
+                "foreground": {
+                    "pid": 1002,
+                    "cwd": other_dir.to_string_lossy(),
+                    "argv": ["vesapa-galaxy", "--config-dir", other_cfg.to_string_lossy(), "central", "--here"]
+                }
+            },
+            // Rejected: --config-dir=OTHER after `central`
+            {
+                "address": "t22",
+                "cwd": other_dir.to_string_lossy(),
+                "labels": {},
+                "state": "live",
+                "status": { "app": "claude-code", "state": "idle" },
+                "foreground": {
+                    "pid": 1003,
+                    "cwd": other_dir.to_string_lossy(),
+                    "argv": ["vesapa-galaxy", "central", "--here", format!("--config-dir={}", other_cfg.display())]
+                }
+            },
+            // Rejected: another --config-dir even when shell started in this brain
+            {
+                "address": "t23",
+                "cwd": cfg.to_string_lossy(),
+                "labels": {},
+                "state": "live",
+                "status": { "app": "claude-code", "state": "idle" },
+                "foreground": {
+                    "pid": 1004,
+                    "cwd": cfg.to_string_lossy(),
+                    "argv": ["vesapa-galaxy", "central", "--here", "--config-dir", other_cfg.to_string_lossy()]
+                }
+            },
+            // Rejected: plain `claude` run by hand in another folder
+            {
+                "address": "t24",
+                "cwd": other_dir.to_string_lossy(),
+                "labels": {},
+                "state": "live",
+                "status": { "app": "claude-code", "state": "working" },
+                "foreground": {
+                    "pid": 1005,
+                    "cwd": other_dir.to_string_lossy(),
+                    "argv": ["claude", "--model", "opus"]
+                }
+            },
+            // Rejected: `central --here` already ended (back at shell)
+            {
+                "address": "t25",
+                "cwd": other_dir.to_string_lossy(),
+                "labels": {},
+                "state": "live",
+                "status": { "app": "claude-code", "state": "idle" },
+                "foreground": {
+                    "pid": 1006,
+                    "cwd": other_dir.to_string_lossy(),
+                    "argv": ["/usr/bin/fish"]
+                }
+            },
+            // Rejected: terminal already finished
+            {
+                "address": "t26",
+                "cwd": other_dir.to_string_lossy(),
+                "labels": {},
+                "state": "finished",
+                "status": { "app": "claude-code", "state": "done" },
+                "foreground": {
+                    "pid": 1007,
+                    "cwd": other_dir.to_string_lossy(),
+                    "argv": ["vesapa-galaxy", "central", "--here"]
+                }
+            }
+        ]
+    });
+
+    let hc = write_executable(
+        tmp.path(),
+        "stub-hc-central-filters",
+        &format!("#!/usr/bin/env sh\nprintf '%s\\n' '{}'\n", snapshot),
+    );
+
+    let output = run_map_json(tmp.path(), &hc);
+    assert!(
+        output.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let terminals: Vec<&str> = parsed["centrals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["terminal"].as_str())
+        .collect();
+    assert_eq!(terminals, vec!["t20"], "unexpected centrals: {parsed}");
+}
