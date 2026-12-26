@@ -353,6 +353,21 @@ fn handle_design(paths: &Paths, hc_bin: String, action: DesignAction) -> Result<
             );
             Ok(ExitCode::SUCCESS)
         }
+        DesignAction::Capture { id, dir, file } => {
+            // An agent may run this without asking with any last argument, so nothing may follow:
+            // `--hc-bin` would name the program that says who is calling
+            let mut after = std::env::args_os()
+                .skip_while(|a| a != "design")
+                .skip_while(|a| a != "capture");
+            if after.any(|a| a.as_encoded_bytes().starts_with(b"-")) {
+                anyhow::bail!(
+                    "`design capture` takes no options after its arguments: `vesapa-galaxy design capture <id> <dir> <file>`"
+                );
+            }
+            let picture = design::capture_design(paths, &hc, &id, &dir, &file)?;
+            println!("Captured {}", picture.display());
+            Ok(ExitCode::SUCCESS)
+        }
         DesignAction::Publish { id, dir, json } => {
             let result = design::publish_design(paths, &hc, &id, &dir)?;
             if json {

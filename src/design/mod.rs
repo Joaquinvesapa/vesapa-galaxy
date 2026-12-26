@@ -1,5 +1,6 @@
 //! Private design store and `vesapa-galaxy design ...` commands.
 
+mod capture;
 pub(crate) mod check;
 mod chosen;
 mod format;
@@ -10,11 +11,13 @@ mod read;
 pub(crate) mod store;
 mod user;
 
+pub use capture::capture_design;
 pub use chosen::{ChosenArtboard, read_chosen};
 pub use format::{
     format_change_result, format_design_show, format_designs_table, format_publish_result,
     format_wait_batches,
 };
+pub(crate) use publish::checkout_into_run;
 pub use publish::{change_design, checkout_design, publish_design, undo_design};
 pub use read::{Which, read_artboard};
 pub use user::{ActionError, UserAction, user_action};
@@ -94,6 +97,16 @@ pub enum DesignAction {
         id: String,
         /// Target empty or new directory
         dir: PathBuf,
+    },
+    /// Take the picture of one artboard of a working folder, after the check of publish and without
+    /// network. No option may follow its arguments
+    Capture {
+        /// Design ID
+        id: String,
+        /// Working folder with `artboards.json` and the artboard
+        dir: PathBuf,
+        /// Artboard file, `NN-name.html`; the picture is `NN-name.png` beside it
+        file: String,
     },
     /// Validate a working folder and replace changed artboards in the store
     Publish {
@@ -334,6 +347,98 @@ pub fn assign_design(paths: &Paths, hc: &HcClient, id: &str, run: &str) -> Resul
     record.designer = Some(run.to_string());
     commit(&dir, &record, &[])?;
     Ok(record.design())
+}
+
+/// Design `id`, or how to create it.
+fn existing_design(paths: &Paths, id: &str) -> Result<DesignShow> {
+    let dir = paths.design_dir(id)?;
+    if fs::symlink_metadata(&dir).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        bail!(
+            "design '{id}' does not exist: create it with `vesapa-galaxy design new {id} --project <project> --brief <text>`, or see `vesapa-galaxy design ls --all`"
+        );
+    }
+    show_design(paths, id)
+}
+
+/// Design `id` if it can be worked on.
+pub(crate) fn active_design(paths: &Paths, id: &str) -> Result<DesignShow> {
+    let shown = existing_design(paths, id)?;
+    if !shown.design.active {
+        bail!("design '{id}' is not active; run `vesapa-galaxy design open {id}` first");
+    }
+    Ok(shown)
+}
+
+/// The changes the user asked for that are not answered: a later version of the artboard answers
+/// one. A request about the design as a whole has no version, so a later publish of any artboard
+/// does; times have whole seconds, and a publish in the same second does not count.
+pub(crate) fn pending_requests(shown: &DesignShow) -> Vec<&FeedbackEntry> {
+    let answered = |request: &FeedbackEntry| {
+        shown.design.artboards.iter().any(|board| {
+            if request.file.as_ref().is_some_and(|f| *f != board.file) {
+                return false;
+            }
+            match request.version {
+                Some(asked) => board.version > asked,
+                None => board.changed_at > request.at,
+            }
+        })
+    };
+    shown
+        .answers
+        .iter()
+        .filter(|a| a.kind == FeedbackKind::Change && !answered(a))
+        .collect()
+}
+
+/// Takes `run`, which is closing, off the designs that name it: a later run of that name gets
+/// nothing of them.
+pub(crate) fn release_designer(paths: &Paths, run: &str) -> Result<()> {
+    for found in list_designs(paths, true)? {
+        if found.designer.as_deref() == Some(run) {
+            restore_designer(paths, &found.id, run, None)?;
+        }
+    }
+    Ok(())
+}
+
+/// Makes `run` the designer of the active design `id`, whose designer is still `expected`, and
+/// returns who was before.
+pub(crate) fn take_designer(
+    paths: &Paths,
+    id: &str,
+    run: &str,
+    expected: Option<&str>,
+) -> Result<Option<String>> {
+    let _lock = DesignLock::wait_exclusive(paths, id)?;
+    let (dir, mut record) = load(paths, id)?;
+    if !record.active {
+        bail!("design '{id}' is not active; run `vesapa-galaxy design open {id}` first");
+    }
+    if record.designer.as_deref() != expected {
+        bail!(
+            "another run was made the designer of design '{id}' meanwhile; see `vesapa-galaxy design ls`"
+        );
+    }
+    let previous = record.designer.replace(run.to_string());
+    commit(&dir, &record, &[])?;
+    Ok(previous)
+}
+
+/// Undoes [`take_designer`], unless somebody else was made the designer meanwhile.
+pub(crate) fn restore_designer(
+    paths: &Paths,
+    id: &str,
+    run: &str,
+    previous: Option<String>,
+) -> Result<()> {
+    let _lock = DesignLock::wait_exclusive(paths, id)?;
+    let (dir, mut record) = load(paths, id)?;
+    if record.designer.as_deref() != Some(run) {
+        return Ok(());
+    }
+    record.designer = previous;
+    commit(&dir, &record, &[])
 }
 
 /// The IDs of the folders of the store that hold a design, or that are damaged in a way that keeps

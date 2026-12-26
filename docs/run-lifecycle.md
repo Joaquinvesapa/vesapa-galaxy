@@ -59,12 +59,13 @@ vesapa-galaxy spawn --name login-flow --repo ~/work/atlas-api --task-file ./logi
 **It checks:**
 
 1. The name is valid.
-2. Who is calling. If a run is calling, it must be a leader, working in its own repository, starting a worker or a verifier.
+2. Who is calling. If a run is calling, it must be a leader, working in its own repository, starting a worker or a verifier (never a designer).
    See [safety.md](safety.md#who-may-touch-what).
 3. The task is there and is not empty. Exactly one of `--task` and `--task-file`.
 4. The options make sense together. Those that are missing come from `config.toml`, and then from the built-in values.
 5. `--repo` is inside a Git repository. From a linked worktree, it finds the main checkout.
-6. With `--reviews`, the other run exists and belongs to the same repository.
+6. With `--reviews`, the other run exists and belongs to the same repository. With `--builds`, the design has a chosen proposal; with
+   `--design`, it is active and of the project of `--repo`.
 7. For Claude Code on this computer, the repository is already trusted. Otherwise the worker would be stuck at a question that nobody
    sees. If the trust file cannot be read, it goes on, and Claude Code asks.
 8. It takes the locks: its own name, and its parent if there is one. Two commands cannot start the same name, and a leader
@@ -81,6 +82,10 @@ vesapa-galaxy spawn --name login-flow --repo ~/work/atlas-api --task-file ./logi
 3. The folder of the run, with `tmp/`, `prompt.md` and the rules of the role. When reusing the folder of a closed run, any old `report.md` is moved to `report.previous.md` (replacing an older one) before the terminal starts.
 4. The terminal, with `hc run --bg` and the labels. The agent starts with the rules of its role as instructions, and `prompt.md` as its first message.
 5. `meta.json`.
+
+With `--design`, before the terminal starts, the published files go to `tmp/v1` and the run becomes the designer of the design; a
+spawn that fails after that gives the design its previous designer back. With `--builds`, `design.html` and `design.json` are
+written in the folder of the run.
 
 For `agy`, it then watches for up to four seconds in case it asks "Trust this folder?", and accepts once. `agy` asks this for each new folder,
 and the worktree is always new. Use `--no-auto-trust` to answer it yourself.
@@ -158,6 +163,12 @@ What `--reviews` adds:
 
 The range of commits is worked out when the verifier starts. Before a merge it uses the merge base with `--repo`; once the branch is merged (so the merge base is the tip itself), it falls back to the `base_commit` recorded in `meta.json`. If there is no recorded start commit (metadata older than the field), the run has no commits, or the recorded commit is no longer an ancestor of the tip (for example after a rebase), the prompt states plainly what is missing or not known instead of an empty range.
 
+## Designs
+
+A design is worked on by one designer, which stays open (another is refused while it runs): Central opens the file that the user wants changed (`design change`) and
+sends the request with `send`. If the designer died, `spawn --design <id>` starts another, which gets the published files and the
+requests not done. Only the user ends a design; then the one who builds it starts with `--builds <id>`.
+
 ## 6. Fix
 
 If the verdict is `FAIL`, the fix goes back to the agent that wrote the code. It still has all the context.
@@ -181,6 +192,8 @@ git -C ~/work/atlas-api merge orq/login-flow
 ```
 
 ## 8. Close
+
+Closing a designer also takes it off its design.
 
 ```sh
 vesapa-galaxy close login-flow
@@ -234,7 +247,7 @@ waits and then says that it is already closed.
 | Moment | Repository | Folder of the run | `hc` | Brain |
 |---|---|---|---|---|
 | Before | Nothing | Nothing | Nothing | Learnings of the project |
-| After `spawn` | Branch and worktree | `prompt.md`, `role.md`, `.agents/agents/` (only `agy`), `meta.json`, empty `tmp/` | Live terminal with labels | The same |
+| After `spawn` | Branch and worktree | `prompt.md`, `role.md`, `.agents/agents/` (only `agy`), `meta.json`, `tmp/` (empty, or `v1/` for a designer), `design.html` and `design.json` with `--builds` | Live terminal with labels | The same |
 | Working | Commits on the branch | Files in `tmp/` | Label `progress`, if it reports steps | The same |
 | Finished | The same | `report.md` | Terminal alive, not working | The same |
 | After `close` | Branch, no worktree | `report.md`, small text files in `tmp/`, `closed_at` in `meta.json` | Nothing | The same, until Central writes |

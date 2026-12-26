@@ -1,4 +1,5 @@
 use crate::brain;
+use crate::design;
 use crate::guard::{
     self, Access, RunLock, RunTree, Tie, check_access, get_terminal, load_run_meta, open_no_follow,
     run_terminal, set_aside_command,
@@ -787,8 +788,8 @@ pub fn close_run(paths: &Paths, hc: &HcClient, args: &CloseArgs) -> Result<Close
         meta.as_ref(),
         hc_detail.as_ref(),
         |run| {
-            // A worker or verifier has no children, and nobody has them in another repository
-            ![RoleKind::Worker, RoleKind::Verifier]
+            // Only a leader has children, and nobody has them in another repository
+            ![RoleKind::Worker, RoleKind::Verifier, RoleKind::Designer]
                 .iter()
                 .any(|role| role_str == role.as_str())
                 && !repo_root
@@ -963,6 +964,13 @@ pub fn close_run(paths: &Paths, hc: &HcClient, args: &CloseArgs) -> Result<Close
         let bytes =
             serde_json::to_vec_pretty(m).context("failed to serialize updated run metadata")?;
         write_file_atomic_0600(&meta_file, &bytes)?;
+    }
+
+    if let Err(err) = design::release_designer(paths, &args.slug) {
+        eprintln!(
+            "warning: a design may still name '{}' as its designer: {err:#}",
+            args.slug
+        );
     }
 
     Ok(CloseResult {

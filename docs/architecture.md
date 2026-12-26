@@ -7,7 +7,7 @@ describes the pieces, the files, how the state is known without a database, and 
 - [The pieces](#the-pieces)
 - [Files on disk](#files-on-disk)
 - [How the state is known without a database](#how-the-state-is-known-without-a-database)
-- [Roles: worker, leader and verifier](#roles-worker-leader-and-verifier)
+- [Roles: worker, leader, verifier and designer](#roles-worker-leader-verifier-and-designer)
 - [What an agent is given](#what-an-agent-is-given)
 - [Isolated agy accounts](#isolated-agy-accounts)
 - [Permissions of an agy worker](#permissions-of-an-agy-worker)
@@ -68,7 +68,8 @@ Portable and readable. It can live in a private Git repository, but the folder i
 ├── roles/
 │   ├── worker.md                rules for a worker
 │   ├── verifier.md              rules for a verifier
-│   └── sub-orchestrator.md      rules for a leader
+│   ├── sub-orchestrator.md      rules for a leader
+│   └── designer.md              rules for a designer
 ├── learnings/
 │   └── atlas-api.md             what this project has taught, given to every agent
 └── designs/                     private UI designs (mode 0700 / 0600, never links)
@@ -152,7 +153,7 @@ local, so nothing has to be committed. Another place can be chosen for one run w
 | `slug`, `branch`, `worktree` | Name, branch and folder of the run |
 | `base_commit` | Full commit hash the branch started from; missing in older metadata |
 | `repo_name`, `repo_root` | Name and main checkout of the repository |
-| `runtime`, `role`, `account` | `agy` or `claude`; `worker`, `verifier` or `sub-orchestrator`; the `agy` account, or `null` |
+| `runtime`, `role`, `account` | `agy` or `claude`; `worker`, `verifier`, `sub-orchestrator` or `designer`; the `agy` account, or `null` |
 | `model`, `effort`, `mode` | Options given to the agent, or `null` |
 | `hc_address`, `hc_name` | Address and name of its terminal |
 | `machine` | Value of `--on`, or `null` |
@@ -188,7 +189,7 @@ When the sources disagree:
 Two commands at the same moment are handled with locks on files. The system releases them when a process ends, even
 if it crashes. See [safety.md](safety.md#locks).
 
-## Roles: worker, leader and verifier
+## Roles: worker, leader, verifier and designer
 
 - A **worker** (`--role worker`) does one task and starts nobody.
 - A **leader** (`--role sub-orchestrator`) may split its task and start workers in the same repository. It merges their branches into its own,
@@ -196,6 +197,9 @@ if it crashes. See [safety.md](safety.md#locks).
 - A **verifier** (`--reviews <slug>`, which alone means `--role verifier`) starts from the branch of that run and gives a verdict, not
   changes. Its editing tools cannot touch the code: see [safety.md](safety.md#verifiers). A leader may start verifiers of its children.
   Runs made before this role existed say `worker` and have `reviews`; they work as before.
+- A **designer** (`--design <id>`, which alone means `--role designer`) writes the proposals of a design and changes them until the user
+  likes one. It writes no code of the project and starts nobody. Only you or Central start it. The run that builds the chosen proposal is
+  a worker or a leader with `--builds <id>`.
 
 When a leader passes its own worktree to `--repo`, `spawn` finds the main checkout. The new worktree goes next to the one of the
 leader, never inside it, and starts from the last commit of the leader.
@@ -219,6 +223,8 @@ Nothing of this is written in the repository, in `~/.gemini` or in `~/.claude`.
 2. The entries of the learnings of the project, if it has any: facts learned before, which the task wins over, and which the
    agent reports if one is false.
 3. For a verifier, which run, branch and commits to review.
+   For a designer, its design, its folders and commands, and the requests of the user not done; for a run that builds a design (and
+   its verifier), where the chosen proposal is and its size.
 4. Its paths: worktree, branch, `tmp/` and report.
 5. How to report steps, and the exact command to tell its parent that it finished.
 

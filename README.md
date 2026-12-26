@@ -103,6 +103,10 @@ vesapa-galaxy spawn --name login-flow-check --repo ~/work/atlas-api --reviews lo
   --task "Verify: tests pass, sessions expire after one day."
 ```
 
+**A screen first?** `vesapa-galaxy design new` and `spawn --design <id>` start a designer, which publishes 2 or 3 proposals and
+changes the same file until you choose one. `spawn --builds <id>` then gives that file to the agent that writes the code, and to
+its verifier. See [docs/cli.md](docs/cli.md#spawn).
+
 **5. Something is wrong, so it goes back.** The worker is still open and still remembers everything.
 
 ```sh
