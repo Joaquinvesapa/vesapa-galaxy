@@ -329,6 +329,79 @@ pub fn assign_design(paths: &Paths, hc: &HcClient, id: &str, run: &str) -> Resul
     Ok(design)
 }
 
+/// Design `id`, or how to create it.
+pub(crate) fn existing_design(paths: &Paths, id: &str) -> Result<DesignShow> {
+    let dir = paths.design_dir(id)?;
+    if fs::symlink_metadata(&dir).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        bail!(
+            "design '{id}' does not exist: create it with `vesapa-galaxy design new {id} --project <project> --brief <text>`, or see `vesapa-galaxy design ls --all`"
+        );
+    }
+    show_design(paths, id)
+}
+
+/// Design `id` if it can be worked on.
+pub(crate) fn active_design(paths: &Paths, id: &str) -> Result<DesignShow> {
+    let shown = existing_design(paths, id)?;
+    if !shown.design.active {
+        bail!("design '{id}' is not active; run `vesapa-galaxy design open {id}` first");
+    }
+    Ok(shown)
+}
+
+/// The changes the user asked for that no later publish answered: of the artboard they name, or of
+/// any one. Times have whole seconds, so a publish in the same second does not count.
+pub(crate) fn pending_requests(shown: &DesignShow) -> Vec<&FeedbackEntry> {
+    let published_after = |request: &FeedbackEntry| {
+        shown.design.artboards.iter().any(|board| {
+            request.file.as_ref().is_none_or(|f| *f == board.file) && board.changed_at > request.at
+        })
+    };
+    shown
+        .answers
+        .iter()
+        .filter(|a| a.kind == FeedbackKind::Change && !published_after(a))
+        .collect()
+}
+
+/// Makes `run` the designer of the active design `id`, and returns who was before.
+pub(crate) fn take_designer(paths: &Paths, id: &str, run: &str) -> Result<Option<String>> {
+    let _lock = DesignLock::wait_exclusive(paths, id)?;
+    let dir = existing_design_dir(paths, id)?;
+    let (mut design, orig_json) = read_design_file(&dir)?;
+    if !design.active {
+        bail!("design '{id}' is not active; run `vesapa-galaxy design open {id}` first");
+    }
+    let previous = design.designer.replace(run.to_string());
+    write_design(&dir, &design, orig_json)?;
+    Ok(previous)
+}
+
+/// Undoes [`take_designer`], unless somebody else was made the designer meanwhile.
+pub(crate) fn restore_designer(
+    paths: &Paths,
+    id: &str,
+    run: &str,
+    previous: Option<String>,
+) -> Result<()> {
+    let _lock = DesignLock::wait_exclusive(paths, id)?;
+    let dir = existing_design_dir(paths, id)?;
+    let (mut design, orig_json) = read_design_file(&dir)?;
+    if design.designer.as_deref() != Some(run) {
+        return Ok(());
+    }
+    design.designer = previous;
+    write_design(&dir, &design, orig_json)
+}
+
+fn write_design(dir: &std::path::Path, design: &Design, orig_json: Vec<u8>) -> Result<()> {
+    commit_atomic_batch(&[PlannedWrite {
+        dest: dir.join(DESIGN_JSON),
+        new_bytes: serialize_design(design)?,
+        orig_bytes: Some(orig_json),
+    }])
+}
+
 /// Lists active designs, or all designs when `all` is true.
 pub fn list_designs(paths: &Paths, all: bool) -> Result<Vec<DesignSummary>> {
     if !ensure_designs_root(paths, false)? {

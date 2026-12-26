@@ -1,9 +1,12 @@
 use crate::accounts;
 use crate::brain;
+use crate::design::check::MAX_ARTBOARD_BYTES;
+use crate::design::store::read_regular_file_no_follow;
+use crate::design::{self, DesignShow};
 use crate::guard::{self, Caller, RunLock, RunTree, Tie};
 use crate::hc::{HcClient, HcRunSpec, is_not_found};
 use crate::paths::{Paths, validate_slug};
-use crate::worktree::{self, dirty_count, main_checkout, resolve_commit, rev_parse_path};
+use crate::worktree::{self, dirty_count, main_checkout, quote, resolve_commit, rev_parse_path};
 use anyhow::{Context, Result, bail};
 use clap::{Args, ValueEnum};
 use serde::{Deserialize, Serialize};
@@ -88,6 +91,23 @@ Delegating to `vesapa-galaxy` workers:
 - Close every child with `vesapa-galaxy close <child-slug>` before finishing and notifying your parent; open children, live terminals you started with `hc run`, and other git checkouts inside your worktree block your parent from closing your run. If a close is refused, follow the commands in its message. `close` keeps the `orq/<child-slug>` branches: leave them, and list them in your report so that Central can delete them.
 "#;
 
+pub(crate) const DEFAULT_DESIGNER_ROLE: &str = r#"You are a **designer**: you propose how a screen looks and works, and you change it until the user likes it. You do not write the code of the project, and you write only in your run folder.
+
+- First look at the project: its colors, fonts, spacing, components and words. A proposal has to look like part of it, unless the task asks for something new.
+- Propose 2 or 3 options that differ in the idea, not in the color. For each one, say in one line what is good and what it costs. If the task asks for one, make one.
+- Use real content: names, amounts and dates that could be true, long texts too, and the empty and error states when they matter.
+- Each proposal is one HTML file, `NN-name.html` (such as `01-compact.html`), complete in itself: styles inside, pictures as inline SVG or `data:`. No scripts, no `<link>`, nothing from the network: it would be refused, and it would not run.
+- `artboards.json`, next to them, lists each one in order: `[{"file": "01-compact.html", "title": "...", "width": 1280, "height": 800, "tradeoff": "what is good and what it costs"}]`. At most 6, each side from 200 to 4000. The folder holds only these files.
+- Make a capture of each one at its size, with the command of your first message, and look at it before you publish. Correct what is cut, crowded, misaligned or hard to read. Never judge it only from the code.
+- Publish with `design publish`. It is the only way: do not start a server, do not open a browser for the user.
+- **A change goes in the same file.** Get the current files with `design checkout`, edit the one that was asked for, publish. Never a copy with another name, never a new option unless Central opens one. If it is refused, read why: it says which file to edit.
+- Change what was asked and nothing else. If a request is not clear, or makes the design worse, say so to your parent before you do it.
+- Do not start other agents.
+- Stay open after you publish: the changes come to you.
+
+When you publish, tell your parent in one line what is there now. When Central says that it ended, write `report.md`: what was chosen, what the one who builds it has to know (sizes, states, behavior that a picture does not show), and learnings, 0 to 3.
+"#;
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum RuntimeKind {
@@ -118,6 +138,9 @@ pub enum RoleKind {
     Verifier,
     #[value(name = "sub-orchestrator")]
     SubOrchestrator,
+    /// Writes the proposals of a design; `--design` says which one.
+    #[value(name = "designer")]
+    Designer,
 }
 
 impl RoleKind {
@@ -126,10 +149,16 @@ impl RoleKind {
             Self::Worker => "worker",
             Self::Verifier => "verifier",
             Self::SubOrchestrator => "sub-orchestrator",
+            Self::Designer => "designer",
         }
     }
 
-    pub(crate) const ALL: [Self; 3] = [Self::Worker, Self::Verifier, Self::SubOrchestrator];
+    pub(crate) const ALL: [Self; 4] = [
+        Self::Worker,
+        Self::Verifier,
+        Self::SubOrchestrator,
+        Self::Designer,
+    ];
 
     /// The rules used when the brain has no `roles/<role>.md`.
     pub(crate) fn built_in_rules(&self) -> &'static str {
@@ -137,6 +166,7 @@ impl RoleKind {
             Self::Worker => DEFAULT_WORKER_ROLE,
             Self::Verifier => DEFAULT_VERIFIER_ROLE,
             Self::SubOrchestrator => DEFAULT_SUB_ORCHESTRATOR_ROLE,
+            Self::Designer => DEFAULT_DESIGNER_ROLE,
         }
     }
 
@@ -174,8 +204,9 @@ pub struct SpawnArgs {
     #[arg(long, value_enum)]
     pub runtime: Option<RuntimeKind>,
 
-    /// Role of the child (`worker`, `verifier` or `sub-orchestrator`) [default: `verifier` with
-    /// `--reviews`, else `[defaults].role` in config.toml]
+    /// Role of the child (`worker`, `verifier`, `sub-orchestrator` or `designer`) [default:
+    /// `verifier` with `--reviews`, `designer` with `--design`, else `[defaults].role` in
+    /// config.toml]
     #[arg(long, value_enum)]
     pub role: Option<RoleKind>,
 
@@ -203,6 +234,15 @@ pub struct SpawnArgs {
     /// Existing run slug in the same repository that this verifier will check
     #[arg(long)]
     pub reviews: Option<String>,
+
+    /// Active design of this repository's project that the child becomes the designer of (only
+    /// Central or the user)
+    #[arg(long)]
+    pub design: Option<String>,
+
+    /// Design whose chosen proposal the child has to build: its file is copied to the run folder
+    #[arg(long)]
+    pub builds: Option<String>,
 
     /// Override worktree directory path (default: <repo_root>/.orq/<slug>)
     #[arg(long)]
@@ -338,7 +378,14 @@ impl RotatedReport {
 }
 
 /// What `spawn` writes in the folder of a run besides the report.
-const SPAWN_FILES: [&str; 3] = ["prompt.md", "role.md", ".agents"];
+const SPAWN_FILES: [&str; 5] = ["prompt.md", "role.md", ".agents", BUILDS_FILE, BUILDS_COPY];
+
+/// Which proposal the run builds, and the copy of it that the run was given.
+const BUILDS_FILE: &str = "design.json";
+const BUILDS_COPY: &str = "design.html";
+
+/// How many working folders, `tmp/v1` onwards, a designer publishes from without being asked.
+const DESIGN_ROUNDS: u32 = 30;
 
 /// The `SPAWN_FILES` of a closed run of the same name, set aside while the new ones are written.
 struct StagedFiles {
@@ -418,6 +465,10 @@ struct RollbackGuard<'a> {
     terminal_may_be_running: bool,
     /// Why the worktree, branch and run folder must stay, and what to do about them.
     keep: Option<String>,
+    /// The design that got this run as its designer, and who it had before.
+    assigned: Option<(String, String, Option<String>)>,
+    /// Folders made inside a run folder that was already there.
+    made: Vec<PathBuf>,
     armed: bool,
 }
 
@@ -482,6 +533,15 @@ impl<'a> RollbackGuard<'a> {
             return None;
         }
         self.armed = false;
+
+        if let Some((id, run, previous)) = self.assigned.take()
+            && let Err(err) = design::restore_designer(self.paths, &id, &run, previous)
+        {
+            eprintln!("warning: design '{id}' still names '{run}' as its designer: {err:#}");
+        }
+        for folder in self.made.drain(..) {
+            let _ = fs::remove_dir_all(folder);
+        }
 
         if let Some(address) = self.launched.as_deref() {
             let _ = self.hc.kill(address);
@@ -560,6 +620,15 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
 
     // 2. A run may only spawn workers for its own task
     let caller = guard::resolve_caller(hc)?;
+    if let Caller::Run(run) = &caller
+        && run.role == RoleKind::SubOrchestrator.as_str()
+        && (args.design.is_some() || args.role == Some(RoleKind::Designer))
+    {
+        bail!(
+            "refusing to spawn: only Central or the user may start a designer; ask your parent for it (`--role worker` is what the leader '{}' can start)",
+            run.slug
+        );
+    }
     let task_file = match (&caller, args.task_file.as_deref()) {
         (Caller::Run(run), file) => {
             guard::check_run_may_spawn(run, args.role)?;
@@ -576,6 +645,8 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
     let role = resolve_role(
         args.role,
         args.reviews.as_deref(),
+        args.design.as_deref(),
+        args.builds.as_deref(),
         match &caller {
             Caller::Run(_) => RoleKind::Worker,
             Caller::User { .. } => defaults.role,
@@ -586,6 +657,9 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
     // rejected: a configured default account is simply irrelevant to `claude`.
     if runtime == RuntimeKind::Claude && args.account.is_some() {
         bail!("--account is only valid for --runtime agy (not claude)");
+    }
+    if let (Some(machine), Some(_)) = (args.on.as_deref(), args.design.as_ref()) {
+        bail!("a designer works on the designs of this machine: drop `--on {machine}`");
     }
     // The account settings of an `agy` child are on the machine that runs it
     if role == RoleKind::Verifier && runtime == RuntimeKind::Agy && args.on.is_some() {
@@ -609,6 +683,19 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
         Some(target_slug) => Some(resolve_reviewed_run(paths, &repo_ctx, &slug, target_slug)?),
         None => None,
     };
+
+    // What the run has to build: the chosen proposal, or what the reviewed run was given
+    let builds = match (args.builds.as_deref(), reviewed_run.as_ref()) {
+        (Some(id), _) => Some(chosen_proposal(paths, id)?),
+        (None, Some(target)) => reviewed_proposal(paths, &target.slug)?,
+        (None, None) => None,
+    };
+    if let (Some(machine), Some((built, _))) = (args.on.as_deref(), builds.as_ref()) {
+        bail!(
+            "the file of design '{}' is copied on this machine: drop `--on {machine}`",
+            built.id
+        );
+    }
 
     // Refuse local `claude` spawns in repositories Claude Code does not trust yet, before
     // mutating git, run directories, or starting anything via `hc`.
@@ -650,14 +737,15 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
         RuntimeKind::Claude => (None, Vec::new()),
     };
 
-    // Where the rules of an `agy` verifier go must be readable before anything is created
-    if role == RoleKind::Verifier
+    // Where the rules of an `agy` verifier or designer go must be readable before anything is
+    // created
+    if role.is_limited()
         && let Some(acct) = resolved_account.as_deref()
     {
         let home = accounts::account_home(paths, acct);
         let limits = Limits::new(&run_dir, &repo_ctx.repo_root, &[]);
         if agy_settings_for_child(&home, &slug, None, role, Some(&limits)).is_none() {
-            return Err(no_limits_error(&home));
+            return Err(no_limits_error(&home, role));
         }
     }
 
@@ -685,6 +773,24 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
     warn_old_templates(paths);
     brain::warn_old_projects(paths);
     let learnings = brain::learnings_for(paths, &repo_ctx.repo_root, &repo_ctx.repo_name)?;
+    // The project of a design is the name of its learnings file, or of the folder of its repository
+    let designing = match args.design.as_deref() {
+        Some(id) => {
+            let notes = learnings.as_ref().and_then(|l| l.path.file_stem());
+            let shown = design::active_design(paths, id)?;
+            let project = shown.design.project.as_str();
+            if project != repo_ctx.repo_name && notes.and_then(|n| n.to_str()) != Some(project) {
+                bail!(
+                    "design '{id}' is of project '{project}', and {} is '{}': give the repository of '{project}' to `--repo`, or create a design with `vesapa-galaxy design new <new-id> --project {} --brief <text>`",
+                    repo_ctx.repo_root.display(),
+                    repo_ctx.repo_name,
+                    repo_ctx.repo_name
+                );
+            }
+            Some(shown)
+        }
+        None => None,
+    };
     if let Some(found) = learnings.as_ref()
         && found.bytes > brain::LEARNINGS_LIMIT
     {
@@ -781,6 +887,8 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
         launched: None,
         terminal_may_be_running: false,
         keep: None,
+        assigned: None,
+        made: Vec::new(),
         armed: true,
     };
 
@@ -812,6 +920,43 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
                 commit_range,
             });
 
+    let mut design_section = String::new();
+    let build_copy = match &builds {
+        Some((built, bytes)) => {
+            let copy = run_dir.join(BUILDS_COPY);
+            let record = serde_json::to_vec_pretty(built).context("failed to serialize design");
+            record
+                .and_then(|record| write_file_atomic_0600(&run_dir.join(BUILDS_FILE), &record))
+                .and_then(|()| write_file_atomic_0600(&copy, bytes))
+                .map_err(|err| rollback.fail(err))?;
+            render_builds(
+                &mut design_section,
+                built,
+                &copy,
+                role == RoleKind::Verifier,
+            );
+            Some(copy)
+        }
+        None => None,
+    };
+    if let Some(shown) = &designing {
+        let id = shown.design.id.as_str();
+        let first = tmp_dir.join("v1");
+        for folder in [first.clone(), tmp_dir.join("shots")] {
+            if fs::symlink_metadata(&folder).is_err() {
+                rollback.made.push(folder);
+            }
+        }
+        design::checkout_design(paths, hc, id, &first)
+            .and_then(|_| ensure_private_dir(&tmp_dir.join("shots")))
+            .and_then(|()| design::take_designer(paths, id, &slug))
+            .map(|previous| {
+                rollback.assigned = Some((id.to_string(), slug.clone(), previous));
+            })
+            .map_err(|err| rollback.fail(err))?;
+        render_designer(&mut design_section, shown, &tmp_dir);
+    }
+
     let prompt_text = render_prompt(&PromptContext {
         slug: &slug,
         repo_name: &repo_ctx.repo_name,
@@ -824,18 +969,29 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
         learnings: learnings.as_deref(),
         parent_terminal: env_parent_terminal.as_deref(),
         review: review_ctx,
+        design: &design_section,
     });
 
     write_file_atomic_0600(&prompt_file, prompt_text.as_bytes())
         .map_err(|err| rollback.fail(err))?;
     let role_file =
         write_role_files(&run_dir, role, runtime, &rules).map_err(|err| rollback.fail(err))?;
-    let limits = reviewed_run.as_ref().map(|target| {
-        Limits::new(
-            &run_dir,
-            &repo_ctx.repo_root,
-            &[&canonical_worktree, &target.worktree],
-        )
+    let limits = role.is_limited().then(|| {
+        let mut worktrees: Vec<&Path> = vec![&canonical_worktree];
+        worktrees.extend(reviewed_run.as_ref().map(|target| target.worktree.as_path()));
+        let mut limits = Limits::new(&run_dir, &repo_ctx.repo_root, &worktrees);
+        limits.design = designing.as_ref().map(|shown| DesignRules {
+            id: shown.design.id.clone(),
+            tmp: tmp_dir.clone(),
+        });
+        limits
+    });
+    // A `claude` that is not limited still has to read the proposal, outside its worktree
+    let claude_settings = limits.as_ref().map(Limits::claude).or_else(|| {
+        build_copy.as_ref().map(|copy| {
+            json!({ "permissions": { "allow": [format!("Read(/{})", copy.display())] } })
+                .to_string()
+        })
     });
 
     // 8. Build child command argv and call hc.run_bg
@@ -855,14 +1011,15 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
     };
     if let (Some(acct), Some(_), None) = (resolved_account.as_deref(), &limits, &agy_settings) {
         // Again, in case the file changed since it was checked
-        return Err(rollback.fail(no_limits_error(&accounts::account_home(paths, acct))));
+        let home = accounts::account_home(paths, acct);
+        return Err(rollback.fail(no_limits_error(&home, role)));
     }
     let child_argv = build_child_argv(
         paths,
         &args,
         runtime,
         agy_settings.as_deref(),
-        limits.as_ref(),
+        claude_settings.as_deref(),
         role,
         &role_file,
         resolved_account.as_deref(),
@@ -1218,6 +1375,61 @@ fn resolve_reviewed_run(
     }
 
     Ok(reviewed)
+}
+
+/// The proposal a run builds, kept in its folder as `design.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Builds {
+    id: String,
+    file: String,
+    width: u32,
+    height: u32,
+}
+
+/// The chosen proposal of design `id`, and its file.
+fn chosen_proposal(paths: &Paths, id: &str) -> Result<(Builds, Vec<u8>)> {
+    let shown = design::existing_design(paths, id)?;
+    let chosen = shown.design.chosen.as_deref();
+    let Some(board) = shown
+        .design
+        .artboards
+        .iter()
+        .find(|a| Some(a.file.as_str()) == chosen)
+    else {
+        bail!(
+            "design '{id}' has no chosen proposal yet: the user chooses it, or run `vesapa-galaxy design choose {id} <file>` when they said which"
+        );
+    };
+    let bytes = read_regular_file_no_follow(
+        &shown.dir.join(&board.file),
+        "chosen proposal",
+        Some(MAX_ARTBOARD_BYTES),
+    )?;
+    let built = Builds {
+        id: shown.design.id.clone(),
+        file: board.file.clone(),
+        width: board.width,
+        height: board.height,
+    };
+    Ok((built, bytes))
+}
+
+/// What the run `slug` was given to build, if anything: the same file, even if the design changed.
+fn reviewed_proposal(paths: &Paths, slug: &str) -> Result<Option<(Builds, Vec<u8>)>> {
+    let dir = paths.run_dir(slug)?;
+    let record = dir.join(BUILDS_FILE);
+    if fs::symlink_metadata(&record).is_err() {
+        return Ok(None);
+    }
+    let raw = read_regular_file_no_follow(&record, "design of the reviewed run", None)?;
+    let built = serde_json::from_slice(&raw)
+        .with_context(|| format!("failed to parse {}", record.display()))?;
+    let bytes = read_regular_file_no_follow(
+        &dir.join(BUILDS_COPY),
+        "design that the reviewed run was given",
+        Some(MAX_ARTBOARD_BYTES),
+    )?;
+    Ok(Some((built, bytes)))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1882,20 +2094,47 @@ pub(crate) fn write_file_atomic_0600(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn no_limits_error(account_home: &Path) -> anyhow::Error {
+fn no_limits_error(account_home: &Path, role: RoleKind) -> anyhow::Error {
     anyhow::anyhow!(
-        "not starting the verifier: the rules that keep it from editing cannot be added to {}; repair that file, or use --runtime claude",
+        "not starting the {}: the rules that keep it from editing cannot be added to {}; repair that file, or use --runtime claude",
+        role.as_str(),
         accounts::settings_path(account_home).display()
     )
 }
 
-/// `--reviews` alone means verifier, and no other role goes with it. `default` is what the caller
-/// gets when it names neither.
+/// `--reviews` alone means verifier and `--design` alone designer, and no other role goes with
+/// them. `default` is what the caller gets when it names none of these.
 fn resolve_role(
     role: Option<RoleKind>,
     reviews: Option<&str>,
+    design: Option<&str>,
+    builds: Option<&str>,
     default: RoleKind,
 ) -> Result<RoleKind> {
+    if let Some(id) = design {
+        if let Some(run) = reviews {
+            bail!(
+                "--design starts a designer, which checks nobody's work: drop `--reviews {run}`, or drop `--design {id}`"
+            );
+        }
+        if let Some(built) = builds {
+            bail!(
+                "--design starts the designer and --builds the one who builds what it designed: drop `--builds {built}`, or drop `--design {id}`"
+            );
+        }
+        return match role {
+            None | Some(RoleKind::Designer) => Ok(RoleKind::Designer),
+            Some(other) => bail!(
+                "--design starts a designer: drop `--role {}` (or write `--role designer`), or drop `--design {id}`",
+                other.as_str()
+            ),
+        };
+    }
+    if let (Some(built), Some(run)) = (builds, reviews) {
+        bail!(
+            "a verifier gets the design of the run that it checks: drop `--builds {built}`, or drop `--reviews {run}`"
+        );
+    }
     match (role, reviews) {
         (None | Some(RoleKind::Verifier), Some(_)) => Ok(RoleKind::Verifier),
         (Some(other), Some(run)) => bail!(
@@ -1907,6 +2146,12 @@ fn resolve_role(
         }
         (None, None) if default == RoleKind::Verifier => bail!(
             "`[defaults].role` in config.toml is verifier, and a verifier needs the run that it checks: add `--reviews <run>`, or pass `--role worker`"
+        ),
+        (Some(RoleKind::Designer), None) => {
+            bail!("a designer needs its design: add `--design <id>`")
+        }
+        (None, None) if default == RoleKind::Designer => bail!(
+            "`[defaults].role` in config.toml is designer, and a designer needs its design: add `--design <id>`, or pass `--role worker`"
         ),
         (role, None) => Ok(role.unwrap_or(default)),
     }
@@ -1965,11 +2210,89 @@ fn write_role_files(
 
 const DENIED_GIT: &[&str] = &["commit", "push", "merge", "rebase", "cherry-pick"];
 
-/// What a verifier may write, and what it may not. It stops the editing tools and the plain git
-/// commands, not what a shell command writes.
+impl RoleKind {
+    /// A verifier and a designer may not edit the code.
+    fn is_limited(self) -> bool {
+        matches!(self, Self::Verifier | Self::Designer)
+    }
+}
+
+/// The commands of a designer that run without asking: those of its design, on its own folders.
+struct DesignRules {
+    id: String,
+    tmp: PathBuf,
+}
+
+impl DesignRules {
+    /// Exact commands: in a rule of Claude Code a `*` also matches further options, such as
+    /// `--hc-bin <program>`. So a capture, whose name and size vary, has no rule there.
+    fn claude(&self) -> Vec<String> {
+        let id = &self.id;
+        let mut commands = vec![
+            format!("vesapa-galaxy design show {id}"),
+            format!("vesapa-galaxy design show {id} --json"),
+        ];
+        for round in 1..=DESIGN_ROUNDS {
+            let folder = quote(&self.tmp.join(format!("v{round}")));
+            // A `*` in the path would be taken as a pattern
+            if folder.contains('*') {
+                break;
+            }
+            for verb in ["checkout", "publish"] {
+                commands.push(format!("vesapa-galaxy design {verb} {id} {folder}"));
+            }
+        }
+        commands.iter().map(|c| format!("Bash({c})")).collect()
+    }
+
+    fn agy(&self) -> Vec<String> {
+        let id = &self.id;
+        let rounds: Vec<String> = (1..=DESIGN_ROUNDS).map(|n| n.to_string()).collect();
+        let round = format!("v({})", rounds.join("|"));
+        let tmp = self.tmp.to_string_lossy();
+        // `quote` puts a path with odd characters between single quotes, as the message does
+        let quoted = quote(&self.tmp);
+        let folder = if quoted == tmp {
+            format!("{}/{round}", regex_literal(&tmp))
+        } else {
+            format!(
+                "'{}/{round}'",
+                regex_literal(quoted.trim_matches('\''))
+            )
+        };
+        let mut rules = vec![
+            format!("command(regex:^vesapa-galaxy design (checkout|publish) {id} {folder}$)"),
+            format!("command(regex:^vesapa-galaxy design show {id}( --json)?$)"),
+        ];
+        if quoted == tmp {
+            let tmp = regex_literal(&tmp);
+            let name = "[0-9]{2}-[a-z0-9][a-z0-9_-]{0,63}";
+            let side = "[1-9][0-9]{2,3}";
+            rules.push(format!(
+                r"command(regex:^chromium --headless --screenshot={tmp}/shots/{name}\.png --window-size={side},{side} file://{tmp}/{round}/{name}\.html$)"
+            ));
+        }
+        rules
+    }
+}
+
+fn regex_literal(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        if r"\.+*?()|[]{}^$".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// What a verifier or a designer may write, and what it may not. It stops the editing tools and the
+/// plain git commands, not what a shell command writes.
 struct Limits {
     run_dir: PathBuf,
     read_only: Vec<PathBuf>,
+    design: Option<DesignRules>,
 }
 
 impl Limits {
@@ -1983,6 +2306,7 @@ impl Limits {
         Self {
             run_dir: run_dir.to_path_buf(),
             read_only,
+            design: None,
         }
     }
 
@@ -1998,10 +2322,9 @@ impl Limits {
             r"command(regex:^git( +-C +[^ ]+)? +({})( .*)?$)",
             DENIED_GIT.join("|")
         ));
-        (
-            vec![format!("write_file({})", self.run_dir.display())],
-            deny,
-        )
+        let mut allow = vec![format!("write_file({})", self.run_dir.display())];
+        allow.extend(self.design.iter().flat_map(DesignRules::agy));
+        (allow, deny)
     }
 
     /// The `--settings` of Claude Code. In its rules an absolute path starts with `//`. The run
@@ -2016,9 +2339,11 @@ impl Limits {
             .map(edit)
             .chain(DENIED_GIT.iter().map(|name| format!("Bash(git {name}:*)")))
             .collect();
+        let mut allow = vec![edit(&self.run_dir), rule("Read", &self.run_dir)];
+        allow.extend(self.design.iter().flat_map(DesignRules::claude));
         json!({
             "permissions": {
-                "allow": [edit(&self.run_dir), rule("Read", &self.run_dir)],
+                "allow": allow,
                 "deny": deny
             }
         })
@@ -2044,6 +2369,93 @@ struct PromptContext<'a> {
     learnings: Option<&'a str>,
     parent_terminal: Option<&'a str>,
     review: Option<ReviewContext<'a>>,
+    /// What the run designs or builds, ready to be written; empty for the rest.
+    design: &'a str,
+}
+
+fn render_builds(out: &mut String, built: &Builds, copy: &Path, verifier: bool) {
+    let Builds {
+        id,
+        file,
+        width,
+        height,
+    } = built;
+    let _ = writeln!(out, "\n## The design to build\n");
+    let _ = writeln!(
+        out,
+        "- The user chose `{file}` of design `{id}`. Your copy: `{}`, {width}x{height} pixels.",
+        copy.display()
+    );
+    let _ = writeln!(
+        out,
+        "{}",
+        if verifier {
+            format!(
+                "- The result of the run that you review has to match it: compare a capture of the real thing, of the same size ({width}x{height}), with it."
+            )
+        } else {
+            "- The result has to match it.".to_string()
+        }
+    );
+}
+
+fn render_designer(out: &mut String, shown: &DesignShow, tmp: &Path) {
+    let d = &shown.design;
+    let id = &d.id;
+    let folder = |n: u32| quote(&tmp.join(format!("v{n}")));
+    let _ = writeln!(out, "\n## Your design\n");
+    let _ = writeln!(out, "- ID: `{id}` (project `{}`)", d.project);
+    let _ = writeln!(out, "- Brief: {}", d.brief.replace('\n', "\n  "));
+    let _ = writeln!(
+        out,
+        "- Your folder `{}` has what is published now, with its `artboards.json`.",
+        folder(1)
+    );
+    let _ = writeln!(
+        out,
+        "- Publish: `vesapa-galaxy design publish {id} {}`",
+        folder(1)
+    );
+    let _ = writeln!(
+        out,
+        "- Before a change, get the current files into a new folder: `vesapa-galaxy design checkout {id} {}`, then edit and publish that folder. Use v3 the next time, and so on up to v{DESIGN_ROUNDS}.",
+        folder(2)
+    );
+    let shots = tmp.join("shots");
+    let _ = writeln!(
+        out,
+        "- Capture: `chromium --headless --screenshot={}/NN-name.png --window-size=WIDTH,HEIGHT file://{}/NN-name.html` (the folder of the file that you edit).",
+        shots.display(),
+        folder(1)
+    );
+    let _ = writeln!(
+        out,
+        "- Run each of these as its own command, written as here, or it waits for approval."
+    );
+
+    let pending = design::pending_requests(shown);
+    if pending.is_empty() {
+        return;
+    }
+    let _ = writeln!(out, "\n## Requests of the user not done yet\n");
+    for request in pending {
+        let target = request.file.as_deref().unwrap_or("the design as a whole");
+        let point = match (request.x, request.y) {
+            (Some(x), Some(y)) => format!(", at {x:.1}% from the left and {y:.1}% from the top"),
+            _ => String::new(),
+        };
+        let open = match request.file.as_deref() {
+            Some(file) if !d.open_for_change.iter().any(|f| f == file) => {
+                " (not open for change yet: ask your parent)"
+            }
+            _ => "",
+        };
+        let _ = writeln!(
+            out,
+            "- {target}{point}{open}: {}",
+            request.text.replace('\n', "\n  ")
+        );
+    }
 }
 
 fn render_prompt(ctx: &PromptContext<'_>) -> String {
@@ -2104,6 +2516,7 @@ fn render_prompt(ctx: &PromptContext<'_>) -> String {
             }
         }
     }
+    out.push_str(ctx.design);
     let _ = writeln!(out);
     let _ = writeln!(out, "## Execution Environment & Paths");
     let _ = writeln!(out);
@@ -2265,7 +2678,7 @@ fn build_child_argv(
     args: &SpawnArgs,
     runtime: RuntimeKind,
     agy_settings: Option<&str>,
-    limits: Option<&Limits>,
+    claude_settings: Option<&str>,
     role: RoleKind,
     role_file: &Path,
     resolved_account: Option<&str>,
@@ -2327,9 +2740,9 @@ fn build_child_argv(
                 "--name".to_string(),
                 args.name.clone(),
             ];
-            if let Some(limits) = limits {
+            if let Some(settings) = claude_settings {
                 argv.push("--settings".to_string());
-                argv.push(limits.claude());
+                argv.push(settings.to_string());
             }
             argv.push("--append-system-prompt-file".to_string());
             argv.push(role_file.to_string_lossy().into_owned());
@@ -2853,6 +3266,7 @@ if (failures.length > 0) {
             learnings: None,
             parent_terminal,
             review: None,
+        design: "",
         };
 
         let with_parent = render_prompt(&base_ctx(Some("t74")));

@@ -142,7 +142,7 @@ fn test_brain_init_creates_expected_files_and_is_idempotent_without_force() {
         first_json["config_dir"].as_str().unwrap(),
         env.config_dir.to_str().unwrap()
     );
-    assert_eq!(first_json["created"].as_array().unwrap().len(), 5);
+    assert_eq!(first_json["created"].as_array().unwrap().len(), 6);
     assert_eq!(first_json["skipped"].as_array().unwrap().len(), 0);
 
     // Check 0700 directory permissions on config_dir, learnings/, roles/
@@ -171,6 +171,9 @@ fn test_brain_init_creates_expected_files_and_is_idempotent_without_force() {
         "terminal.peek",
         "learnings/<repo>.md",
         "/compact",
+        "## 7. Designs",
+        "--design <id>",
+        "--builds <id>",
     ] {
         assert!(
             orchestrator.contains(needle),
@@ -178,7 +181,7 @@ fn test_brain_init_creates_expected_files_and_is_idempotent_without_force() {
         );
     }
 
-    for role in ["worker", "verifier", "sub-orchestrator"] {
+    for role in ["worker", "verifier", "sub-orchestrator", "designer"] {
         let file = env.config_dir.join(format!("roles/{role}.md"));
         let text = fs::read_to_string(file).unwrap();
         assert!(text.contains(&format!("**{role}**")), "{text}");
@@ -196,7 +199,7 @@ fn test_brain_init_creates_expected_files_and_is_idempotent_without_force() {
     );
     let second_json: Value = serde_json::from_slice(&second.stdout).expect("parse second json");
     assert_eq!(second_json["created"].as_array().unwrap().len(), 0);
-    assert_eq!(second_json["skipped"].as_array().unwrap().len(), 5);
+    assert_eq!(second_json["skipped"].as_array().unwrap().len(), 6);
     assert_eq!(
         fs::read_to_string(env.config_dir.join("ORCHESTRATOR.md")).unwrap(),
         "# Custom Manual\n"
@@ -225,7 +228,7 @@ fn test_brain_init_force_overwrites_and_refuses_symlinks() {
         String::from_utf8_lossy(&forced.stderr)
     );
     let forced_json: Value = serde_json::from_slice(&forced.stdout).unwrap();
-    assert_eq!(forced_json["created"].as_array().unwrap().len(), 5);
+    assert_eq!(forced_json["created"].as_array().unwrap().len(), 6);
     assert_eq!(forced_json["skipped"].as_array().unwrap().len(), 0);
     assert!(
         fs::read_to_string(&orchestrator_path)

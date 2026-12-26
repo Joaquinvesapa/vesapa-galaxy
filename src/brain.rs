@@ -101,6 +101,15 @@ Every child is a live interactive terminal in `hc`. `herdr-app do` needs a `herd
 - Close finished children cleanly with `vesapa-galaxy close <slug>` (refuses dirty worktrees unless `--force` or `--keep-worktree`, prunes heavy `tmp/` files, stops `hc`, preserves branch `orq/<slug>`, and prints what its report proposes under "Learnings"; it copies nothing).
 - Only you write `learnings/<repo>.md`: add what is true, will be useful again and is not visible in the code, in one or two lines with its area and date, under `## How to run`, `## Traps` or `## Decisions of the user`.
 - Remove what stopped being true, and keep each file under 8 KB: every child of the project gets all of it.
+
+## 7. Designs
+
+- To design a screen, create it (`vesapa-galaxy design new <id> --project <P> --brief "<what>"`) and start its designer: `vesapa-galaxy spawn --name <slug> --repo <path> --design <id> --task "<what to propose>"`.
+- Then run `vesapa-galaxy design wait <id>` in the background: it ends with what the user answered. Run it again after each one.
+- For a change, first `vesapa-galaxy design change <id> <file>` (`--add` for a new option), then `vesapa-galaxy send <slug> "<the change>"` to the same designer. Never ask for a change in another file.
+- If the designer died or you restarted: `vesapa-galaxy design ls` shows the open designs and their designers, `vesapa-galaxy ls` which runs live. Start a new one with `spawn --design <id>` (it gets the requests not done) and `wait` again.
+- To build one, spawn with `--builds <id>`: it needs a chosen proposal, and the verifier of that run (`--reviews`) gets the same file.
+- Only the user ends a design: run `vesapa-galaxy design done <id>` when they say so (or `wait` prints `done`), then tell the designer to write its report and close it.
 "#;
 
 #[derive(Debug, Clone, Args)]
@@ -245,6 +254,7 @@ pub struct BrainStatus {
     pub has_worker_role: bool,
     pub has_verifier_role: bool,
     pub has_sub_orchestrator_role: bool,
+    pub has_designer_role: bool,
     pub projects: Vec<ProjectBrainStatus>,
     pub total_est_tokens: usize,
 }
@@ -488,6 +498,7 @@ pub fn brain_status(paths: &Paths) -> Result<BrainStatus> {
                 has_worker_role: false,
                 has_verifier_role: false,
                 has_sub_orchestrator_role: false,
+                has_designer_role: false,
                 projects: Vec::new(),
                 total_est_tokens: 0,
             });
@@ -516,6 +527,7 @@ pub fn brain_status(paths: &Paths) -> Result<BrainStatus> {
         has_worker_role,
         has_verifier_role,
         has_sub_orchestrator_role,
+        has_designer_role,
     ] = match fs::symlink_metadata(&roles_dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -530,14 +542,16 @@ pub fn brain_status(paths: &Paths) -> Result<BrainStatus> {
                     roles_dir.display()
                 );
             }
-            let [worker, verifier, leader] = RoleKind::ALL.map(|role| role_path(paths, role));
+            let [worker, verifier, leader, designer] =
+                RoleKind::ALL.map(|role| role_path(paths, role));
             [
                 check_regular_file_no_symlink(&worker)?,
                 check_regular_file_no_symlink(&verifier)?,
                 check_regular_file_no_symlink(&leader)?,
+                check_regular_file_no_symlink(&designer)?,
             ]
         }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => [false; 3],
+        Err(err) if err.kind() == io::ErrorKind::NotFound => [false; 4],
         Err(err) => {
             return Err(err).with_context(|| {
                 format!("failed to inspect roles directory {}", roles_dir.display())
@@ -559,6 +573,7 @@ pub fn brain_status(paths: &Paths) -> Result<BrainStatus> {
         has_worker_role,
         has_verifier_role,
         has_sub_orchestrator_role,
+        has_designer_role,
         projects,
         total_est_tokens,
     })
@@ -624,6 +639,7 @@ pub fn format_brain_status(status: &BrainStatus) -> String {
         ("roles/worker.md:", status.has_worker_role),
         ("roles/verifier.md:", status.has_verifier_role),
         ("roles/sub-orch...md:", status.has_sub_orchestrator_role),
+        ("roles/designer.md:", status.has_designer_role),
     ] {
         let _ = writeln!(out, "  {label:<26}{}", present_label(present));
     }

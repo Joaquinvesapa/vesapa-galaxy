@@ -242,6 +242,11 @@ case "$sub" in
       target="$arg"
     done
 
+    # A terminal that a test describes itself, such as the one of a leader
+    if [ -f "$state_dir/get-$target.json" ]; then
+      cat "$state_dir/get-$target.json"
+      exit 0
+    fi
     # The caller: a terminal of the user, not a run
     if [ "$target" = "t74" ]; then
       echo '{"address":"t74","agent":"claude-code","state":"live","status":{"app":"claude-code","msg":"","state":"working"},"turn":1,"labels":{}}'
@@ -5152,4 +5157,431 @@ fn test_spawn_says_the_old_projects_folder_is_not_read() {
         1,
         "{stderr}"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Designs: the designer, and the one who builds what was chosen
+
+const ARTBOARDS: &str = r#"[
+{"file":"01-compact.html","title":"Compact","width":800,"height":600,"tradeoff":"dense but small"},
+{"file":"02-roomy.html","title":"Roomy","width":1024,"height":768,"tradeoff":"clear but long"}
+]"#;
+
+/// Runs a command that has to work, and returns what it printed.
+fn ok(env: &SpawnTestEnv, args: &[&str]) -> String {
+    let out = env.run(args);
+    assert!(
+        out.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn design_json(env: &SpawnTestEnv, id: &str) -> Value {
+    let shown: Value = serde_json::from_str(&ok(env, &["design", "show", id, "--json"])).unwrap();
+    shown["design"].clone()
+}
+
+/// A design of the demo project with its two published proposals.
+fn published_design(env: &SpawnTestEnv, id: &str) {
+    ok(
+        env,
+        &[
+            "design",
+            "new",
+            id,
+            "--project",
+            "demo-repo",
+            "--brief",
+            "A login screen for Acme",
+        ],
+    );
+    let dir = env._root.path().join(format!("work-{id}"));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("artboards.json"), ARTBOARDS).unwrap();
+    for (file, body) in [("01-compact.html", "compact"), ("02-roomy.html", "roomy")] {
+        fs::write(dir.join(file), format!("<p>{body}</p>")).unwrap();
+    }
+    ok(env, &["design", "publish", id, dir.to_str().unwrap()]);
+}
+
+fn prompt_of(env: &SpawnTestEnv, name: &str) -> String {
+    fs::read_to_string(env.data_dir.join(format!("runs/{name}/prompt.md"))).unwrap()
+}
+
+#[test]
+fn test_design_alone_means_designer_and_the_first_message_has_what_it_needs() {
+    let env = SpawnTestEnv::new();
+    published_design(&env, "login-new");
+    // One request from before the last publish is done; the ones after it are not
+    ok(&env, &["design", "change", "login-new", "01-compact.html"]);
+    let store = env.config_dir.join("designs/login-new");
+    fs::write(
+        store.join("feedback.jsonl"),
+        concat!(
+            r#"{"n":1,"at":"2000-01-01T00:00:00Z","kind":"change","file":"01-compact.html","text":"OLD_AND_DONE"}"#,
+            "\n",
+            r#"{"n":2,"at":"2999-01-01T00:00:00Z","kind":"change","file":"02-roomy.html","text":"Bigger button\nand in green","x":12.5,"y":40.0}"#,
+            "\n",
+            r#"{"n":3,"at":"2999-01-01T00:00:00Z","kind":"change","file":null,"text":"Use the brand font"}"#,
+            "\n",
+            r#"{"n":4,"at":"2999-01-01T00:00:00Z","kind":"choose","file":"02-roomy.html","text":""}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+    // A configured role does not win over `--design`
+    fs::create_dir_all(&env.config_dir).unwrap();
+    fs::write(
+        env.config_dir.join("config.toml"),
+        "[defaults]\nrole = \"sub-orchestrator\"\n",
+    )
+    .unwrap();
+
+    let (meta, argv) = spawn_child(
+        &env,
+        "login-designer",
+        &["--runtime", "claude", "--design", "login-new"],
+    );
+    assert_eq!(meta["role"], "designer");
+    assert_eq!(
+        design_json(&env, "login-new")["designer"],
+        "login-designer"
+    );
+    assert!(argv.contains(&"role=designer".to_string()), "{argv:?}");
+
+    let tmp = env.data_dir.join("runs/login-designer/tmp");
+    assert_eq!(
+        fs::read_to_string(tmp.join("v1/02-roomy.html")).unwrap(),
+        "<p>roomy</p>"
+    );
+    assert!(tmp.join("v1/artboards.json").is_file());
+    assert!(tmp.join("shots").is_dir());
+
+    let prompt = prompt_of(&env, "login-designer");
+    let t = tmp.display();
+    for needle in [
+        "Do the small thing".to_string(),
+        "`login-new`".to_string(),
+        "A login screen for Acme".to_string(),
+        format!("`vesapa-galaxy design publish login-new {t}/v1`"),
+        format!("`vesapa-galaxy design checkout login-new {t}/v2`"),
+        "02-roomy.html".to_string(),
+        "12.5".to_string(),
+        "40.0".to_string(),
+        "Bigger button".to_string(),
+        "and in green".to_string(),
+        "Use the brand font".to_string(),
+    ] {
+        assert!(prompt.contains(&needle), "{needle}:\n{prompt}");
+    }
+    assert!(!prompt.contains("OLD_AND_DONE"), "{prompt}");
+    let rules = fs::read_to_string(env.data_dir.join("runs/login-designer/role.md")).unwrap();
+    assert!(rules.contains("You are a **designer**"), "{rules}");
+    assert!(ok(&env, &["brain", "init"]).contains("designer.md"));
+    assert_eq!(
+        fs::read_to_string(env.config_dir.join("roles/designer.md")).unwrap(),
+        rules
+    );
+    assert!(ok(&env, &["brain", "status"]).contains("roles/designer.md"));
+}
+
+#[test]
+fn test_design_refusals_say_what_to_write_and_change_nothing() {
+    let env = SpawnTestEnv::new();
+    published_design(&env, "login-new");
+    published_design(&env, "finished");
+    ok(&env, &["design", "done", "finished"]);
+    ok(
+        &env,
+        &[
+            "design",
+            "new",
+            "elsewhere",
+            "--project",
+            "atlas-api",
+            "--brief",
+            "Another project",
+        ],
+    );
+    spawn_child(&env, "impl", &["--runtime", "claude"]);
+    fs::write(
+        env.hc_state_dir.join("get-t50.json"),
+        r#"{"address":"t50","name":"lead","parent":null,"state":"live","status":null,"labels":{"galaxy":"1","slug":"lead","role":"sub-orchestrator"}}"#,
+    )
+    .unwrap();
+    let repo = env.repo_dir.to_string_lossy().into_owned();
+
+    let refused = |extra: &[&str], envs: &[(&str, &str)]| {
+        let mut args = vec![
+            "spawn",
+            "--name",
+            "no",
+            "--repo",
+            &repo,
+            "--runtime",
+            "claude",
+            "--task",
+            "Should fail",
+        ];
+        args.extend_from_slice(extra);
+        let out = env.run_with_env(&args, envs);
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(!out.status.success(), "{extra:?}");
+        assert!(!env.data_dir.join("runs/no").exists(), "{extra:?}");
+        assert!(!git_branch_exists(&env.repo_dir, "orq/no"), "{extra:?}");
+        assert_eq!(
+            design_json(&env, "login-new")["designer"],
+            Value::Null,
+            "{extra:?}"
+        );
+        err
+    };
+    let cases: &[(&[&str], &str)] = &[
+        (&["--role", "designer"], "--design <id>"),
+        (
+            &["--design", "login-new", "--role", "worker"],
+            "drop `--role worker`",
+        ),
+        (
+            &["--design", "login-new", "--reviews", "impl"],
+            "drop `--reviews impl`",
+        ),
+        (
+            &["--design", "login-new", "--builds", "login-new"],
+            "drop `--builds login-new`",
+        ),
+        (&["--design", "nowhere"], "vesapa-galaxy design new nowhere"),
+        (
+            &["--design", "finished"],
+            "vesapa-galaxy design open finished",
+        ),
+        (&["--design", "elsewhere"], "atlas-api"),
+        (&["--design", "login-new", "--on", "box"], "drop `--on box`"),
+    ];
+    for (extra, needle) in cases {
+        let err = refused(extra, &[]);
+        assert!(err.contains(needle), "{extra:?}: {err}");
+    }
+    let err = refused(&["--design", "login-new"], &[("HC_TERMINAL_ID", "t50")]);
+    assert!(err.contains("only Central or the user"), "{err}");
+
+    fs::create_dir_all(&env.config_dir).unwrap();
+    fs::write(
+        env.config_dir.join("config.toml"),
+        "[defaults]\nrole = \"designer\"\n",
+    )
+    .unwrap();
+    let err = refused(&[], &[]);
+    assert!(
+        err.contains("--design <id>") && err.contains("config.toml"),
+        "{err}"
+    );
+}
+
+#[test]
+fn test_a_designer_that_does_not_start_leaves_the_design_as_it_was() {
+    let env = SpawnTestEnv::new();
+    published_design(&env, "login-new");
+    ok(&env, &["design", "assign", "login-new", "earlier"]);
+    let was = design_json(&env, "login-new");
+    fs::write(env.hc_state_dir.join("fail-run"), "1").unwrap();
+    let repo = env.repo_dir.to_string_lossy().into_owned();
+    let out = env.run(&[
+        "spawn", "--name", "no", "--repo", &repo, "--runtime", "claude", "--task", "x", "--design",
+        "login-new",
+    ]);
+    assert!(!out.status.success());
+    assert!(!env.data_dir.join("runs/no").exists());
+    assert!(!git_branch_exists(&env.repo_dir, "orq/no"));
+    assert_eq!(design_json(&env, "login-new"), was);
+    // It did reach the launch: assigned there, then undone
+    assert!(env.hc_state_dir.join("run-args").exists());
+}
+
+#[test]
+fn test_a_claude_designer_edits_no_code_and_runs_only_its_design_commands_unasked() {
+    let env = SpawnTestEnv::new();
+    published_design(&env, "login-new");
+    let (meta, argv) = spawn_child(
+        &env,
+        "des",
+        &["--runtime", "claude", "--design", "login-new"],
+    );
+    let settings: Value = serde_json::from_str(value_after(&argv, "--settings").unwrap()).unwrap();
+    let list = |kind: &str| -> Vec<String> {
+        settings["permissions"][kind]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect()
+    };
+    let (allow, deny) = (list("allow"), list("deny"));
+    let run_dir = env.data_dir.join("runs/des");
+    let main = fs::canonicalize(&env.repo_dir).unwrap();
+    assert!(allow.contains(&format!("Edit(/{}/**)", run_dir.display())));
+    assert!(deny.contains(&format!("Edit(/{}/**)", main.display())), "{deny:?}");
+    assert!(deny.contains(&"Bash(git commit:*)".to_string()), "{deny:?}");
+    assert!(meta["worktree"].as_str().unwrap().starts_with(main.to_str().unwrap()));
+
+    let commands: Vec<&String> = allow.iter().filter(|r| r.starts_with("Bash(")).collect();
+    // No wildcard: it would also take `--hc-bin <program>`
+    assert!(commands.iter().all(|r| !r.contains('*')), "{commands:?}");
+    let t = run_dir.join("tmp");
+    let t = t.display();
+    for rule in [
+        "Bash(vesapa-galaxy design show login-new)".to_string(),
+        format!("Bash(vesapa-galaxy design publish login-new {t}/v1)"),
+        format!("Bash(vesapa-galaxy design checkout login-new {t}/v2)"),
+        format!("Bash(vesapa-galaxy design publish login-new {t}/v2)"),
+    ] {
+        assert!(allow.contains(&rule), "{rule}: {commands:?}");
+    }
+    assert!(!commands.iter().any(|r| r.contains("chromium")), "{commands:?}");
+}
+
+#[test]
+fn test_an_agy_designer_has_its_agent_its_limits_and_exact_rules() {
+    let env = SpawnTestEnv::new();
+    published_design(&env, "login-new");
+    let (_, argv) = spawn_child(
+        &env,
+        "des",
+        &[
+            "--runtime",
+            "agy",
+            "--account",
+            "default",
+            "--design",
+            "login-new",
+        ],
+    );
+    assert_eq!(value_after(&argv, "--agent"), Some("vesapa-galaxy-designer"));
+    let run_dir = env.data_dir.join("runs/des");
+    let agent = fs::read_to_string(run_dir.join(".agents/agents/vesapa-galaxy-designer.md")).unwrap();
+    assert!(agent.contains("read_file") && !agent.contains("invoke_subagent"), "{agent}");
+    let settings: Value = serde_json::from_str(value_after(&argv, "--settings").unwrap()).unwrap();
+    let permissions = &settings["permissions"];
+    let allow = permissions["allow"].as_array().unwrap();
+    let deny = permissions["deny"].as_array().unwrap();
+    let main = fs::canonicalize(&env.repo_dir).unwrap();
+    assert!(allow.contains(&Value::from(format!("write_file({})", run_dir.display()))));
+    assert!(deny.contains(&Value::from(format!("write_file({})", main.display()))));
+    for start in [
+        "command(regex:^vesapa-galaxy design (checkout|publish) login-new ",
+        "command(regex:^vesapa-galaxy design show login-new",
+        "command(regex:^chromium --headless --screenshot=",
+    ] {
+        assert!(
+            allow.iter().any(|r| {
+                let r = r.as_str().unwrap();
+                r.starts_with(start) && r.ends_with("$)")
+            }),
+            "{start}: {allow:?}"
+        );
+    }
+}
+
+#[test]
+fn test_builds_copies_the_chosen_proposal_for_the_builder_and_for_its_verifier() {
+    let env = SpawnTestEnv::new();
+    published_design(&env, "login-new");
+    ok(&env, &["design", "choose", "login-new", "02-roomy.html"]);
+    let claude = ["--runtime", "claude", "--builds", "login-new"];
+    for (name, role) in [("build", "worker"), ("lead", "sub-orchestrator")] {
+        let mut args = claude.to_vec();
+        args.extend(["--role", role]);
+        let (meta, argv) = spawn_child(&env, name, &args);
+        assert_eq!(meta["role"], role);
+        let copy = env.data_dir.join(format!("runs/{name}/design.html"));
+        assert_eq!(fs::read_to_string(&copy).unwrap(), "<p>roomy</p>");
+        assert_eq!(
+            fs::metadata(&copy).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let prompt = prompt_of(&env, name);
+        for needle in [copy.to_str().unwrap(), "1024x768", "has to match it"] {
+            assert!(prompt.contains(needle), "{needle}:\n{prompt}");
+        }
+        let settings: Value =
+            serde_json::from_str(value_after(&argv, "--settings").unwrap()).unwrap();
+        assert_eq!(
+            settings["permissions"],
+            serde_json::json!({"allow": [format!("Read(/{})", copy.display())]})
+        );
+    }
+
+    // The design moves on: the verifier gets what the run was given
+    ok(&env, &["design", "change", "login-new", "02-roomy.html"]);
+    let dir = env._root.path().join("work-login-new");
+    fs::write(dir.join("02-roomy.html"), "<p>later</p>").unwrap();
+    ok(&env, &["design", "publish", "login-new", dir.to_str().unwrap()]);
+
+    spawn_child(&env, "check", &["--runtime", "claude", "--reviews", "build"]);
+    let copy = env.data_dir.join("runs/check/design.html");
+    assert_eq!(fs::read_to_string(&copy).unwrap(), "<p>roomy</p>");
+    let prompt = prompt_of(&env, "check");
+    for needle in [
+        copy.to_str().unwrap(),
+        "1024x768",
+        "compare a capture of the real thing",
+    ] {
+        assert!(prompt.contains(needle), "{needle}:\n{prompt}");
+    }
+
+    // The name of a closed builder, used again without a design, keeps nothing of it
+    ok(&env, &["close", "build"]);
+    git_stdout(&env.repo_dir, &env.real_home, &["branch", "-D", "orq/build"]);
+    spawn_child(&env, "build", &["--runtime", "claude"]);
+    assert!(!env.data_dir.join("runs/build/design.html").exists());
+    assert!(!env.data_dir.join("runs/build/design.json").exists());
+}
+
+#[test]
+fn test_builds_refusals_say_what_to_write_and_change_nothing() {
+    let env = SpawnTestEnv::new();
+    published_design(&env, "login-new");
+    spawn_child(&env, "impl", &["--runtime", "claude"]);
+    let repo = env.repo_dir.to_string_lossy().into_owned();
+    let cases: &[(&[&str], &str)] = &[
+        (
+            &["--builds", "login-new"],
+            "vesapa-galaxy design choose login-new",
+        ),
+        (&["--builds", "nowhere"], "vesapa-galaxy design new nowhere"),
+        (
+            &["--builds", "login-new", "--reviews", "impl"],
+            "drop `--builds login-new`",
+        ),
+        (
+            &["--builds", "login-new", "--role", "verifier"],
+            "--reviews <run>",
+        ),
+        (
+            &["--builds", "login-new", "--on", "box"],
+            "drop `--on box`",
+        ),
+    ];
+    for (extra, needle) in cases {
+        let mut args = vec![
+            "spawn",
+            "--name",
+            "no",
+            "--repo",
+            &repo,
+            "--runtime",
+            "claude",
+            "--task",
+            "Should fail",
+        ];
+        args.extend_from_slice(extra);
+        let out = env.run(&args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{extra:?}");
+        assert!(err.contains(needle), "{extra:?}: {err}");
+        assert!(!env.data_dir.join("runs/no").exists(), "{extra:?}");
+        assert!(!git_branch_exists(&env.repo_dir, "orq/no"), "{extra:?}");
+    }
 }
