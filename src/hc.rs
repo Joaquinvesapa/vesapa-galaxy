@@ -1,8 +1,10 @@
 use anyhow::{Context, Result, anyhow, bail};
+use serde::de::{self, IgnoredAny, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::fmt;
 use std::io::{self, BufRead, BufReader, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::mpsc;
 use std::thread;
@@ -168,10 +170,189 @@ pub struct HcEventStatus {
     pub msg: Option<String>,
 }
 
+/// Parsed `vesapa-galaxy central --here` command from `foreground.argv`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CentralHereCmd<'a> {
+    pub config_dir: Option<&'a str>,
+}
+
+fn is_galaxy_program(bin: &str) -> bool {
+    !bin.ends_with('/')
+        && Path::new(bin).file_name().and_then(|n| n.to_str()) == Some("vesapa-galaxy")
+}
+
+/// Recognizes a `vesapa-galaxy central --here` invocation (with optional path prefix and
+/// options before or after `central`) and extracts any explicit `--config-dir`.
+pub(crate) fn parse_central_here_argv(argv: &[String]) -> Option<CentralHereCmd<'_>> {
+    let bin = argv.first()?;
+    if !is_galaxy_program(bin) {
+        return None;
+    }
+
+    let mut config_dir: Option<&str> = None;
+    let mut i = 1;
+    let mut saw_central = false;
+
+    while i < argv.len() {
+        let arg = argv[i].as_str();
+        if arg == "--" {
+            return None;
+        }
+        if arg == "--config-dir" {
+            let val = argv.get(i + 1)?;
+            config_dir = Some(val.as_str());
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--config-dir=") {
+            config_dir = Some(val);
+            i += 1;
+            continue;
+        }
+        if arg == "--data-dir" {
+            let _ = argv.get(i + 1)?;
+            i += 2;
+            continue;
+        }
+        if arg.starts_with("--data-dir=") {
+            i += 1;
+            continue;
+        }
+        if arg.starts_with('-') {
+            return None;
+        }
+        if arg != "central" {
+            return None;
+        }
+        saw_central = true;
+        i += 1;
+        break;
+    }
+
+    if !saw_central {
+        return None;
+    }
+
+    let mut has_here = false;
+    while i < argv.len() {
+        let arg = argv[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        if arg == "--here" {
+            has_here = true;
+            i += 1;
+            continue;
+        }
+        if arg == "--dry-run" {
+            return None;
+        }
+        if arg == "--config-dir" {
+            let val = argv.get(i + 1)?;
+            config_dir = Some(val.as_str());
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--config-dir=") {
+            config_dir = Some(val);
+            i += 1;
+            continue;
+        }
+        if matches!(
+            arg,
+            "--data-dir"
+                | "--model"
+                | "--effort"
+                | "--autocompact"
+                | "--name"
+                | "--space"
+                | "--resume"
+                | "--claude-bin"
+                | "--herdr-app-bin"
+        ) {
+            let _ = argv.get(i + 1)?;
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+
+    has_here.then_some(CentralHereCmd { config_dir })
+}
+
+/// Deserializes `foreground.argv` keeping only `vesapa-galaxy central --here` arguments.
+/// Any other command's arguments (such as agent prompts) are skipped without allocating strings.
+fn deserialize_central_here_argv<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct ArgvVisitor;
+
+    impl<'de> Visitor<'de> for ArgvVisitor {
+        type Value = Vec<String>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("null or a sequence of strings")
+        }
+
+        fn visit_unit<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+
+        fn visit_none<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+
+        fn visit_some<D: serde::Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> std::result::Result<Self::Value, D::Error> {
+            deserializer.deserialize_any(self)
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let Some(first) = seq.next_element::<String>()? else {
+                return Ok(Vec::new());
+            };
+            if !is_galaxy_program(&first) {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                return Ok(Vec::new());
+            }
+            let mut argv = vec![first];
+            while let Some(arg) = seq.next_element::<String>()? {
+                argv.push(arg);
+            }
+            if parse_central_here_argv(&argv).is_some() {
+                Ok(argv)
+            } else {
+                Ok(Vec::new())
+            }
+        }
+    }
+
+    deserializer.deserialize_option(ArgvVisitor)
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HcEventForeground {
+    #[serde(default)]
+    pub pid: Option<i64>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_central_here_argv")]
+    pub argv: Vec<String>,
+}
+
 /// Narrow projection of a terminal in an `hc events` snapshot.
 ///
-/// Intentionally omits `argv` and `foreground` (which contain full prompts and environment paths)
-/// so they are never deserialized or echoed in output or error messages.
+/// Intentionally omits `argv` and discards `foreground.argv` for anything other than
+/// `vesapa-galaxy central --here`, so full prompts are never retained or echoed in output or
+/// error messages.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HcEventTerminal {
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -190,6 +371,8 @@ pub struct HcEventTerminal {
     pub state: Option<String>,
     #[serde(default)]
     pub status: Option<HcEventStatus>,
+    #[serde(default)]
+    pub foreground: Option<HcEventForeground>,
     #[serde(default)]
     pub status_ms: Option<i64>,
     #[serde(default)]
@@ -881,5 +1064,97 @@ esac
             !std::path::Path::new(&format!("/proc/{pid}")).exists(),
             "hanging hc events process {pid} was left behind after timeout"
         );
+    }
+
+    #[test]
+    fn test_hc_events_foreground_keeps_only_central_here_argv() {
+        let hc = HcClient::new("hc".to_string());
+        let raw = br#"{"seq":1,"terminals":[
+            {"address":"t1","foreground":{"pid":11,"cwd":"/work/app","argv":["vesapa-galaxy","central","--here"]}},
+            {"address":"t2","foreground":{"pid":22,"cwd":"/work/app","argv":["agy","-i","SECRET_PROMPT"]}},
+            {"address":"t3","foreground":{"pid":33,"cwd":"/work/app","argv":["vesapa-galaxy","spawn","--prompt","SECRET_SPAWN"]}},
+            {"address":"t4","foreground":null}
+        ]}"#;
+        let terms = hc.parse_events_snapshot(raw).unwrap();
+        assert_eq!(
+            terms[0].foreground.as_ref().unwrap().argv,
+            vec!["vesapa-galaxy", "central", "--here"]
+        );
+        assert_eq!(terms[0].foreground.as_ref().unwrap().pid, Some(11));
+        assert!(terms[1].foreground.as_ref().unwrap().argv.is_empty());
+        assert!(terms[2].foreground.as_ref().unwrap().argv.is_empty());
+        assert_eq!(terms[3].foreground, None);
+    }
+
+    #[test]
+    fn test_parse_central_here_argv_handles_paths_options_and_non_matches() {
+        let s = |items: &[&str]| items.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+
+        assert_eq!(
+            parse_central_here_argv(&s(&["vesapa-galaxy", "central", "--here"])),
+            Some(CentralHereCmd { config_dir: None })
+        );
+        assert_eq!(
+            parse_central_here_argv(&s(&[
+                "/usr/local/bin/vesapa-galaxy",
+                "--config-dir",
+                "/brain/a",
+                "central",
+                "--name",
+                "Work",
+                "--here"
+            ])),
+            Some(CentralHereCmd {
+                config_dir: Some("/brain/a")
+            })
+        );
+        assert_eq!(
+            parse_central_here_argv(&s(&[
+                "./target/debug/vesapa-galaxy",
+                "central",
+                "--here",
+                "--config-dir=/brain/b"
+            ])),
+            Some(CentralHereCmd {
+                config_dir: Some("/brain/b")
+            })
+        );
+        assert_eq!(
+            parse_central_here_argv(&s(&[
+                "vesapa-galaxy",
+                "--data-dir",
+                "/tmp/d",
+                "central",
+                "--model",
+                "opus",
+                "--here"
+            ])),
+            Some(CentralHereCmd { config_dir: None })
+        );
+
+        for non_match in [
+            &["claude", "--model", "opus"][..],
+            &["/usr/bin/fish"],
+            &["vesapa-galaxy", "central"],
+            &["vesapa-galaxy", "central", "--here", "--dry-run"],
+            &["vesapa-galaxy", "central", "--name", "--here"],
+            &[
+                "vesapa-galaxy",
+                "--config-dir",
+                "central",
+                "spawn",
+                "--here",
+            ],
+            &["vesapa-galaxy", "central", "--", "--here"],
+            &["vesapa-galaxy", "central", "--here", "--config-dir"],
+            &["my-vesapa-galaxy", "central", "--here"],
+            &["vesapa-galaxy/", "central", "--here"],
+        ] {
+            assert_eq!(
+                parse_central_here_argv(&s(non_match)),
+                None,
+                "expected None for {non_match:?}"
+            );
+        }
     }
 }
