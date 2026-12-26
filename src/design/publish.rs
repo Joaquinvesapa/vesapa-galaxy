@@ -5,21 +5,83 @@ use crate::design::check::{
     validate_artboard_meta,
 };
 use crate::design::store::{
-    DESIGN_JSON, PREVIOUS_DIR, PlannedWrite, commit_atomic_batch, ensure_regular_or_missing,
-    existing_design_dir, inspect_dir_no_symlink, read_design_file, read_regular_file_no_follow,
-    serialize_design,
+    NewFile, Record, StoredArtboard, Version, commit, inspect_dir_no_symlink, load,
+    read_regular_file_no_follow, read_version,
 };
-use crate::design::{
-    ARTBOARDS_JSON, Artboard, ArtboardMeta, CheckoutResult, Design, PublishResult,
-};
-use crate::guard::{self, DesignLock};
+use crate::design::{ARTBOARDS_JSON, ArtboardMeta, CheckoutResult, Design, PublishResult};
+use crate::guard::{self, Caller, DesignLock};
 use crate::hc::HcClient;
 use crate::paths::{Paths, validate_design_id};
-use crate::spawn::{ensure_private_dir, utc_now_rfc3339};
+use crate::spawn::utc_now_rfc3339;
 use anyhow::{Context, Result, bail};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::path::Path;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Component, Path, PathBuf};
+
+/// Which folders of runs a work folder may be in: the rest of the brain and of the data folder is
+/// out of bounds.
+#[derive(Clone, Copy)]
+enum Runs<'a> {
+    None,
+    Of(&'a str),
+    Any,
+}
+
+/// The folder that `checkout` writes into or `publish` reads, without `.`, `..` or a slash at the
+/// end: reached through no link, and outside the brain and the data folder but for `runs`.
+fn work_dir(paths: &Paths, dir: &Path, runs: Runs, verb: &str) -> Result<PathBuf> {
+    let absolute = std::path::absolute(dir)
+        .with_context(|| format!("refusing to {verb} {:?}", dir.display()))?;
+    let mut at = PathBuf::new();
+    for part in absolute.components() {
+        if part == Component::ParentDir {
+            // What it leaves was looked at and is no link.
+            at.pop();
+            continue;
+        }
+        at.push(part);
+        match fs::symlink_metadata(&at) {
+            Ok(meta) if meta.file_type().is_symlink() => bail!(
+                "refusing to {verb} {}: {} is a symlink; give a folder reached through no link",
+                dir.display(),
+                at.display()
+            ),
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err).with_context(|| format!("failed to inspect {}", at.display()));
+            }
+        }
+    }
+
+    // `at` has no links: compare it with where these folders really are.
+    let real = |path: &Path| {
+        fs::canonicalize(path)
+            .or_else(|_| std::path::absolute(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let data = real(&paths.data_dir);
+    let all_runs = real(&paths.runs_dir());
+    let allowed = match runs {
+        Runs::None => false,
+        Runs::Of(slug) => at.starts_with(all_runs.join(slug)),
+        Runs::Any => at.starts_with(&all_runs) && at != all_runs,
+    };
+    for (root, what, excused) in [
+        (real(&paths.config_dir), "the brain", false),
+        (data, "the data folder", allowed),
+    ] {
+        if at.starts_with(&root) && !excused {
+            bail!(
+                "refusing to {verb} {}: it is inside {what} ({}); use a folder of your own",
+                dir.display(),
+                root.display()
+            );
+        }
+    }
+    Ok(at)
+}
 
 /// Copies the published artboards and `artboards.json` to an empty or new folder.
 pub fn checkout_design(
@@ -31,26 +93,47 @@ pub fn checkout_design(
     validate_design_id(id)?;
     let caller = guard::resolve_caller(hc)?;
     let _lock = DesignLock::wait_exclusive(paths, id)?;
-    let store_dir = existing_design_dir(paths, id)?;
-    let (design, _) = read_design_file(&store_dir)?;
-    guard::check_designer_or_central(&caller, "checkout", id, design.designer.as_deref())?;
+    let (store_dir, record) = load(paths, id)?;
+    guard::check_designer_or_central(&caller, "checkout", id, record.designer.as_deref())?;
+    let runs = match &caller {
+        Caller::Run(run) => Runs::Of(&run.slug),
+        Caller::User { .. } => Runs::None,
+    };
+    copy_out(paths, &store_dir, &record, target_dir, runs)
+}
 
-    // Check target folder: must not be a symlink, and if it exists must be an empty directory.
-    match fs::symlink_metadata(target_dir) {
+/// [`checkout_design`] into the folder of the run `run`, which whoever spawns it prepares. The
+/// caller has already checked that it may.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn checkout_into_run(
+    paths: &Paths,
+    id: &str,
+    run: &str,
+    target_dir: &Path,
+) -> Result<CheckoutResult> {
+    crate::paths::validate_slug(run)?;
+    let _lock = DesignLock::wait_exclusive(paths, id)?;
+    let (store_dir, record) = load(paths, id)?;
+    copy_out(paths, &store_dir, &record, target_dir, Runs::Of(run))
+}
+
+fn copy_out(
+    paths: &Paths,
+    store_dir: &Path,
+    record: &Record,
+    target_dir: &Path,
+    runs: Runs,
+) -> Result<CheckoutResult> {
+    let target = work_dir(paths, target_dir, runs, "checkout into")?;
+    match fs::symlink_metadata(&target) {
         Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                bail!(
-                    "refusing to checkout into symlinked directory: {}",
-                    target_dir.display()
-                );
-            }
             if !meta.is_dir() {
                 bail!(
                     "checkout destination exists and is not a directory: {}",
                     target_dir.display()
                 );
             }
-            if fs::read_dir(target_dir)
+            if fs::read_dir(&target)
                 .with_context(|| format!("failed to inspect {}", target_dir.display()))?
                 .next()
                 .is_some()
@@ -61,8 +144,8 @@ pub fn checkout_design(
                 );
             }
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            fs::create_dir_all(target_dir).with_context(|| {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir_all(&target).with_context(|| {
                 format!(
                     "failed to create checkout directory {}",
                     target_dir.display()
@@ -80,45 +163,37 @@ pub fn checkout_design(
     }
 
     // Read all artboards from store first (verifying none is a symlink)
-    let mut files_to_copy = Vec::with_capacity(design.artboards.len());
-    let mut metas = Vec::with_capacity(design.artboards.len());
-    for ab in &design.artboards {
-        validate_artboard_filename(&ab.file)?;
-        let bytes = read_regular_file_no_follow(
-            &store_dir.join(&ab.file),
-            "published artboard",
-            Some(MAX_ARTBOARD_BYTES),
-        )?;
-        files_to_copy.push((ab.file.clone(), bytes));
+    let mut files_to_copy = Vec::with_capacity(record.artboards.len());
+    let mut metas = Vec::with_capacity(record.artboards.len());
+    for ab in &record.artboards {
+        let bytes = read_version(store_dir, &ab.file, ab.current.version)?;
+        files_to_copy.push((ab.file.as_str(), bytes));
         metas.push(ArtboardMeta {
             file: ab.file.clone(),
-            title: ab.title.clone(),
-            width: ab.width,
-            height: ab.height,
-            tradeoff: ab.tradeoff.clone(),
+            title: ab.current.title.clone(),
+            width: ab.current.width,
+            height: ab.current.height,
+            tradeoff: ab.current.tradeoff.clone(),
         });
     }
 
-    for (name, bytes) in &files_to_copy {
-        fs::write(target_dir.join(name), bytes).with_context(|| {
-            format!(
-                "failed to write artboard {}",
-                target_dir.join(name).display()
-            )
-        })?;
-    }
     let mut meta_bytes =
         serde_json::to_vec_pretty(&metas).context("failed to serialize artboards.json")?;
     meta_bytes.push(b'\n');
-    fs::write(target_dir.join(ARTBOARDS_JSON), &meta_bytes).with_context(|| {
-        format!(
-            "failed to write {}",
-            target_dir.join(ARTBOARDS_JSON).display()
-        )
-    })?;
+    files_to_copy.push((ARTBOARDS_JSON, meta_bytes));
+
+    for (name, bytes) in &files_to_copy {
+        let path = target.join(name);
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .and_then(|mut file| file.write_all(bytes))
+            .with_context(|| format!("failed to write {}", path.display()))?;
+    }
 
     Ok(CheckoutResult {
-        id: design.id,
+        id: record.id.clone(),
         dir: target_dir.to_path_buf(),
         artboards: metas.len(),
     })
@@ -134,8 +209,7 @@ pub fn publish_design(
     validate_design_id(id)?;
     let caller = guard::resolve_caller(hc)?;
     let _lock = DesignLock::wait_exclusive(paths, id)?;
-    let store_dir = existing_design_dir(paths, id)?;
-    let (mut design, orig_json) = read_design_file(&store_dir)?;
+    let (store_dir, mut design) = load(paths, id)?;
 
     if !design.active {
         bail!(
@@ -144,7 +218,13 @@ pub fn publish_design(
     }
     guard::check_designer_or_central(&caller, "publish", id, design.designer.as_deref())?;
 
-    // Check 4a: inspect source directory and all its entries
+    // Check 4a: inspect source directory and all its entries. Central may publish what a run
+    // left in its folder.
+    let runs = match &caller {
+        Caller::Run(run) => Runs::Of(&run.slug),
+        Caller::User { .. } => Runs::Any,
+    };
+    let src_dir = &work_dir(paths, src_dir, runs, "publish from")?;
     if !inspect_dir_no_symlink(src_dir, "publish folder")? {
         bail!("publish folder does not exist: {}", src_dir.display());
     }
@@ -251,7 +331,7 @@ pub fn publish_design(
     }
 
     // Check 2 (edit-in-place) after the first publish
-    let existing_by_file: BTreeMap<String, &Artboard> = design
+    let existing_by_file: BTreeMap<String, &StoredArtboard> = design
         .artboards
         .iter()
         .map(|ab| (ab.file.clone(), ab))
@@ -335,7 +415,7 @@ pub fn publish_design(
     let mut added = Vec::new();
     let mut changed = Vec::new();
     let mut unchanged = Vec::new();
-    let mut planned_writes: Vec<PlannedWrite> = Vec::new();
+    let mut new_files = Vec::new();
     let mut next_artboards = Vec::with_capacity(incoming_metas.len());
 
     let is_first_publish = design.artboards.is_empty();
@@ -358,77 +438,67 @@ pub fn publish_design(
 
     for m in &incoming_metas {
         let new_bytes = incoming_bytes.get(&m.file).unwrap();
-        if let Some(old_ab) = existing_by_file.get(&m.file) {
-            let store_file = store_dir.join(&m.file);
-            let old_bytes = read_regular_file_no_follow(
-                &store_file,
-                "stored artboard",
-                Some(MAX_ARTBOARD_BYTES),
-            )?;
-            let meta_changed = old_ab.title != m.title
-                || old_ab.width != m.width
-                || old_ab.height != m.height
-                || old_ab.tradeoff != m.tradeoff;
+        let next = |version| Version {
+            version,
+            title: m.title.clone(),
+            width: m.width,
+            height: m.height,
+            tradeoff: m.tradeoff.clone(),
+            changed_at: now.clone(),
+        };
+        let artboard = if let Some(old_ab) = existing_by_file.get(&m.file) {
+            let old = &old_ab.current;
+            let old_bytes = read_version(&store_dir, &m.file, old.version)?;
+            let meta_changed = old.title != m.title
+                || old.width != m.width
+                || old.height != m.height
+                || old.tradeoff != m.tradeoff;
             let content_changed = old_bytes.as_slice() != new_bytes.as_slice();
 
-            if meta_changed || content_changed {
-                if !open_set.contains(m.file.as_str()) {
-                    let hint = if design.open_for_change.is_empty() {
-                        format!(
-                            "Revert '{}' to the published version or ask Central to run `vesapa-galaxy design change {id} {}`",
-                            m.file, m.file
-                        )
-                    } else {
-                        format!(
-                            "Only {} is open for change; revert '{}' or ask Central to run `vesapa-galaxy design change {id} {}`",
-                            design.open_for_change.join(", "),
-                            m.file,
-                            m.file
-                        )
-                    };
-                    bail!(
-                        "refusing to publish design '{id}': artboard '{}' differs from the published version and is not open for change. {hint}",
-                        m.file
-                    );
-                }
-                changed.push(m.file.clone());
-                planned_writes.push(PlannedWrite {
-                    dest: store_file,
-                    new_bytes: new_bytes.clone(),
-                    orig_bytes: Some(old_bytes),
-                });
-                next_artboards.push(Artboard {
-                    file: m.file.clone(),
-                    title: m.title.clone(),
-                    width: m.width,
-                    height: m.height,
-                    tradeoff: m.tradeoff.clone(),
-                    version: old_ab.version + 1,
-                    changed_at: now.clone(),
-                });
-            } else {
+            if !meta_changed && !content_changed {
                 unchanged.push(m.file.clone());
                 next_artboards.push((*old_ab).clone());
+                continue;
+            }
+            if !open_set.contains(m.file.as_str()) {
+                let hint = if design.open_for_change.is_empty() {
+                    format!(
+                        "Revert '{}' to the published version or ask Central to run `vesapa-galaxy design change {id} {}`",
+                        m.file, m.file
+                    )
+                } else {
+                    format!(
+                        "Only {} is open for change; revert '{}' or ask Central to run `vesapa-galaxy design change {id} {}`",
+                        design.open_for_change.join(", "),
+                        m.file,
+                        m.file
+                    )
+                };
+                bail!(
+                    "refusing to publish design '{id}': artboard '{}' differs from the published version and is not open for change. {hint}",
+                    m.file
+                );
+            }
+            changed.push(m.file.clone());
+            StoredArtboard {
+                file: m.file.clone(),
+                current: next(old.version + 1),
+                previous: old_ab.previous.clone(),
             }
         } else {
-            let store_file = store_dir.join(&m.file);
-            ensure_regular_or_missing(&store_file, "stored artboard")?;
             added.push(m.file.clone());
-            planned_writes.push(PlannedWrite {
-                dest: store_file,
-                new_bytes: new_bytes.clone(),
-                orig_bytes: None,
-            });
-            next_artboards.push(Artboard {
+            StoredArtboard {
                 file: m.file.clone(),
-                title: m.title.clone(),
-                width: m.width,
-                height: m.height,
-                tradeoff: m.tradeoff.clone(),
-                version: 1,
-                changed_at: now.clone(),
-            });
-        }
+                current: next(1),
+                previous: None,
+            }
+        };
+        new_files.push(NewFile {
+            file: m.file.clone(),
+            version: artboard.current.version,
+            bytes: new_bytes.clone(),
+        });
+        next_artboards.push(artboard);
     }
 
     if added.is_empty() && changed.is_empty() {
@@ -446,9 +516,8 @@ pub fn publish_design(
     design
         .open_for_change
         .retain(|f| !changed_set.contains(f.as_str()));
-    if !added.is_empty() && !is_first_publish {
-        design.allow_add = false;
-    }
+    // `--add` was for this publish, whether it added one or not.
+    design.allow_add = false;
     let chosen_cleared = match design.chosen.as_deref() {
         Some(chosen) if changed_set.contains(chosen) => {
             design.chosen = None;
@@ -457,14 +526,7 @@ pub fn publish_design(
         _ => false,
     };
 
-    // Always write design.json LAST in the atomic batch
-    planned_writes.push(PlannedWrite {
-        dest: store_dir.join(DESIGN_JSON),
-        new_bytes: serialize_design(&design)?,
-        orig_bytes: Some(orig_json),
-    });
-
-    commit_atomic_batch(&planned_writes)?;
+    commit(&store_dir, &design, &new_files)?;
 
     Ok(PublishResult {
         id: design.id,
@@ -475,8 +537,9 @@ pub fn publish_design(
     })
 }
 
-/// Opens specified artboards for one change (saving their current files in `.previous/`),
-/// and optionally allows adding one new artboard on the next publish (`--add`).
+/// Opens specified artboards for one change (keeping their current version as the previous one),
+/// and optionally allows adding one new artboard on the next publish that changes something
+/// (`--add`).
 pub fn change_design(
     paths: &Paths,
     hc: &HcClient,
@@ -494,8 +557,7 @@ pub fn change_design(
     }
 
     let _lock = DesignLock::wait_exclusive(paths, id)?;
-    let store_dir = existing_design_dir(paths, id)?;
-    let (mut design, orig_json) = read_design_file(&store_dir)?;
+    let (store_dir, mut design) = load(paths, id)?;
 
     if !design.active {
         bail!("design '{id}' is not active; run `vesapa-galaxy design open {id}` first");
@@ -524,36 +586,14 @@ pub fn change_design(
         }
     }
 
-    let mut writes = Vec::new();
-    if !unique_files.is_empty() {
-        let prev_dir = store_dir.join(PREVIOUS_DIR);
-        let _ = inspect_dir_no_symlink(&prev_dir, "previous versions directory")?;
-        ensure_private_dir(&prev_dir)?;
-
-        for f in &unique_files {
-            let current_bytes = read_regular_file_no_follow(
-                &store_dir.join(f),
-                "published artboard",
-                Some(MAX_ARTBOARD_BYTES),
-            )?;
-            let prev_file = prev_dir.join(f);
-            let orig_prev = if ensure_regular_or_missing(&prev_file, "previous artboard")? {
-                Some(read_regular_file_no_follow(
-                    &prev_file,
-                    "previous artboard",
-                    Some(MAX_ARTBOARD_BYTES),
-                )?)
-            } else {
-                None
-            };
-            writes.push(PlannedWrite {
-                dest: prev_file,
-                new_bytes: current_bytes,
-                orig_bytes: orig_prev,
-            });
-            if !design.open_for_change.contains(f) {
-                design.open_for_change.push(f.clone());
-            }
+    for ab in &mut design.artboards {
+        if unique_files.contains(&ab.file) {
+            ab.previous = Some(ab.current.clone());
+        }
+    }
+    for f in unique_files {
+        if !design.open_for_change.contains(&f) {
+            design.open_for_change.push(f);
         }
     }
 
@@ -561,73 +601,54 @@ pub fn change_design(
         design.allow_add = true;
     }
 
-    writes.push(PlannedWrite {
-        dest: store_dir.join(DESIGN_JSON),
-        new_bytes: serialize_design(&design)?,
-        orig_bytes: Some(orig_json),
-    });
-    commit_atomic_batch(&writes)?;
-    Ok(design)
+    commit(&store_dir, &design, &[])?;
+    Ok(design.design())
 }
 
-/// Swaps `file` in the store with its previous version in `.previous/<file>`.
+/// Swaps `file` with its previous version: its content, title, size and trade-off.
 pub fn undo_design(paths: &Paths, hc: &HcClient, id: &str, file: &str) -> Result<Design> {
     guard::require_central(hc, "undo an artboard change")?;
     validate_design_id(id)?;
     validate_artboard_filename(file)?;
 
     let _lock = DesignLock::wait_exclusive(paths, id)?;
-    let store_dir = existing_design_dir(paths, id)?;
-    let (mut design, orig_json) = read_design_file(&store_dir)?;
+    let (store_dir, mut design) = load(paths, id)?;
 
     if !design.active {
         bail!("design '{id}' is not active; run `vesapa-galaxy design open {id}` first");
     }
-    let Some(ab_idx) = design.artboards.iter().position(|a| a.file == file) else {
+    let restored = apply_undo(&store_dir, &mut design, file)?;
+    commit(&store_dir, &design, &[restored])?;
+
+    Ok(design.design())
+}
+
+/// Swaps `file` with its previous version in `design` and returns the artboard file that the
+/// caller commits with it. The version goes up: what comes back is written as a new one.
+pub(crate) fn apply_undo(store_dir: &Path, design: &mut Record, file: &str) -> Result<NewFile> {
+    let id = design.id.clone();
+    let Some(ab) = design.artboards.iter_mut().find(|a| a.file == file) else {
         bail!("artboard '{file}' is not part of design '{id}'");
     };
-
-    let prev_dir = store_dir.join(PREVIOUS_DIR);
-    if !inspect_dir_no_symlink(&prev_dir, "previous versions directory")? {
+    let Some(previous) = ab.previous.take() else {
         bail!("no previous version for '{file}' in design '{id}'");
-    }
-    let prev_path = prev_dir.join(file);
-    if !ensure_regular_or_missing(&prev_path, "previous artboard")? {
-        bail!("no previous version for '{file}' in design '{id}'");
-    }
+    };
+    let bytes = read_version(store_dir, file, previous.version)?;
 
-    let current_path = store_dir.join(file);
-    let current_bytes = read_regular_file_no_follow(
-        &current_path,
-        "published artboard",
-        Some(MAX_ARTBOARD_BYTES),
-    )?;
-    let prev_bytes =
-        read_regular_file_no_follow(&prev_path, "previous artboard", Some(MAX_ARTBOARD_BYTES))?;
-
-    design.artboards[ab_idx].version += 1;
-    design.artboards[ab_idx].changed_at = utc_now_rfc3339();
+    let version = ab.current.version + 1;
+    let restored = Version {
+        version,
+        changed_at: utc_now_rfc3339(),
+        ..previous
+    };
+    ab.previous = Some(std::mem::replace(&mut ab.current, restored));
     if design.chosen.as_deref() == Some(file) {
         design.chosen = None;
     }
 
-    commit_atomic_batch(&[
-        PlannedWrite {
-            dest: current_path,
-            new_bytes: prev_bytes.clone(),
-            orig_bytes: Some(current_bytes.clone()),
-        },
-        PlannedWrite {
-            dest: prev_path,
-            new_bytes: current_bytes,
-            orig_bytes: Some(prev_bytes),
-        },
-        PlannedWrite {
-            dest: store_dir.join(DESIGN_JSON),
-            new_bytes: serialize_design(&design)?,
-            orig_bytes: Some(orig_json),
-        },
-    ])?;
-
-    Ok(design)
+    Ok(NewFile {
+        file: file.to_string(),
+        version,
+        bytes,
+    })
 }

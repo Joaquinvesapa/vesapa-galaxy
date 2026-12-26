@@ -8,7 +8,10 @@ use std::process::{Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
-use vesapa_galaxy::design::{FeedbackKind, FeedbackPoint, record_feedback};
+use vesapa_galaxy::design::{
+    ActionError, FeedbackEntry, FeedbackKind, FeedbackPoint, UserAction, Which, read_artboard,
+    read_chosen, record_feedback, show_design, user_action,
+};
 use vesapa_galaxy::paths::Paths;
 
 /// Minimal stub `hc` answering `hc get <id>` from `$STUB_DIR/terms/<id>.json`.
@@ -226,6 +229,11 @@ fn sample_three(dir: &Path) {
     );
 }
 
+fn stored(env: &TestEnv, id: &str, file: &str, which: Which) -> String {
+    let (bytes, _) = read_artboard(&env.paths(), id, file, which).unwrap();
+    String::from_utf8(bytes).unwrap()
+}
+
 #[test]
 fn test_full_lifecycle_all_commands_and_permissions() {
     let env = TestEnv::new();
@@ -312,7 +320,7 @@ fn test_full_lifecycle_all_commands_and_permissions() {
     .unwrap();
     assert_eq!(pub1["added"].as_array().unwrap().len(), 3);
     assert_eq!(
-        fs::metadata(store_dir.join("01-split.html"))
+        fs::metadata(store_dir.join("artboards/01-split.1.html"))
             .unwrap()
             .permissions()
             .mode()
@@ -380,11 +388,14 @@ fn test_full_lifecycle_all_commands_and_permissions() {
     assert_eq!(shown_after_wait["design"]["seen"], 1);
     assert_eq!(shown_after_wait["waiting"], 0);
 
-    // change second artboard -> snapshots .previous/, opens for change
+    // change second artboard -> keeps it as the previous version, opens for change
     env.run_ok(&["design", "change", "login-new", "02-compact.html"]);
-    assert!(store_dir.join(".previous/02-compact.html").is_file());
+    let opened: Value =
+        serde_json::from_str(&env.run_ok(&["design", "show", "login-new", "--json"])).unwrap();
+    assert_eq!(opened["design"]["artboards"][1]["has_previous"], true);
+    assert_eq!(opened["design"]["artboards"][0]["has_previous"], false);
     assert_eq!(
-        fs::metadata(store_dir.join(".previous"))
+        fs::metadata(store_dir.join("artboards"))
             .unwrap()
             .permissions()
             .mode()
@@ -418,22 +429,10 @@ fn test_full_lifecycle_all_commands_and_permissions() {
 
     // undo swaps back to v1, and second undo swaps back to v2
     env.run_ok(&["design", "undo", "login-new", "02-compact.html"]);
-    assert!(
-        fs::read_to_string(store_dir.join("02-compact.html"))
-            .unwrap()
-            .contains("Compact v1")
-    );
-    assert!(
-        fs::read_to_string(store_dir.join(".previous/02-compact.html"))
-            .unwrap()
-            .contains("Compact v2")
-    );
+    assert!(stored(&env, "login-new", "02-compact.html", Which::Current).contains("Compact v1"));
+    assert!(stored(&env, "login-new", "02-compact.html", Which::Previous).contains("Compact v2"));
     env.run_ok(&["design", "undo", "login-new", "02-compact.html"]);
-    assert!(
-        fs::read_to_string(store_dir.join("02-compact.html"))
-            .unwrap()
-            .contains("Compact v2")
-    );
+    assert!(stored(&env, "login-new", "02-compact.html", Which::Current).contains("Compact v2"));
 
     // choose --none clears chosen and records unchoose
     env.run_ok(&["design", "choose", "login-new", "01-split.html"]);
@@ -483,7 +482,7 @@ fn test_full_lifecycle_all_commands_and_permissions() {
         serde_json::from_str(&env.run_ok(&["design", "ls", "--all", "--json"])).unwrap();
     assert_eq!(ls_all.as_array().unwrap().len(), 1);
     assert_eq!(ls_all[0]["active"], false);
-    assert!(store_dir.join("01-split.html").is_file());
+    assert!(store_dir.join("artboards/01-split.1.html").is_file());
 
     let dup_ended = env.run_err(&[
         "design",
@@ -1094,8 +1093,9 @@ fn test_symlinks_and_path_traversal_refused() {
 
     // Symlink in the store: artboard replaced by symlink
     let moved_ab = env.root.path().join("moved-01.html");
-    fs::rename(store_dir.join("01-split.html"), &moved_ab).unwrap();
-    symlink(&moved_ab, store_dir.join("01-split.html")).unwrap();
+    let listed = store_dir.join("artboards/01-split.1.html");
+    fs::rename(&listed, &moved_ab).unwrap();
+    symlink(&moved_ab, &listed).unwrap();
     let err_store_ab = env.run_err(&[
         "design",
         "publish",
@@ -1106,18 +1106,22 @@ fn test_symlinks_and_path_traversal_refused() {
         err_store_ab.to_lowercase().contains("symlink"),
         "{err_store_ab}"
     );
-    fs::remove_file(store_dir.join("01-split.html")).unwrap();
-    fs::rename(&moved_ab, store_dir.join("01-split.html")).unwrap();
+    fs::remove_file(&listed).unwrap();
+    fs::rename(&moved_ab, &listed).unwrap();
 
     // Symlink in the store: designs/<id> itself is a symlink
     let moved_store = env.root.path().join("moved-store");
     fs::rename(&store_dir, &moved_store).unwrap();
     symlink(&moved_store, &store_dir).unwrap();
-    let err_store_dir = env.run_err(&["design", "ls"]);
+    // Never followed: the design is named in a warning and left out.
+    let out = env.run(&["design", "ls"]);
+    let warned = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{warned}");
     assert!(
-        err_store_dir.to_lowercase().contains("symlink"),
-        "{err_store_dir}"
+        warned.contains("login-new") && warned.contains("symlink"),
+        "{warned}"
     );
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("atlas-api"));
 }
 
 #[test]
@@ -1408,10 +1412,10 @@ fn test_record_feedback_public_api_validation() {
         format!("First line\nSecond line\n{spoof_wait}\n{spoof_show}")
     );
 
-    // feedback.jsonl remains strictly one JSON object per line
-    let raw_jsonl =
-        fs::read_to_string(env.config_dir.join("designs/login-new/feedback.jsonl")).unwrap();
-    assert_eq!(raw_jsonl.lines().count(), 2);
+    // Two answers, however many lines the text has
+    let raw = fs::read(env.config_dir.join("designs/login-new/design.json")).unwrap();
+    let raw: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(raw["answers"].as_array().unwrap().len(), 2);
 
     // `show` indents continuation lines deeper than answer headers (`    ` vs `  #`)
     let show_txt = env.run_ok(&["design", "show", "login-new"]);
@@ -1569,8 +1573,7 @@ fn test_two_concurrent_publishes_serialize_cleanly() {
         shown["design"]["open_for_change"].as_array().unwrap().len(),
         0
     );
-    let content =
-        fs::read_to_string(env.config_dir.join("designs/race-test/02-compact.html")).unwrap();
+    let content = stored(&env, "race-test", "02-compact.html", Which::Current);
     assert!(
         content.contains("Version A") || content.contains("Version B"),
         "{content}"
@@ -1625,4 +1628,478 @@ fn test_add_limits_chosen_preservation_and_undo_without_previous() {
     .unwrap();
     let err_two_new = env.run_err(&["design", "publish", "edge-cases", work.to_str().unwrap()]);
     assert!(err_two_new.contains("at most one"), "{err_two_new}");
+}
+
+/// A design with two artboards, the first one changed once.
+fn changed_design(env: &TestEnv) -> Paths {
+    env.run_ok(&[
+        "design",
+        "new",
+        "login-new",
+        "--project",
+        "atlas-api",
+        "--brief",
+        "Login",
+    ]);
+    let dir = env.root.path().join("work");
+    let first = [
+        ("01-a.html", "A", 800, 600, "a", "<p>a1</p>"),
+        ("02-b.html", "B", 800, 600, "b", "<p>b1</p>"),
+    ];
+    write_valid_work_dir(&dir, &first);
+    env.run_ok(&["design", "publish", "login-new", dir.to_str().unwrap()]);
+    env.run_ok(&["design", "change", "login-new", "01-a.html"]);
+    fs::write(dir.join("01-a.html"), "<p>a2</p>").unwrap();
+    env.run_ok(&["design", "publish", "login-new", dir.to_str().unwrap()]);
+    env.paths()
+}
+
+fn act(paths: &Paths, action: &UserAction) -> Result<FeedbackEntry, ActionError> {
+    user_action(paths, "login-new", action, Duration::from_secs(2))
+}
+
+#[test]
+fn test_user_actions_change_the_design_and_leave_answers_for_central() {
+    let env = TestEnv::new();
+    let paths = changed_design(&env);
+    let a = "01-a.html".to_string();
+
+    act(&paths, &UserAction::Choose { file: a.clone() }).unwrap();
+    assert_eq!(
+        show_design(&paths, "login-new").unwrap().design.chosen,
+        Some(a.clone())
+    );
+    act(&paths, &UserAction::Unchoose).unwrap();
+    let asked = act(
+        &paths,
+        &UserAction::Change {
+            file: Some(a.clone()),
+            text: "Tighter".to_string(),
+            point: Some(FeedbackPoint { x: 10.0, y: 20.0 }),
+        },
+    )
+    .unwrap();
+    assert_eq!(asked.version, Some(2));
+    act(&paths, &UserAction::Choose { file: a.clone() }).unwrap();
+    let undone = act(&paths, &UserAction::Undo { file: a.clone() }).unwrap();
+    assert_eq!(undone.kind, FeedbackKind::Undo);
+
+    let shown = show_design(&paths, "login-new").unwrap();
+    assert_eq!(
+        shown.design.chosen, None,
+        "an undo of the chosen one clears the choice"
+    );
+    assert_eq!(shown.design.artboards[0].version, 3);
+    let (bytes, version) = read_artboard(&paths, "login-new", &a, Which::Current).unwrap();
+    assert_eq!((bytes.as_slice(), version), (&b"<p>a1</p>"[..], 3));
+    let (bytes, _) = read_artboard(&paths, "login-new", &a, Which::Previous).unwrap();
+    assert_eq!(bytes, b"<p>a2</p>");
+
+    act(&paths, &UserAction::End).unwrap();
+    assert!(!show_design(&paths, "login-new").unwrap().design.active);
+    // The last answer reaches a `wait` without IDs, although the design is finished.
+    let out = env.run_ok(&["design", "wait", "--timeout", "2"]);
+    for kind in ["choose", "unchoose", "change", "undo", "done"] {
+        assert!(out.contains(kind), "missing {kind} in {out}");
+    }
+}
+
+#[test]
+fn test_user_actions_and_reads_refuse_what_they_must() {
+    let env = TestEnv::new();
+    let paths = changed_design(&env);
+    let file = |f: &str| f.to_string();
+
+    assert!(matches!(
+        user_action(&paths, "nobody", &UserAction::Unchoose, Duration::ZERO),
+        Err(ActionError::NoDesign)
+    ));
+    assert!(matches!(
+        act(
+            &paths,
+            &UserAction::Choose {
+                file: file("09-z.html")
+            }
+        ),
+        Err(ActionError::NoArtboard)
+    ));
+    assert!(matches!(
+        act(
+            &paths,
+            &UserAction::Undo {
+                file: file("02-b.html")
+            }
+        ),
+        Err(ActionError::NoPrevious)
+    ));
+    let long = UserAction::Change {
+        file: None,
+        text: "a".repeat(2001),
+        point: None,
+    };
+    assert!(matches!(act(&paths, &long), Err(ActionError::Invalid(_))));
+    let empty = UserAction::Change {
+        file: None,
+        text: "  ".to_string(),
+        point: None,
+    };
+    assert!(matches!(act(&paths, &empty), Err(ActionError::Invalid(_))));
+    assert!(show_design(&paths, "login-new").unwrap().answers.is_empty());
+
+    for (id, name, which) in [
+        ("nobody", "01-a.html", Which::Current),
+        ("login-new", "09-z.html", Which::Current),
+        ("login-new", "../01-a.html", Which::Current),
+        ("login-new", "design.json", Which::Current),
+        ("login-new", "02-b.html", Which::Previous),
+    ] {
+        assert!(
+            read_artboard(&paths, id, name, which).is_err(),
+            "{id} {name}"
+        );
+    }
+    // Never through a link.
+    let listed = paths
+        .design_dir("login-new")
+        .unwrap()
+        .join("artboards/02-b.1.html");
+    fs::remove_file(&listed).unwrap();
+    symlink(env.root.path().join("work/02-b.html"), &listed).unwrap();
+    assert!(read_artboard(&paths, "login-new", "02-b.html", Which::Current).is_err());
+
+    env.run_ok(&["design", "done", "login-new"]);
+    assert!(read_artboard(&paths, "login-new", "01-a.html", Which::Current).is_err());
+}
+
+/// A design with one published artboard.
+fn one_board(env: &TestEnv, id: &str) -> PathBuf {
+    env.run_ok(&[
+        "design",
+        "new",
+        id,
+        "--project",
+        "atlas-api",
+        "--brief",
+        "One",
+    ]);
+    let work = env.root.path().join(format!("work-{id}"));
+    write_valid_work_dir(&work, &[("01-a.html", "A", 800, 600, "a", "<p>a1</p>")]);
+    env.run_ok(&["design", "publish", id, work.to_str().unwrap()]);
+    work
+}
+
+fn show_json(env: &TestEnv, id: &str) -> Value {
+    serde_json::from_str(&env.run_ok(&["design", "show", id, "--json"])).unwrap()
+}
+
+/// Holds the lock of a design, as a command that is using it does.
+fn hold_design(env: &TestEnv, id: &str) -> fs::File {
+    let file = fs::File::options()
+        .write(true)
+        .open(env.data_dir.join(format!("locks/design.{id}.lock")))
+        .unwrap();
+    file.lock().unwrap();
+    file
+}
+
+#[test]
+fn test_checkout_stays_out_of_the_brain_and_the_data_folder() {
+    let env = TestEnv::new();
+    env.register_run_terminal("t10", "designer-a", "worker");
+    one_board(&env, "a");
+    one_board(&env, "b");
+    env.run_ok(&["design", "assign", "a", "designer-a"]);
+    let own = env.data_dir.join("runs/designer-a/tmp");
+    let other = env.data_dir.join("runs/designer-b/tmp");
+    fs::create_dir_all(&own).unwrap();
+    fs::create_dir_all(&other).unwrap();
+
+    for target in [
+        env.config_dir.join("designs/b/.previous"),
+        env.config_dir.join("designs/junk"),
+        env.config_dir.join("learnings"),
+        env.data_dir.join("locks/out"),
+        other.join("out"),
+        own.join("../../designer-b/out"),
+    ] {
+        let err = env.run_as_err(
+            "t10",
+            &["design", "checkout", "a", target.to_str().unwrap()],
+        );
+        assert!(err.contains("inside"), "{target:?}: {err}");
+        assert!(!target.exists(), "{target:?}");
+    }
+    // Central has no run folder of its own
+    let err = env.run_err(&["design", "checkout", "a", other.to_str().unwrap()]);
+    assert!(err.contains("inside"), "{err}");
+
+    env.run_as_ok(
+        "t10",
+        &["design", "checkout", "a", own.join("v1").to_str().unwrap()],
+    );
+    env.run_as_ok(
+        "t10",
+        &["design", "publish", "a", own.join("v1").to_str().unwrap()],
+    );
+    let err = env.run_as_err(
+        "t10",
+        &[
+            "design",
+            "publish",
+            "a",
+            env.config_dir.join("designs/b").to_str().unwrap(),
+        ],
+    );
+    assert!(err.contains("inside"), "{err}");
+}
+
+#[test]
+fn test_checkout_and_publish_follow_no_link_in_the_way() {
+    let env = TestEnv::new();
+    let work = one_board(&env, "a");
+    let outside = env.root.path().join("outside");
+    fs::create_dir_all(outside.join("sub")).unwrap();
+    let link = env.root.path().join("link");
+    symlink(&outside, &link).unwrap();
+    let empty = env.root.path().join("empty");
+    fs::create_dir(&empty).unwrap();
+    let to_empty = env.root.path().join("to-empty");
+    symlink(&empty, &to_empty).unwrap();
+
+    for target in [
+        format!("{}/", to_empty.display()),
+        format!("{}/sub", link.display()),
+        format!("{}/new", link.display()),
+    ] {
+        let err = env.run_err(&["design", "checkout", "a", &target]);
+        assert!(err.contains("symlink"), "{target}: {err}");
+    }
+    assert!(!empty.join("artboards.json").exists());
+    assert!(!outside.join("sub/artboards.json").exists());
+    assert!(!outside.join("new").exists());
+
+    let parent = env.root.path().join("to-root");
+    symlink(env.root.path(), &parent).unwrap();
+    let through = parent.join(work.file_name().unwrap());
+    for source in [
+        through.display().to_string(),
+        format!("{}/", through.display()),
+    ] {
+        let err = env.run_err(&["design", "publish", "a", &source]);
+        assert!(err.contains("symlink"), "{source}: {err}");
+    }
+}
+
+#[test]
+fn test_one_damaged_design_does_not_stop_the_others() {
+    let env = TestEnv::new();
+    one_board(&env, "a");
+    one_board(&env, "broken");
+    env.run_ok(&["design", "choose", "a", "01-a.html"]);
+    fs::write(env.config_dir.join("designs/broken/design.json"), "{").unwrap();
+
+    let out = env.run(&["design", "ls", "--json"]);
+    let warned = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{warned}");
+    assert!(warned.contains("broken"), "{warned}");
+    let list: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["id"], "a");
+
+    for args in [
+        &["design", "wait", "--timeout", "2"][..],
+        &["design", "wait", "a", "broken", "--timeout", "2"][..],
+    ] {
+        let out = env.run(args);
+        let warned = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{warned}");
+        assert_eq!(warned.matches("warning").count(), 1, "{warned}");
+        assert!(warned.contains("broken"), "{warned}");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("choose"));
+        env.run_ok(&["design", "choose", "a", "01-a.html"]);
+    }
+    // Nor does a link in the place of a design
+    let designs = env.config_dir.join("designs");
+    symlink(designs.join("a"), designs.join("linked")).unwrap();
+    let out = env.run(&["design", "wait", "a", "linked", "--timeout", "2"]);
+    let warned = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{warned}");
+    assert!(warned.contains("linked"), "{warned}");
+
+    let err = env.run_err(&["design", "wait", "broken", "--timeout", "2"]);
+    assert!(err.contains("broken"), "{err}");
+}
+
+#[test]
+fn test_a_folder_without_design_json_is_no_design() {
+    let env = TestEnv::new();
+    one_board(&env, "a");
+    // What a killed `new` leaves
+    let left = env.config_dir.join("designs/c");
+    fs::create_dir(&left).unwrap();
+    fs::write(left.join(".design.json.tmp"), "{").unwrap();
+
+    let out = env.run(&["design", "ls"]);
+    assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    let err = env.run_err(&["design", "show", "c"]);
+    assert!(err.contains("does not exist"), "{err}");
+    env.run_ok(&[
+        "design",
+        "new",
+        "c",
+        "--project",
+        "atlas-api",
+        "--brief",
+        "Again",
+    ]);
+    assert_eq!(show_json(&env, "c")["design"]["brief"], "Again");
+}
+
+#[test]
+fn test_wait_keeps_unread_what_it_could_not_print() {
+    let env = TestEnv::new();
+    one_board(&env, "a");
+    env.run_ok(&["design", "choose", "a", "01-a.html"]);
+
+    // A full disk
+    let status = env
+        .cmd(&["design", "wait", "a", "--timeout", "1"], None)
+        .stdout(fs::File::options().write(true).open("/dev/full").unwrap())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+        .wait_with_output()
+        .unwrap();
+    assert_eq!(status.status.code(), Some(1), "{status:?}");
+    assert_eq!(show_json(&env, "a")["waiting"], 1);
+
+    // A reader that went away
+    let mut child = env
+        .cmd(&["design", "wait", "a", "--timeout", "1", "--json"], None)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    assert_eq!(child.wait().unwrap().code(), Some(1));
+    assert_eq!(show_json(&env, "a")["waiting"], 1);
+
+    assert!(
+        env.run_ok(&["design", "wait", "a", "--timeout", "1"])
+            .contains("choose")
+    );
+    assert_eq!(show_json(&env, "a")["waiting"], 0);
+}
+
+#[test]
+fn test_wait_timeout_limits_the_wait_for_a_lock_and_loses_nothing() {
+    let env = TestEnv::new();
+    one_board(&env, "a");
+    one_board(&env, "b");
+    env.run_ok(&["design", "choose", "a", "01-a.html"]);
+    env.run_ok(&["design", "choose", "b", "01-a.html"]);
+
+    let held = hold_design(&env, "b");
+    // Kills the child if the lock stops it, so that the test ends
+    let wait = |id: &[&str]| {
+        let mut args = vec!["design", "wait"];
+        args.extend(id);
+        args.extend(["--timeout", "0.3"]);
+        let mut child = env
+            .cmd(&args, None)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            if start.elapsed() > Duration::from_secs(5) {
+                child.kill().unwrap();
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        child.wait_with_output().unwrap()
+    };
+
+    let alone = wait(&["b"]);
+    assert_eq!(alone.status.code(), Some(3), "{alone:?}");
+    let both = wait(&["a", "b"]);
+    assert_eq!(both.status.code(), Some(0), "{both:?}");
+    let said = String::from_utf8_lossy(&both.stdout);
+    assert!(said.starts_with("a ") && !said.contains("\nb "), "{said}");
+
+    drop(held);
+    let rest = env.run_ok(&["design", "wait", "a", "b", "--timeout", "1"]);
+    assert!(rest.starts_with("b "), "{rest}");
+}
+
+#[test]
+fn test_undo_brings_back_the_title_size_and_tradeoff() {
+    let env = TestEnv::new();
+    let work = one_board(&env, "a");
+    env.run_ok(&["design", "change", "a", "01-a.html"]);
+    write_valid_work_dir(
+        &work,
+        &[("01-a.html", "NEWTITLE", 3000, 600, "new", "<p>a2</p>")],
+    );
+    env.run_ok(&["design", "publish", "a", work.to_str().unwrap()]);
+
+    let meta = || {
+        let board = show_json(&env, "a")["design"]["artboards"][0].clone();
+        json!([board["title"], board["width"], board["tradeoff"]])
+    };
+    env.run_ok(&["design", "undo", "a", "01-a.html"]);
+    assert_eq!(meta(), json!(["A", 800, "a"]));
+    env.run_ok(&["design", "undo", "a", "01-a.html"]);
+    assert_eq!(meta(), json!(["NEWTITLE", 3000, "new"]));
+}
+
+#[test]
+fn test_add_is_for_the_next_publish_that_changes_something() {
+    let env = TestEnv::new();
+    let work = one_board(&env, "a");
+    env.run_ok(&["design", "change", "a", "01-a.html", "--add"]);
+    // Nothing to publish: still allowed
+    env.run_ok(&["design", "publish", "a", work.to_str().unwrap()]);
+    assert_eq!(show_json(&env, "a")["design"]["allow_add"], true);
+
+    fs::write(work.join("01-a.html"), "<p>a2</p>").unwrap();
+    env.run_ok(&["design", "publish", "a", work.to_str().unwrap()]);
+    assert_eq!(show_json(&env, "a")["design"]["allow_add"], false);
+
+    write_valid_work_dir(
+        &work,
+        &[
+            ("01-a.html", "A", 800, 600, "a", "<p>a2</p>"),
+            ("02-b.html", "B", 800, 600, "b", "<p>b</p>"),
+        ],
+    );
+    let err = env.run_err(&["design", "publish", "a", work.to_str().unwrap()]);
+    assert!(err.contains("02-b.html"), "{err}");
+}
+
+#[test]
+fn test_the_chosen_artboard_can_be_read_after_the_design_is_done() {
+    let env = TestEnv::new();
+    one_board(&env, "a");
+    let paths = env.paths();
+    let err = read_chosen(&paths, "a").unwrap_err().to_string();
+    assert!(err.contains("design choose a"), "{err}");
+
+    env.run_ok(&["design", "choose", "a", "01-a.html"]);
+    env.run_ok(&["design", "done", "a"]);
+    let chosen = read_chosen(&paths, "a").unwrap();
+    assert_eq!(chosen.file, "01-a.html");
+    assert_eq!(
+        (chosen.title.as_str(), chosen.tradeoff.as_str()),
+        ("A", "a")
+    );
+    assert_eq!((chosen.width, chosen.height, chosen.version), (800, 600, 1));
+    assert_eq!(chosen.bytes, b"<p>a1</p>");
+
+    let listed = env.config_dir.join("designs/a/artboards/01-a.1.html");
+    fs::remove_file(&listed).unwrap();
+    symlink(env.root.path().join("work-a/01-a.html"), &listed).unwrap();
+    assert!(read_chosen(&paths, "a").is_err());
 }
