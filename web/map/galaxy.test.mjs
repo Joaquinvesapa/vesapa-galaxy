@@ -895,3 +895,72 @@ test("verifiers render as probes around the reviewed moon (or planet when gone) 
     assert.equal(s.workers[0].steps, null, `expected null for steps=${JSON.stringify(bad)}`);
   }
 });
+
+test("star takes twice its old size when there is room and caps planet growth at 1.24x", () => {
+  assert.deepEqual(Layout.SUN, [2, 1.8, 1.6, 1.4, 1.2, 1]);
+  const W = 1600, H = 900, sun = { x: 800, y: 450 };
+  const on = (_, a) => ({ x: sun.x + 480 * Math.cos((a * Math.PI) / 180), y: sun.y + 260 * Math.sin((a * Math.PI) / 180) });
+  const taken = (k) => {
+    const e = 40 * k * (Layout.starReach(k) + 0.05);
+    return [{ x: sun.x - e, r: sun.x + e, y: sun.y - e, b: sun.y + e }];
+  };
+  const items = (g) => [{
+    id: "p1", band: 0, weight: 2, pad: 4,
+    forms: [{ key: "r", cost: () => 0, boxes: [{ x: -80 * g, r: 80 * g, y: -60 * g, b: 60 * g }] }],
+  }];
+
+  const standard = Layout.fitStar({ W, H, on, want: [[180, 0]], memory: new Map(), growth: [2, 1.8, 1.6, 1.4, 1.2, 1, 0.9, 0.8], items, taken });
+  assert.equal(standard.star, 2);
+  assert.equal(standard.grown, 1.2);
+  assert.equal(standard.plan.trouble, 0);
+
+  // Even when a growth step sits right above the 1.24 cap (2 * 0.62), it is skipped while the star is at 2x.
+  const boundary = Layout.fitStar({ W, H, on, want: [[180, 0]], memory: new Map(), growth: [2, 1.25, 1.24, 1.2, 1], items, taken });
+  assert.equal(boundary.star, 2);
+  assert.equal(boundary.grown, 1.24);
+  assert.equal(boundary.plan.trouble, 0);
+});
+
+test("star goes first, shrinks to the largest size that fits, and never drops below 1x", () => {
+  const W = 1000, H = 800, sun = { x: 500, y: 400 };
+  // A single point on the orbit makes the horizontal clearance to the star exact.
+  const on = () => ({ x: 760, y: 400 });
+  const taken = (k) => [{ x: sun.x - 100 * k, r: sun.x + 100 * k, y: sun.y - 100 * k, b: sun.y + 100 * k }];
+  const box = (half) => (g) => [{
+    id: "p1", band: 0, weight: 2, pad: 0,
+    forms: [{ key: "r", cost: () => 0, boxes: [{ x: -half * g, r: half * g, y: -40 * g, b: 40 * g }] }],
+  }];
+
+  // Clearance between star edge (500 + 200 = 700) and planet center (760) is 60px:
+  // at half=55, g=1.2 needs 66px (collides) while g=1 needs 55px (fits), so the planet gives up growth before the star shrinks.
+  const gaveUpGrowth = Layout.fitStar({ W, H, on, want: [[0]], memory: new Map(), growth: [2, 1.6, 1.2, 1, 0.9, 0.8], items: box(55), taken });
+  assert.equal(gaveUpGrowth.star, 2);
+  assert.equal(gaveUpGrowth.grown, 1);
+  assert.equal(gaveUpGrowth.plan.trouble, 0);
+
+  // At half=95, clearance needs 260 - 100*k >= 95 => k <= 1.65, so the star picks 1.6 (largest smaller size that fits).
+  const smallerStar = Layout.fitStar({ W, H, on, want: [[0]], memory: new Map(), growth: [2, 1.6, 1.2, 1, 0.9, 0.8], items: box(95), taken });
+  assert.equal(smallerStar.star, 1.6);
+  assert.equal(smallerStar.grown, 1);
+  assert.equal(smallerStar.plan.trouble, 0);
+
+  // At half=180, even k=1 gives 160px clearance: planets only shrink below 1 after the star has reached 1x.
+  const crowded = Layout.fitStar({ W, H, on, want: [[0]], memory: new Map(), growth: [1, 0.9, 0.8], items: box(180), taken });
+  assert.equal(crowded.star, 1);
+  assert.equal(crowded.grown, 0.8);
+  assert.equal(crowded.plan.trouble, 0);
+
+  // When nothing fits at all, the star still never goes below 1x.
+  const impossible = Layout.fitStar({ W, H, on, want: [[0]], memory: new Map(), growth: [1, 0.9, 0.8], items: box(240), taken });
+  assert.equal(impossible.star, 1);
+  assert.ok(impossible.plan.trouble > 0);
+
+  // In a vertical window with limited room above the star, the star only grows as far as that top space allows.
+  const tallTaken = (k) => {
+    const e = 50 * k;
+    return [{ x: 400 - e, r: 400 + e, y: 80 - e, b: 80 + e }];
+  };
+  const tall = Layout.fitStar({ W: 800, H: 1200, on: () => ({ x: 400, y: 700 }), want: [[90]], memory: new Map(), growth: [1], items: box(40), taken: tallTaken });
+  assert.equal(tall.star, 1.4, "80 - 50*1.6 = 0 (< 2), while 80 - 50*1.4 = 10 (>= 2)");
+  assert.equal(tall.plan.trouble, 0);
+});

@@ -204,7 +204,35 @@
   };
   const remember = (memory, { out }) => { memory.clear(); out.forEach((s, id) => memory.set(id, { band: s.band, angle: s.angle, key: s.key, area: area(s.form.boxes) })); };
 
-  const api = { FLAT, SHOWN, bodyRadius, planetRadius, seats, family, system, arrange, remember };
+  // How much bigger the star may be, largest first; never smaller than the old size (1).
+  const SUN = [2, 1.8, 1.6, 1.4, 1.2, 1];
+  // A larger star has shorter flames for its size, so it grows without pushing its text away.
+  const starReach = (k) => 1.7 - 0.34 * Math.min(1, (k - 1) / 1.2);
+
+  /* Chooses the largest star scale (from sizes, largest first) and planet growth (from growth) that fit without overlaps.
+   * The star goes first: planets give up extra growth above 1 (and never exceed max(1, star * 0.62)) before the star
+   * shrinks, and never shrink below 1 for a larger star. While star > 1, taken boxes must also fit inside the stage. */
+  const fitStar = ({ W, H, on, want, memory, growth, items, taken, sizes = SUN }) => {
+    const full = growth.filter((g) => g >= 1);
+    const inside = (boxes) => boxes.every((b) => b.x >= 2 && b.y >= 2 && b.r <= W - 2 && b.b <= H - 2);
+    const built = new Map();
+    const itemsOf = (g) => { if (!built.has(g)) built.set(g, items(g)); return built.get(g); };
+    let best;
+    for (const star of sizes) {
+      const busy = taken(star);
+      if (star > 1 && !inside(busy)) continue;
+      const cap = Math.max(1, star * 0.62);
+      for (const grown of star > 1 ? full : growth) {
+        if (star > 1 && grown > cap) continue;
+        const plan = arrange(itemsOf(grown), { W, H, on, want, taken: busy, memory });
+        best = { star, grown, plan };
+        if (!plan.trouble) return best;
+      }
+    }
+    return best;
+  };
+
+  const api = { FLAT, SHOWN, SUN, bodyRadius, planetRadius, starReach, seats, family, system, arrange, fitStar, remember };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else global.GalaxyLayout = api;
 })(typeof window !== "undefined" ? window : globalThis);
