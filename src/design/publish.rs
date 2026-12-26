@@ -583,6 +583,25 @@ pub fn undo_design(paths: &Paths, hc: &HcClient, id: &str, file: &str) -> Result
     if !design.active {
         bail!("design '{id}' is not active; run `vesapa-galaxy design open {id}` first");
     }
+    let mut writes = plan_undo(&store_dir, &mut design, file)?;
+    writes.push(PlannedWrite {
+        dest: store_dir.join(DESIGN_JSON),
+        new_bytes: serialize_design(&design)?,
+        orig_bytes: Some(orig_json),
+    });
+    commit_atomic_batch(&writes)?;
+
+    Ok(design)
+}
+
+/// Swaps `file` with its previous version in `design` and returns the writes of the two artboards,
+/// so that the caller commits them together with `design.json`.
+pub(crate) fn plan_undo(
+    store_dir: &Path,
+    design: &mut Design,
+    file: &str,
+) -> Result<Vec<PlannedWrite>> {
+    let id = design.id.clone();
     let Some(ab_idx) = design.artboards.iter().position(|a| a.file == file) else {
         bail!("artboard '{file}' is not part of design '{id}'");
     };
@@ -611,7 +630,7 @@ pub fn undo_design(paths: &Paths, hc: &HcClient, id: &str, file: &str) -> Result
         design.chosen = None;
     }
 
-    commit_atomic_batch(&[
+    Ok(vec![
         PlannedWrite {
             dest: current_path,
             new_bytes: prev_bytes.clone(),
@@ -622,12 +641,5 @@ pub fn undo_design(paths: &Paths, hc: &HcClient, id: &str, file: &str) -> Result
             new_bytes: current_bytes,
             orig_bytes: Some(prev_bytes),
         },
-        PlannedWrite {
-            dest: store_dir.join(DESIGN_JSON),
-            new_bytes: serialize_design(&design)?,
-            orig_bytes: Some(orig_json),
-        },
-    ])?;
-
-    Ok(design)
+    ])
 }

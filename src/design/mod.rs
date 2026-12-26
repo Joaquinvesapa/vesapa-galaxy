@@ -3,13 +3,17 @@
 pub(crate) mod check;
 mod format;
 mod publish;
+mod read;
 pub(crate) mod store;
+mod user;
 
 pub use format::{
     format_change_result, format_design_show, format_designs_table, format_publish_result,
     format_wait_batches,
 };
 pub use publish::{change_design, checkout_design, publish_design, undo_design};
+pub use read::{Which, read_artboard};
+pub use user::{ActionError, UserAction, user_action};
 
 use crate::design::check::{
     normalize_and_validate_feedback_payload, validate_artboard_filename, validate_brief,
@@ -28,7 +32,7 @@ use anyhow::{Context, Result, bail};
 use clap::Subcommand;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -206,6 +210,7 @@ pub enum FeedbackKind {
     Unchoose,
     Change,
     Done,
+    Undo,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -226,6 +231,9 @@ pub struct FeedbackEntry {
     pub x: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub y: Option<f64>,
+    /// Version of `file` when a change was asked for: a later one answers it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -460,6 +468,15 @@ pub fn record_feedback(
                 bail!("'done' feedback must not specify a point");
             }
         }
+        FeedbackKind::Undo => {
+            let Some(f) = file else {
+                bail!("'undo' feedback requires an artboard file");
+            };
+            validate_artboard_filename(f)?;
+            if point.is_some() {
+                bail!("'undo' feedback must not specify a point");
+            }
+        }
         FeedbackKind::Change => {
             if normalized_text.trim().is_empty() {
                 bail!("'change' feedback requires non-empty text");
@@ -486,34 +503,8 @@ pub fn record_feedback(
         bail!("artboard '{f}' is not part of design '{id}'");
     }
 
-    let fb_path = store_dir.join(FEEDBACK_JSONL);
-    let had_fb_file = ensure_regular_or_missing(&fb_path, "feedback file")?;
-    let (existing_entries, orig_fb_bytes) = read_feedback_file(&store_dir)?;
-    let next_n = existing_entries.last().map_or(1, |e| e.n + 1);
-
-    let entry = FeedbackEntry {
-        n: next_n,
-        at: utc_now_rfc3339(),
-        kind,
-        file: file.map(str::to_string),
-        text: normalized_text,
-        x: point.map(|p| p.x),
-        y: point.map(|p| p.y),
-    };
-
-    let mut new_fb_bytes = orig_fb_bytes.clone();
-    if !new_fb_bytes.is_empty() && !new_fb_bytes.ends_with(b"\n") {
-        new_fb_bytes.push(b'\n');
-    }
-    let line = serde_json::to_string(&entry).context("failed to serialize feedback entry")?;
-    new_fb_bytes.extend_from_slice(line.as_bytes());
-    new_fb_bytes.push(b'\n');
-
-    let mut writes = vec![PlannedWrite {
-        dest: fb_path,
-        new_bytes: new_fb_bytes,
-        orig_bytes: had_fb_file.then_some(orig_fb_bytes),
-    }];
+    let (entry, write) = plan_feedback(&store_dir, &design, kind, file, normalized_text, point)?;
+    let mut writes = vec![write];
 
     match kind {
         FeedbackKind::Choose => {
@@ -532,11 +523,63 @@ pub fn record_feedback(
                 orig_bytes: Some(orig_json),
             });
         }
-        FeedbackKind::Change | FeedbackKind::Done => {}
+        FeedbackKind::Change | FeedbackKind::Done | FeedbackKind::Undo => {}
     }
 
     commit_atomic_batch(&writes)?;
     Ok(entry)
+}
+
+/// The next line of `feedback.jsonl` and the write that adds it. The caller holds the lock of the
+/// design and commits the write, alone or with others.
+fn plan_feedback(
+    store_dir: &Path,
+    design: &Design,
+    kind: FeedbackKind,
+    file: Option<&str>,
+    text: String,
+    point: Option<FeedbackPoint>,
+) -> Result<(FeedbackEntry, PlannedWrite)> {
+    let fb_path = store_dir.join(FEEDBACK_JSONL);
+    let had_fb_file = ensure_regular_or_missing(&fb_path, "feedback file")?;
+    let (existing_entries, orig_fb_bytes) = read_feedback_file(store_dir)?;
+    let next_n = existing_entries.last().map_or(1, |e| e.n + 1);
+
+    let entry = FeedbackEntry {
+        n: next_n,
+        at: utc_now_rfc3339(),
+        kind,
+        file: file.map(str::to_string),
+        text,
+        x: point.map(|p| p.x),
+        y: point.map(|p| p.y),
+        version: (kind == FeedbackKind::Change)
+            .then(|| {
+                design
+                    .artboards
+                    .iter()
+                    .find(|a| Some(a.file.as_str()) == file)
+            })
+            .flatten()
+            .map(|a| a.version),
+    };
+
+    let mut new_fb_bytes = orig_fb_bytes.clone();
+    if !new_fb_bytes.is_empty() && !new_fb_bytes.ends_with(b"\n") {
+        new_fb_bytes.push(b'\n');
+    }
+    let line = serde_json::to_string(&entry).context("failed to serialize feedback entry")?;
+    new_fb_bytes.extend_from_slice(line.as_bytes());
+    new_fb_bytes.push(b'\n');
+
+    Ok((
+        entry,
+        PlannedWrite {
+            dest: fb_path,
+            new_bytes: new_fb_bytes,
+            orig_bytes: had_fb_file.then_some(orig_fb_bytes),
+        },
+    ))
 }
 
 /// Waits until unread answers exist for any of `ids` (or any active design when `ids` is empty),
@@ -575,8 +618,10 @@ pub fn wait_designs(
 
     loop {
         let candidates = if watched_ids.is_empty() {
-            list_designs(paths, false)?
+            // A design that the user ended in the map has one last answer to deliver.
+            list_designs(paths, true)?
                 .into_iter()
+                .filter(|d| d.active || d.waiting > 0)
                 .map(|d| d.id)
                 .collect::<Vec<_>>()
         } else {
@@ -680,7 +725,6 @@ mod tests {
     use super::*;
     use crate::design::store::{PREVIOUS_DIR, seam};
     use std::os::unix::fs::PermissionsExt;
-    use std::path::Path;
     use tempfile::TempDir;
 
     fn test_paths(tmp: &TempDir) -> Paths {

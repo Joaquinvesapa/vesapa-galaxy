@@ -176,6 +176,7 @@ fn format_feedback_entry(a: &FeedbackEntry, tag: &str, continuation_indent: &str
         FeedbackKind::Unchoose => "unchoose",
         FeedbackKind::Change => "change",
         FeedbackKind::Done => "done",
+        FeedbackKind::Undo => "undo",
     };
     let mut s = format!("#{} {} {}", a.n, a.at, kind);
     if let Some(file) = &a.file {
