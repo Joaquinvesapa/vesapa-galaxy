@@ -386,6 +386,14 @@ case "$sub" in
     touch "$state_dir/removed-${target}"
     exit 0
     ;;
+  events)
+    if [ -f "$state_dir/events.json" ]; then
+      cat "$state_dir/events.json"
+    else
+      printf '{"seq":1,"terminals":[]}\n'
+    fi
+    exit 0
+    ;;
   *)
     echo "unexpected hc subcommand: $sub" >&2
     exit 99
@@ -1658,4 +1666,138 @@ fn test_hc_read_kill_and_rm_time_out_promptly() {
         rm_err.contains("did not answer within 150 ms"),
         "rm stderr: {rm_err}"
     );
+}
+
+#[test]
+fn test_legacy_meta_with_task_ref_works_across_commands() {
+    let env = LifecycleTestEnv::new();
+    let spawned = env.spawn_claude("legacy-run", "worker", "Legacy metadata test");
+    let worktree = PathBuf::from(spawned["worktree"].as_str().unwrap());
+    let run_dir = env.data_dir.join("runs/legacy-run");
+    let meta_path = run_dir.join("meta.json");
+
+    fs::write(
+        run_dir.join("report.md"),
+        "# Legacy Report\nCompleted cleanly.\n",
+    )
+    .unwrap();
+
+    // Inject the retired `task_ref` field that older runs recorded in meta.json.
+    let mut raw_meta: Value =
+        serde_json::from_str(&fs::read_to_string(&meta_path).unwrap()).unwrap();
+    raw_meta["task_ref"] = Value::String("legacy-task#T1".to_string());
+    fs::write(&meta_path, serde_json::to_vec_pretty(&raw_meta).unwrap()).unwrap();
+
+    // Live terminal views: `ls`, `status`, `read`, `map --json`.
+    let wt_str = worktree.to_string_lossy();
+    env.set_hc_ls(&format!(
+        r#"{{"terminals":[{{"address":"t_legacy-run","agent":"claude","cwd":"{wt_str}","name":"legacy-run","parent":"t0","state":"live","status":"working","turn":1}}]}}"#
+    ));
+    fs::write(
+        env.hc_state_dir.join("events.json"),
+        format!(
+            r#"{{"seq":1,"terminals":[{{"address":"t_legacy-run","agent":"claude","cwd":"{wt_str}","name":"legacy-run","parent":"t0","state":"live","status":{{"app":"claude","msg":"","state":"working"}},"turn":1,"labels":{{"galaxy":"1","slug":"legacy-run","repo":"demo-repo","role":"worker","runtime":"claude","branch":"orq/legacy-run"}}}}]}}"#
+        ),
+    )
+    .unwrap();
+
+    let ls_out = env.run(&["ls", "--json"]);
+    assert!(
+        ls_out.status.success(),
+        "ls failed: {}",
+        String::from_utf8_lossy(&ls_out.stderr)
+    );
+    let ls_entries: Value = serde_json::from_slice(&ls_out.stdout).unwrap();
+    let ls_arr = ls_entries.as_array().unwrap();
+    assert_eq!(ls_arr.len(), 1);
+    assert_eq!(ls_arr[0]["slug"], "legacy-run");
+    assert_eq!(ls_arr[0]["repo_name"], "demo-repo");
+    assert_eq!(ls_arr[0]["branch"], "orq/legacy-run");
+    assert_eq!(ls_arr[0]["has_report"], true);
+
+    let status_out = env.run(&["status", "legacy-run", "--json"]);
+    assert!(
+        status_out.status.success(),
+        "status failed: {}",
+        String::from_utf8_lossy(&status_out.stderr)
+    );
+    let status_json: Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    assert_eq!(status_json["slug"], "legacy-run");
+    assert_eq!(status_json["meta"]["slug"], "legacy-run");
+    assert_eq!(status_json["meta"]["branch"], "orq/legacy-run");
+    assert!(status_json["meta"].get("task_ref").is_none());
+
+    let read_out = env.run(&["read", "legacy-run", "--report"]);
+    assert!(
+        read_out.status.success(),
+        "read --report failed: {}",
+        String::from_utf8_lossy(&read_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&read_out.stdout),
+        "# Legacy Report\nCompleted cleanly.\n"
+    );
+
+    let map_live = env.run(&["map", "--json"]);
+    assert!(
+        map_live.status.success(),
+        "map --json (live) failed: {}",
+        String::from_utf8_lossy(&map_live.stderr)
+    );
+    let map_live_json: Value = serde_json::from_slice(&map_live.stdout).unwrap();
+    let live_workers = map_live_json["workers"].as_array().unwrap();
+    assert_eq!(live_workers.len(), 1);
+    assert_eq!(live_workers[0]["slug"], "legacy-run");
+    assert_eq!(live_workers[0]["project"], "demo-repo");
+
+    // Disk-only views (no terminal in `hc`): `ls --all` and `map --json` still load meta.json.
+    env.set_hc_ls_all(r#"{"terminals":[]}"#);
+    fs::write(
+        env.hc_state_dir.join("events.json"),
+        r#"{"seq":1,"terminals":[]}"#,
+    )
+    .unwrap();
+
+    let ls_all_out = env.run(&["ls", "--all", "--json"]);
+    assert!(
+        ls_all_out.status.success(),
+        "ls --all failed: {}",
+        String::from_utf8_lossy(&ls_all_out.stderr)
+    );
+    let ls_all_entries: Value = serde_json::from_slice(&ls_all_out.stdout).unwrap();
+    let ls_all_arr = ls_all_entries.as_array().unwrap();
+    assert_eq!(ls_all_arr.len(), 1);
+    assert_eq!(ls_all_arr[0]["slug"], "legacy-run");
+    assert_eq!(ls_all_arr[0]["hc_state"], "gone");
+    assert_eq!(ls_all_arr[0]["has_report"], true);
+
+    let map_disk = env.run(&["map", "--json"]);
+    assert!(
+        map_disk.status.success(),
+        "map --json (disk) failed: {}",
+        String::from_utf8_lossy(&map_disk.stderr)
+    );
+    let map_disk_json: Value = serde_json::from_slice(&map_disk.stdout).unwrap();
+    let disk_workers = map_disk_json["workers"].as_array().unwrap();
+    assert_eq!(disk_workers.len(), 1);
+    assert_eq!(disk_workers[0]["slug"], "legacy-run");
+    assert_eq!(disk_workers[0]["project"], "demo-repo");
+
+    // `close` reads the legacy meta.json, cleans up, and records `closed_at`.
+    let close_out = env.run(&["close", "legacy-run", "--json"]);
+    assert!(
+        close_out.status.success(),
+        "close failed: {}",
+        String::from_utf8_lossy(&close_out.stderr)
+    );
+    let close_json: Value = serde_json::from_slice(&close_out.stdout).unwrap();
+    assert_eq!(close_json["slug"], "legacy-run");
+    assert_eq!(close_json["worktree_removed"], true);
+    assert!(!close_json["closed_at"].as_str().unwrap().is_empty());
+    assert!(!worktree.exists());
+
+    let updated_meta: Value =
+        serde_json::from_str(&fs::read_to_string(&meta_path).unwrap()).unwrap();
+    assert!(updated_meta["closed_at"].as_str().is_some());
+    assert!(updated_meta.get("task_ref").is_none());
 }
