@@ -162,10 +162,9 @@ The state of a worker is decided in this order. The first one that matches wins:
 5. It has a report with text: `review`.
 6. Otherwise: `stopped`.
 
-The terminals of `hc` carry the whole prompt of each agent among their arguments. `HcEventTerminal` in `src/hc.rs` does not have those fields, so the
-prompt is never read, shown or written in an error. Messages from agents lose their control characters and are cut at 200 characters.
+The terminals of `hc` carry the whole prompt of each agent among their arguments. `HcEventTerminal` in `src/hc.rs` omits `argv` and discards `foreground.argv` for anything other than `vesapa-galaxy central --here`, so prompts are never kept, shown or written in an error. Messages from agents lose their control characters and are cut at 200 characters.
 
-**Central** is a live terminal that runs Claude Code in the folder of the brain and is not a run.
+**Central** is a live local terminal that is not a run, runs Claude Code, and either started in the folder of the brain or has `vesapa-galaxy central --here` in the foreground (without `--config-dir` pointing at another brain).
 
 The **leader** of a worker is the run in `parent_run` of its `meta.json`, while that run is open, also when the terminal of the leader is gone. A worker
 belongs to the Central that its own chain of terminals reaches. If it reaches none, it takes the one of its leader, or of the leader of its leader.
@@ -173,7 +172,7 @@ belongs to the Central that its own chain of terminals reaches. If it reaches no
 ### The last order
 
 Under the star there is the last thing you asked Central. `hc` does not know it, so `src/map/order.rs` looks in the files of Claude Code:
-from the process of the terminal to the number of its session, and from there to the last part (1 MiB) of its transcript. It skips messages that came
+from the process of the terminal — or, for `central --here`, from the child of the foreground `vesapa-galaxy` process — to the number of its session, and from there to the last part (1 MiB) of its transcript. It skips messages that came
 from workers.
 
 These files are internal to Claude Code. If anything is not as expected, there is simply no order on the map. Nothing else depends on it.
