@@ -8,7 +8,10 @@ use std::process::{Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
-use vesapa_galaxy::design::{FeedbackKind, FeedbackPoint, record_feedback};
+use vesapa_galaxy::design::{
+    ActionError, FeedbackEntry, FeedbackKind, FeedbackPoint, UserAction, Which, read_artboard,
+    record_feedback, show_design, user_action,
+};
 use vesapa_galaxy::paths::Paths;
 
 /// Minimal stub `hc` answering `hc get <id>` from `$STUB_DIR/terms/<id>.json`.
@@ -1625,4 +1628,142 @@ fn test_add_limits_chosen_preservation_and_undo_without_previous() {
     .unwrap();
     let err_two_new = env.run_err(&["design", "publish", "edge-cases", work.to_str().unwrap()]);
     assert!(err_two_new.contains("at most one"), "{err_two_new}");
+}
+
+/// A design with two artboards, the first one changed once.
+fn changed_design(env: &TestEnv) -> Paths {
+    env.run_ok(&[
+        "design",
+        "new",
+        "login-new",
+        "--project",
+        "atlas-api",
+        "--brief",
+        "Login",
+    ]);
+    let dir = env.root.path().join("work");
+    let first = [
+        ("01-a.html", "A", 800, 600, "a", "<p>a1</p>"),
+        ("02-b.html", "B", 800, 600, "b", "<p>b1</p>"),
+    ];
+    write_valid_work_dir(&dir, &first);
+    env.run_ok(&["design", "publish", "login-new", dir.to_str().unwrap()]);
+    env.run_ok(&["design", "change", "login-new", "01-a.html"]);
+    fs::write(dir.join("01-a.html"), "<p>a2</p>").unwrap();
+    env.run_ok(&["design", "publish", "login-new", dir.to_str().unwrap()]);
+    env.paths()
+}
+
+fn act(paths: &Paths, action: &UserAction) -> Result<FeedbackEntry, ActionError> {
+    user_action(paths, "login-new", action, Duration::from_secs(2))
+}
+
+#[test]
+fn test_user_actions_change_the_design_and_leave_answers_for_central() {
+    let env = TestEnv::new();
+    let paths = changed_design(&env);
+    let a = "01-a.html".to_string();
+
+    act(&paths, &UserAction::Choose { file: a.clone() }).unwrap();
+    assert_eq!(
+        show_design(&paths, "login-new").unwrap().design.chosen,
+        Some(a.clone())
+    );
+    act(&paths, &UserAction::Unchoose).unwrap();
+    let asked = act(
+        &paths,
+        &UserAction::Change {
+            file: Some(a.clone()),
+            text: "Tighter".to_string(),
+            point: Some(FeedbackPoint { x: 10.0, y: 20.0 }),
+        },
+    )
+    .unwrap();
+    assert_eq!(asked.version, Some(2));
+    act(&paths, &UserAction::Choose { file: a.clone() }).unwrap();
+    let undone = act(&paths, &UserAction::Undo { file: a.clone() }).unwrap();
+    assert_eq!(undone.kind, FeedbackKind::Undo);
+
+    let shown = show_design(&paths, "login-new").unwrap();
+    assert_eq!(
+        shown.design.chosen, None,
+        "an undo of the chosen one clears the choice"
+    );
+    assert_eq!(shown.design.artboards[0].version, 3);
+    let (bytes, version) = read_artboard(&paths, "login-new", &a, Which::Current).unwrap();
+    assert_eq!((bytes.as_slice(), version), (&b"<p>a1</p>"[..], 3));
+    let (bytes, _) = read_artboard(&paths, "login-new", &a, Which::Previous).unwrap();
+    assert_eq!(bytes, b"<p>a2</p>");
+
+    act(&paths, &UserAction::End).unwrap();
+    assert!(!show_design(&paths, "login-new").unwrap().design.active);
+    // The last answer reaches a `wait` without IDs, although the design is finished.
+    let out = env.run_ok(&["design", "wait", "--timeout", "2"]);
+    for kind in ["choose", "unchoose", "change", "undo", "done"] {
+        assert!(out.contains(kind), "missing {kind} in {out}");
+    }
+}
+
+#[test]
+fn test_user_actions_and_reads_refuse_what_they_must() {
+    let env = TestEnv::new();
+    let paths = changed_design(&env);
+    let file = |f: &str| f.to_string();
+
+    assert!(matches!(
+        user_action(&paths, "nobody", &UserAction::Unchoose, Duration::ZERO),
+        Err(ActionError::NoDesign)
+    ));
+    assert!(matches!(
+        act(
+            &paths,
+            &UserAction::Choose {
+                file: file("09-z.html")
+            }
+        ),
+        Err(ActionError::NoArtboard)
+    ));
+    assert!(matches!(
+        act(
+            &paths,
+            &UserAction::Undo {
+                file: file("02-b.html")
+            }
+        ),
+        Err(ActionError::NoPrevious)
+    ));
+    let long = UserAction::Change {
+        file: None,
+        text: "a".repeat(2001),
+        point: None,
+    };
+    assert!(matches!(act(&paths, &long), Err(ActionError::Invalid(_))));
+    let empty = UserAction::Change {
+        file: None,
+        text: "  ".to_string(),
+        point: None,
+    };
+    assert!(matches!(act(&paths, &empty), Err(ActionError::Invalid(_))));
+    assert!(show_design(&paths, "login-new").unwrap().answers.is_empty());
+
+    for (id, name, which) in [
+        ("nobody", "01-a.html", Which::Current),
+        ("login-new", "09-z.html", Which::Current),
+        ("login-new", "../01-a.html", Which::Current),
+        ("login-new", "design.json", Which::Current),
+        ("login-new", "02-b.html", Which::Previous),
+    ] {
+        assert!(
+            read_artboard(&paths, id, name, which).is_err(),
+            "{id} {name}"
+        );
+    }
+    // Never through a link.
+    let listed = paths.design_dir("login-new").unwrap().join("02-b.html");
+    fs::remove_file(&listed).unwrap();
+    symlink(env.root.path().join("work/02-b.html"), &listed).unwrap();
+    assert!(read_artboard(&paths, "login-new", "02-b.html", Which::Current).is_err());
+
+    env.run_ok(&["design", "done", "login-new"]);
+    assert!(read_artboard(&paths, "login-new", "01-a.html", Which::Current).is_err());
 }

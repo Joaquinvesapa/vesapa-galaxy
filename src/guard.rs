@@ -240,6 +240,37 @@ impl DesignLock {
             .with_context(|| format!("failed to lock {}", path.display()))?;
         Ok(Self { _file: file })
     }
+
+    /// `None` when somebody else still holds it after `limit`, for a caller that must answer.
+    pub(crate) fn exclusive_within(
+        paths: &Paths,
+        id: &str,
+        limit: std::time::Duration,
+    ) -> Result<Option<Self>> {
+        validate_slug(id).with_context(|| format!("invalid design id '{id}'"))?;
+        fs::create_dir_all(&paths.data_dir).with_context(|| {
+            format!(
+                "failed to create data directory {}",
+                paths.data_dir.display()
+            )
+        })?;
+        ensure_private_dir(&paths.locks_dir())?;
+        let path = paths.locks_dir().join(format!("design.{id}.lock"));
+        let file = open_lock_file(&path)?;
+        let deadline = std::time::Instant::now() + limit;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Some(Self { _file: file })),
+                Err(TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(TryLockError::WouldBlock) => return Ok(None),
+                Err(TryLockError::Error(err)) => {
+                    return Err(err).with_context(|| format!("failed to lock {}", path.display()));
+                }
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
