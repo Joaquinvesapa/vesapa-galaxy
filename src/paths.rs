@@ -63,6 +63,12 @@ impl Paths {
         self.config_dir.join("ORCHESTRATOR.md")
     }
 
+    /// One `learnings/<repo>.md` for each project.
+    pub fn learnings_dir(&self) -> PathBuf {
+        self.config_dir.join("learnings")
+    }
+
+    /// Where the notes of the projects used to be; no longer read.
     pub fn projects_dir(&self) -> PathBuf {
         self.config_dir.join("projects")
     }

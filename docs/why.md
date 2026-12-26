@@ -71,10 +71,11 @@ good task takes effort, and small edits are still faster in Central.
 
 ### Knowledge in Markdown files
 
-Each project has a file with what matters, another with open items, and an inbox of what the workers learned. `close` fills
-the inbox, and Central decides what deserves to stay. The files can be read, corrected and versioned like any other.
+Each project has one short file of what it has taught: how to run it, its traps and what you decided. Agents propose entries in
+their reports, only Central writes them, and every agent of the project gets them. The files can be read, corrected and versioned
+like any other.
 
-*Given up:* there is no clever search and nothing is loaded by itself. Somebody has to keep the files short and true.
+*Given up:* there is no clever search: every agent gets the whole file. Somebody has to keep the files short and true.
 
 ### One worktree and one branch for each task
 

@@ -125,7 +125,7 @@ flowchart LR
     server --> collect["collect state<br/>in mod.rs"]
     snapshot["hc events<br/>first line"] --> collect
     runs["runs and their reports"] --> collect
-    brain["projects of the brain"] --> collect
+    brain["learnings files of the brain"] --> collect
     claude["last order<br/>in order.rs"] --> collect
     collect --> names["planets and moons<br/>in names.rs"]
     names --> same{"Is it<br/>different?"}
@@ -176,6 +176,12 @@ from the process of the terminal — or, for `central --here`, from the child of
 from workers.
 
 These files are internal to Claude Code. If anything is not as expected, there is simply no order on the map. Nothing else depends on it.
+
+### Which projects
+
+A project is shown if the brain has its `learnings/<name>.md`, or if a run of it is on disk or alive. A `projects/` folder of
+an earlier version is not read, so a project that only had notes there is not shown until it has a learnings file or a run.
+Its planet stays in `map-names.json` and comes back with it, unless another project had to take it meanwhile.
 
 ### The names
 
@@ -276,10 +282,10 @@ Nothing is placed by hand. Every text is measured first, and then:
 
 1. `system` arranges each planet: the orbit of each moon, the place of each label, and the room that everything takes. Labels do not turn. Each one stays in its place, tied
    to its moon by a thin line.
-2. `arrange` looks for an angle on its orbit for each project, so that nobody touches anybody.
+2. `fitStar` chooses the size of the star and the planets, calling `arrange` to find an angle on its orbit for each project so that nobody touches anybody. The star tries 2, 1.8, 1.6, 1.4, 1.2 and 1 times its base radius, largest first, and never goes below 1. The star goes first: planets give up their extra growth for few projects before the star shrinks (and never grow past `max(1, size * 0.62)` while the star is larger than 1), and never shrink below 1 to keep the star large. Its flames, Central's text, the waiting ship and the glow follow from that size, and an enlarged star only grows as far as the stage has room for it.
 3. The engine rehearses the movement at several moments and looks for overlaps.
 
-If something does not fit, it tries other ways, from the mildest to the strongest: smaller systems, wider orbits, no nicknames, a compact map, and finally the list. The
+If something does not fit, it tries other ways, from the mildest to the strongest: less planet growth, a smaller star down to its base size, smaller systems, wider orbits, no nicknames, a compact map, and finally the list. The
 map prefers not to be drawn over being hard to read.
 
 **Who was already there does not move.** `seats` gives each moon and each label a place that it keeps until it leaves. Projects keep their angle while there is room, and if

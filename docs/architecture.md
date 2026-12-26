@@ -69,10 +69,8 @@ Portable and readable. It can live in a private Git repository, but the folder i
 │   ├── worker.md                rules for a worker
 │   ├── verifier.md              rules for a verifier
 │   └── sub-orchestrator.md      rules for a leader
-├── projects/
-│   ├── atlas-api.md             what matters about the project
-│   ├── atlas-api.learnings.md   inbox: what the workers learned, added by close
-│   └── atlas-api.open.md        open items, one per line
+├── learnings/
+│   └── atlas-api.md             what this project has taught, given to every agent
 └── designs/                     private UI designs (mode 0700 / 0600, never links)
     └── login-new/
         ├── design.json          project, brief, active state, designer, artboards, open_for_change, seen
@@ -80,6 +78,22 @@ Portable and readable. It can live in a private Git repository, but the folder i
         ├── .previous/           each artboard before its last change (one step, for undo)
         └── feedback.jsonl       user answers, one JSON object per line
 ```
+
+A file of `learnings/` has the path of the repository and three sections, `## How to run`, `## Traps` and `## Decisions of the user`,
+with one or two lines for each entry, its area and its date:
+
+```text
+- **Repo**: `/work/atlas-api`
+
+## Traps
+
+- [map] Captures: use shot.mjs, chromium --screenshot hangs. (2026-12-17)
+```
+
+Only Central writes these files. A file belongs to the repository whose path it names; one that names none belongs to the
+repository whose folder has its name. So two repositories with the same folder name do not share one. Older versions kept
+notes in `projects/`: that folder is not read any more, `brain init`, `brain status`, `spawn` and `close` say so, and it is
+yours to move or remove.
 
 `brain init` writes copies of the built-in role files. From then on the copies win: a new version of the program does not change
 them. If a role file is missing, the built-in text is used. Older versions kept these rules in `templates/`: that folder is not
@@ -99,7 +113,6 @@ It belongs to one computer and can hold credentials. It should never be publishe
 │       ├── .agents/agents/      for agy: the agent that carries those rules
 │       ├── report.md            written by the agent at the end
 │       ├── report.previous.md   previous report.md when a slug is reused
-│       ├── learnings.md         written by the agent, if it learned something
 │       └── tmp/                 scratch space of the agent
 ├── locks/
 │   ├── login-flow.lock          one per run; it outlives the run
@@ -112,8 +125,8 @@ It belongs to one computer and can hold credentials. It should never be publishe
 └── map-server.lock              so that two starts do not race
 ```
 
-After `close`, `learnings.md` is renamed to `learnings.captured.md`, and large or binary files are gone from `tmp/`. The folder
-of the run stays, with its report.
+After `close`, large or binary files are gone from `tmp/`. The folder of the run stays, with its report. A run of an earlier
+version may also have a `learnings.md`: `close` prints it and leaves it there.
 
 Both locations respect `XDG_CONFIG_HOME` and `XDG_DATA_HOME`, and can be changed with `--config-dir` and `--data-dir`.
 Private folders have mode `0700` and files written by the program have `0600`. Symbolic links in the places that matter
@@ -141,7 +154,7 @@ local, so nothing has to be committed. Another place can be chosen for one run w
 | `parent_run` | Slug of the run that started it; `null` when no run did; missing when it cannot be known |
 | `reviews` | Slug of the run it verifies, or `null` |
 | `created_at`, `closed_at` | Dates in UTC. `closed_at` is `null` while the run is open |
-| `prompt_file`, `report_file`, `learnings_file`, `tmp_dir` | Absolute paths |
+| `prompt_file`, `report_file`, `tmp_dir` | Absolute paths. Runs of earlier versions also have `learnings_file` |
 
 ## How the state is known without a database
 
@@ -197,9 +210,11 @@ Nothing of this is written in the repository, in `~/.gemini` or in `~/.claude`.
 **The first message**, `prompt.md`, in this order:
 
 1. The task, as Central wrote it.
-2. For a verifier, which run, branch and commits to review.
-3. Its paths: worktree, branch, `tmp/`, report and learnings.
-4. How to report steps, and the exact command to tell its parent that it finished.
+2. The entries of the learnings of the project, if it has any: facts learned before, which the task wins over, and which the
+   agent reports if one is false.
+3. For a verifier, which run, branch and commits to review.
+4. Its paths: worktree, branch, `tmp/` and report.
+5. How to report steps, and the exact command to tell its parent that it finished.
 
 With `agy`, `--agent` changes more than the rules. This was tried with `agy` 1.5.25:
 
@@ -210,10 +225,10 @@ With `agy`, `--agent` changes more than the rules. This was tried with `agy` 1.5
 - Some built-in instructions of the default agent are not given: what it is, how the terminal sandbox works, where the transcripts of
   conversations are, which slash commands to suggest to you, and that it is running in a terminal and not in the desktop app.
 
-The stable part, like your notes, stays in Central. That conversation is used again and again, which is the case where a prompt
+The stable part, like what your projects have taught, stays in Central. That conversation is used again and again, which is the case where a prompt
 cache helps. Workers live for one task and work in bursts.
 
-`vesapa-galaxy central` starts `claude` in the folder of the brain, with `ORCHESTRATOR.md` and an index of your projects as extra
+`vesapa-galaxy central` starts `claude` in the folder of the brain, with `ORCHESTRATOR.md` and an index of the learnings files as extra
 system instructions. The index has names, paths, sizes and counts. Central reads the file of a project when it needs it.
 
 ## Isolated agy accounts
@@ -259,22 +274,23 @@ Claude Code workers use your normal permissions, or the mode given with `--mode`
 
 ```mermaid
 flowchart LR
-    notes["notes of the project"] --> central["Central"]
+    notes["learnings of the project"] --> central["Central"]
     central -- task --> spawn["spawn"]
+    notes --> spawn
     spawn -- "role + prompt.md" --> worker["worker"]
     worker -- commits --> branch["branch orq/slug"]
     worker -- "report.md" --> central
     worker -- "one line with hc send" --> central
     branch -- "reviewed and merged" --> main["main branch"]
-    worker -- "learnings.md" --> close["close"]
-    close -- inbox --> notes
+    central -- "writes what is worth keeping" --> notes
 ```
 
 **The state goes to the map.** The server of the map listens to `hc`, reads the files and sends the page a complete new state each
 time something changes. It is described in [map.md](map.md#from-hc-to-the-window).
 
-**What is learned goes back to the notes.** `close` adds `learnings.md` to the inbox of the project, with the date and the slug. Central reads the
-inbox from time to time, moves what is worth keeping to the main file, and deletes the rest. The program never does this part by itself.
+**What is learned goes to the next agent.** An agent proposes what it learned in the "Learnings" section of its report. `close`
+prints that section and saves nothing: Central decides what goes in `learnings/<repo>.md`. From then on `spawn` gives it to every
+agent of the project. Each file has a limit of 8 KB: over it, `spawn` still gives all of it and warns that it has to be cut.
 
 ## Taking over a terminal
 

@@ -141,45 +141,94 @@
 
   /* Finds the angle of every project on its orbit.
    * items: [{ id, band, forms: [{ key, boxes, cost(P) }], pad }], on(band, angle) = point, want[band] = angles we like, in order.
-   * memory: Map id -> { band, angle, key }. Who already has a place keeps it while nothing is in the way. */
-  const arrange = (items, { W, H, on, want, taken, memory }) => {
+   * memory: Map id -> { band, angle, key }. Who already has a place keeps it while nothing is in the way.
+   * strict: stop each order at the first item that cannot fit without overlapping, skipping repair passes. */
+  const arrange = (items, { W, H, on, want, taken, memory, strict = false }) => {
     const solve = (list, keep) => {
-      const out = new Map(), others = (it) => [...out].filter(([id]) => id !== it.id).map(([, s]) => s);
+      const out = new Map();
+      const others = (it) => {
+        const res = [];
+        for (const [id, s] of out) if (id !== it.id) res.push(s);
+        return res;
+      };
       // Where a box can be: at its place, or swaying along the orbit.
       const reachOf = (it, form, angle) => {
-        const P = on(it.band, angle), A = on(it.band, angle, it.drift || 0), dx = Math.abs(A.x - P.x) + it.pad, dy = Math.abs(A.y - P.y) + it.pad;
+        const P = on(it.band, angle), A = it.drift ? on(it.band, angle, it.drift) : P;
+        const dx = Math.abs(A.x - P.x) + it.pad, dy = Math.abs(A.y - P.y) + it.pad;
         return form.boxes.map((b) => ({ x: P.x + b.x - dx, r: P.x + b.r + dx, y: P.y + b.y - dy, b: P.y + b.b + dy }));
       };
-      const hit = (boxes, busy) => boxes.reduce((sum, m) => {
-        const all = (m.r - m.x) * (m.b - m.y);
-        return busy.reduce((n, o) => n + cross(m, o), sum + all - cross(m, { x: 2, y: 2, r: W - 2, b: H - 2 }));
-      }, 0);
-      const busyFor = (it) => [...taken, ...others(it).flatMap((s) => s.boxes)];
+      const hitAt = (boxes, px, py, dx, dy, busy, stop) => {
+        let sum = 0;
+        for (let i = 0; i < boxes.length; i++) {
+          const b = boxes[i];
+          const x = px + b.x - dx, r = px + b.r + dx, y = py + b.y - dy, bot = py + b.b + dy;
+          const all = (r - x) * (bot - y);
+          const ix = Math.min(r, W - 2) - Math.max(x, 2);
+          const iy = Math.min(bot, H - 2) - Math.max(y, 2);
+          sum += all - (ix > 0 && iy > 0 ? ix * iy : 0);
+          if (stop && sum) return sum;
+          for (let j = 0; j < busy.length; j++) {
+            const o = busy[j];
+            if (x < o.r && o.x < r && y < o.b && o.y < bot) {
+              sum += (Math.min(r, o.r) - Math.max(x, o.x)) * (Math.min(bot, o.b) - Math.max(y, o.y));
+              if (stop && sum) return sum;
+            }
+          }
+        }
+        return sum;
+      };
+      const hit = (boxes, busy, stop = false) => hitAt(boxes, 0, 0, 0, 0, busy, stop);
+      const busyFor = (it) => {
+        const res = taken.slice();
+        for (const [id, s] of out) {
+          if (id === it.id) continue;
+          for (let i = 0; i < s.boxes.length; i++) res.push(s.boxes[i]);
+        }
+        return res;
+      };
       const settle = (it, form, angle, over) => out.set(it.id, { band: it.band, angle, key: form.key, form, boxes: reachOf(it, form, angle), over });
       const search = (it) => {
         const busy = busyFor(it), near = others(it), likes = it.want || want[it.band];
         const target = likes.find((a) => !near.some((s) => s.band === it.band && apart(s.angle, a) < 24)) ?? likes[0];
+        const drift = it.drift || 0, pad = it.pad;
         let best = null;
         for (let d = 0; d < 360; d += 4) {
-          const angle = target + (d % 8 ? -1 : 1) * Math.ceil(d / 8) * 4;
-          for (const form of it.forms) {
-            const over = hit(reachOf(it, form, angle), busy), cost = (over ? 1e5 + over : 0) + apart(angle, target) / 10 + form.cost(on(it.band, angle));
+          const dist = Math.ceil(d / 8) * 4;
+          if (best && !best.over && dist / 10 > best.cost + 1e-9) break;
+          const angle = target + (d % 8 ? -1 : 1) * dist;
+          const P = on(it.band, angle), A = drift ? on(it.band, angle, drift) : P;
+          const dx = Math.abs(A.x - P.x) + pad, dy = Math.abs(A.y - P.y) + pad;
+          const nearCost = apart(angle, target) / 10;
+          for (let fi = 0; fi < it.forms.length; fi++) {
+            const form = it.forms[fi];
+            const baseCost = nearCost + form.cost(P);
+            if (best && !best.over && baseCost >= best.cost) continue;
+            const over = hitAt(form.boxes, P.x, P.y, dx, dy, busy, strict || !!(best && !best.over));
+            const cost = (over ? 1e5 + over : 0) + baseCost;
             if (!best || cost < best.cost) best = { cost, form, angle, over };
           }
         }
         settle(it, best.form, best.angle, best.over);
+        return best.over;
       };
-      if (keep) {
+      if (keep && memory && memory.size) {
         // Whoever changed the least goes first: if someone has to move, it is the one that grew.
         const formOf = (it) => it.forms.find((x) => x.key === memory.get(it.id).key) || it.forms[0];
         const change = new Map(list.filter((it) => memory.get(it.id)?.band === it.band).map((it) => [it, Math.abs(area(formOf(it).boxes) / memory.get(it.id).area - 1)]));
         [...change.keys()].sort((a, b) => change.get(a) - change.get(b)).forEach((it) => {
           const m = memory.get(it.id), form = formOf(it), busy = busyFor(it);
-          const first = [form, ...it.forms.filter((x) => x !== form)].find((x) => !hit(reachOf(it, x, m.angle), busy));
+          const P = on(it.band, m.angle), A = it.drift ? on(it.band, m.angle, it.drift) : P;
+          const dx = Math.abs(A.x - P.x) + it.pad, dy = Math.abs(A.y - P.y) + it.pad;
+          const first = [form, ...it.forms.filter((x) => x !== form)].find((x) => !hitAt(x.boxes, P.x, P.y, dx, dy, busy, true));
           if (first) settle(it, first, m.angle, 0);
         });
       }
-      list.filter((it) => !out.has(it.id)).forEach(search);
+      for (const it of list) {
+        if (out.has(it.id)) continue;
+        const over = search(it);
+        if (strict && over) return { out, trouble: over };
+      }
+      if (strict) return { out, trouble: 0 };
       // Someone is still on top of someone: everybody involved looks again, now that the rest is in place.
       const touching = (it) => hit(out.get(it.id).boxes, busyFor(it));
       const total = () => list.reduce((n, it) => n + touching(it), 0);
@@ -193,18 +242,79 @@
       return { out, trouble };
     };
     const big = [...items].sort((a, b) => b.weight - a.weight);
-    let best = solve(big, true);
+    const hasMemory = !!(memory && memory.size);
+    let best = solve(big, hasMemory);
+    if (!best.trouble) return best;
     // No room with everyone in their old place: start again, trying other orders.
-    for (const list of [big, [...big].reverse(), [...big.slice(1), ...big.slice(0, 1)]]) {
-      if (!best.trouble) break;
+    const orders = hasMemory
+      ? [big, [...big].reverse(), [...big.slice(1), ...big.slice(0, 1)]]
+      : [[...big].reverse(), [...big.slice(1), ...big.slice(0, 1)]];
+    for (const list of orders) {
       const next = solve(list, false);
+      if (!next.trouble) return next;
       if (next.trouble < best.trouble) best = next;
     }
     return best;
   };
   const remember = (memory, { out }) => { memory.clear(); out.forEach((s, id) => memory.set(id, { band: s.band, angle: s.angle, key: s.key, area: area(s.form.boxes) })); };
 
-  const api = { FLAT, SHOWN, bodyRadius, planetRadius, seats, family, system, arrange, remember };
+  // How much bigger the star may be, largest first; never smaller than the old size (1).
+  const SUN = [2, 1.8, 1.6, 1.4, 1.2, 1];
+  // A larger star has shorter flames for its size, so it grows without pushing its text away.
+  const starReach = (k) => 1.7 - 0.34 * Math.min(1, (k - 1) / 1.2);
+
+  /* Chooses the largest star scale (from sizes, largest first) and planet growth (from growth) that fit without overlaps.
+   * The star goes first: planets give up extra growth above 1 (and never exceed max(1, star * 0.62)) before the star
+   * shrinks, and never shrink below 1 for a larger star. While star > 1, taken boxes must also fit inside the stage.
+   * Phase 1 finds the largest enlarged size that fits cheaply (strict, all orders); Phase 2 runs full repair search only
+   * for sizes above that floor, and only when the base size fits. */
+  const fitStar = ({ W, H, on, want, memory, growth, items, taken, sizes = SUN }) => {
+    const full = growth.filter((g) => g >= 1);
+    const inside = (boxes) => boxes.every((b) => b.x >= 2 && b.y >= 2 && b.r <= W - 2 && b.b <= H - 2);
+    const built = new Map(), rooms = new Map();
+    const itemsOf = (g) => { if (!built.has(g)) built.set(g, items(g)); return built.get(g); };
+    const takenOf = (s) => { if (!rooms.has(s)) rooms.set(s, taken(s)); return rooms.get(s); };
+
+    const bigPairs = [];
+    for (const star of sizes) {
+      if (star <= 1) continue;
+      const busy = takenOf(star);
+      if (!inside(busy)) continue;
+      const cap = Math.max(1, star * 0.62);
+      for (const grown of full) {
+        if (grown <= cap) bigPairs.push({ star, grown, busy });
+      }
+    }
+
+    let floorIdx = bigPairs.length, floorHit = null;
+    for (let i = 0; i < bigPairs.length; i++) {
+      const { star, grown, busy } = bigPairs[i];
+      const plan = arrange(itemsOf(grown), { W, H, on, want, taken: busy, memory, strict: true });
+      if (!plan.trouble) { floorIdx = i; floorHit = { star, grown, plan }; break; }
+    }
+    if (floorIdx === 0 && floorHit) return floorHit;
+
+    let fallback = null;
+    if (!floorHit) {
+      const baseStar = sizes[sizes.length - 1];
+      const busy = takenOf(baseStar);
+      for (const grown of growth) {
+        const plan = arrange(itemsOf(grown), { W, H, on, want, taken: busy, memory });
+        fallback = { star: baseStar, grown, plan };
+        if (!plan.trouble) break;
+      }
+      if (fallback.plan.trouble) return fallback;
+    }
+
+    for (let i = 0; i < floorIdx; i++) {
+      const { star, grown, busy } = bigPairs[i];
+      const plan = arrange(itemsOf(grown), { W, H, on, want, taken: busy, memory });
+      if (!plan.trouble) return { star, grown, plan };
+    }
+    return floorHit || fallback;
+  };
+
+  const api = { FLAT, SHOWN, SUN, bodyRadius, planetRadius, starReach, seats, family, system, arrange, fitStar, remember };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else global.GalaxyLayout = api;
 })(typeof window !== "undefined" ? window : globalThis);

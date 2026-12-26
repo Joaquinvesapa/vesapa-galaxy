@@ -76,7 +76,7 @@ fn test_cli_lifecycle_subcommands_help_list_expected_options() {
         (&["status", "--help"], &["--json", "--hc-bin"]),
         (
             &["read", "--help"],
-            &["--report", "--learnings", "--screen", "--lines", "--hc-bin"],
+            &["--report", "--screen", "--lines", "--hc-bin"],
         ),
         (&["send", "--help"], &["--force", "--hc-bin"]),
         (

@@ -64,7 +64,7 @@ pub(crate) fn before_open(_path: &Path) {}
 /// opened and must be the very file (device and inode) seen just before. `options` must not ask
 /// to create or truncate, and should ask to write: opening a FIFO that a link put in place only to
 /// read would wait for a writer before the comparison could refuse it. A caller that falls back to
-/// reading a file it may not write (the run's `learnings.md`) keeps that guard only for writable
+/// reading a file it may not write (a run's `report.md`) keeps that guard only for writable
 /// files: a link to a FIFO it cannot write would still make the read-only open wait. `None` when
 /// the file does not exist and `create` is false; a created file gets mode `0600`.
 pub(crate) fn open_no_follow(

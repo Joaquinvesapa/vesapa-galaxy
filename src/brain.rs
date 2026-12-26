@@ -1,14 +1,18 @@
 use crate::paths::{Paths, validate_slug};
-use crate::spawn::{RoleKind, RuntimeKind, warn_old_templates, write_file_atomic_0600};
+use crate::spawn::{
+    RoleKind, RuntimeKind, main_repo_root, warn_old_templates, write_file_atomic_0600,
+};
 use anyhow::{Context, Result, bail};
 use clap::Args;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs::{self, DirBuilder};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+
+/// Size over which a `learnings.md` has to be cut: every child of the project gets all of it.
+pub const LEARNINGS_LIMIT: u64 = 8 * 1024;
 
 pub const DEFAULT_CONFIG_TOML: &str = r#"# vesapa-galaxy v2 configuration
 # Location: ~/.config/vesapa-galaxy/config.toml
@@ -40,8 +44,8 @@ delegating surgical execution slices to isolated child sessions over `herdr-core
 
 ## 1. Keep Heavy Context in Central (1h Prompt Cache)
 
-- Read the relevant `projects/<repo>.md` files **once** near the start of a session so they stay warm in your prompt cache.
-- Do not dump entire project docs into child prompts; slice only the minimal task goal, exact constraints, and relevant `[slug]` entries from `projects/<repo>.open.md`.
+- Read the relevant `learnings/<repo>.md` files **once** near the start of a session so they stay warm in your prompt cache.
+- Do not dump entire project docs into child prompts; slice only the minimal task goal and exact constraints. `spawn` already gives each child the learnings of its project.
 - Check `/context` periodically and run `/compact` when conversation turns grow heavy so your cached brain stays crisp.
 
 ## 2. Decide: Do It Here or Delegate
@@ -94,9 +98,9 @@ Every child is a live interactive terminal in `hc`. `herdr-app do` needs a `herd
 
 ## 6. Close & Knowledge Promotion Loop
 
-- Close finished children cleanly with `vesapa-galaxy close <slug>` (refuses dirty worktrees unless `--force` or `--keep-worktree`, prunes heavy `tmp/` files, stops `hc`, preserves branch `orq/<slug>`, and appends `runs/<slug>/learnings.md` to `projects/<repo>.learnings.md`).
-- Periodically triage `projects/<repo>.learnings.md`: promote durable gotchas, conventions, and automation ideas into `projects/<repo>.md`, then remove promoted entries.
-- Prune resolved `[slug]` items from `projects/<repo>.open.md`.
+- Close finished children cleanly with `vesapa-galaxy close <slug>` (refuses dirty worktrees unless `--force` or `--keep-worktree`, prunes heavy `tmp/` files, stops `hc`, preserves branch `orq/<slug>`, and prints what its report proposes under "Learnings"; it copies nothing).
+- Only you write `learnings/<repo>.md`: add what is true, will be useful again and is not visible in the code, in one or two lines with its area and date, under `## How to run`, `## Traps` or `## Decisions of the user`.
+- Remove what stopped being true, and keep each file under 8 KB: every child of the project gets all of it.
 "#;
 
 #[derive(Debug, Clone, Args)]
@@ -115,11 +119,11 @@ pub struct BrainAddProjectArgs {
     /// Project slug ([a-z0-9-_], 1..=32 chars, starting with a-z or 0-9)
     pub name: String,
 
-    /// Optional repository path recorded in `projects/<name>.md`
+    /// Repository path recorded in `learnings/<name>.md`, which makes the file belong to it
     #[arg(long)]
     pub repo: Option<PathBuf>,
 
-    /// Overwrite existing project brain files
+    /// Overwrite an existing learnings file
     #[arg(long)]
     pub force: bool,
 
@@ -213,7 +217,7 @@ pub struct BrainInitResult {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BrainAddProjectResult {
     pub project: String,
-    pub projects_dir: PathBuf,
+    pub learnings_dir: PathBuf,
     pub created: Vec<PathBuf>,
     pub skipped: Vec<PathBuf>,
 }
@@ -221,13 +225,14 @@ pub struct BrainAddProjectResult {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProjectBrainStatus {
     pub name: String,
-    pub has_main_md: bool,
-    pub main_bytes: u64,
-    pub main_est_tokens: usize,
-    pub learnings_entries: usize,
-    pub learnings_bytes: u64,
-    pub open_items: usize,
-    pub open_bytes: u64,
+    pub path: PathBuf,
+    /// The repository that the file names.
+    pub repo: Option<String>,
+    pub bytes: u64,
+    pub est_tokens: usize,
+    pub entries: usize,
+    /// Bigger than [`LEARNINGS_LIMIT`]: it has to be cut.
+    pub over_limit: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -327,7 +332,7 @@ pub fn load_config(paths: &Paths) -> Result<BrainConfig> {
 /// Initializes the Markdown brain under `paths.config_dir`.
 pub fn init_brain(paths: &Paths, force: bool) -> Result<BrainInitResult> {
     ensure_config_dir_0700(&paths.config_dir)?;
-    ensure_private_subdir(&paths.projects_dir(), "projects")?;
+    ensure_private_subdir(&paths.learnings_dir(), "learnings")?;
     ensure_private_subdir(&paths.roles_dir(), "roles")?;
 
     let mut targets = vec![
@@ -339,6 +344,7 @@ pub fn init_brain(paths: &Paths, force: bool) -> Result<BrainInitResult> {
     let (created, skipped) = write_managed_files(targets, force)?;
 
     warn_old_templates(paths);
+    warn_old_projects(paths);
 
     Ok(BrainInitResult {
         config_dir: paths.config_dir.clone(),
@@ -380,7 +386,7 @@ pub fn check_init_targets(paths: &Paths) -> Result<()> {
     }
 
     for (dir, label) in [
-        (paths.projects_dir(), "projects"),
+        (paths.learnings_dir(), "learnings"),
         (paths.roles_dir(), "roles"),
     ] {
         match fs::symlink_metadata(&dir) {
@@ -418,7 +424,7 @@ pub fn check_init_targets(paths: &Paths) -> Result<()> {
     Ok(())
 }
 
-/// Scaffolds `projects/<name>.{md,learnings.md,open.md}` in the brain.
+/// Scaffolds `learnings/<name>.md` in the brain.
 pub fn add_project(
     paths: &Paths,
     name: &str,
@@ -426,35 +432,36 @@ pub fn add_project(
     force: bool,
 ) -> Result<BrainAddProjectResult> {
     validate_slug(name)?;
+    // The path `spawn` compares with: absolute, and of the main checkout if it is a repository
+    let repo = repo
+        .map(|path| -> Result<PathBuf> {
+            if let Some(root) = main_repo_root(path) {
+                return Ok(root);
+            }
+            std::path::absolute(path)
+                .with_context(|| format!("invalid repository path {:?}", path.display()))
+        })
+        .transpose()?;
     ensure_config_dir_0700(&paths.config_dir)?;
-    let projects_dir = paths.projects_dir();
-    ensure_private_subdir(&projects_dir, "projects")?;
+    let learnings_dir = paths.learnings_dir();
+    ensure_private_subdir(&learnings_dir, "learnings")?;
 
-    let main_content = render_project_main_md(name, repo);
-    let learnings_content = render_project_learnings_md(name);
-    let open_content = render_project_open_md(name);
-
-    let targets = vec![
-        (projects_dir.join(format!("{name}.md")), main_content),
-        (
-            projects_dir.join(format!("{name}.learnings.md")),
-            learnings_content,
-        ),
-        (projects_dir.join(format!("{name}.open.md")), open_content),
-    ];
-
+    let targets = vec![(
+        learnings_dir.join(format!("{name}.md")),
+        render_learnings_md(name, repo.as_deref()),
+    )];
     let (created, skipped) = write_managed_files(targets, force)?;
 
     Ok(BrainAddProjectResult {
         project: name.to_string(),
-        projects_dir,
+        learnings_dir,
         created,
         skipped,
     })
 }
 
-/// Inspects brain files and projects, computing byte sizes, estimated token counts,
-/// pending learnings entries, and open items.
+/// Inspects brain files and the learnings of each project: sizes, estimated token counts and
+/// entries.
 pub fn brain_status(paths: &Paths) -> Result<BrainStatus> {
     match fs::symlink_metadata(&paths.config_dir) {
         Ok(meta) => {
@@ -538,9 +545,10 @@ pub fn brain_status(paths: &Paths) -> Result<BrainStatus> {
         }
     };
 
-    let projects = scan_projects_dir(&paths.projects_dir())?;
+    warn_old_projects(paths);
+    let projects = scan_learnings(&paths.learnings_dir())?;
     let total_est_tokens =
-        orchestrator_est_tokens + projects.iter().map(|p| p.main_est_tokens).sum::<usize>();
+        orchestrator_est_tokens + projects.iter().map(|p| p.est_tokens).sum::<usize>();
 
     Ok(BrainStatus {
         config_dir: paths.config_dir.clone(),
@@ -580,7 +588,7 @@ pub fn format_add_project_result(res: &BrainAddProjectResult) -> String {
         out,
         "Project '{}' in {}",
         res.project,
-        res.projects_dir.display()
+        res.learnings_dir.display()
     );
     if !res.created.is_empty() {
         let _ = writeln!(out, "Created ({}):", res.created.len());
@@ -621,7 +629,7 @@ pub fn format_brain_status(status: &BrainStatus) -> String {
     }
     let _ = writeln!(
         out,
-        "  Central cache footprint:  ~{} tokens (ORCHESTRATOR.md + main projects/*.md)",
+        "  Central cache footprint:  ~{} tokens (ORCHESTRATOR.md + learnings/*.md)",
         status.total_est_tokens
     );
     let _ = writeln!(out);
@@ -629,30 +637,27 @@ pub fn format_brain_status(status: &BrainStatus) -> String {
     if status.projects.is_empty() {
         let _ = writeln!(
             out,
-            "Projects: none (run `vesapa-galaxy brain add-project <name>` to scaffold one)"
+            "Projects: none (run `vesapa-galaxy brain add-project <name> --repo <path>` to add one)"
         );
         return out;
     }
 
-    let headers = [
-        "PROJECT",
-        "MAIN.MD",
-        "MAIN_BYTES",
-        "EST_TOKENS",
-        "LEARNINGS",
-        "OPEN_ITEMS",
-    ];
-    let rows: Vec<[String; 6]> = status
+    let headers = ["PROJECT", "ENTRIES", "BYTES", "EST_TOKENS", "SIZE"];
+    let rows: Vec<[String; 5]> = status
         .projects
         .iter()
         .map(|p| {
             [
                 p.name.clone(),
-                if p.has_main_md { "yes" } else { "no" }.to_string(),
-                p.main_bytes.to_string(),
-                p.main_est_tokens.to_string(),
-                p.learnings_entries.to_string(),
-                p.open_items.to_string(),
+                p.entries.to_string(),
+                p.bytes.to_string(),
+                p.est_tokens.to_string(),
+                if p.over_limit {
+                    "over 8 KB: cut it"
+                } else {
+                    "ok"
+                }
+                .to_string(),
             ]
         })
         .collect();
@@ -666,38 +671,19 @@ pub fn format_brain_status(status: &BrainStatus) -> String {
         }
     }
 
-    let _ = writeln!(
-        out,
-        "{:<w0$}  {:<w1$}  {:>w2$}  {:>w3$}  {:>w4$}  {:>w5$}",
-        headers[0],
-        headers[1],
-        headers[2],
-        headers[3],
-        headers[4],
-        headers[5],
-        w0 = widths[0],
-        w1 = widths[1],
-        w2 = widths[2],
-        w3 = widths[3],
-        w4 = widths[4],
-        w5 = widths[5],
-    );
-    for row in &rows {
+    for row in std::iter::once(&headers.map(str::to_string)).chain(&rows) {
         let _ = writeln!(
             out,
-            "{:<w0$}  {:<w1$}  {:>w2$}  {:>w3$}  {:>w4$}  {:>w5$}",
+            "{:<w0$}  {:>w1$}  {:>w2$}  {:>w3$}  {}",
             row[0],
             row[1],
             row[2],
             row[3],
             row[4],
-            row[5],
             w0 = widths[0],
             w1 = widths[1],
             w2 = widths[2],
             w3 = widths[3],
-            w4 = widths[4],
-            w5 = widths[5],
         );
     }
 
@@ -712,59 +698,13 @@ pub(crate) fn estimate_tokens(text: &str) -> usize {
     text.chars().count().div_ceil(4)
 }
 
-fn render_project_main_md(name: &str, repo: Option<&Path>) -> String {
-    let mut out = String::new();
-    let _ = writeln!(out, "# {name}");
-    let _ = writeln!(out);
-    if let Some(repo_path) = repo {
-        let _ = writeln!(out, "- **Repo**: `{}`", repo_path.display());
-        let _ = writeln!(out);
+fn render_learnings_md(name: &str, repo: Option<&Path>) -> String {
+    let mut out = format!("# {name}\n\n");
+    if let Some(repo) = repo {
+        let _ = writeln!(out, "- **Repo**: `{}`\n", repo.display());
     }
-    let _ = writeln!(out, "## Overview");
-    let _ = writeln!(out);
-    let _ = writeln!(
-        out,
-        "_Concise summary of what `{name}` does and its primary goals._"
-    );
-    let _ = writeln!(out);
-    let _ = writeln!(out, "## Architecture");
-    let _ = writeln!(out);
-    let _ = writeln!(out, "_Key modules, data flow, and external dependencies._");
-    let _ = writeln!(out);
-    let _ = writeln!(out, "## Conventions");
-    let _ = writeln!(out);
-    let _ = writeln!(
-        out,
-        "_Coding style, error handling, testing conventions, and invariants._"
-    );
-    let _ = writeln!(out);
-    let _ = writeln!(out, "## Commands");
-    let _ = writeln!(out);
-    let _ = writeln!(out, "_Build, lint, format, and test commands._");
-    let _ = writeln!(out);
-    let _ = writeln!(out, "## Guardrails");
-    let _ = writeln!(out);
-    let _ = writeln!(
-        out,
-        "_Safety boundaries, sensitive paths, and things children must not touch._"
-    );
+    out.push_str("## How to run\n\n## Traps\n\n## Decisions of the user\n");
     out
-}
-
-fn render_project_learnings_md(name: &str) -> String {
-    format!(
-        "# {name} — Child Learnings Inbox\n\n\
-         Child sessions append discoveries and automation ideas here on `vesapa-galaxy close`.\n\
-         Central triages entries into `projects/{name}.md` and removes promoted items.\n"
-    )
-}
-
-fn render_project_open_md(name: &str) -> String {
-    format!(
-        "# {name} — Open Items\n\n\
-         Track tagged open items here so Central injects only relevant items into each child.\n\
-         Format each item on its own line as `- [slug] Short description of open work`.\n"
-    )
 }
 
 fn ensure_config_dir_0700(config_dir: &Path) -> Result<()> {
@@ -936,132 +876,247 @@ fn inspect_and_read_file_no_symlink(path: &Path) -> Result<Option<(u64, String)>
     }
 }
 
-#[derive(Default)]
-struct ProjectPaths {
-    main: Option<PathBuf>,
-    learnings: Option<PathBuf>,
-    open: Option<PathBuf>,
+/// `projects/` held notes before `learnings/`. It is the user's: said, never moved or deleted.
+pub(crate) fn warn_old_projects(paths: &Paths) {
+    let old = paths.projects_dir();
+    if fs::symlink_metadata(&old).is_ok() {
+        eprintln!(
+            "note: {} is not read any more: what a project has taught goes in {}",
+            old.display(),
+            paths.learnings_dir().display()
+        );
+    }
 }
 
-fn scan_projects_dir(projects_dir: &Path) -> Result<Vec<ProjectBrainStatus>> {
-    match fs::symlink_metadata(projects_dir) {
+/// The `*.md` files of `learnings/`, by name, with what each one is on disk. Refuses a linked
+/// folder.
+fn learnings_files(dir: &Path) -> Result<Vec<(String, PathBuf, fs::Metadata)>> {
+    match fs::symlink_metadata(dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
                 bail!(
-                    "refusing to scan symlinked projects directory: {}",
-                    projects_dir.display()
+                    "refusing to read symlinked learnings directory: {}",
+                    dir.display()
                 );
             }
             if !meta.is_dir() {
                 bail!(
-                    "projects path exists and is not a directory: {}",
-                    projects_dir.display()
+                    "learnings path exists and is not a directory: {}",
+                    dir.display()
                 );
             }
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(err) => {
             return Err(err).with_context(|| {
-                format!(
-                    "failed to inspect projects directory {}",
-                    projects_dir.display()
-                )
+                format!("failed to inspect learnings directory {}", dir.display())
             });
         }
     }
 
-    let mut grouped: BTreeMap<String, ProjectPaths> = BTreeMap::new();
-    let entries = fs::read_dir(projects_dir).with_context(|| {
-        format!(
-            "failed to read projects directory {}",
-            projects_dir.display()
-        )
-    })?;
-
-    for entry in entries {
-        let entry = entry.with_context(|| {
-            format!(
-                "failed to read entry in projects directory {}",
-                projects_dir.display()
-            )
-        })?;
-        let Some(file_name) = entry.file_name().to_str().map(str::to_owned) else {
+    let read_failed = || format!("failed to read learnings directory {}", dir.display());
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir).with_context(read_failed)? {
+        let entry = entry.with_context(read_failed)?;
+        let file_name = entry.file_name();
+        let Some(name) = file_name
+            .to_str()
+            .filter(|n| !n.starts_with('.'))
+            .and_then(|n| n.strip_suffix(".md"))
+            .filter(|n| !n.is_empty())
+        else {
             continue;
         };
-        if file_name.starts_with('.') {
-            continue;
-        }
         let path = entry.path();
-        let meta = match fs::symlink_metadata(&path) {
-            Ok(meta) => meta,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            Err(_) => continue,
-        };
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-            continue;
+        match fs::symlink_metadata(&path) {
+            Ok(meta) => files.push((name.to_string(), path, meta)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err).with_context(|| format!("failed to inspect {}", path.display()));
+            }
         }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(files)
+}
 
-        if let Some(stem) = file_name.strip_suffix(".learnings.md") {
-            if !stem.is_empty() {
-                grouped.entry(stem.to_string()).or_default().learnings = Some(path);
+fn read_learnings_file(path: &Path, meta: &fs::Metadata) -> Result<String> {
+    if meta.file_type().is_symlink() {
+        bail!("refusing to read symlinked file: {}", path.display());
+    }
+    if !meta.is_file() {
+        bail!("path exists and is not a regular file: {}", path.display());
+    }
+    fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))
+}
+
+/// What a `learnings.md` holds: the repository it names, and its entries under their headings.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Learnings {
+    repo: Option<String>,
+    sections: Vec<(Option<String>, Vec<String>)>,
+}
+
+impl Learnings {
+    /// An entry is a list item, with the lines that follow it up to a blank one. The repository
+    /// line, before the first section, is not one.
+    fn parse(text: &str) -> Self {
+        let mut found = Self::default();
+        let mut heading: Option<String> = None;
+        let mut new_section = true;
+        let mut in_entry = false;
+        for line in text.lines().map(str::trim_end) {
+            if line.starts_with('#') {
+                if let Some(title) = line.strip_prefix("## ") {
+                    heading = Some(title.trim().to_string());
+                    new_section = true;
+                }
+                in_entry = false;
+            } else if heading.is_none()
+                && found.repo.is_none()
+                && let Some(value) = line.strip_prefix("- **Repo**:")
+            {
+                let value = value.trim();
+                let value = value
+                    .strip_prefix('`')
+                    .and_then(|v| v.split_once('`'))
+                    .map_or(value, |(quoted, _)| quoted);
+                found.repo = (!value.is_empty()).then(|| value.to_string());
+                in_entry = false;
+            } else if line.starts_with("- ") || line.starts_with("* ") {
+                if new_section {
+                    found.sections.push((heading.clone(), Vec::new()));
+                    new_section = false;
+                }
+                if let Some((_, entries)) = found.sections.last_mut() {
+                    entries.push(line.to_string());
+                    in_entry = true;
+                }
+            } else if line.is_empty() {
+                in_entry = false;
+            } else if in_entry
+                && let Some(entry) = found.sections.last_mut().and_then(|s| s.1.last_mut())
+            {
+                entry.push('\n');
+                entry.push_str(line);
             }
-        } else if let Some(stem) = file_name.strip_suffix(".open.md") {
-            if !stem.is_empty() {
-                grouped.entry(stem.to_string()).or_default().open = Some(path);
+        }
+        found
+    }
+
+    fn entries(&self) -> usize {
+        self.sections.iter().map(|(_, entries)| entries.len()).sum()
+    }
+
+    /// The entries under their headings, for the first message of a child.
+    fn render(&self) -> String {
+        let blocks: Vec<String> = self
+            .sections
+            .iter()
+            .map(|(heading, entries)| match heading {
+                Some(title) => format!("### {title}\n\n{}\n", entries.join("\n")),
+                None => format!("{}\n", entries.join("\n")),
+            })
+            .collect();
+        blocks.join("\n")
+    }
+}
+
+/// The learnings of one project, as `spawn` gives them.
+#[derive(Debug)]
+pub(crate) struct ProjectLearnings {
+    pub path: PathBuf,
+    pub bytes: u64,
+    /// Its entries under their headings; empty if it has none.
+    pub text: String,
+}
+
+/// The learnings file of the repository at `repo_root`: the one that names its path, or else
+/// `<repo_name>.md` if that one names no path.
+pub(crate) fn learnings_for(
+    paths: &Paths,
+    repo_root: &Path,
+    repo_name: &str,
+) -> Result<Option<ProjectLearnings>> {
+    let mut by_path = Vec::new();
+    let mut by_name = None;
+    for (name, path, meta) in learnings_files(&paths.learnings_dir())? {
+        let own = name == repo_name;
+        let text = match read_learnings_file(&path, &meta) {
+            Ok(text) => text,
+            Err(err) if own => return Err(err),
+            // Another project's file is no reason to stop this spawn
+            Err(err) => {
+                eprintln!("warning: learnings not read: {err:#}");
+                continue;
             }
-        } else if let Some(stem) = file_name.strip_suffix(".md")
-            && !stem.is_empty()
-        {
-            grouped.entry(stem.to_string()).or_default().main = Some(path);
+        };
+        let parsed = Learnings::parse(&text);
+        let found = ProjectLearnings {
+            path,
+            bytes: text.len() as u64,
+            text: parsed.render(),
+        };
+        match parsed.repo.as_deref() {
+            Some(named) if names_repo(paths, named, repo_root) => by_path.push((own, found)),
+            Some(_) => {}
+            None if own => by_name = Some(found),
+            None => {}
         }
     }
 
-    let mut results = Vec::with_capacity(grouped.len());
-    for (name, files) in grouped {
-        let (has_main_md, main_bytes, main_est_tokens) = match files.main.as_deref() {
-            Some(path) => {
-                let content = fs::read_to_string(path)
-                    .with_context(|| format!("failed to read {}", path.display()))?;
-                let bytes = content.len() as u64;
-                let tokens = estimate_tokens(&content);
-                (true, bytes, tokens)
-            }
-            None => (false, 0, 0),
-        };
-
-        let (learnings_entries, learnings_bytes) = match files.learnings.as_deref() {
-            Some(path) => {
-                let content = fs::read_to_string(path)
-                    .with_context(|| format!("failed to read {}", path.display()))?;
-                let entries = content.lines().filter(|l| l.starts_with("## ")).count();
-                (entries, content.len() as u64)
-            }
-            None => (0, 0),
-        };
-
-        let (open_items, open_bytes) = match files.open.as_deref() {
-            Some(path) => {
-                let content = fs::read_to_string(path)
-                    .with_context(|| format!("failed to read {}", path.display()))?;
-                let items = content.lines().filter(|l| l.starts_with("- ")).count();
-                (items, content.len() as u64)
-            }
-            None => (0, 0),
-        };
-
-        results.push(ProjectBrainStatus {
-            name,
-            has_main_md,
-            main_bytes,
-            main_est_tokens,
-            learnings_entries,
-            learnings_bytes,
-            open_items,
-            open_bytes,
-        });
+    // The one with the name of the folder first, then by name
+    by_path.sort_by_key(|(own, _)| !own);
+    if by_path.len() > 1 {
+        eprintln!(
+            "warning: {} and {} name the same repository; only the first one is given",
+            by_path[0].1.path.display(),
+            by_path[1].1.path.display()
+        );
     }
+    Ok(by_path
+        .into_iter()
+        .next()
+        .map(|(_, found)| found)
+        .or(by_name))
+}
 
-    Ok(results)
+/// Whether the path written in a learnings file is the repository at `repo_root`.
+fn names_repo(paths: &Paths, named: &str, repo_root: &Path) -> bool {
+    let named = match named.strip_prefix("~/") {
+        Some(rest) => paths.real_home.join(rest),
+        None => PathBuf::from(named),
+    };
+    if !named.is_absolute() {
+        return false;
+    }
+    let canonical = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let root = canonical(repo_root);
+    // Git is asked only about a checkout itself, such as a worktree: a plain folder inside some
+    // other repository does not belong to it
+    canonical(&named) == root
+        || (named.join(".git").exists()
+            && main_repo_root(&named).is_some_and(|r| canonical(&r) == root))
+}
+
+fn scan_learnings(dir: &Path) -> Result<Vec<ProjectBrainStatus>> {
+    learnings_files(dir)?
+        .into_iter()
+        .map(|(name, path, meta)| {
+            let text = read_learnings_file(&path, &meta)?;
+            let parsed = Learnings::parse(&text);
+            let bytes = text.len() as u64;
+            Ok(ProjectBrainStatus {
+                name,
+                path,
+                bytes,
+                est_tokens: estimate_tokens(&text),
+                entries: parsed.entries(),
+                over_limit: bytes > LEARNINGS_LIMIT,
+                repo: parsed.repo,
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]

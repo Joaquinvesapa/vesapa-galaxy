@@ -1247,15 +1247,20 @@
   const homes = new Map(); // id -> place in the last drawing that was kept, as a part of the window
   const closedStars = () => (!live() ? DATA.closedToday.map((t) => ({ id: t.name, ...t })) : scene().closed.filter((t) => isSameLocalDay(t.closedAtMs)).sort((a, b) => a.closedAtMs - b.closedAtMs)
     .map((t) => ({ id: t._rawId, name: t.slug, at: new Date(t.closedAtMs).toTimeString().slice(0, 5) })));
-  const scatter = (c, stars, box = { x: 0, y: 0, w: c.W, h: c.H }) => {
-    const busy = occupied.map((r) => ({ x: r.x - 26, y: r.y - 22, r: r.r + 26, b: r.b + 22 }));
+  const scatter = (c, stars, box = { x: 0, y: 0, w: c.W, h: c.H }, { busy: boxes = occupied, star = M.sky && M.sky.star, homes: keep = homes } = {}) => {
+    const busy = boxes.map((r) => ({ x: r.x - 26, y: r.y - 22, r: r.r + 26, b: r.b + 22 }));
+    const sunR = star ? (star.clear || star.r * 1.75) + 24 : 0;
     const halton = (i, b) => { let v = 0, k = 1; while (i) { k /= b; v += k * (i % b); i = Math.floor(i / b); } return v; };
     const spots = [], min = Math.sqrt((box.w * box.h) / Math.max(9, stars.length)) * 0.55;
-    const free = (x, y, room) => !busy.some((r) => x > r.x && x < r.r && y > r.y && y < r.b) && !(c.blocked && c.blocked(x, y)) && !spots.some((s) => Math.hypot(s.x - x, s.y - y) < room);
-    const homeless = stars.map((star, i) => ({ star, i })).filter(({ star, i }) => {
-      const at = homes.get(star.id), x = at && at.x * c.W, y = at && at.y * c.H;
+    const free = (x, y, room) =>
+      !(star && Math.hypot(x - star.x, y - star.y) < sunR) &&
+      !busy.some((r) => x > r.x && x < r.r && y > r.y && y < r.b) &&
+      !(c.blocked && c.blocked(x, y)) &&
+      !spots.some((s) => Math.hypot(s.x - x, s.y - y) < room);
+    const homeless = stars.map((st, i) => ({ star: st, i })).filter(({ star: st, i }) => {
+      const at = keep.get(st.id), x = at && at.x * c.W, y = at && at.y * c.H;
       if (!at || !free(x, y, 30)) return true;
-      spots.push({ star, i, x, y }); return false;
+      spots.push({ star: st, i, x, y }); return false;
     });
     for (let k = 7; k < 900 && homeless.length; k++) {
       const x = box.x + 24 + halton(k, 2) * (box.w - 48), y = box.y + 24 + halton(k, 3) * (box.h - 48);
@@ -1565,7 +1570,7 @@
   };
 
   const api = {
-    mount, cluster, shown, workerLabel, planetLabel, DRIFT, moreLabel, beltLabel, dockLabel, centralLabel, belt, place, glow, mark, stateText, sorted, attn, f, rad, shapeOf, PLANETS,
+    mount, cluster, shown, workerLabel, planetLabel, DRIFT, moreLabel, beltLabel, dockLabel, centralLabel, belt, place, glow, mark, stateText, sorted, attn, f, rad, shapeOf, scatter, PLANETS,
     escapeHtml, adaptLiveState, formatDuration, formatAgo, isSameLocalDay, countClosedToday, liveTitle, postJson,
     renderTotalsHtml, renderFilterButtonsHtml, renderFilterOptionsHtml, renderListHtml, renderPanelHtml, renderLegendHtml, summary,
     STATE,

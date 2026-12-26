@@ -12,7 +12,7 @@ The examples use invented names. In the JSON outputs, the paths are shortened: `
 | [`spawn`](#spawn) | Starts a worker, a leader or a verifier |
 | [`ls`](#ls) | Lists the runs |
 | [`status`](#status) | Shows one run in detail |
-| [`read`](#read) | Prints the report, the learnings or the screen of a run |
+| [`read`](#read) | Prints the report or the screen of a run |
 | [`send`](#send) | Sends a message to a run |
 | [`close`](#close) | Ends a run and cleans up |
 | [`map`](#map) | Opens the live map |
@@ -39,8 +39,8 @@ When a run calls these commands from its own terminal, some are limited. See [sa
 
 ### brain init
 
-Creates `config.toml`, `ORCHESTRATOR.md`, the three role files in `roles/` and the folder `projects/`. Files that already exist stay as they are.
-An old `templates/` folder is not read any more: it says so and leaves it as it is.
+Creates `config.toml`, `ORCHESTRATOR.md`, the three role files in `roles/` and the folder `learnings/`. Files that already exist stay as they are.
+An old `templates/` or `projects/` folder is not read any more: it says so and leaves it as it is.
 
 ```sh
 vesapa-galaxy brain init
@@ -48,12 +48,13 @@ vesapa-galaxy brain init
 
 | Option | Meaning |
 |---|---|
-| `--force` | Overwrites `config.toml`, `ORCHESTRATOR.md` and the role files with the built-in ones. Your changes to them are lost. The notes of the projects are not touched |
+| `--force` | Overwrites `config.toml`, `ORCHESTRATOR.md` and the role files with the built-in ones. Your changes to them are lost. The learnings are not touched |
 | `--json` | Output: `config_dir`, `created` and `skipped`, the last two as lists of paths |
 
 ### brain add-project
 
-Creates the three files of a project: its notes, its inbox of learnings and its open items. They come almost empty, with the titles to fill in.
+Creates `learnings/<name>.md`, the file of what a project has taught: the path of its repository and three empty sections,
+`## How to run`, `## Traps` and `## Decisions of the user`.
 
 ```sh
 vesapa-galaxy brain add-project atlas-api --repo ~/work/atlas-api
@@ -61,16 +62,16 @@ vesapa-galaxy brain add-project atlas-api --repo ~/work/atlas-api
 
 | Argument or option | Meaning |
 |---|---|
-| `<NAME>` | Name of the project. Use the name of the folder of the repository: that is where `close` looks for the inbox |
-| `--repo <path>` | Path that is written in the notes |
-| `--force` | Overwrites the three files |
-| `--json` | Output: `project`, `projects_dir`, `created` and `skipped` |
+| `<NAME>` | Name of the file, and of the planet in the map. Use the name of the folder of the repository |
+| `--repo <path>` | Path written in the file, which makes the file belong to that repository. Without it, the file belongs to the repository whose folder is `<name>` |
+| `--force` | Overwrites the file. Its entries are lost |
+| `--json` | Output: `project`, `learnings_dir`, `created` and `skipped` |
 
-A project does not have to be added to be used. The first `close` with learnings creates its inbox.
+A project does not have to be added to be used.
 
 ### brain status
 
-Shows which files there are, their size, and what is pending.
+Shows which files there are, and the size of the learnings of each project.
 
 ```text
 $ vesapa-galaxy brain status
@@ -80,13 +81,14 @@ Brain: /brain
   roles/worker.md:          present
   roles/verifier.md:        present
   roles/sub-orch...md:      present
-  Central cache footprint:  ~1354 tokens (ORCHESTRATOR.md + main projects/*.md)
+  Central cache footprint:  ~1354 tokens (ORCHESTRATOR.md + learnings/*.md)
 
-PROJECT    MAIN.MD  MAIN_BYTES  EST_TOKENS  LEARNINGS  OPEN_ITEMS
-atlas-api  yes             426         107          0           0
+PROJECT    ENTRIES  BYTES  EST_TOKENS  SIZE
+atlas-api        1    233          59  ok
 ```
 
-The tokens are an estimate: one for every four characters. Learnings are counted by their `##` titles, and open items by their lines that start with `- `.
+The tokens are an estimate: one for every four characters. An entry is a line that starts with `- `, with the lines that follow it.
+A file over 8 KB shows `over 8 KB: cut it`.
 
 With `--json`:
 
@@ -103,22 +105,21 @@ With `--json`:
   "projects": [
     {
       "name": "atlas-api",
-      "has_main_md": true,
-      "main_bytes": 426,
-      "main_est_tokens": 107,
-      "learnings_entries": 0,
-      "learnings_bytes": 206,
-      "open_items": 0,
-      "open_bytes": 192
+      "path": "/brain/learnings/atlas-api.md",
+      "repo": "/work/atlas-api",
+      "bytes": 233,
+      "est_tokens": 59,
+      "entries": 1,
+      "over_limit": false
     }
   ],
-  "total_est_tokens": 1354
+  "total_est_tokens": 1306
 }
 ```
 
 ## central
 
-Starts Claude Code in the folder of the brain, with the instructions of Central and an index of your projects.
+Starts Claude Code in the folder of the brain, with the instructions of Central and an index of the learnings files.
 
 ```sh
 vesapa-galaxy central                          # in a new tab of herdr-app
@@ -201,7 +202,6 @@ Spawned 'login-flow' (agy/worker) -> hc t10 (login-flow)
   worktree:  /work/atlas-api/.orq/login-flow
   prompt:    /state/runs/login-flow/prompt.md
   report:    /state/runs/login-flow/report.md
-  learnings: /state/runs/login-flow/learnings.md
   tmp:       /state/runs/login-flow/tmp
   trust:     auto-accepted
 ```
@@ -232,11 +232,13 @@ With `--json`, the content of `meta.json` plus `auto_trusted`. The fields are ex
   "reviews": null,
   "prompt_file": "/state/runs/login-flow/prompt.md",
   "report_file": "/state/runs/login-flow/report.md",
-  "learnings_file": "/state/runs/login-flow/learnings.md",
   "tmp_dir": "/state/runs/login-flow/tmp",
   "auto_trusted": true
 }
 ```
+
+**Learnings.** If the project has a `learnings/<repo>.md` in the brain with entries, they go in the first message, after the task.
+Over 8 KB, the whole file is still given, and `spawn` warns with its size and path.
 
 **Claude Code and trust.** If Claude Code has never been opened in the repository, `spawn` refuses. Run `claude` there once, accept the question, exit, and spawn again.
 
@@ -246,9 +248,9 @@ Lists the runs with a live terminal.
 
 ```text
 $ vesapa-galaxy ls
-SLUG        RUNTIME  ACCOUNT  ROLE    STATE  STATUS   BRANCH          REPORT  LEARNINGS
-csv-import  claude   -        worker  live   working  orq/csv-import  no      no
-login-flow  agy      default  worker  live   done     orq/login-flow  yes     yes
+SLUG        RUNTIME  ACCOUNT  ROLE    STATE  STATUS   BRANCH          REPORT
+csv-import  claude   -        worker  live   working  orq/csv-import  no
+login-flow  agy      default  worker  live   done     orq/login-flow  yes
 ```
 
 | Option | Meaning |
@@ -273,7 +275,6 @@ login-flow  agy      default  worker  live   done     orq/login-flow  yes     ye
     "hc_state": "live",
     "hc_status": "done",
     "has_report": true,
-    "has_learnings": true,
     "closed_at": null
   }
 ]
@@ -296,7 +297,6 @@ Run 'login-flow'
   git:          orq/login-flow @ fd99ca6 (clean, 1 ahead)
   run_dir:      /state/runs/login-flow
   report.md:    present (812 bytes) — /state/runs/login-flow/report.md
-  learnings.md: present (96 bytes) — /state/runs/login-flow/learnings.md
 ```
 
 | Argument or option | Meaning |
@@ -332,8 +332,7 @@ With `--json`, `meta` is the content of `meta.json`, shortened here:
     "commits_ahead": 1,
     "recent_commits": ["fd99ca6 feat: login flow"]
   },
-  "report": { "path": "/state/runs/login-flow/report.md", "exists": true, "bytes": 812 },
-  "learnings": { "path": "/state/runs/login-flow/learnings.md", "exists": true, "bytes": 96 }
+  "report": { "path": "/state/runs/login-flow/report.md", "exists": true, "bytes": 812 }
 }
 ```
 
@@ -345,7 +344,6 @@ Prints the report of a run. If there is none yet, the last lines of its screen.
 
 ```sh
 vesapa-galaxy read login-flow
-vesapa-galaxy read login-flow --learnings
 vesapa-galaxy read login-flow --screen --lines 200
 ```
 
@@ -353,12 +351,11 @@ vesapa-galaxy read login-flow --screen --lines 200
 |---|---|
 | `<SLUG>` | Name of the run |
 | `--report` | Only the report. An error if there is none |
-| `--learnings` | What it learned. An error if there is none, also after closing, when it has moved to the inbox |
 | `--screen` | The screen of the terminal |
 | `--lines <n>` | Lines of the screen. Default: 100 |
 | `--hc-bin <bin>` | Another program for `hc` |
 
-Only one of `--report`, `--learnings` and `--screen` at a time.
+Only one of `--report` and `--screen` at a time.
 
 ## send
 
@@ -383,7 +380,7 @@ vesapa-galaxy send -- login-flow "--force"
 
 ## close
 
-Keeps what the run learned, cleans its `tmp/`, ends its terminal and removes its worktree. The branch stays. Before touching anything it checks that
+Prints what the report proposes as learnings, cleans its `tmp/`, ends its terminal and removes its worktree. The branch stays. Before touching anything it checks that
 nothing can be lost: see [safety.md](safety.md#what-close-refuses).
 
 ```sh
@@ -404,7 +401,8 @@ vesapa-galaxy close csv-import --force                # throws away its unsaved 
 
 ```text
 Closed 'login-flow' at 2026-12-17T19:32:51Z
-  learnings: captured -> /brain/projects/atlas-api.learnings.md
+  learnings proposed in /state/runs/login-flow/report.md (nothing was saved; Central decides):
+    - [auth] The tests need a fake clock. (2026-12-17)
   tmp:       pruned 1 file(s), kept 1 file(s)
   hc:        killed=true, removed=true
   worktree:  removed
@@ -416,8 +414,11 @@ Closed 'login-flow' at 2026-12-17T19:32:51Z
   "slug": "login-flow",
   "closed_at": "2026-12-17T19:32:51Z",
   "already_closed": false,
-  "learnings_captured": true,
-  "learnings_target": "/brain/projects/atlas-api.learnings.md",
+  "proposed_learnings": "- [auth] The tests need a fake clock. (2026-12-17)",
+  "proposals": "proposed",
+  "report_file": "/state/runs/login-flow/report.md",
+  "old_learnings": null,
+  "old_learnings_file": null,
   "pruned_files": 1,
   "kept_files": 1,
   "kept_repositories": [],
@@ -429,6 +430,11 @@ Closed 'login-flow' at 2026-12-17T19:32:51Z
   "branch_deleted": false
 }
 ```
+
+`close` writes nothing in the brain. It prints the "Learnings" section of the report, however it is written: a title, a numbered
+point or a label. `proposals` says what it found: `proposed`, `none` (the section says so), `no-section`, `no-report`,
+`unreadable` (such as a symbolic link), or `not-read` (the run was already closed). For a run of an earlier version that has a
+`learnings.md`, it prints that too and leaves the file where it is.
 
 `kept_repositories` lists the Git repositories found in `tmp/`, which are left whole.
 
