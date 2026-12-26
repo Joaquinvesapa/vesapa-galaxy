@@ -9,7 +9,7 @@ The examples use invented names. In the JSON outputs, the paths are shortened: `
 |---|---|
 | [`brain`](#brain) | Creates and inspects the notes: `init`, `add-project`, `status` |
 | [`central`](#central) | Starts Central |
-| [`spawn`](#spawn) | Starts a worker, a leader or a verifier |
+| [`spawn`](#spawn) | Starts a worker, a leader, a verifier or a designer |
 | [`ls`](#ls) | Lists the runs |
 | [`status`](#status) | Shows one run in detail |
 | [`read`](#read) | Prints the report or the screen of a run |
@@ -39,7 +39,7 @@ When a run calls these commands from its own terminal, some are limited. See [sa
 
 ### brain init
 
-Creates `config.toml`, `ORCHESTRATOR.md`, the three role files in `roles/` and the folder `learnings/`. Files that already exist stay as they are.
+Creates `config.toml`, `ORCHESTRATOR.md`, the four role files in `roles/` and the folder `learnings/`. Files that already exist stay as they are.
 An old `templates/` or `projects/` folder is not read any more: it says so and leaves it as it is.
 
 ```sh
@@ -81,6 +81,7 @@ Brain: /brain
   roles/worker.md:          present
   roles/verifier.md:        present
   roles/sub-orch...md:      present
+  roles/designer.md:        present
   Central cache footprint:  ~1354 tokens (ORCHESTRATOR.md + learnings/*.md)
 
 PROJECT    ENTRIES  BYTES  EST_TOKENS  SIZE
@@ -102,6 +103,7 @@ With `--json`:
   "has_worker_role": true,
   "has_verifier_role": true,
   "has_sub_orchestrator_role": true,
+  "has_designer_role": true,
   "projects": [
     {
       "name": "atlas-api",
@@ -171,6 +173,10 @@ vesapa-galaxy spawn --name csv-import --repo ~/work/paper-trail --runtime claude
 # A verifier
 vesapa-galaxy spawn --name login-flow-check --repo ~/work/atlas-api --reviews login-flow \
   --task "Verify: tests pass, sessions expire after one day."
+
+# The designer of a design, and then the one who builds what the user chose
+vesapa-galaxy spawn --name login-designer --repo ~/work/atlas-api --design login-new --task "Three layouts"
+vesapa-galaxy spawn --name login-screen --repo ~/work/atlas-api --builds login-new --task "Build the screen"
 ```
 
 | Option | Meaning |
@@ -180,13 +186,15 @@ vesapa-galaxy spawn --name login-flow-check --repo ~/work/atlas-api --reviews lo
 | `--task <text>` | The task. Either this or `--task-file` is required |
 | `--task-file <path>` | File with the task |
 | `--runtime <agy or claude>` | Which agent. Default: `[defaults].runtime` |
-| `--role <worker, verifier or sub-orchestrator>` | Worker, verifier or leader. Default: `verifier` with `--reviews`, else `[defaults].role` |
+| `--role <worker, verifier, sub-orchestrator or designer>` | Worker, verifier, leader or designer. Default: `verifier` with `--reviews`, `designer` with `--design`, else `[defaults].role` |
 | `--account <name>` | Account of `agy`: `default`, `auto`, or an isolated one. Default: `[defaults].account`. Not with `--runtime claude` |
 | `--model <model>` | Model, passed to the agent as it is |
 | `--effort <level>` | Reasoning effort, passed as it is: `low`, `medium`, `high`, `xhigh` or `max` |
 | `--mode <mode>` | Permission mode, such as `accept-edits`, `auto` or `plan`. For Claude Code, `accept-edits` is translated to its own name |
 | `--base-ref <ref>` | Where the branch starts. Default: the commit that `--repo` is on, or the branch of the reviewed run |
 | `--reviews <slug>` | Makes it the verifier of that run. Not with `--role worker` or `--role sub-orchestrator`, and `--role verifier` needs it. An `agy` verifier cannot use `--on` |
+| `--design <id>` | Makes it the designer of that design, which has to be active and of the project of `--repo`. Only you or Central. Not with another `--role`, `--reviews`, `--builds` or `--on`; `--role designer` needs it |
+| `--builds <id>` | Gives the run the chosen proposal of that design to build: see [below](#designer-and-builder). The design may be finished. Not with `--reviews` or `--on`, and the run is a worker or a leader |
 | `--worktree-dir <dir>` | Another folder for the worktree. Default: `<repository>/.orq/<slug>` |
 | `--on <machine>` | Runs the terminal on another machine of `hc`. The worktree and the folder of the run are still created on this one |
 | `--no-notify` | `hc` does not write its own notices in the terminal of the parent |
@@ -236,6 +244,18 @@ With `--json`, the content of `meta.json` plus `auto_trusted`. The fields are ex
   "auto_trusted": true
 }
 ```
+
+### Designer and builder
+
+With `--design`, `spawn` puts what is published in `tmp/v1` of the run, makes the run the designer (replacing a previous one), and
+adds to the first message the ID, the brief, that folder, the commands `design publish` and `design checkout` and one to capture a
+proposal, and the changes that the user asked for and no later version answers. If the spawn fails, the design is as it was.
+
+With `--builds`, the run folder gets `design.html`, a copy of the chosen proposal, and `design.json`, which says which one and its
+size. The first message says where it is, its size and that the result has to match it. A verifier of that run (`--reviews`)
+gets the same copy, not what the design has by then, and is told to compare a capture of the same size with it.
+
+What an agent may run without asking is in [safety.md](safety.md#designers).
 
 **Learnings.** If the project has a `learnings/<repo>.md` in the brain with entries, they go in the first message, after the task.
 Over 8 KB, the whole file is still given, and `spawn` warns with its size and path.
@@ -523,7 +543,7 @@ All subcommands accept `--hc-bin <bin>` (or `VESAPA_GALAXY_HC_BIN`) to check who
 
 ```sh
 vesapa-galaxy design new login-new --project atlas-api --brief "Three login layouts"
-vesapa-galaxy design assign login-new login-designer
+vesapa-galaxy design assign login-new login-designer   # `spawn --design` does it
 vesapa-galaxy design publish login-new ./work-dir
 vesapa-galaxy design choose login-new 02-compact.html
 vesapa-galaxy design wait login-new --timeout 30
@@ -650,7 +670,7 @@ name = "Central"
 
 [defaults]
 runtime = "agy"       # agy or claude
-role = "worker"       # worker or sub-orchestrator; a verifier needs --reviews
+role = "worker"       # worker or sub-orchestrator; a verifier needs --reviews, a designer --design
 account = "auto"      # auto, default, or an isolated account
 ```
 

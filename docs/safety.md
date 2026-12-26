@@ -10,6 +10,7 @@ covers the local server of the map, in short.
 - [What close refuses](#what-close-refuses)
 - [What spawn refuses](#what-spawn-refuses)
 - [Verifiers](#verifiers)
+- [Designers](#designers)
 - [Files and credentials](#files-and-credentials)
 - [The map server](#the-map-server)
 - [Known limits](#known-limits)
@@ -43,7 +44,7 @@ Each command finds out who is calling. `hc` gives every program in its terminals
 |---|---|---|
 | `read`, `status` | Any run | Itself, and the runs below it |
 | `send`, `close` | Any run | Only the runs below it, not itself |
-| `spawn` | Anything | Only a leader. Only workers and verifiers. Only in its own repository. `--task-file` only from its own folder |
+| `spawn` | Anything | Only a leader. Only workers and verifiers, never a designer. Only in its own repository. `--task-file` only from its own folder |
 | `design new`, `assign`, `change`, `undo`, `choose`, `wait`, `done`, `open` | Any design | Refused |
 | `design checkout`, `publish` | Any design | Only the run named in `designer` for that design |
 | `ls`, `map`, `brain`, `accounts`, `central`, `design ls`, `design show` | Anything | Not restricted |
@@ -192,6 +193,10 @@ those commands to check that they work.
 - a leader that is closed, or whose terminal has ended;
 - a verifier for a run that does not exist, or belongs to another repository;
 - `--role verifier` without `--reviews`, or `--reviews` with another role;
+- a designer for a design that does not exist, is finished or belongs to another project, or one asked for by a run;
+- `--role designer` without `--design`, `--design` with another role, `--reviews`, `--builds` or `--on`;
+- `--builds` for a design with no chosen proposal, with `--reviews` or with `--on`;
+- an `agy` designer whose rules cannot be added to the settings of its account;
 - an `agy` verifier with `--on`, or one whose rules against editing cannot be added to the settings of its account;
 - Claude Code in a repository that it does not trust yet;
 - a repository without commits, or a starting point that is not a commit;
@@ -219,6 +224,23 @@ Limits:
   written another way (`git -c ... commit`, or inside a script) is not matched.
 - Only the folders known when it starts are covered: not the worktree of a third run that lives outside the repository.
 - **The verdict does not block anything.** `close` does not look for a `PASS`. Central or you decide.
+
+## Designers
+
+A designer has the limits of a verifier: its editing tools cannot touch the main checkout or a worktree, the plain git commands
+that change history are denied, and it writes in the folder of its run. It may run without asking:
+
+- `design show <its design>`, with or without `--json`;
+- `design checkout <its design>` and `design publish <its design>` on `tmp/v1` to `tmp/v30` of its run;
+- with `agy` only, `chromium --headless --screenshot=<run>/tmp/shots/NN-name.png --window-size=W,H file://<run>/tmp/vN/NN-name.html`.
+
+The rules are the whole command, so that none takes a further option such as `--hc-bin <program>`. In Claude Code a `*` in a rule
+matches any text, so there the capture, whose name and size vary, has no rule: **a `claude` designer asks before each capture**,
+unless your own settings allow it. A capture loads the HTML that the agent wrote, before `publish` checks it, so a page of the
+designer may reach the network from there. The requests of the user in its first message are text that the user typed in the map.
+
+`--builds` adds one rule to a `claude` run: to read its copy of the proposal. The run can change that copy, and its verifier gets
+it as it is.
 
 ## Files and credentials
 
