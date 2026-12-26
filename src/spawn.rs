@@ -947,7 +947,7 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
                 rollback.made.push(folder);
             }
         }
-        design::checkout_design(paths, hc, id, &first)
+        design::checkout_into_run(paths, id, &slug, &first)
             .and_then(|_| ensure_private_dir(&tmp_dir.join("shots")))
             .and_then(|()| design::take_designer(paths, id, &slug))
             .map(|previous| {
@@ -978,7 +978,11 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
         write_role_files(&run_dir, role, runtime, &rules).map_err(|err| rollback.fail(err))?;
     let limits = role.is_limited().then(|| {
         let mut worktrees: Vec<&Path> = vec![&canonical_worktree];
-        worktrees.extend(reviewed_run.as_ref().map(|target| target.worktree.as_path()));
+        worktrees.extend(
+            reviewed_run
+                .as_ref()
+                .map(|target| target.worktree.as_path()),
+        );
         let mut limits = Limits::new(&run_dir, &repo_ctx.repo_root, &worktrees);
         limits.design = designing.as_ref().map(|shown| DesignRules {
             id: shown.design.id.clone(),
@@ -1388,30 +1392,14 @@ struct Builds {
 
 /// The chosen proposal of design `id`, and its file.
 fn chosen_proposal(paths: &Paths, id: &str) -> Result<(Builds, Vec<u8>)> {
-    let shown = design::existing_design(paths, id)?;
-    let chosen = shown.design.chosen.as_deref();
-    let Some(board) = shown
-        .design
-        .artboards
-        .iter()
-        .find(|a| Some(a.file.as_str()) == chosen)
-    else {
-        bail!(
-            "design '{id}' has no chosen proposal yet: the user chooses it, or run `vesapa-galaxy design choose {id} <file>` when they said which"
-        );
-    };
-    let bytes = read_regular_file_no_follow(
-        &shown.dir.join(&board.file),
-        "chosen proposal",
-        Some(MAX_ARTBOARD_BYTES),
-    )?;
+    let chosen = design::read_chosen(paths, id)?;
     let built = Builds {
-        id: shown.design.id.clone(),
-        file: board.file.clone(),
-        width: board.width,
-        height: board.height,
+        id: id.to_string(),
+        file: chosen.file,
+        width: chosen.width,
+        height: chosen.height,
     };
-    Ok((built, bytes))
+    Ok((built, chosen.bytes))
 }
 
 /// What the run `slug` was given to build, if anything: the same file, even if the design changed.
@@ -2255,10 +2243,7 @@ impl DesignRules {
         let folder = if quoted == tmp {
             format!("{}/{round}", regex_literal(&tmp))
         } else {
-            format!(
-                "'{}/{round}'",
-                regex_literal(quoted.trim_matches('\''))
-            )
+            format!("'{}/{round}'", regex_literal(quoted.trim_matches('\'')))
         };
         let mut rules = vec![
             format!("command(regex:^vesapa-galaxy design (checkout|publish) {id} {folder}$)"),
@@ -3185,6 +3170,10 @@ mod tests {
             "vesapa-galaxy status kid-1\tid",
         ];
 
+        assert_regexes(&rules, must_match, must_not_match);
+    }
+
+    fn assert_regexes(rules: &[String], must_match: &[&str], must_not_match: &[&str]) {
         let payload = json!({
             "rules": rules,
             "must_match": must_match,
@@ -3222,7 +3211,7 @@ if (failures.length > 0) {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
-            .expect("node must be available to validate leader permission regexes");
+            .expect("node must be available to validate permission regexes");
         child
             .stdin
             .take()
@@ -3232,9 +3221,58 @@ if (failures.length > 0) {
         let output = child.wait_with_output().unwrap();
         assert!(
             output.status.success(),
-            "leader permission regex validation failed:\n{}",
+            "permission regex validation failed:\n{}",
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    #[test]
+    fn test_designer_agy_patterns_match_its_own_commands_only() {
+        let run = "/home/ann/.local/share/vesapa-galaxy/runs/des/tmp";
+        let design = DesignRules {
+            id: "login-new".to_string(),
+            tmp: PathBuf::from(run),
+        };
+        let rules: Vec<String> = design
+            .agy()
+            .iter()
+            .map(|rule| {
+                rule.strip_prefix("command(regex:")
+                    .and_then(|r| r.strip_suffix(')'))
+                    .unwrap_or_else(|| panic!("expected command(regex:...): {rule}"))
+                    .to_string()
+            })
+            .collect();
+        assert!(rules.iter().all(|r| r.starts_with('^') && r.ends_with('$')));
+        let capture = format!(
+            "chromium --headless --screenshot={run}/shots/01-a.png --window-size=1280,800 file://{run}/v1/01-a.html"
+        );
+        let publish = format!("vesapa-galaxy design publish login-new {run}/v1");
+        let must_match = [
+            publish.clone(),
+            format!("vesapa-galaxy design checkout login-new {run}/v30"),
+            "vesapa-galaxy design show login-new".to_string(),
+            "vesapa-galaxy design show login-new --json".to_string(),
+            capture.clone(),
+        ];
+        let must_not_match = [
+            format!("{publish} --hc-bin /tmp/x"),
+            format!("{capture} --renderer-cmd-prefix=/tmp/x"),
+            format!("{publish} && id"),
+            format!("vesapa-galaxy design publish other {run}/v1"),
+            format!("vesapa-galaxy design publish login-new {run}/v31"),
+            format!("vesapa-galaxy design publish login-new {run}/v1/.."),
+            "vesapa-galaxy design publish login-new /etc".to_string(),
+            "vesapa-galaxy design show other".to_string(),
+            "vesapa-galaxy design done login-new".to_string(),
+            "vesapa-galaxy design choose login-new 01-a.html".to_string(),
+            capture.replace("shots/01-a.png", "role.md"),
+            capture.replace("/home/ann/.local", "/home/annx.local"),
+            capture.replace(&format!("file://{run}/v1/01-a.html"), "https://example.com"),
+        ];
+        let must_match: Vec<&str> = must_match.iter().map(String::as_str).collect();
+        let must_not_match: Vec<&str> = must_not_match.iter().map(String::as_str).collect();
+        assert_regexes(&rules, &must_match, &must_not_match);
     }
 
     #[test]
@@ -3266,7 +3304,7 @@ if (failures.length > 0) {
             learnings: None,
             parent_terminal,
             review: None,
-        design: "",
+            design: "",
         };
 
         let with_parent = render_prompt(&base_ctx(Some("t74")));

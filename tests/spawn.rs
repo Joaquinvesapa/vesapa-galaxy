@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
+use vesapa_galaxy::design::{FeedbackPoint, UserAction, user_action};
+use vesapa_galaxy::paths::Paths;
 
 struct SpawnTestEnv {
     _root: TempDir,
@@ -5214,23 +5216,37 @@ fn prompt_of(env: &SpawnTestEnv, name: &str) -> String {
 fn test_design_alone_means_designer_and_the_first_message_has_what_it_needs() {
     let env = SpawnTestEnv::new();
     published_design(&env, "login-new");
-    // One request from before the last publish is done; the ones after it are not
-    ok(&env, &["design", "change", "login-new", "01-compact.html"]);
-    let store = env.config_dir.join("designs/login-new");
-    fs::write(
-        store.join("feedback.jsonl"),
-        concat!(
-            r#"{"n":1,"at":"2000-01-01T00:00:00Z","kind":"change","file":"01-compact.html","text":"OLD_AND_DONE"}"#,
-            "\n",
-            r#"{"n":2,"at":"2999-01-01T00:00:00Z","kind":"change","file":"02-roomy.html","text":"Bigger button\nand in green","x":12.5,"y":40.0}"#,
-            "\n",
-            r#"{"n":3,"at":"2999-01-01T00:00:00Z","kind":"change","file":null,"text":"Use the brand font"}"#,
-            "\n",
-            r#"{"n":4,"at":"2999-01-01T00:00:00Z","kind":"choose","file":"02-roomy.html","text":""}"#,
-            "\n",
-        ),
+    let paths = Paths::resolve(
+        Some(env.config_dir.clone()),
+        Some(env.data_dir.clone()),
+        Some(env.real_home.clone()),
     )
     .unwrap();
+    let ask = |file: Option<&str>, text: &str, point: Option<FeedbackPoint>| {
+        let action = UserAction::Change {
+            file: file.map(str::to_string),
+            text: text.to_string(),
+            point,
+        };
+        user_action(&paths, "login-new", &action, Duration::from_secs(5)).unwrap();
+    };
+    // Answered by the new version that is published next; the ones after it are not
+    ask(Some("01-compact.html"), "OLD_AND_DONE", None);
+    ok(&env, &["design", "change", "login-new", "01-compact.html"]);
+    let dir = env._root.path().join("work-login-new");
+    fs::write(dir.join("01-compact.html"), "<p>compact, again</p>").unwrap();
+    ok(
+        &env,
+        &["design", "publish", "login-new", dir.to_str().unwrap()],
+    );
+    let point = FeedbackPoint { x: 12.5, y: 40.0 };
+    ask(
+        Some("02-roomy.html"),
+        "Bigger button\nand in green",
+        Some(point),
+    );
+    ask(None, "Use the brand font", None);
+    ok(&env, &["design", "choose", "login-new", "02-roomy.html"]);
     // A configured role does not win over `--design`
     fs::create_dir_all(&env.config_dir).unwrap();
     fs::write(
@@ -5245,11 +5261,12 @@ fn test_design_alone_means_designer_and_the_first_message_has_what_it_needs() {
         &["--runtime", "claude", "--design", "login-new"],
     );
     assert_eq!(meta["role"], "designer");
-    assert_eq!(
-        design_json(&env, "login-new")["designer"],
-        "login-designer"
+    assert_eq!(design_json(&env, "login-new")["designer"], "login-designer");
+    assert!(!argv.is_empty());
+    assert!(
+        env.read_hc_run_args()
+            .contains(&"role=designer".to_string())
     );
-    assert!(argv.contains(&"role=designer".to_string()), "{argv:?}");
 
     let tmp = env.data_dir.join("runs/login-designer/tmp");
     assert_eq!(
@@ -5389,7 +5406,16 @@ fn test_a_designer_that_does_not_start_leaves_the_design_as_it_was() {
     fs::write(env.hc_state_dir.join("fail-run"), "1").unwrap();
     let repo = env.repo_dir.to_string_lossy().into_owned();
     let out = env.run(&[
-        "spawn", "--name", "no", "--repo", &repo, "--runtime", "claude", "--task", "x", "--design",
+        "spawn",
+        "--name",
+        "no",
+        "--repo",
+        &repo,
+        "--runtime",
+        "claude",
+        "--task",
+        "x",
+        "--design",
         "login-new",
     ]);
     assert!(!out.status.success());
@@ -5422,9 +5448,17 @@ fn test_a_claude_designer_edits_no_code_and_runs_only_its_design_commands_unaske
     let run_dir = env.data_dir.join("runs/des");
     let main = fs::canonicalize(&env.repo_dir).unwrap();
     assert!(allow.contains(&format!("Edit(/{}/**)", run_dir.display())));
-    assert!(deny.contains(&format!("Edit(/{}/**)", main.display())), "{deny:?}");
+    assert!(
+        deny.contains(&format!("Edit(/{}/**)", main.display())),
+        "{deny:?}"
+    );
     assert!(deny.contains(&"Bash(git commit:*)".to_string()), "{deny:?}");
-    assert!(meta["worktree"].as_str().unwrap().starts_with(main.to_str().unwrap()));
+    assert!(
+        meta["worktree"]
+            .as_str()
+            .unwrap()
+            .starts_with(main.to_str().unwrap())
+    );
 
     let commands: Vec<&String> = allow.iter().filter(|r| r.starts_with("Bash(")).collect();
     // No wildcard: it would also take `--hc-bin <program>`
@@ -5439,7 +5473,10 @@ fn test_a_claude_designer_edits_no_code_and_runs_only_its_design_commands_unaske
     ] {
         assert!(allow.contains(&rule), "{rule}: {commands:?}");
     }
-    assert!(!commands.iter().any(|r| r.contains("chromium")), "{commands:?}");
+    assert!(
+        !commands.iter().any(|r| r.contains("chromium")),
+        "{commands:?}"
+    );
 }
 
 #[test]
@@ -5458,10 +5495,17 @@ fn test_an_agy_designer_has_its_agent_its_limits_and_exact_rules() {
             "login-new",
         ],
     );
-    assert_eq!(value_after(&argv, "--agent"), Some("vesapa-galaxy-designer"));
+    assert_eq!(
+        value_after(&argv, "--agent"),
+        Some("vesapa-galaxy-designer")
+    );
     let run_dir = env.data_dir.join("runs/des");
-    let agent = fs::read_to_string(run_dir.join(".agents/agents/vesapa-galaxy-designer.md")).unwrap();
-    assert!(agent.contains("read_file") && !agent.contains("invoke_subagent"), "{agent}");
+    let agent =
+        fs::read_to_string(run_dir.join(".agents/agents/vesapa-galaxy-designer.md")).unwrap();
+    assert!(
+        agent.contains("read_file") && !agent.contains("invoke_subagent"),
+        "{agent}"
+    );
     let settings: Value = serde_json::from_str(value_after(&argv, "--settings").unwrap()).unwrap();
     let permissions = &settings["permissions"];
     let allow = permissions["allow"].as_array().unwrap();
@@ -5489,6 +5533,8 @@ fn test_builds_copies_the_chosen_proposal_for_the_builder_and_for_its_verifier()
     let env = SpawnTestEnv::new();
     published_design(&env, "login-new");
     ok(&env, &["design", "choose", "login-new", "02-roomy.html"]);
+    // The normal order: the user ends the design, and then it is built
+    ok(&env, &["design", "done", "login-new"]);
     let claude = ["--runtime", "claude", "--builds", "login-new"];
     for (name, role) in [("build", "worker"), ("lead", "sub-orchestrator")] {
         let mut args = claude.to_vec();
@@ -5514,12 +5560,20 @@ fn test_builds_copies_the_chosen_proposal_for_the_builder_and_for_its_verifier()
     }
 
     // The design moves on: the verifier gets what the run was given
+    ok(&env, &["design", "open", "login-new"]);
     ok(&env, &["design", "change", "login-new", "02-roomy.html"]);
     let dir = env._root.path().join("work-login-new");
     fs::write(dir.join("02-roomy.html"), "<p>later</p>").unwrap();
-    ok(&env, &["design", "publish", "login-new", dir.to_str().unwrap()]);
+    ok(
+        &env,
+        &["design", "publish", "login-new", dir.to_str().unwrap()],
+    );
 
-    spawn_child(&env, "check", &["--runtime", "claude", "--reviews", "build"]);
+    spawn_child(
+        &env,
+        "check",
+        &["--runtime", "claude", "--reviews", "build"],
+    );
     let copy = env.data_dir.join("runs/check/design.html");
     assert_eq!(fs::read_to_string(&copy).unwrap(), "<p>roomy</p>");
     let prompt = prompt_of(&env, "check");
@@ -5533,7 +5587,11 @@ fn test_builds_copies_the_chosen_proposal_for_the_builder_and_for_its_verifier()
 
     // The name of a closed builder, used again without a design, keeps nothing of it
     ok(&env, &["close", "build"]);
-    git_stdout(&env.repo_dir, &env.real_home, &["branch", "-D", "orq/build"]);
+    git_stdout(
+        &env.repo_dir,
+        &env.real_home,
+        &["branch", "-D", "orq/build"],
+    );
     spawn_child(&env, "build", &["--runtime", "claude"]);
     assert!(!env.data_dir.join("runs/build/design.html").exists());
     assert!(!env.data_dir.join("runs/build/design.json").exists());
@@ -5543,6 +5601,11 @@ fn test_builds_copies_the_chosen_proposal_for_the_builder_and_for_its_verifier()
 fn test_builds_refusals_say_what_to_write_and_change_nothing() {
     let env = SpawnTestEnv::new();
     published_design(&env, "login-new");
+    published_design(&env, "finished");
+    ok(&env, &["design", "choose", "finished", "01-compact.html"]);
+    ok(&env, &["design", "done", "finished"]);
+    published_design(&env, "ended-unchosen");
+    ok(&env, &["design", "done", "ended-unchosen"]);
     spawn_child(&env, "impl", &["--runtime", "claude"]);
     let repo = env.repo_dir.to_string_lossy().into_owned();
     let cases: &[(&[&str], &str)] = &[
@@ -5552,6 +5615,10 @@ fn test_builds_refusals_say_what_to_write_and_change_nothing() {
         ),
         (&["--builds", "nowhere"], "vesapa-galaxy design new nowhere"),
         (
+            &["--builds", "ended-unchosen"],
+            "vesapa-galaxy design open ended-unchosen",
+        ),
+        (
             &["--builds", "login-new", "--reviews", "impl"],
             "drop `--builds login-new`",
         ),
@@ -5559,10 +5626,7 @@ fn test_builds_refusals_say_what_to_write_and_change_nothing() {
             &["--builds", "login-new", "--role", "verifier"],
             "--reviews <run>",
         ),
-        (
-            &["--builds", "login-new", "--on", "box"],
-            "drop `--on box`",
-        ),
+        (&["--builds", "finished", "--on", "box"], "drop `--on box`"),
     ];
     for (extra, needle) in cases {
         let mut args = vec![
