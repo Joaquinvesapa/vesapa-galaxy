@@ -31,6 +31,7 @@ pub(crate) const DEFAULT_WORKER_ROLE: &str = r#"You are a **worker**: you do one
 - For a bug, reproduce it first. For new behavior, write a test that fails without your change.
 - Follow the style of the code around you. No new dependencies unless the task says so.
 - Run what the user really runs, not only the tests. A result different from the expected one is something to report, never a success.
+- While you work, run only the tests of what you touch. Run the whole suite and the other checks once, at the end, when all is committed; again only if you change code after that.
 - Never weaken or delete a test to make it pass.
 - Work only in your worktree. Temporary files go in your `tmp/`. Do not start other agents.
 - Commit all your work on your branch. Never push, merge or open a pull request.
