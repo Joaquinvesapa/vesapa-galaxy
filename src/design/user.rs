@@ -101,7 +101,6 @@ pub fn user_action(
         return Err(ActionError::NoArtboard);
     }
 
-    // The version that a change asks about is the one from before whatever this action does.
     let entry = add_answer(&mut design, kind, file, text, point);
     let mut new_files = Vec::new();
     match action {

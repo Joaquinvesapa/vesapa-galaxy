@@ -571,7 +571,10 @@ pub fn wait_designs(
     let mut watched_ids = Vec::new();
     for id in ids {
         validate_design_id(id)?;
-        let _ = existing_design_dir(paths, id)?;
+        // A damaged one is named in the warning of the loop, and does not stop the others.
+        if !design_ids(paths)?.contains(id) {
+            existing_design_dir(paths, id)?;
+        }
         if !watched_ids.contains(id) {
             watched_ids.push(id.clone());
         }

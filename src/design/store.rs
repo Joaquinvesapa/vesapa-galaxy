@@ -401,6 +401,8 @@ pub(crate) fn commit(dir: &Path, record: &Record, new: &[NewFile]) -> Result<()>
                 kill_point("artboard written");
             }
             sync_dir(&artboards)?;
+            // The first artboards also made the folder itself.
+            sync_dir(dir)?;
         }
         let mut bytes =
             serde_json::to_vec_pretty(record).context("failed to serialize design.json")?;

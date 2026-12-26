@@ -1861,16 +1861,20 @@ fn test_checkout_and_publish_follow_no_link_in_the_way() {
     fs::create_dir_all(outside.join("sub")).unwrap();
     let link = env.root.path().join("link");
     symlink(&outside, &link).unwrap();
+    let empty = env.root.path().join("empty");
+    fs::create_dir(&empty).unwrap();
+    let to_empty = env.root.path().join("to-empty");
+    symlink(&empty, &to_empty).unwrap();
 
     for target in [
-        format!("{}/", link.display()),
+        format!("{}/", to_empty.display()),
         format!("{}/sub", link.display()),
         format!("{}/new", link.display()),
     ] {
         let err = env.run_err(&["design", "checkout", "a", &target]);
         assert!(err.contains("symlink"), "{target}: {err}");
     }
-    assert!(!outside.join("artboards.json").exists());
+    assert!(!empty.join("artboards.json").exists());
     assert!(!outside.join("sub/artboards.json").exists());
     assert!(!outside.join("new").exists());
 
@@ -1914,6 +1918,14 @@ fn test_one_damaged_design_does_not_stop_the_others() {
         assert!(String::from_utf8_lossy(&out.stdout).contains("choose"));
         env.run_ok(&["design", "choose", "a", "01-a.html"]);
     }
+    // Nor does a link in the place of a design
+    let designs = env.config_dir.join("designs");
+    symlink(designs.join("a"), designs.join("linked")).unwrap();
+    let out = env.run(&["design", "wait", "a", "linked", "--timeout", "2"]);
+    let warned = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{warned}");
+    assert!(warned.contains("linked"), "{warned}");
+
     let err = env.run_err(&["design", "wait", "broken", "--timeout", "2"]);
     assert!(err.contains("broken"), "{err}");
 }

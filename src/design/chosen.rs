@@ -18,31 +18,25 @@ pub struct ChosenArtboard {
 /// The chosen artboard of design `id`, also when the design is done: the user ends it and then it
 /// is built. Never through a link.
 pub fn read_chosen(paths: &Paths, id: &str) -> Result<ChosenArtboard> {
-    let file = std::cell::RefCell::new(String::new());
-    let (bytes, chosen, _) = read_named(paths, id, |record| {
+    let (bytes, artboard, chosen) = read_named(paths, id, |record| {
         let reopen = if record.active {
             String::new()
         } else {
             format!("`vesapa-galaxy design open {id}` and then ")
         };
-        let (name, artboard) = record
+        let artboard = record
             .chosen
             .as_deref()
-            .and_then(|name| Some((name, record.artboard(name)?)))
+            .and_then(|file| record.artboard(file))
             .with_context(|| {
                 format!(
                     "design '{id}' has no chosen artboard; choose one in the map, or with {reopen}`vesapa-galaxy design choose {id} <file>`"
                 )
             })?;
-        *file.borrow_mut() = name.to_string();
-        Ok((
-            name.to_string(),
-            artboard.current.clone(),
-            artboard.current.version,
-        ))
+        Ok((artboard.clone(), artboard.current.clone()))
     })?;
     Ok(ChosenArtboard {
-        file: file.into_inner(),
+        file: artboard.file,
         title: chosen.title,
         width: chosen.width,
         height: chosen.height,

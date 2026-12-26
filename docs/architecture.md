@@ -73,11 +73,16 @@ Portable and readable. It can live in a private Git repository, but the folder i
 │   └── atlas-api.md             what this project has taught, given to every agent
 └── designs/                     private UI designs (mode 0700 / 0600, never links)
     └── login-new/
-        ├── design.json          project, brief, active state, designer, artboards, open_for_change, seen
-        ├── 01-split.html        published artboards (NN-name.html, 1 to 6)
-        ├── .previous/           each artboard before its last change (one step, for undo)
-        └── feedback.jsonl       user answers, one JSON object per line
+        ├── design.json          everything but the HTML: project, brief, state, designer, choice, answers
+        └── artboards/           1 to 6 artboards, each in its current and its previous version
+            ├── 01-split.1.html
+            └── 01-split.2.html  NN-name.<version>.html, never overwritten
 ```
+
+`design.json` is the only thing that makes a change of a design firm. A change writes its new artboard files and syncs them, renames
+the new `design.json` into place (one atomic step), and then removes the files that it does not name. A process that dies in between
+leaves the design as it was before or as it is after. A file that nothing names is never listed, and the next change of that design
+removes it. A folder without `design.json` is not a design.
 
 A file of `learnings/` has the path of the repository and three sections, `## How to run`, `## Traps` and `## Decisions of the user`,
 with one or two lines for each entry, its area and its date:
@@ -117,6 +122,7 @@ It belongs to one computer and can hold credentials. It should never be publishe
 ├── locks/
 │   ├── login-flow.lock          one per run; it outlives the run
 │   ├── design.login-new.lock    one per design; never collides with run slugs
+│   ├── design.login-new.wait.lock  held while a `design wait` prints the answers of that design
 │   └── .worktrees.lock          shared by all the runs
 ├── agy-accounts/
 │   └── work-1/                  home folder of an isolated agy account
