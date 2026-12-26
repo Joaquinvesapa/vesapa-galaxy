@@ -127,13 +127,18 @@ pub(crate) fn validate_artboard_meta(meta: &ArtboardMeta) -> Result<()> {
     Ok(())
 }
 
-/// Validates user feedback text (<= 2000 chars, no control characters) and optional point (0..=100).
-pub(crate) fn validate_feedback_payload(text: &str, point: Option<FeedbackPoint>) -> Result<()> {
-    if text.chars().count() > MAX_FEEDBACK_CHARS {
+/// Normalizes CRLF to LF and validates user feedback text (<= 2000 chars, allowing `\n` but no
+/// other control characters) and optional point (0..=100).
+pub(crate) fn normalize_and_validate_feedback_payload(
+    text: &str,
+    point: Option<FeedbackPoint>,
+) -> Result<String> {
+    let normalized = text.replace("\r\n", "\n");
+    if normalized.chars().count() > MAX_FEEDBACK_CHARS {
         bail!("feedback text exceeds maximum length of {MAX_FEEDBACK_CHARS} characters");
     }
-    if text.chars().any(char::is_control) {
-        bail!("feedback text must not contain control characters");
+    if normalized.chars().any(|c| c.is_control() && c != '\n') {
+        bail!("feedback text must not contain control characters other than newline");
     }
     if let Some(p) = point
         && (!p.x.is_finite()
@@ -147,7 +152,7 @@ pub(crate) fn validate_feedback_payload(text: &str, point: Option<FeedbackPoint>
             p.y
         );
     }
-    Ok(())
+    Ok(normalized)
 }
 
 /// Scans an HTML artboard for forbidden tags, event handlers, and network references.

@@ -118,7 +118,7 @@ pub fn format_design_show(shown: &DesignShow) -> String {
     } else {
         for a in &shown.answers {
             let unread = if a.n > d.seen { " [new]" } else { "" };
-            let _ = writeln!(out, "  {}{unread}", format_feedback_line(a));
+            let _ = writeln!(out, "  {}", format_feedback_entry(a, unread, "    "));
         }
     }
     out
@@ -163,14 +163,14 @@ pub fn format_wait_batches(batches: &[DesignFeedbackBatch]) -> String {
                 "{} ({}) {}",
                 batch.id,
                 batch.project,
-                format_feedback_line(a)
+                format_feedback_entry(a, "", "  ")
             );
         }
     }
     out
 }
 
-fn format_feedback_line(a: &FeedbackEntry) -> String {
+fn format_feedback_entry(a: &FeedbackEntry, tag: &str, continuation_indent: &str) -> String {
     let kind = match a.kind {
         FeedbackKind::Choose => "choose",
         FeedbackKind::Unchoose => "unchoose",
@@ -184,8 +184,17 @@ fn format_feedback_line(a: &FeedbackEntry) -> String {
     if let (Some(x), Some(y)) = (a.x, a.y) {
         let _ = write!(s, " @({x:.1},{y:.1})");
     }
+    if !tag.is_empty() {
+        s.push_str(tag);
+    }
     if !a.text.is_empty() {
-        let _ = write!(s, ": {}", a.text);
+        let mut lines = a.text.split('\n');
+        if let Some(first) = lines.next() {
+            let _ = write!(s, ": {first}");
+        }
+        for rest in lines {
+            let _ = write!(s, "\n{continuation_indent}{rest}");
+        }
     }
     s
 }

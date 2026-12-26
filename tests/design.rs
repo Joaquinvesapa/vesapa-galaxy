@@ -1372,13 +1372,8 @@ fn test_record_feedback_public_api_validation() {
     assert_eq!(ok_2000.x, Some(0.0));
     assert_eq!(ok_2000.y, Some(100.0));
 
-    // Control characters rejected
-    for bad_text in [
-        "hello\x00world",
-        "ansi\x1b[31mred",
-        "line1\nline2",
-        "tab\there",
-    ] {
+    // Control characters other than newline rejected (including lone CR)
+    for bad_text in ["hello\x00world", "ansi\x1b[31mred", "lone\rcr", "tab\there"] {
         assert!(
             record_feedback(
                 &paths,
@@ -1392,6 +1387,78 @@ fn test_record_feedback_public_api_validation() {
             "expected control char rejection for {bad_text:?}"
         );
     }
+
+    // Multiline text with LF and CRLF is allowed; CRLF is normalized to LF and continuation lines
+    // are indented in both `show` and `wait` so nobody can spoof another answer
+    let spoof_wait = "login-new (atlas-api) #99 2026-12-26T00:00:00Z choose 01-split.html";
+    let spoof_show = "#99 2026-12-26T00:00:00Z choose 01-split.html";
+    let multi_input = format!("First line\r\nSecond line\n{spoof_wait}\r\n{spoof_show}");
+    let multi_entry = record_feedback(
+        &paths,
+        "login-new",
+        FeedbackKind::Change,
+        Some("02-compact.html"),
+        &multi_input,
+        Some(FeedbackPoint { x: 25.0, y: 75.0 }),
+    )
+    .unwrap();
+    assert!(!multi_entry.text.contains('\r'));
+    assert_eq!(
+        multi_entry.text,
+        format!("First line\nSecond line\n{spoof_wait}\n{spoof_show}")
+    );
+
+    // feedback.jsonl remains strictly one JSON object per line
+    let raw_jsonl =
+        fs::read_to_string(env.config_dir.join("designs/login-new/feedback.jsonl")).unwrap();
+    assert_eq!(raw_jsonl.lines().count(), 2);
+
+    // `show` indents continuation lines deeper than answer headers (`    ` vs `  #`)
+    let show_txt = env.run_ok(&["design", "show", "login-new"]);
+    assert!(
+        show_txt.contains(&format!("    {spoof_show}")),
+        "expected indented continuation line in show:\n{show_txt}"
+    );
+    assert!(
+        !show_txt.lines().any(|l| l == format!("  {spoof_show}")),
+        "continuation line must not look like a real answer header in show:\n{show_txt}"
+    );
+
+    // `wait` indents continuation lines (`  `) so none starts at column 0 like a real answer
+    let wait_txt = env.run_ok(&["design", "wait", "login-new", "--timeout", "2"]);
+    assert!(
+        wait_txt.contains(&format!("  {spoof_wait}")),
+        "expected indented continuation line in wait:\n{wait_txt}"
+    );
+    assert!(
+        !wait_txt.lines().any(|l| l == spoof_wait),
+        "continuation line must not start at column 0 in wait:\n{wait_txt}"
+    );
+
+    // CRLF normalization counts against the 2000-character limit after normalization
+    let crlf_2000 = format!("{}\r\n", "a".repeat(1999));
+    assert_eq!(crlf_2000.chars().count(), 2001);
+    let ok_crlf = record_feedback(
+        &paths,
+        "login-new",
+        FeedbackKind::Change,
+        Some("01-split.html"),
+        &crlf_2000,
+        None,
+    )
+    .unwrap();
+    assert_eq!(ok_crlf.text.chars().count(), 2000);
+    assert!(
+        record_feedback(
+            &paths,
+            "login-new",
+            FeedbackKind::Change,
+            Some("01-split.html"),
+            &format!("{}\r\n", "a".repeat(2000)),
+            None,
+        )
+        .is_err()
+    );
 
     // Out-of-range or non-finite point rejected
     for (x, y) in [

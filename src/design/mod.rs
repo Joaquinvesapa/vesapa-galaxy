@@ -12,7 +12,8 @@ pub use format::{
 pub use publish::{change_design, checkout_design, publish_design, undo_design};
 
 use crate::design::check::{
-    validate_artboard_filename, validate_brief, validate_feedback_payload, validate_project_name,
+    normalize_and_validate_feedback_payload, validate_artboard_filename, validate_brief,
+    validate_project_name,
 };
 use crate::design::store::{
     DESIGN_JSON, FEEDBACK_JSONL, PlannedWrite, commit_atomic_batch, create_new_design_dir,
@@ -422,7 +423,8 @@ pub fn choose_design(
 /// - `id` is a valid existing active design (and the store contains no symlinks);
 /// - `file` is required for `Choose` (and whenever `point` is set), forbidden for `Unchoose` and
 ///   `Done`, and whenever present must name a published artboard of that design;
-/// - `text` is at most 2000 characters without control characters (non-empty for `Change`);
+/// - `text` is at most 2000 characters (CRLF normalized to LF; `\n` allowed, other control
+///   characters refused; non-empty for `Change`);
 /// - `point` coordinates `x` and `y` are finite numbers in `0.0..=100.0`.
 pub fn record_feedback(
     paths: &Paths,
@@ -433,7 +435,7 @@ pub fn record_feedback(
     point: Option<FeedbackPoint>,
 ) -> Result<FeedbackEntry> {
     validate_design_id(id)?;
-    validate_feedback_payload(text, point)?;
+    let normalized_text = normalize_and_validate_feedback_payload(text, point)?;
 
     match kind {
         FeedbackKind::Choose => {
@@ -459,7 +461,7 @@ pub fn record_feedback(
             }
         }
         FeedbackKind::Change => {
-            if text.trim().is_empty() {
+            if normalized_text.trim().is_empty() {
                 bail!("'change' feedback requires non-empty text");
             }
             if let Some(f) = file {
@@ -494,7 +496,7 @@ pub fn record_feedback(
         at: utc_now_rfc3339(),
         kind,
         file: file.map(str::to_string),
-        text: text.to_string(),
+        text: normalized_text,
         x: point.map(|p| p.x),
         y: point.map(|p| p.y),
     };

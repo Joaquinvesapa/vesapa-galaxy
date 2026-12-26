@@ -509,7 +509,7 @@ All subcommands accept `--hc-bin <bin>` (or `VESAPA_GALAXY_HC_BIN`) to check who
 
 | Subcommand | What it does |
 |---|---|
-| `design new <id> --project <P> --brief <TEXT> [--json]` | Creates an active, empty design. The ID uses run-slug rules and must be unique, also among finished designs |
+| `design new <id> --project <P> --brief <TEXT> [--json]` | Creates an active, empty design. The ID uses run-slug rules and must be unique, also among finished designs. `<P>` is the name of the project's `learnings/<repo>.md` file, or the folder name of its repository when it has none |
 | `design assign <id> <run> [--json]` | Sets `<run>` as the assigned designer (replacing any previous one) |
 | `design ls [--all] [--json]` | Lists active designs and how many answers wait; `--all` adds finished ones |
 | `design show <id> [--json]` | Prints one design, its folder, its artboards and its answers |
@@ -518,7 +518,7 @@ All subcommands accept `--hc-bin <bin>` (or `VESAPA_GALAXY_HC_BIN`) to check who
 | `design change <id> <file>... [--add] [--json]` | Opens those artboards for one change and keeps their current files in `.previous/`. `--add` lets the next publish add one new artboard (up to 6 total) |
 | `design undo <id> <file> [--json]` | Swaps an artboard with its saved file in `.previous/` |
 | `design choose <id> <file> [--json]` / `design choose <id> --none [--json]` | Chooses an artboard or clears the choice, recording an entry in `feedback.jsonl` |
-| `design wait [<id>...] [--timeout <SECONDS>] [--json]` | Waits until there are unread answers, prints them and marks them as read. With no ID, watches any active design. Exits 0 with answers, 3 on timeout |
+| `design wait [<id>...] [--timeout <SECONDS>] [--json]` | Waits until there are unread answers, prints them (indenting lines after the first) and marks them as read. With no ID, watches any active design. Exits 0 with answers, 3 on timeout |
 | `design done <id> [--json]` / `design open <id> [--json]` | Marks a design as finished or active again without deleting any files |
 
 ```sh
