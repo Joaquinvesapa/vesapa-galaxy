@@ -18,6 +18,13 @@ for (const q of [
   "proyectos=3&workers=5&reparto=uno&lider=1&verificador=1&pasos=1",
   "proyectos=3&workers=6&reparto=todos&verificador=1&pasos=1",
   "proyectos=8&workers=4&reparto=todos&verificador=1&pasos=1&alerta=1",
+  // Marks of designs under the planets: with workers, without any, several on one planet, and crowded.
+  "proyectos=1&workers=0&disenos=1",
+  "proyectos=1&workers=5&reparto=uno&disenos=3",
+  "proyectos=3&workers=1&reparto=uno&disenos=3",
+  "proyectos=3&workers=6&reparto=todos&lider=1&disenos=2&alerta=1",
+  "proyectos=8&workers=8&reparto=todos&disenos=6",
+  "proyectos=12&workers=4&reparto=todos&disenos=4",
 ]) CASES.push(q);
 
 const prof = fs.mkdtempSync(path.join(os.tmpdir(), "galaxy-check-"));
