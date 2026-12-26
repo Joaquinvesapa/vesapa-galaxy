@@ -1007,3 +1007,30 @@ test("strict arrange stops at the first item that cannot fit without changing ca
   assert.equal(strict.out.get("a").angle, normal.out.get("a").angle);
   assert.equal(strict.out.get("b").angle, normal.out.get("b").angle);
 });
+
+test("fitStar still reaches 2x when only another placement order or dropping stale memory fits", () => {
+  const W = 1000, H = 600;
+  // Two pockets on the orbit: right pocket (around 0 deg) is full height; left pocket (around 180 deg) is 120px tall.
+  const on = (_, a) => ({ x: 500 + 300 * Math.cos((a * Math.PI) / 180), y: 300 });
+  const taken = (k) => [
+    { x: 500 - 100 * k, r: 500 + 100 * k, y: 2, b: 598 },
+    { x: 2, r: 300, y: 2, b: 240 },
+    { x: 2, r: 300, y: 360, b: 598 },
+  ];
+  // `big` (higher weight) fits in both pockets and grabs the right pocket first in weight order, blocking `tall` (which
+  // only fits in the right pocket). Reverse order places `tall` on the right and `big` on the left.
+  const items = () => [
+    { id: "big", band: 0, weight: 5, pad: 0, forms: [{ key: "r", cost: () => 0, boxes: [{ x: -95, r: 95, y: -40, b: 40 }] }] },
+    { id: "tall", band: 0, weight: 1, pad: 0, forms: [{ key: "r", cost: () => 0, boxes: [{ x: -95, r: 95, y: -100, b: 100 }] }] },
+  ];
+
+  const fresh = Layout.fitStar({ W, H, on, want: [[0]], memory: new Map(), growth: [1], items, taken });
+  assert.equal(fresh.star, 2);
+  assert.equal(fresh.plan.trouble, 0);
+
+  // Even when stale memory locks `big` at 0 deg (blocking `tall`), fitStar tries empty-memory orders and grows back to 2x.
+  const stale = new Map([["big", { band: 0, angle: 0, key: "r", area: 190 * 80 }]]);
+  const grownBack = Layout.fitStar({ W, H, on, want: [[0]], memory: stale, growth: [1], items, taken });
+  assert.equal(grownBack.star, 2);
+  assert.equal(grownBack.plan.trouble, 0);
+});
