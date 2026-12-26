@@ -582,7 +582,8 @@ It refuses without changing anything when:
 - after the first publish, a file is new (without `--add`), renamed or missing — the error names the published file to edit in place;
 - an artboard that is not in `open_for_change` differs from the published one;
 - an entry in the folder is a symbolic link, not a regular file, not `artboards.json` or `NN-name.html`, or exceeds 512 KiB; `artboards.json` lacks a required field, has fewer than 1 or more than 6 entries, or a width/height is outside `200..=4000`;
-- an artboard contains `<script`, `<iframe`, `<object`, `<embed`, `<link`, `<base`, `<meta http-equiv`, an `on...=` attribute, or a network reference (`http:`, `https:`, `//`) in `src`, `href`, CSS `url()` or CSS `@import` (`xmlns` attributes and URLs in plain text are allowed).
+- an artboard contains `<script`, `<iframe`, `<object`, `<embed`, `<link`, `<base`, `<frame`, `<frameset`, `<portal` or `<fencedframe`, or a `<meta` with `http-equiv` before its next `>`. These are looked for in the raw text, in any case, so also inside comments, `title`, `textarea`, `style` or quotes. The name has to end there (a space or new line, `/`, `>` or the end of the file): `<linear` and `<basefont` are allowed. To show one as text, write `&lt;link`;
+- an artboard contains an `on...=` attribute, or a network reference (`http:`, `https:`, `//`) in `src`, `href`, CSS `url()` or CSS `@import` (`xmlns` attributes and URLs in plain text are allowed).
 
 When `publish` succeeds, changed artboards increment `version`, update `changed_at`, and leave `open_for_change`. If the chosen artboard changed, `chosen` becomes `null`. Publishing identical files changes nothing and says so.
 

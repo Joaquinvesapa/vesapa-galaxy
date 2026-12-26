@@ -263,15 +263,17 @@ the files.
 - The page allows only frames of its own origin, so an artboard cannot navigate its frame elsewhere.
 
 - Before it is served, it goes through the scan of `design publish` again. One that the scan refuses is not sent: a small fixed
-  page, with the same policy, says that the proposal has something that is not allowed. It is one more layer, not the wall.
+  page, with the same policy, says that the proposal has something that is not allowed. The tags that could reach outside, `<link`
+  among them, are refused wherever they are written, also inside comments or text, because a browser and the scan do not agree on
+  where those end. It is one more layer; the sandbox and the policy stay the wall.
 
-**What still gets out.** Tried with Chromium, with hostile artboards written straight into a scratch store. The ones with
-`<link rel="prerender">`, scripts or `<meta http-equiv>` in plain HTML were not served, and no server got a request. The scan reads
-HTML more simply than a browser does, and three ways got past it: after `<!-->`, after a comment closed with `--!>`, and after
-`<!--` inside a `<title>`. Each of those artboards was served, and its `rel="prerender"` sent one request without cookies to
-another server. `design publish` uses the same scan, so it lets them in too. Sandbox and policy still held: no script ran, the
-store did not change, and nothing was read from the map. What such an artboard can do is tell an outside server that it was
-opened, with text that its author already wrote.
+**What still gets out.** Tried with Chromium, with hostile artboards written straight into a scratch store: `<link rel="prerender">`
+in plain HTML, after `<!-->`, after a comment closed with `--!>` and after `<!--` inside a `<title>`, besides scripts and
+`<meta http-equiv>`. None was served, and no server got a request from one. The policy alone does not stop `rel="prerender"`: it
+sends one request without cookies. So if an artboard ever got past the scan, it could tell an outside server that it was opened,
+with text that its author already wrote; it could not read anything from the map.
+`<meta http-equiv>` is looked for only up to the next `>`, so one with a `>` in an earlier value, written after `<!-->`, gets
+through; a refresh sent nothing when it was tried, because the sandbox stops it.
 
 ## Known limits
 
