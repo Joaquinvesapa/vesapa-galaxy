@@ -204,8 +204,8 @@ odd/                 how the work was planned and what proved it
 
 ## Quick start
 
-You need Linux, Git, a recent stable Rust, `hc`, and at least one of `claude` or `agy` already logged in. `herdr-app` is
-optional: without it, Central runs in your terminal, and the map cannot open the terminal of a worker.
+You need Linux, Git, a recent stable Rust, [`hc`](https://github.com/herdrdev/herdr-core), and at least one of `claude` or `agy`
+already logged in. [`herdr-app`](https://github.com/herdrdev/herdr-app) is optional: without it, Central runs in your terminal, and the map cannot open the terminal of a worker.
 
 ```sh
 cargo install --path . --locked
