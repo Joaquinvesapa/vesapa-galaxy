@@ -1,9 +1,10 @@
 use crate::hc::HcClient;
 use crate::map::assets::asset_for_path;
+use crate::map::design_routes::{artboard_for_path, post_design};
 use crate::map::http::{
-    HttpRequest, ParseError, constant_time_eq, cookie_name, has_valid_cookie, is_json_content_type,
-    query_token, read_request_with_timeout, validate_host, validate_origin, write_json,
-    write_plain_error, write_response, write_sse_headers,
+    ARTBOARD_CSP_HEADER, HttpRequest, ParseError, constant_time_eq, cookie_name, has_valid_cookie,
+    is_json_content_type, query_token, read_request_with_timeout, validate_host, validate_origin,
+    write_json, write_plain_error, write_response, write_response_with_csp, write_sse_headers,
 };
 use crate::map::names::NameBook;
 use crate::map::open::{open_map_window, open_worker_terminal};
@@ -170,6 +171,7 @@ struct RefreshSignal {
 struct ServerContext {
     port: u16,
     token: String,
+    paths: Paths,
     data_dir: PathBuf,
     herdr_app_bin: String,
     hyprctl_bin: String,
@@ -177,6 +179,7 @@ struct ServerContext {
     heartbeat_interval: Duration,
     shared: Mutex<SharedState>,
     shared_cv: Condvar,
+    refresh: Arc<(Mutex<RefreshSignal>, Condvar)>,
     active_connections: AtomicUsize,
     active_sse: AtomicUsize,
 }
@@ -390,9 +393,18 @@ pub fn serve_map(paths: &Paths, args: &MapArgs) -> Result<()> {
             Err(_) => (None, None, 0, false),
         };
 
+    let refresh_pair = Arc::new((
+        Mutex::new(RefreshSignal {
+            dirty: false,
+            immediate: false,
+            shutdown: false,
+        }),
+        Condvar::new(),
+    ));
     let ctx = Arc::new(ServerContext {
         port: actual_port,
         token: token.clone(),
+        paths: paths.clone(),
         data_dir: paths.data_dir.clone(),
         herdr_app_bin: args.herdr_app_bin.clone(),
         hyprctl_bin: args.hyprctl_bin.clone(),
@@ -412,6 +424,7 @@ pub fn serve_map(paths: &Paths, args: &MapArgs) -> Result<()> {
             shutdown: false,
         }),
         shared_cv: Condvar::new(),
+        refresh: Arc::clone(&refresh_pair),
         active_connections: AtomicUsize::new(0),
         active_sse: AtomicUsize::new(0),
     });
@@ -433,14 +446,6 @@ pub fn serve_map(paths: &Paths, args: &MapArgs) -> Result<()> {
         pid: my_pid,
     };
 
-    let refresh_pair = Arc::new((
-        Mutex::new(RefreshSignal {
-            dirty: false,
-            immediate: false,
-            shutdown: false,
-        }),
-        Condvar::new(),
-    ));
     let hc_child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
 
     // Thread 1: `hc events` supervisor (keeps one `hc events` open, retries with growing backoff).
@@ -922,7 +927,7 @@ fn handle_connection(mut stream: TcpStream, ctx: &Arc<ServerContext>) {
                 413,
                 "Payload Too Large",
                 &[],
-                "request body exceeds 4 KiB limit\n",
+                "request body is too large\n",
             );
             return;
         }
@@ -1019,6 +1024,47 @@ fn route_authenticated(stream: &mut TcpStream, req: &HttpRequest, ctx: &Arc<Serv
             return;
         }
         handle_open(stream, req, ctx);
+        return;
+    }
+
+    if req.path == "/design" {
+        if req.method != "POST" {
+            let _ = write_plain_error(
+                stream,
+                405,
+                "Method Not Allowed",
+                &[("Allow", "POST")],
+                "method not allowed\n",
+            );
+            return;
+        }
+        handle_design(stream, req, ctx);
+        return;
+    }
+
+    if req.path.starts_with("/design/") {
+        if req.method != "GET" {
+            let _ = write_plain_error(
+                stream,
+                405,
+                "Method Not Allowed",
+                &[("Allow", "GET")],
+                "method not allowed\n",
+            );
+            return;
+        }
+        let _ = match artboard_for_path(&ctx.paths, &req.path) {
+            Some(html) => write_response_with_csp(
+                stream,
+                200,
+                "OK",
+                "text/html; charset=utf-8",
+                ARTBOARD_CSP_HEADER,
+                &[],
+                &html,
+            ),
+            None => write_plain_error(stream, 404, "Not Found", &[], "not found\n"),
+        };
         return;
     }
 
@@ -1191,15 +1237,16 @@ fn stream_events(stream: &mut TcpStream, ctx: &ServerContext, gone: &AtomicBool)
     }
 }
 
-fn handle_open(stream: &mut TcpStream, req: &HttpRequest, ctx: &Arc<ServerContext>) {
-    if !validate_origin(req, ctx.port) {
+/// The guards of every route that writes: the right `Origin` and a JSON body. Answers when not.
+fn accept_post(stream: &mut TcpStream, req: &HttpRequest, port: u16) -> bool {
+    if !validate_origin(req, port) {
         let _ = write_json(
             stream,
             403,
             "Forbidden",
             r#"{"ok":false,"error":"Origen no permitido."}"#,
         );
-        return;
+        return false;
     }
 
     if !is_json_content_type(req) {
@@ -1209,6 +1256,26 @@ fn handle_open(stream: &mut TcpStream, req: &HttpRequest, ctx: &Arc<ServerContex
             "Unsupported Media Type",
             r#"{"ok":false,"error":"Se esperaba application/json."}"#,
         );
+        return false;
+    }
+
+    true
+}
+
+fn handle_design(stream: &mut TcpStream, req: &HttpRequest, ctx: &Arc<ServerContext>) {
+    if !accept_post(stream, req, ctx.port) {
+        return;
+    }
+    let (status, reason, body) = post_design(&ctx.paths, &req.body);
+    if status == 200 {
+        // The window that asked sees it at once, not at the next periodic refresh.
+        trigger_refresh(&ctx.refresh, true);
+    }
+    let _ = write_json(stream, status, reason, &body);
+}
+
+fn handle_open(stream: &mut TcpStream, req: &HttpRequest, ctx: &Arc<ServerContext>) {
+    if !accept_post(stream, req, ctx.port) {
         return;
     }
 

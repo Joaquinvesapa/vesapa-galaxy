@@ -21,8 +21,13 @@ pub const MAX_HEADER_BYTES: usize = 8192;
 pub const MAX_HEADERS: usize = 64;
 pub const MAX_TARGET_BYTES: usize = 2048;
 pub const MAX_BODY_BYTES: usize = 4096;
+/// `POST /design` carries a comment of up to 2000 characters.
+pub const MAX_DESIGN_BODY_BYTES: usize = 12 * 1024;
 
-pub const CSP_HEADER: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+pub const CSP_HEADER: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+/// What an artboard gets instead of [`CSP_HEADER`]: HTML of an agent, in a sandbox without scripts
+/// and without network, that only the map can frame.
+pub const ARTBOARD_CSP_HEADER: &str = "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; form-action 'none'; base-uri 'none'; frame-ancestors 'self'";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpRequest {
@@ -232,7 +237,11 @@ fn read_request_inner<R: Read>(
                 return Err(ParseError::Malformed("invalid Content-Length"));
             }
             let parsed = val.parse::<usize>().map_err(|_| ParseError::BodyTooLarge)?;
-            if parsed > MAX_BODY_BYTES {
+            let limit = match path.as_str() {
+                "/design" => MAX_DESIGN_BODY_BYTES,
+                _ => MAX_BODY_BYTES,
+            };
+            if parsed > limit {
                 return Err(ParseError::BodyTooLarge);
             }
             content_length = Some(parsed);
@@ -361,11 +370,32 @@ pub fn write_response<W: Write>(
     extra_headers: &[(&str, &str)],
     body: &[u8],
 ) -> io::Result<()> {
+    write_response_with_csp(
+        writer,
+        status_code,
+        reason,
+        content_type,
+        CSP_HEADER,
+        extra_headers,
+        body,
+    )
+}
+
+/// [`write_response`] with another content policy in place of the one of the map.
+pub fn write_response_with_csp<W: Write>(
+    writer: &mut W,
+    status_code: u16,
+    reason: &str,
+    content_type: &str,
+    csp: &str,
+    extra_headers: &[(&str, &str)],
+    body: &[u8],
+) -> io::Result<()> {
     let mut head = format!(
         "HTTP/1.1 {status_code} {reason}\r\n\
          Content-Type: {content_type}\r\n\
          Content-Length: {}\r\n\
-         Content-Security-Policy: {CSP_HEADER}\r\n\
+         Content-Security-Policy: {csp}\r\n\
          X-Content-Type-Options: nosniff\r\n\
          Referrer-Policy: no-referrer\r\n\
          Cache-Control: no-store\r\n\

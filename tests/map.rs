@@ -2607,3 +2607,387 @@ fn test_map_central_here_config_dir_plain_claude_and_ended() {
         .collect();
     assert_eq!(terminals, vec!["t20"], "unexpected centrals: {parsed}");
 }
+
+/// Runs `vesapa-galaxy design ...` as the user on the store of `tmp`.
+fn design(tmp: &Path, args: &[&str]) {
+    let mut cmd = Command::new(galaxy_bin());
+    cmd.env_remove("HC_TERMINAL_ID")
+        .env("HOME", tmp.join("home"))
+        .arg("--config-dir")
+        .arg(tmp.join("config"))
+        .arg("--data-dir")
+        .arg(tmp.join("data"))
+        .arg("design")
+        .args(args);
+    let out = run_output(cmd);
+    assert!(
+        out.status.success(),
+        "design {args:?} failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn write_artboards(dir: &Path, files: &[(&str, &str)]) {
+    fs::create_dir_all(dir).unwrap();
+    let metas: Vec<Value> = files
+        .iter()
+        .map(|(file, html)| {
+            fs::write(dir.join(file), html).unwrap();
+            serde_json::json!({"file": file, "title": "Title <b>", "width": 800, "height": 600, "tradeoff": "Trade-off"})
+        })
+        .collect();
+    fs::write(
+        dir.join("artboards.json"),
+        serde_json::to_string(&metas).unwrap(),
+    )
+    .unwrap();
+}
+
+/// `login-new` of `atlas-api`: two artboards, the first one changed once and open again.
+fn make_design(tmp: &Path) {
+    design(
+        tmp,
+        &[
+            "new",
+            "login-new",
+            "--project",
+            "atlas-api",
+            "--brief",
+            "Login",
+        ],
+    );
+    let work = tmp.join("work");
+    let folder = work.to_str().unwrap();
+    write_artboards(
+        &work,
+        &[("01-a.html", "<p>a1</p>"), ("02-b.html", "<p>b1</p>")],
+    );
+    design(tmp, &["publish", "login-new", folder]);
+    design(tmp, &["change", "login-new", "01-a.html"]);
+    fs::write(work.join("01-a.html"), "<p>a2</p>").unwrap();
+    design(tmp, &["publish", "login-new", folder]);
+}
+
+fn store(tmp: &Path, id: &str) -> PathBuf {
+    tmp.join("config/designs").join(id)
+}
+
+#[test]
+fn test_map_json_carries_the_active_designs_and_leaves_out_the_damaged_ones() {
+    let tmp = TempDir::new().unwrap();
+    make_design(tmp.path());
+    design(tmp.path(), &["assign", "login-new", "live-worker"]);
+    design(tmp.path(), &["change", "login-new", "02-b.html"]);
+    for id in ["finished", "broken", "linked"] {
+        design(tmp.path(), &["new", id, "--project", id, "--brief", "x"]);
+    }
+    design(tmp.path(), &["done", "finished"]);
+    fs::write(store(tmp.path(), "broken").join("design.json"), "{broken").unwrap();
+    fs::remove_dir_all(store(tmp.path(), "linked")).unwrap();
+    std::os::unix::fs::symlink(store(tmp.path(), "login-new"), store(tmp.path(), "linked"))
+        .unwrap();
+
+    let hc = write_executable(
+        tmp.path(),
+        "stub-hc-designs",
+        "#!/usr/bin/env sh\nprintf '%s\\n' '{\"seq\":1,\"terminals\":[{\"address\":\"t5\",\"name\":\"live-worker\",\"labels\":{\"galaxy\":\"1\",\"repo\":\"other\"},\"state\":\"live\"}]}'\n",
+    );
+    let out = run_map_json(tmp.path(), &hc);
+    assert!(out.status.success());
+    let warnings = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        warnings.contains("design 'broken' is left out"),
+        "{warnings}"
+    );
+    assert!(
+        warnings.contains("design 'linked' is left out"),
+        "{warnings}"
+    );
+
+    let state: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let designs = state["designs"].as_array().unwrap();
+    assert_eq!(designs.len(), 1, "{designs:?}");
+    let d = &designs[0];
+    assert_eq!(d["id"], "login-new");
+    assert_eq!(d["project"], "atlas-api");
+    assert_eq!(d["brief"], "Login");
+    assert_eq!(d["chosen"], Value::Null);
+    assert_eq!(
+        d["designer"],
+        serde_json::json!({"run": "live-worker", "live": true})
+    );
+    assert_eq!(
+        d["artboards"][0],
+        serde_json::json!({"file": "01-a.html", "title": "Title <b>", "width": 800, "height": 600,
+            "tradeoff": "Trade-off", "version": 2, "has_previous": true, "is_open": false})
+    );
+    assert_eq!(d["artboards"][1]["has_previous"], true);
+    assert_eq!(d["artboards"][1]["is_open"], true);
+    let projects: Vec<&str> = state["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(projects, ["atlas-api", "other"]);
+    assert!(state["projects"][0]["last_activity"].is_string());
+    assert_eq!(state["broken_designs"].as_array().unwrap().len(), 2);
+}
+
+struct Client {
+    port: u16,
+    cookie: String,
+}
+
+impl Client {
+    fn get(&self, path: &str) -> String {
+        let Client { port, cookie } = self;
+        send_raw_http(
+            *port,
+            format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+    }
+
+    fn post_with(&self, host: &str, cookie: &str, origin: &str, kind: &str, body: &str) -> String {
+        let origin = if origin.is_empty() {
+            String::new()
+        } else {
+            format!("Origin: {origin}\r\n")
+        };
+        send_raw_http(
+            self.port,
+            format!(
+                "POST /design HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\n{origin}Content-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+    }
+
+    fn post(&self, body: &Value) -> String {
+        let host = format!("127.0.0.1:{}", self.port);
+        self.post_with(
+            &host,
+            &self.cookie,
+            &format!("http://{host}"),
+            "application/json",
+            &body.to_string(),
+        )
+    }
+}
+
+fn status_of(response: &str) -> &str {
+    response.split(' ').nth(1).unwrap_or("")
+}
+
+fn design_server(tmp: &Path) -> (Client, PidCleanupGuard) {
+    make_design(tmp);
+    let hc = quiet_hc(tmp);
+    let (port, pid, token) = start_server(
+        tmp,
+        &hc,
+        &[
+            ("VESAPA_GALAXY_MAP_IDLE_MS", "15000"),
+            ("VESAPA_GALAXY_MAP_POLL_MS", "200"),
+        ],
+    );
+    let (_, cookie) = exchange_token_for_cookie(port, &token);
+    (Client { port, cookie }, PidCleanupGuard { pid })
+}
+
+#[test]
+fn test_map_serves_only_listed_artboards_of_active_designs_in_a_sandbox() {
+    let tmp = TempDir::new().unwrap();
+    let (client, _guard) = design_server(tmp.path());
+
+    let page = client.get("/");
+    assert!(page.contains("frame-src 'self'"));
+    assert!(page.contains("frame-ancestors 'none'"));
+
+    let artboard = client.get("/design/login-new/01-a.html?v=2");
+    assert_eq!(status_of(&artboard), "200", "{artboard}");
+    assert!(artboard.ends_with("<p>a2</p>"));
+    let policies: Vec<&str> = artboard
+        .lines()
+        .filter(|l| l.starts_with("Content-Security-Policy:"))
+        .collect();
+    assert_eq!(
+        policies,
+        [
+            "Content-Security-Policy: sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; form-action 'none'; base-uri 'none'; frame-ancestors 'self'"
+        ]
+    );
+    assert!(artboard.contains("Content-Type: text/html; charset=utf-8"));
+    assert!(artboard.contains("X-Content-Type-Options: nosniff"));
+    assert!(
+        client
+            .get("/design/login-new/previous/01-a.html")
+            .ends_with("<p>a1</p>")
+    );
+
+    let port = client.port;
+    let no_cookie = Client {
+        port,
+        cookie: String::new(),
+    };
+    assert_eq!(
+        status_of(&no_cookie.get("/design/login-new/01-a.html")),
+        "403"
+    );
+    for path in [
+        "/design/nobody/01-a.html",
+        "/design/login-new/09-z.html",
+        "/design/login-new/design.json",
+        "/design/login-new/feedback.jsonl",
+        "/design/login-new/artboards.json",
+        "/design/login-new/previous/02-b.html",
+        "/design/login-new/.previous/01-a.html",
+        "/design/login-new/../login-new/01-a.html",
+        "/design/login-new/%30%31-a.html",
+        "/design/login-new",
+    ] {
+        assert_eq!(status_of(&client.get(path)), "404", "{path}");
+    }
+
+    // Never through a link.
+    let listed = store(tmp.path(), "login-new").join("02-b.html");
+    fs::remove_file(&listed).unwrap();
+    std::os::unix::fs::symlink(tmp.path().join("work/02-b.html"), &listed).unwrap();
+    assert_eq!(status_of(&client.get("/design/login-new/02-b.html")), "404");
+
+    design(tmp.path(), &["done", "login-new"]);
+    assert_eq!(status_of(&client.get("/design/login-new/01-a.html")), "404");
+}
+
+#[test]
+fn test_map_post_design_has_every_guard() {
+    let tmp = TempDir::new().unwrap();
+    let (client, _guard) = design_server(tmp.path());
+    let port = client.port;
+    let host = format!("127.0.0.1:{port}");
+    let origin = format!("http://{host}");
+    let good = r#"{"id":"login-new","action":"end"}"#;
+    let json = "application/json";
+
+    for (host, cookie, origin, kind, expected) in [
+        (host.as_str(), "", origin.as_str(), json, "403"),
+        (&host, "vesapa_galaxy_map_1=nope", &origin, json, "403"),
+        (&host, &client.cookie, "", json, "403"),
+        (&host, &client.cookie, "http://127.0.0.1:1", json, "403"),
+        (&host, &client.cookie, "null", json, "403"),
+        ("evil.test:80", &client.cookie, &origin, json, "403"),
+        (&host, &client.cookie, &origin, "text/plain", "415"),
+    ] {
+        let resp = client.post_with(host, cookie, origin, kind, good);
+        assert_eq!(
+            status_of(&resp),
+            expected,
+            "{host} {cookie} {origin} {kind}"
+        );
+    }
+    assert_eq!(status_of(&client.get("/design")), "405");
+
+    for body in [
+        "not json",
+        r#"{"id":"login-new"}"#,
+        r#"{"id":"login-new","action":"delete"}"#,
+        r#"{"id":"login-new","action":"end","path":"/etc"}"#,
+        r#"{"id":"login-new","action":"end","file":"01-a.html"}"#,
+        r#"{"id":"login-new","action":"choose"}"#,
+        r#"{"id":"login-new","action":"choose","file":"01-a.html","text":"x"}"#,
+        r#"{"id":"login-new","action":"change","file":"01-a.html"}"#,
+        r#"{"id":"login-new","action":"change","text":"x","x":10}"#,
+        r#"{"id":"login-new","action":"change","text":"x","x":10,"y":10}"#,
+        r#"{"id":"login-new","action":"change","file":"01-a.html","text":"x","x":101,"y":1}"#,
+        r#"{"id":"login-new","action":"change","text":"   "}"#,
+        r#"{"id":"login-new","action":"change","text":"bell\u0007"}"#,
+        r#"{"id":"login-new","action":"choose","file":"../design.json"}"#,
+    ] {
+        let resp = client.post_with(&host, &client.cookie, &origin, json, body);
+        assert_eq!(status_of(&resp), "400", "{body}\n{resp}");
+    }
+    let change = |text: String| serde_json::json!({"id": "login-new", "action": "change", "file": "01-a.html", "text": text});
+    assert_eq!(status_of(&client.post(&change("a".repeat(2001)))), "400");
+    let huge = client.post(&change("a".repeat(13 * 1024)));
+    assert_eq!(status_of(&huge), "413", "{huge}");
+    assert_eq!(
+        status_of(&client.post(&serde_json::json!({"id": "nobody", "action": "end"}))),
+        "404"
+    );
+    assert_eq!(
+        status_of(&client.post(&serde_json::json!({"id": "../x", "action": "end"}))),
+        "404"
+    );
+    assert!(
+        !store(tmp.path(), "login-new")
+            .join("feedback.jsonl")
+            .exists()
+    );
+    // 2000 characters of four bytes each: more than the 4 KiB of the other routes.
+    let long = client.post(&change("\u{1F6F0}".repeat(2000)));
+    assert_eq!(status_of(&long), "200", "{long}");
+}
+
+#[test]
+fn test_map_post_design_does_each_action_and_the_stream_shows_it() {
+    let tmp = TempDir::new().unwrap();
+    let (client, _guard) = design_server(tmp.path());
+    let mut events = connect_sse(client.port, &client.cookie);
+    let mut next_state = |ok: &dyn Fn(&Value) -> bool| {
+        let mut last = String::new();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            if let Some((event, data)) = read_sse_frame(&mut events, Duration::from_secs(4))
+                && event == "state"
+            {
+                if ok(&serde_json::from_str(&data).unwrap()) {
+                    return;
+                }
+                last = data;
+            }
+        }
+        panic!("the expected state did not arrive, the last one: {last}");
+    };
+    let act = |body: Value| {
+        let resp = client.post(&body);
+        assert_eq!(status_of(&resp), "200", "{body}\n{resp}");
+    };
+
+    act(serde_json::json!({"id": "login-new", "action": "choose", "file": "02-b.html"}));
+    next_state(&|s| s["designs"][0]["chosen"] == "02-b.html");
+    act(serde_json::json!({"id": "login-new", "action": "unchoose"}));
+    next_state(&|s| s["designs"][0]["chosen"].is_null());
+    act(
+        serde_json::json!({"id": "login-new", "action": "change", "file": "01-a.html",
+        "text": "Tighter", "x": 12.5, "y": 40}),
+    );
+    next_state(&|s| {
+        let r = &s["designs"][0]["requests"][0];
+        r["text"] == "Tighter" && r["x"] == 12.5 && r["done"] == false
+    });
+    // An undo raises the version, but it does not answer the request.
+    act(serde_json::json!({"id": "login-new", "action": "undo", "file": "01-a.html"}));
+    next_state(&|s| {
+        s["designs"][0]["artboards"][0]["version"] == 3
+            && s["designs"][0]["requests"][0]["done"] == false
+    });
+    let work = tmp.path().join("work");
+    design(tmp.path(), &["change", "login-new", "01-a.html"]);
+    fs::write(work.join("01-a.html"), "<p>a3</p>").unwrap();
+    design(
+        tmp.path(),
+        &["publish", "login-new", work.to_str().unwrap()],
+    );
+    next_state(&|s| s["designs"][0]["requests"][0]["done"] == true);
+    let no_previous =
+        client.post(&serde_json::json!({"id": "login-new", "action": "undo", "file": "02-b.html"}));
+    assert_eq!(status_of(&no_previous), "409", "{no_previous}");
+    act(serde_json::json!({"id": "login-new", "action": "end"}));
+    next_state(&|s| s["designs"].as_array().unwrap().is_empty());
+
+    let log = fs::read_to_string(store(tmp.path(), "login-new").join("feedback.jsonl")).unwrap();
+    for kind in ["choose", "unchoose", "change", "undo", "done"] {
+        assert!(log.contains(&format!(r#""kind":"{kind}""#)), "{log}");
+    }
+}
