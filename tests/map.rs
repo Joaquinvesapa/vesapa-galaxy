@@ -372,16 +372,19 @@ fn test_map_end_to_end_combines_brain_runs_and_hc_snapshot() {
     let cfg = tmp.path().join("config");
     let data = tmp.path().join("data");
     let claude = tmp.path().join("claude");
-    fs::create_dir_all(cfg.join("projects")).unwrap();
+    fs::create_dir_all(cfg.join("learnings")).unwrap();
     fs::create_dir_all(data.join("runs/orphan-task")).unwrap();
     fs::create_dir_all(data.join("runs/corrupt-task")).unwrap();
     fs::create_dir_all(claude.join("sessions")).unwrap();
     fs::create_dir_all(claude.join("projects/brain")).unwrap();
 
-    // Brain project files (.open.md and .learnings.md must be skipped)
-    fs::write(cfg.join("projects/alpha.md"), "# alpha").unwrap();
-    fs::write(cfg.join("projects/alpha.open.md"), "- open").unwrap();
-    fs::write(cfg.join("projects/alpha.learnings.md"), "## learning").unwrap();
+    // The learnings files name the projects; `projects/` is not read any more
+    fs::write(cfg.join("learnings/alpha.md"), "# alpha").unwrap();
+    fs::write(cfg.join("learnings/.hidden.md"), "- hidden").unwrap();
+    fs::write(cfg.join("learnings/notes.txt"), "not a project").unwrap();
+    fs::write(cfg.join("learnings/gamma.md"), "# gamma").unwrap();
+    fs::create_dir_all(cfg.join("projects")).unwrap();
+    fs::write(cfg.join("projects/delta.md"), "# delta").unwrap();
 
     // Orphan run on disk (no terminal, no closed_at, non-blank report.md -> review)
     let orphan_report = data.join("runs/orphan-task/report.md");
@@ -481,7 +484,7 @@ fn test_map_end_to_end_combines_brain_runs_and_hc_snapshot() {
     assert_eq!(parsed["centrals"][0]["order"]["at"], "2026-12-17T11:45:00Z");
 
     let projects = parsed["projects"].as_array().unwrap();
-    assert_eq!(projects.len(), 2);
+    assert_eq!(projects.len(), 3, "{projects:?}");
     assert_eq!(projects[0]["id"], "alpha");
     assert_eq!(projects[0]["last_activity"], Value::Null);
     // `--json` only reads the names: nothing assigned yet, and no file left behind.
@@ -489,6 +492,7 @@ fn test_map_end_to_end_combines_brain_runs_and_hc_snapshot() {
     assert!(!tmp.path().join("data/map-names.json").exists());
     assert_eq!(projects[1]["id"], "beta");
     assert_eq!(projects[1]["last_activity"], "2026-12-17T08:00:00Z");
+    assert_eq!(projects[2]["id"], "gamma");
 
     let workers = parsed["workers"].as_array().unwrap();
     assert_eq!(workers.len(), 2);

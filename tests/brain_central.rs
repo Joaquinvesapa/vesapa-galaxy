@@ -145,10 +145,10 @@ fn test_brain_init_creates_expected_files_and_is_idempotent_without_force() {
     assert_eq!(first_json["created"].as_array().unwrap().len(), 5);
     assert_eq!(first_json["skipped"].as_array().unwrap().len(), 0);
 
-    // Check 0700 directory permissions on config_dir, projects/, roles/
+    // Check 0700 directory permissions on config_dir, learnings/, roles/
     for dir in [
         env.config_dir.clone(),
-        env.config_dir.join("projects"),
+        env.config_dir.join("learnings"),
         env.config_dir.join("roles"),
     ] {
         assert!(dir.is_dir(), "expected dir {}", dir.display());
@@ -169,7 +169,7 @@ fn test_brain_init_creates_expected_files_and_is_idempotent_without_force() {
         "hc wait --children",
         "vesapa-galaxy close",
         "terminal.peek",
-        "learnings.md",
+        "learnings/<repo>.md",
         "/compact",
     ] {
         assert!(
@@ -254,9 +254,9 @@ fn test_brain_init_force_overwrites_and_refuses_symlinks() {
         "DO NOT OVERWRITE\n"
     );
 
-    // Symlinked projects/ directory must also be refused
+    // Symlinked learnings/ directory must also be refused
     fs::remove_file(&orchestrator_path).unwrap();
-    let projects_dir = env.config_dir.join("projects");
+    let projects_dir = env.config_dir.join("learnings");
     fs::remove_dir_all(&projects_dir).unwrap();
     let external_dir = env._root.path().join("outside-dir");
     fs::create_dir_all(&external_dir).unwrap();
@@ -265,26 +265,29 @@ fn test_brain_init_force_overwrites_and_refuses_symlinks() {
     let sym_dir = env.run(&["brain", "init"]);
     assert!(
         !sym_dir.status.success(),
-        "brain init must fail on symlinked projects/"
+        "brain init must fail on symlinked learnings/"
     );
     assert!(
         String::from_utf8_lossy(&sym_dir.stderr).contains("symlink"),
-        "expected symlink error for projects/"
+        "expected symlink error for learnings/"
     );
 }
 
 #[test]
-fn test_brain_add_project_and_status_counts_tokens_learnings_and_open_items() {
+fn test_brain_add_project_scaffolds_one_learnings_file_with_the_repository_path() {
     let env = BrainCentralTestEnv::new();
     assert!(env.run(&["brain", "init"]).status.success());
+    assert!(env.config_dir.join("learnings").is_dir());
+    assert!(!env.config_dir.join("projects").exists());
 
-    let repo_hint = env._root.path().join("my-repo");
+    let repo = env._root.path().join("atlas-api");
+    let repo = repo.to_str().unwrap();
     let add = env.run(&[
         "brain",
         "add-project",
-        "galaxy-app",
+        "atlas-api",
         "--repo",
-        repo_hint.to_str().unwrap(),
+        repo,
         "--json",
     ]);
     assert!(
@@ -293,73 +296,152 @@ fn test_brain_add_project_and_status_counts_tokens_learnings_and_open_items() {
         String::from_utf8_lossy(&add.stderr)
     );
     let add_json: Value = serde_json::from_slice(&add.stdout).unwrap();
-    assert_eq!(add_json["created"].as_array().unwrap().len(), 3);
-    assert_eq!(add_json["skipped"].as_array().unwrap().len(), 0);
+    assert_eq!(add_json["created"].as_array().unwrap().len(), 1);
 
-    let main_md = env.config_dir.join("projects/galaxy-app.md");
-    let learnings_md = env.config_dir.join("projects/galaxy-app.learnings.md");
-    let open_md = env.config_dir.join("projects/galaxy-app.open.md");
-    assert!(
-        fs::read_to_string(&main_md)
-            .unwrap()
-            .contains(repo_hint.to_str().unwrap())
+    let file = env.config_dir.join("learnings/atlas-api.md");
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        format!(
+            "# atlas-api\n\n- **Repo**: `{repo}`\n\n## How to run\n\n## Traps\n\n## Decisions of the user\n"
+        )
     );
+    assert_eq!(
+        fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(!env.config_dir.join("projects").exists());
+}
 
-    // Populate deterministic content to verify exact counts
-    fs::write(&main_md, "123456789").unwrap(); // 9 chars -> (9 + 3) / 4 = 3 est tokens
-    fs::write(
-        &learnings_md,
-        "# Learnings\n\n## 2026-01-01 — fix-a (agy/worker)\n\nNote A\n\n## 2026-01-02 — fix-b (claude/worker)\n\nNote B\n",
-    )
-    .unwrap();
-    fs::write(
-        &open_md,
-        "# Open items\n\n- [auth] Fix token refresh\n- [cli] Add zsh completions\n  - nested note (not top-level `- `)\n- [docs] Update architecture\n",
-    )
-    .unwrap();
-
-    // Add a dotfile and a symlink inside projects/ that status must ignore
-    fs::write(env.config_dir.join("projects/.hidden.md"), "hidden").unwrap();
-    let external = env._root.path().join("ext.md");
-    fs::write(&external, "external").unwrap();
-    symlink(&external, env.config_dir.join("projects/linked.md")).unwrap();
+#[test]
+fn test_brain_status_shows_each_learnings_size_and_marks_those_over_8_kb() {
+    let env = BrainCentralTestEnv::new();
+    assert!(env.run(&["brain", "init"]).status.success());
+    for name in ["atlas-api", "harbor"] {
+        assert!(env.run(&["brain", "add-project", name]).status.success());
+    }
+    let atlas = "# atlas-api\n\n## Traps\n\n- [map] One. (2026-12-17)\n  and its second line\n- [cli] Two. (2026-12-18)\n";
+    fs::write(env.config_dir.join("learnings/atlas-api.md"), atlas).unwrap();
+    let harbor = format!("## Traps\n\n- [big] {}\n", "x".repeat(8192));
+    fs::write(env.config_dir.join("learnings/harbor.md"), &harbor).unwrap();
+    fs::write(env.config_dir.join("learnings/.hidden.md"), "- hidden\n").unwrap();
 
     let status = env.run(&["brain", "status", "--json"]);
-    assert!(
-        status.status.success(),
-        "brain status failed: {}",
-        String::from_utf8_lossy(&status.stderr)
-    );
-    let status_json: Value = serde_json::from_slice(&status.stdout).unwrap();
-
-    let projects = status_json["projects"].as_array().unwrap();
+    assert!(status.status.success());
+    let json: Value = serde_json::from_slice(&status.stdout).unwrap();
+    let projects = json["projects"].as_array().unwrap();
+    assert_eq!(projects.len(), 2, "{projects:?}");
+    assert_eq!(projects[0]["name"], "atlas-api");
+    assert_eq!(projects[0]["bytes"], atlas.len() as u64);
+    assert_eq!(projects[0]["entries"], 2);
+    assert_eq!(projects[0]["over_limit"], false);
+    assert_eq!(projects[1]["name"], "harbor");
+    assert_eq!(projects[1]["bytes"], harbor.len() as u64);
+    assert_eq!(projects[1]["over_limit"], true);
+    let orchestrator = fs::read_to_string(env.config_dir.join("ORCHESTRATOR.md")).unwrap();
     assert_eq!(
-        projects.len(),
-        1,
-        "dotfile and symlink must be ignored: {projects:?}"
-    );
-    let p = &projects[0];
-    assert_eq!(p["name"], "galaxy-app");
-    assert_eq!(p["has_main_md"], true);
-    assert_eq!(p["main_bytes"], 9);
-    assert_eq!(p["main_est_tokens"], 3);
-    assert_eq!(p["learnings_entries"], 2);
-    assert!(p["learnings_bytes"].as_u64().unwrap() > 0);
-    assert_eq!(p["open_items"], 3);
-    assert!(p["open_bytes"].as_u64().unwrap() > 0);
-
-    let orch_content = fs::read_to_string(env.config_dir.join("ORCHESTRATOR.md")).unwrap();
-    let expected_orch_tokens = orch_content.chars().count().div_ceil(4);
-    assert_eq!(
-        status_json["total_est_tokens"].as_u64().unwrap() as usize,
-        expected_orch_tokens + 3
+        json["total_est_tokens"].as_u64().unwrap() as usize,
+        orchestrator.chars().count().div_ceil(4)
+            + atlas.chars().count().div_ceil(4)
+            + harbor.chars().count().div_ceil(4)
     );
 
-    // Human output also succeeds and displays the project name
     let human = env.run(&["brain", "status"]);
-    assert!(human.status.success());
-    let human_stdout = String::from_utf8_lossy(&human.stdout);
-    assert!(human_stdout.contains("galaxy-app"));
+    let human = String::from_utf8_lossy(&human.stdout).into_owned();
+    let row = |name: &str| {
+        human
+            .lines()
+            .find(|l| l.starts_with(name))
+            .unwrap_or_else(|| panic!("no row of {name} in:\n{human}"))
+            .to_string()
+    };
+    assert!(row("atlas-api").contains(&atlas.len().to_string()));
+    assert!(!row("atlas-api").contains("over 8 KB"), "{human}");
+    assert!(row("harbor").contains(&harbor.len().to_string()));
+    assert!(row("harbor").contains("over 8 KB"), "{human}");
+}
+
+#[test]
+fn test_brain_refuses_linked_learnings() {
+    let env = BrainCentralTestEnv::new();
+    assert!(env.run(&["brain", "init"]).status.success());
+    let outside = env._root.path().join("outside.md");
+    fs::write(&outside, "- outside\n").unwrap();
+    let file = env.config_dir.join("learnings/atlas-api.md");
+    symlink(&outside, &file).unwrap();
+
+    for args in [
+        &["brain", "status"][..],
+        &["brain", "add-project", "atlas-api", "--force"][..],
+    ] {
+        let res = env.run(args);
+        assert!(!res.status.success(), "{args:?} must refuse a link");
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert!(stderr.contains("symlink"), "{stderr}");
+        assert!(stderr.contains(file.to_str().unwrap()), "{stderr}");
+    }
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "- outside\n");
+
+    fs::remove_dir_all(env.config_dir.join("learnings")).unwrap();
+    symlink(env._root.path(), env.config_dir.join("learnings")).unwrap();
+    for args in [&["brain", "init"][..], &["brain", "status"][..]] {
+        let res = env.run(args);
+        assert!(
+            !res.status.success(),
+            "{args:?} must refuse a linked folder"
+        );
+        assert!(String::from_utf8_lossy(&res.stderr).contains("symlink"));
+    }
+}
+
+#[test]
+fn test_old_projects_folder_is_said_in_one_line_and_never_touched() {
+    let env = BrainCentralTestEnv::new();
+    let projects = env.config_dir.join("projects");
+    fs::create_dir_all(&projects).unwrap();
+    fs::write(projects.join("atlas-api.md"), "# old notes\n").unwrap();
+
+    for args in [&["brain", "init"][..], &["brain", "status"][..]] {
+        let res = env.run(args);
+        assert!(res.status.success(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        let said: Vec<&str> = stderr
+            .lines()
+            .filter(|l| l.contains(projects.to_str().unwrap()))
+            .collect();
+        assert_eq!(said.len(), 1, "{args:?}: {stderr}");
+        assert!(said[0].contains("not read"), "{stderr}");
+        assert!(!String::from_utf8_lossy(&res.stdout).contains("atlas-api"));
+    }
+    assert_eq!(fs::read_dir(&projects).unwrap().count(), 1);
+    assert_eq!(
+        fs::read_to_string(projects.join("atlas-api.md")).unwrap(),
+        "# old notes\n"
+    );
+}
+
+#[test]
+fn test_central_index_lists_learnings_with_sizes_and_not_projects() {
+    let env = BrainCentralTestEnv::new();
+    assert!(env.run(&["brain", "init"]).status.success());
+    let notes = "## Traps\n\n- [x] A trap. (2026-12-17)\n";
+    fs::write(env.config_dir.join("learnings/atlas-api.md"), notes).unwrap();
+    let projects = env.config_dir.join("projects");
+    fs::create_dir_all(&projects).unwrap();
+    fs::write(projects.join("paper-trail.md"), "# old\n").unwrap();
+
+    let out = env.run(&["central", "--dry-run", "--json"]);
+    assert!(out.status.success());
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let prompt = extract_system_prompt(&json);
+    let file = env.config_dir.join("learnings/atlas-api.md");
+    let line = prompt
+        .lines()
+        .find(|l| l.contains(file.to_str().unwrap()))
+        .unwrap_or_else(|| panic!("no line of the file in:\n{prompt}"));
+    assert!(line.contains(&format!("{} bytes", notes.len())), "{line}");
+    assert!(!prompt.contains("paper-trail"), "{prompt}");
+    assert!(!prompt.contains("projects/"), "{prompt}");
+    assert!(!prompt.contains("learnings.md`"), "{prompt}");
 }
 
 #[test]
@@ -394,7 +476,7 @@ fn test_central_requires_init_unless_init_flag_is_passed() {
     assert_eq!(ok_json["launched"], true);
     assert!(env.config_dir.join("config.toml").is_file());
     assert!(env.config_dir.join("ORCHESTRATOR.md").is_file());
-    assert!(env.config_dir.join("projects").is_dir());
+    assert!(env.config_dir.join("learnings").is_dir());
     assert!(env.config_dir.join("roles").is_dir());
     assert_eq!(env.read_captured_args("herdr-args")[1], "tab.new");
 }
@@ -511,27 +593,17 @@ fn test_central_init_dry_run_writes_nothing_and_matches_real_init_prompt() {
         "did not expect init notice when ORCHESTRATOR.md already exists, got: {after_stderr}"
     );
 
-    // Case 2: config_dir exists with custom config.toml and projects/, but without ORCHESTRATOR.md
+    // Case 2: config_dir exists with custom config.toml and learnings/, but without ORCHESTRATOR.md
     let partial = BrainCentralTestEnv::new();
-    fs::create_dir_all(partial.config_dir.join("projects")).unwrap();
+    fs::create_dir_all(partial.config_dir.join("learnings")).unwrap();
     fs::write(
         partial.config_dir.join("config.toml"),
         "[central]\nmodel = \"sonnet\"\neffort = \"medium\"\nname = \"AtlasCentral\"\n",
     )
     .unwrap();
     fs::write(
-        partial.config_dir.join("projects/atlas-api.md"),
-        "# atlas-api\n\nService notes.\n",
-    )
-    .unwrap();
-    fs::write(
-        partial.config_dir.join("projects/atlas-api.learnings.md"),
-        "# Learnings\n\n## 2026-01-01 — login-flow (agy/worker)\n\nCheck token TTL.\n",
-    )
-    .unwrap();
-    fs::write(
-        partial.config_dir.join("projects/atlas-api.open.md"),
-        "# Open\n\n- [login-flow] Rotate signing keys\n",
+        partial.config_dir.join("learnings/atlas-api.md"),
+        "# atlas-api\n\n## Traps\n\n- [auth] Check token TTL. (2026-01-01)\n",
     )
     .unwrap();
 
@@ -558,9 +630,8 @@ fn test_central_init_dry_run_writes_nothing_and_matches_real_init_prompt() {
     let partial_dry_json: Value =
         serde_json::from_slice(&partial_dry.stdout).expect("parse partial dry-run json");
     let partial_prompt = extract_system_prompt(&partial_dry_json);
-    assert!(partial_prompt.contains("atlas-api.md"));
-    assert!(partial_prompt.contains("1 pending learning"));
-    assert!(partial_prompt.contains("1 open item"));
+    assert!(partial_prompt.contains("learnings/atlas-api.md"));
+    assert!(partial_prompt.contains("1 entry)"), "{partial_prompt}");
 
     // Compare against a real --init launch on the same partial brain
     let partial_real = partial.run(&["central", "--init", "--json"]);
@@ -614,19 +685,19 @@ fn test_central_init_dry_run_keeps_symlink_and_type_refusals() {
     fs::create_dir_all(&ext_dir).unwrap();
     fs::write(&ext_file, "outside").unwrap();
 
-    // Symlinked projects/
-    symlink(&ext_dir, env.config_dir.join("projects")).unwrap();
+    // Symlinked learnings/
+    symlink(&ext_dir, env.config_dir.join("learnings")).unwrap();
     let res = env.run(&["central", "--init", "--dry-run"]);
-    assert!(!res.status.success(), "must refuse symlinked projects/");
+    assert!(!res.status.success(), "must refuse symlinked learnings/");
     assert!(String::from_utf8_lossy(&res.stderr).contains("symlink"));
-    fs::remove_file(env.config_dir.join("projects")).unwrap();
+    fs::remove_file(env.config_dir.join("learnings")).unwrap();
 
-    // Non-directory projects/
-    fs::write(env.config_dir.join("projects"), "not a dir").unwrap();
+    // Non-directory learnings/
+    fs::write(env.config_dir.join("learnings"), "not a dir").unwrap();
     let res = env.run(&["central", "--init", "--dry-run"]);
-    assert!(!res.status.success(), "must refuse file at projects/");
+    assert!(!res.status.success(), "must refuse file at learnings/");
     assert!(String::from_utf8_lossy(&res.stderr).contains("not a directory"));
-    fs::remove_file(env.config_dir.join("projects")).unwrap();
+    fs::remove_file(env.config_dir.join("learnings")).unwrap();
 
     // Symlinked roles/
     symlink(&ext_dir, env.config_dir.join("roles")).unwrap();
@@ -707,8 +778,8 @@ fn test_central_dry_run_renders_claude_argv_with_brain_index_and_config_override
             .success()
     );
     fs::write(
-        env.config_dir.join("projects/core-api.learnings.md"),
-        "# Learnings\n\n## 2026-01-01 — s1 (agy/worker)\n\nAlways run migrations.\n",
+        env.config_dir.join("learnings/core-api.md"),
+        "# core-api\n\n## Traps\n\n- [db] Always run migrations. (2026-01-01)\n",
     )
     .unwrap();
 
@@ -774,8 +845,8 @@ name = "MissionControl"
     let prompt = &argv[prompt_idx + 1];
     assert!(prompt.contains("## Brain Index"));
     assert!(prompt.contains(env.config_dir.to_str().unwrap()));
-    assert!(prompt.contains("core-api.md"));
-    assert!(prompt.contains("1 pending learning"));
+    assert!(prompt.contains("learnings/core-api.md"));
+    assert!(prompt.contains("1 entry)"), "{prompt}");
 }
 
 #[test]
@@ -976,7 +1047,7 @@ fn test_brain_add_project_validates_slug_idempotency_and_fresh_zero_counts() {
     let bad = env.run(&["brain", "add-project", "../escape"]);
     assert!(!bad.status.success());
 
-    // Fresh project starts with 0 learnings and 0 open items
+    // Fresh project starts with no entries
     let first = env.run(&["brain", "add-project", "demo-svc", "--json"]);
     assert!(first.status.success());
     let status = env.run(&["brain", "status", "--json"]);
@@ -984,15 +1055,14 @@ fn test_brain_add_project_validates_slug_idempotency_and_fresh_zero_counts() {
     let status_json: Value = serde_json::from_slice(&status.stdout).unwrap();
     let p = &status_json["projects"][0];
     assert_eq!(p["name"], "demo-svc");
-    assert_eq!(p["learnings_entries"], 0);
-    assert_eq!(p["open_items"], 0);
+    assert_eq!(p["entries"], 0);
 
-    // Re-running without --force skips all 3 files
+    // Re-running without --force skips the file
     let second = env.run(&["brain", "add-project", "demo-svc", "--json"]);
     assert!(second.status.success());
     let second_json: Value = serde_json::from_slice(&second.stdout).unwrap();
     assert_eq!(second_json["created"].as_array().unwrap().len(), 0);
-    assert_eq!(second_json["skipped"].as_array().unwrap().len(), 3);
+    assert_eq!(second_json["skipped"].as_array().unwrap().len(), 1);
 }
 
 #[test]
@@ -1025,15 +1095,9 @@ fn test_brain_init_and_add_project_set_0600_file_permissions() {
         String::from_utf8_lossy(&add.stderr)
     );
 
-    for rel in [
-        "projects/perm-check.md",
-        "projects/perm-check.learnings.md",
-        "projects/perm-check.open.md",
-    ] {
-        let path = env.config_dir.join(rel);
-        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600, "expected 0600 on {}", path.display());
-    }
+    let path = env.config_dir.join("learnings/perm-check.md");
+    let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "expected 0600 on {}", path.display());
 }
 
 #[test]
@@ -1091,37 +1155,25 @@ fn test_brain_init_and_add_project_force_do_not_mutate_on_symlink_failure() {
     assert_eq!(fs::read_to_string(&worker_tpl_path).unwrap(), custom_worker);
     fs::remove_dir(&sub_tpl_path).unwrap();
 
-    // Now test add-project --force atomicity when the last project file is a symlink
-    assert!(env.run(&["brain", "add-project", "alpha"]).status.success());
-    let main_md = env.config_dir.join("projects/alpha.md");
-    let learnings_md = env.config_dir.join("projects/alpha.learnings.md");
-    let open_md = env.config_dir.join("projects/alpha.open.md");
-
-    let custom_main = "# Custom Alpha Main\n";
-    let custom_learnings = "# Custom Alpha Learnings\n";
-    fs::write(&main_md, custom_main).unwrap();
-    fs::write(&learnings_md, custom_learnings).unwrap();
-
-    let ext_open = env._root.path().join("external-open.md");
-    fs::write(&ext_open, "EXTERNAL OPEN DO NOT TOUCH\n").unwrap();
-    fs::remove_file(&open_md).unwrap();
-    symlink(&ext_open, &open_md).unwrap();
+    // `add-project --force` must not write through a link either
+    let learnings_md = env.config_dir.join("learnings/alpha.md");
+    let outside = env._root.path().join("external-learnings.md");
+    fs::write(&outside, "EXTERNAL DO NOT TOUCH\n").unwrap();
+    symlink(&outside, &learnings_md).unwrap();
 
     let add_fail = env.run(&["brain", "add-project", "alpha", "--force"]);
     assert!(
         !add_fail.status.success(),
-        "brain add-project --force must fail when a later target is a symlink"
+        "brain add-project --force must fail on a symlinked file"
     );
     let add_stderr = String::from_utf8_lossy(&add_fail.stderr);
     assert!(
         add_stderr.contains("symlink"),
         "expected symlink error, got: {add_stderr}"
     );
-    assert_eq!(fs::read_to_string(&main_md).unwrap(), custom_main);
-    assert_eq!(fs::read_to_string(&learnings_md).unwrap(), custom_learnings);
     assert_eq!(
-        fs::read_to_string(&ext_open).unwrap(),
-        "EXTERNAL OPEN DO NOT TOUCH\n"
+        fs::read_to_string(&outside).unwrap(),
+        "EXTERNAL DO NOT TOUCH\n"
     );
 }
 

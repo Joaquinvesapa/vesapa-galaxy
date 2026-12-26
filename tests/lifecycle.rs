@@ -409,15 +409,10 @@ fn test_ls_lists_galaxy_children_with_meta_and_all_flag() {
     env.spawn_claude("alpha-run", "worker", "Alpha task");
     env.spawn_claude("gone-run", "sub-orchestrator", "Old gone task");
 
-    // Write report.md and learnings.md for alpha-run; empty report.md for gone-run
+    // Write report.md for alpha-run; empty report.md for gone-run
     fs::write(
         env.data_dir.join("runs/alpha-run/report.md"),
         "# Alpha Report\nAll tests passed.\n",
-    )
-    .unwrap();
-    fs::write(
-        env.data_dir.join("runs/alpha-run/learnings.md"),
-        "- Useful insight\n",
     )
     .unwrap();
     fs::write(env.data_dir.join("runs/gone-run/report.md"), "   \n").unwrap();
@@ -450,7 +445,6 @@ fn test_ls_lists_galaxy_children_with_meta_and_all_flag() {
     assert_eq!(rows[0]["hc_status"], "working");
     assert_eq!(rows[0]["branch"], "orq/alpha-run");
     assert_eq!(rows[0]["has_report"], true);
-    assert_eq!(rows[0]["has_learnings"], true);
 
     assert_eq!(rows[1]["slug"], "orphan-term");
     assert_eq!(rows[1]["runtime"], "agy");
@@ -458,7 +452,6 @@ fn test_ls_lists_galaxy_children_with_meta_and_all_flag() {
     assert_eq!(rows[1]["role"], "worker");
     assert_eq!(rows[1]["branch"], "orq/orphan-term");
     assert_eq!(rows[1]["has_report"], false);
-    assert_eq!(rows[1]["has_learnings"], false);
 
     // Verify `hc ls` was queried with `--label galaxy=1`
     let ls_log = env.read_log("ls-log.txt");
@@ -489,15 +482,7 @@ fn test_ls_lists_galaxy_children_with_meta_and_all_flag() {
     assert!(out_human.status.success());
     let table = String::from_utf8_lossy(&out_human.stdout);
     for col in [
-        "SLUG",
-        "RUNTIME",
-        "ACCOUNT",
-        "ROLE",
-        "STATE",
-        "STATUS",
-        "BRANCH",
-        "REPORT",
-        "LEARNINGS",
+        "SLUG", "RUNTIME", "ACCOUNT", "ROLE", "STATE", "STATUS", "BRANCH", "REPORT",
     ] {
         assert!(table.contains(col), "missing header {col} in:\n{table}");
     }
@@ -519,15 +504,9 @@ fn test_status_combines_hc_git_worktree_and_report_metadata() {
     env.git(&worktree, &["commit", "-m", "feat: add committed file"]);
     fs::write(worktree.join("untracked.txt"), "dirty file\n").unwrap();
 
-    // Write report.md and learnings.md with known byte sizes
+    // Write report.md with a known byte size
     let report_content = "# Status Report\nDone.\n";
-    let learnings_content = "- Found a shortcut\n";
     fs::write(env.data_dir.join("runs/stat-run/report.md"), report_content).unwrap();
-    fs::write(
-        env.data_dir.join("runs/stat-run/learnings.md"),
-        learnings_content,
-    )
-    .unwrap();
 
     // Query live status --json
     let out = env.run(&["status", "stat-run", "--json"]);
@@ -551,8 +530,6 @@ fn test_status_combines_hc_git_worktree_and_report_metadata() {
     assert_eq!(json["git"]["commits_ahead"], 1);
     assert_eq!(json["report"]["exists"], true);
     assert_eq!(json["report"]["bytes"], report_content.len() as u64);
-    assert_eq!(json["learnings"]["exists"], true);
-    assert_eq!(json["learnings"]["bytes"], learnings_content.len() as u64);
     assert_eq!(
         json["run_dir"],
         env.data_dir
@@ -627,27 +604,12 @@ fn test_read_defaults_to_report_falls_back_to_screen_and_honors_explicit_flags()
         "expected report.md path in error: {missing_report_err}"
     );
 
-    // Explicit --learnings fails clearly naming path when missing
-    let missing_learnings = env.run(&["read", "read-run", "--learnings"]);
-    assert!(!missing_learnings.status.success());
-    let missing_learnings_err = String::from_utf8_lossy(&missing_learnings.stderr);
-    assert!(
-        missing_learnings_err.contains("learnings.md"),
-        "expected learnings.md path in error: {missing_learnings_err}"
-    );
-
-    // 2. Once report.md and learnings.md exist, default prints report.md
+    // 2. Once report.md exists, default prints it
     fs::write(
         env.data_dir.join("runs/read-run/report.md"),
         "# Final Report\nEverything works.\n",
     )
     .unwrap();
-    fs::write(
-        env.data_dir.join("runs/read-run/learnings.md"),
-        "- Always run fmt\n",
-    )
-    .unwrap();
-
     let default_report = env.run(&["read", "read-run"]);
     assert!(default_report.status.success());
     assert_eq!(
@@ -660,13 +622,6 @@ fn test_read_defaults_to_report_falls_back_to_screen_and_honors_explicit_flags()
     assert_eq!(
         String::from_utf8_lossy(&explicit_report.stdout),
         "# Final Report\nEverything works.\n"
-    );
-
-    let explicit_learnings = env.run(&["read", "read-run", "--learnings"]);
-    assert!(explicit_learnings.status.success());
-    assert_eq!(
-        String::from_utf8_lossy(&explicit_learnings.stdout),
-        "- Always run fmt\n"
     );
 
     // 3. Explicit --screen --lines 42 calls hc read with --lines 42 even when report.md exists
@@ -852,14 +807,10 @@ fn test_close_refuses_dirty_worktree_without_force_and_leaves_everything_intact(
         "hc kill/rm must NOT run when dirty guard aborts"
     );
     assert!(env.hc_state_dir.join("get-dirty-run.json").exists());
-    // 2. learnings.md was NOT moved or appended to config_dir/projects/
+    // 2. learnings.md was not moved, and nothing was written in the brain
     assert!(run_dir.join("learnings.md").exists());
     assert!(!run_dir.join("learnings.captured.md").exists());
-    assert!(
-        !env.config_dir
-            .join("projects/demo-repo.learnings.md")
-            .exists()
-    );
+    assert!(!env.config_dir.join("projects").exists());
     // 3. tmp/ heavy file was NOT pruned
     assert!(big_file.exists());
     // 4. worktree and branch are intact
@@ -872,7 +823,7 @@ fn test_close_refuses_dirty_worktree_without_force_and_leaves_everything_intact(
 }
 
 #[test]
-fn test_close_captures_learnings_prunes_heavy_tmp_keeps_small_text_and_dot_keep_kills_hc_and_preserves_branch()
+fn test_close_prints_learnings_prunes_heavy_tmp_keeps_small_text_and_dot_keep_kills_hc_and_preserves_branch()
  {
     let env = LifecycleTestEnv::new();
     let spawned = env.spawn_claude("clean-run", "sub-orchestrator", "Clean close test");
@@ -889,10 +840,10 @@ fn test_close_captures_learnings_prunes_heavy_tmp_keeps_small_text_and_dot_keep_
     env.git(&worktree, &["add", "feature.rs"]);
     env.git(&worktree, &["commit", "-m", "feat: implement feature"]);
 
-    // Add learnings.md
+    // A report that proposes learnings
     fs::write(
-        run_dir.join("learnings.md"),
-        "  - Cargo workspace builds faster with thin debuginfo.\n  - Reuse HcClient.\n\n",
+        run_dir.join("report.md"),
+        "## Learnings\n\n- Cargo workspace builds faster with thin debuginfo.\n- Reuse HcClient.\n",
     )
     .unwrap();
 
@@ -936,7 +887,11 @@ fn test_close_captures_learnings_prunes_heavy_tmp_keeps_small_text_and_dot_keep_
 
     let json: Value = serde_json::from_slice(&out.stdout).expect("valid close JSON");
     assert_eq!(json["slug"], "clean-run");
-    assert_eq!(json["learnings_captured"], true);
+    assert_eq!(json["proposals"], "proposed");
+    assert_eq!(
+        json["proposed_learnings"],
+        "- Cargo workspace builds faster with thin debuginfo.\n- Reuse HcClient."
+    );
     assert_eq!(json["pruned_files"], 4);
     assert_eq!(json["kept_files"], 3); // small_txt + exact_64k + keep_heavy
     assert_eq!(json["hc_killed"], true);
@@ -946,17 +901,10 @@ fn test_close_captures_learnings_prunes_heavy_tmp_keeps_small_text_and_dot_keep_
     assert_eq!(json["branch_deleted"], false);
     assert!(json["closed_at"].as_str().unwrap().ends_with('Z'));
 
-    // Verify learnings appended with exact format and moved to learnings.captured.md
-    let project_learnings_path = env.config_dir.join("projects/demo-repo.learnings.md");
-    let project_learnings = fs::read_to_string(&project_learnings_path).unwrap();
-    assert!(
-        project_learnings.contains(" — clean-run (claude/sub-orchestrator)\n\n"),
-        "expected formatted header in:\n{project_learnings}"
-    );
-    assert!(project_learnings.starts_with("## 20"));
-    assert!(project_learnings.contains("- Cargo workspace builds faster with thin debuginfo."));
-    assert!(!run_dir.join("learnings.md").exists());
-    assert!(run_dir.join("learnings.captured.md").exists());
+    // Nothing was written in the brain, and the report stays
+    assert!(!env.config_dir.join("projects").exists());
+    assert!(!env.config_dir.join("learnings").exists());
+    assert!(run_dir.join("report.md").exists());
 
     // Verify tmp/ pruning results
     assert!(small_txt.exists(), "small UTF-8 file must be kept");
@@ -992,7 +940,7 @@ fn test_close_captures_learnings_prunes_heavy_tmp_keeps_small_text_and_dot_keep_
         serde_json::from_str(&fs::read_to_string(run_dir.join("meta.json")).unwrap()).unwrap();
     assert!(meta["closed_at"].as_str().unwrap().ends_with('Z'));
 
-    // Idempotent retry of `close` does NOT duplicate learnings
+    // A retry of `close` has nothing left to do
     let retry = env.run(&["close", "clean-run", "--json"]);
     assert!(
         retry.status.success(),
@@ -1000,9 +948,8 @@ fn test_close_captures_learnings_prunes_heavy_tmp_keeps_small_text_and_dot_keep_
         String::from_utf8_lossy(&retry.stderr)
     );
     let retry_json: Value = serde_json::from_slice(&retry.stdout).unwrap();
-    assert_eq!(retry_json["learnings_captured"], false);
-    let project_learnings_after = fs::read_to_string(&project_learnings_path).unwrap();
-    assert_eq!(project_learnings_after, project_learnings);
+    assert_eq!(retry_json["already_closed"], true);
+    assert_eq!(retry_json["proposed_learnings"], Value::Null);
 }
 
 #[test]
@@ -1800,4 +1747,114 @@ fn test_legacy_meta_with_task_ref_works_across_commands() {
         serde_json::from_str(&fs::read_to_string(&meta_path).unwrap()).unwrap();
     assert!(updated_meta["closed_at"].as_str().is_some());
     assert!(updated_meta.get("task_ref").is_none());
+}
+
+/// Spawns a worker, gives it `report` as its report and closes it; returns what `close` printed.
+fn close_with_report(env: &LifecycleTestEnv, slug: &str, report: Option<&str>) -> String {
+    env.spawn_claude(slug, "worker", "Count the ships");
+    if let Some(report) = report {
+        fs::write(env.data_dir.join(format!("runs/{slug}/report.md")), report).unwrap();
+    }
+    let out = env.run(&["close", slug]);
+    assert!(
+        out.status.success(),
+        "close {slug} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[test]
+fn test_close_prints_the_learnings_the_report_proposes_and_copies_nothing() {
+    let env = LifecycleTestEnv::new();
+
+    let out = close_with_report(
+        &env,
+        "bare",
+        Some("# Report\n\n## What changed\n\nAll of it.\n"),
+    );
+    assert!(out.contains("no \"Learnings\" section"), "{out}");
+    assert!(!out.contains("All of it"), "{out}");
+
+    let out = close_with_report(&env, "silent", None);
+    assert!(out.contains("no report"), "{out}");
+
+    let out = close_with_report(
+        &env,
+        "empty",
+        Some("## 4. Learnings\n\nNone.\n\n## Notes\n\nx\n"),
+    );
+    assert!(out.contains("the report says none"), "{out}");
+
+    let out = close_with_report(
+        &env,
+        "full",
+        Some(
+            "# Report\n\n## 4. Learnings\n\n- [build] Run it with nice.\n\n### More\n\n- [cli] Quote paths.\n\n## Doubts\n\nA doubt.\n",
+        ),
+    );
+    assert!(out.contains("- [build] Run it with nice."), "{out}");
+    assert!(out.contains("- [cli] Quote paths."), "{out}");
+    assert!(!out.contains("A doubt"), "{out}");
+
+    let out = close_with_report(
+        &env,
+        "numbered",
+        Some("1. Changed.\n4. **Learnings**: the tests need git.\n5. Doubts: many.\n"),
+    );
+    assert!(out.contains("the tests need git"), "{out}");
+    assert!(!out.contains("many"), "{out}");
+
+    assert!(
+        !env.config_dir.join("learnings").exists() && !env.config_dir.join("projects").exists(),
+        "close must write nothing in the brain"
+    );
+}
+
+#[test]
+fn test_close_prints_the_learnings_md_of_an_older_run_and_leaves_it() {
+    let env = LifecycleTestEnv::new();
+    env.spawn_claude("old-run", "worker", "Count the ships");
+    let run_dir = env.data_dir.join("runs/old-run");
+    // As a version before this one recorded it
+    let meta_file = run_dir.join("meta.json");
+    let mut meta: Value = serde_json::from_str(&fs::read_to_string(&meta_file).unwrap()).unwrap();
+    meta["learnings_file"] = Value::from(run_dir.join("learnings.md").to_str().unwrap());
+    fs::write(&meta_file, serde_json::to_vec(&meta).unwrap()).unwrap();
+    fs::write(run_dir.join("learnings.md"), "- From before.\n").unwrap();
+
+    let out = env.run(&["close", "old-run", "--json"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["old_learnings"], "- From before.");
+    assert_eq!(
+        fs::read_to_string(run_dir.join("learnings.md")).unwrap(),
+        "- From before.\n"
+    );
+    assert!(!run_dir.join("learnings.captured.md").exists());
+    assert!(!env.config_dir.join("projects").exists());
+}
+
+#[test]
+fn test_ls_status_and_read_no_longer_name_a_learnings_file() {
+    let env = LifecycleTestEnv::new();
+    env.spawn_claude("plain", "worker", "Count the ships");
+    for args in [&["ls", "--all"][..], &["status", "plain"][..]] {
+        for json in [false, true] {
+            let mut args = args.to_vec();
+            if json {
+                args.push("--json");
+            }
+            let out = env.run(&args);
+            assert!(out.status.success(), "{args:?}");
+            let text = String::from_utf8_lossy(&out.stdout).to_lowercase();
+            assert!(!text.contains("learnings"), "{args:?}: {text}");
+        }
+    }
+    let out = env.run(&["read", "plain", "--learnings"]);
+    assert!(!out.status.success());
 }

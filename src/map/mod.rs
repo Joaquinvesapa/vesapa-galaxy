@@ -208,7 +208,7 @@ pub fn collect_map_state_cached(
     let terminals = hc.events_snapshot_with_timeout(snapshot_timeout)?;
     let brain_dir =
         fs::canonicalize(&paths.config_dir).unwrap_or_else(|_| paths.config_dir.clone());
-    let brain_projects = scan_brain_projects(&paths.projects_dir());
+    let brain_projects = scan_brain_projects(&paths.learnings_dir());
     let disk_runs = scan_disk_runs(&paths.runs_dir(), cache);
     let claude_dir = claude_config_dir(&paths.real_home);
 
@@ -835,15 +835,15 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     era * 146_097 + doe as i64 - 719_468
 }
 
-fn scan_brain_projects(projects_dir: &Path) -> Vec<String> {
-    let Ok(dir_meta) = fs::symlink_metadata(projects_dir) else {
+fn scan_brain_projects(learnings_dir: &Path) -> Vec<String> {
+    let Ok(dir_meta) = fs::symlink_metadata(learnings_dir) else {
         return Vec::new();
     };
     if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
         return Vec::new();
     }
 
-    let Ok(entries) = fs::read_dir(projects_dir) else {
+    let Ok(entries) = fs::read_dir(learnings_dir) else {
         return Vec::new();
     };
 
@@ -852,10 +852,7 @@ fn scan_brain_projects(projects_dir: &Path) -> Vec<String> {
         let Some(file_name) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
-        if file_name.starts_with('.')
-            || file_name.ends_with(".open.md")
-            || file_name.ends_with(".learnings.md")
-        {
+        if file_name.starts_with('.') {
             continue;
         }
         let Some(stem) = file_name.strip_suffix(".md") else {
@@ -1014,7 +1011,7 @@ mod tests {
             reviews: None,
             prompt_file: PathBuf::from(format!("/runs/{slug}/prompt.md")),
             report_file: PathBuf::from(format!("/runs/{slug}/report.md")),
-            learnings_file: PathBuf::from(format!("/runs/{slug}/learnings.md")),
+            learnings_file: None,
             tmp_dir: PathBuf::from(format!("/runs/{slug}/tmp")),
         }
     }
@@ -1611,11 +1608,10 @@ mod tests {
     #[test]
     fn test_scan_brain_projects_and_corrupt_disk_run_meta() {
         let tmp = TempDir::new().unwrap();
-        let projects = tmp.path().join("projects");
+        let projects = tmp.path().join("learnings");
         fs::create_dir_all(&projects).unwrap();
         fs::write(projects.join("alpha.md"), "# alpha").unwrap();
-        fs::write(projects.join("alpha.open.md"), "- item").unwrap();
-        fs::write(projects.join("alpha.learnings.md"), "## note").unwrap();
+        fs::write(projects.join("notes.txt"), "note").unwrap();
         fs::write(projects.join("beta.md"), "# beta").unwrap();
         fs::write(projects.join(".hidden.md"), "# hidden").unwrap();
 

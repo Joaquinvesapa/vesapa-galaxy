@@ -420,7 +420,7 @@ fn test_spawn_agy_isolated_account_creates_worktree_meta_prompt_and_auto_trusts(
     assert!(prompt_text.contains("orq/auth-fix"));
     assert!(prompt_text.contains(&tmp_dir.to_string_lossy().to_string()));
     assert!(prompt_text.contains(&run_dir.join("report.md").to_string_lossy().to_string()));
-    assert!(prompt_text.contains(&run_dir.join("learnings.md").to_string_lossy().to_string()));
+    assert!(!prompt_text.contains("learnings.md"), "{prompt_text}");
     assert!(prompt_text.contains("hc send"));
     assert!(prompt_text.contains("t74"));
     assert!(prompt_text.contains("hc send t74"));
@@ -4950,4 +4950,206 @@ fn test_the_verifier_rules_ask_for_effort_in_proportion_to_the_risk() {
         "{rules}"
     );
     assert!(!rules.contains("\n- Try to break it"), "{rules}");
+}
+
+const HEADING: &str = "## Learnings of this project";
+
+impl SpawnTestEnv {
+    fn write_learnings(&self, name: &str, body: &str) -> PathBuf {
+        let dir = self.config_dir.join("learnings");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(format!("{name}.md"));
+        fs::write(&file, body).unwrap();
+        file
+    }
+
+    /// Spawns a `claude` child and returns its first message and what it said on stderr.
+    fn first_message(&self, slug: &str, repo: &Path, extra: &[&str]) -> (String, String) {
+        let mut args = vec![
+            "spawn",
+            "--name",
+            slug,
+            "--repo",
+            repo.to_str().unwrap(),
+            "--runtime",
+            "claude",
+            "--task",
+            "Count the ships",
+        ];
+        args.extend_from_slice(extra);
+        let out = self.run(&args);
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "spawn {slug} failed: {stderr}");
+        let prompt =
+            fs::read_to_string(self.data_dir.join("runs").join(slug).join("prompt.md")).unwrap();
+        (prompt, stderr)
+    }
+}
+
+#[test]
+fn test_spawn_gives_the_learnings_of_the_project_to_every_role() {
+    let env = SpawnTestEnv::new();
+    env.write_learnings(
+        "demo-repo",
+        "# demo-repo\n\n## How to run\n\n## Traps\n\n- [map] Use shot.mjs, the other\n  way hangs. (2026-12-17)\n\n## Decisions of the user\n\n- [ui] Keep it dark. (2026-12-18)\n",
+    );
+
+    for (slug, extra) in [
+        ("kid", &["--role", "worker"][..]),
+        ("checker", &["--reviews", "kid"][..]),
+        ("lead", &["--role", "sub-orchestrator"][..]),
+    ] {
+        let (prompt, _) = env.first_message(slug, &env.repo_dir, extra);
+        let task = prompt.find("Count the ships").unwrap();
+        let section = prompt
+            .find(HEADING)
+            .unwrap_or_else(|| panic!("{slug}: no learnings in:\n{prompt}"));
+        let environment = prompt.find("## Execution Environment").unwrap();
+        assert!(task < section && section < environment, "{prompt}");
+        let section = &prompt[section..environment];
+        for needle in [
+            "learned before",
+            "the task wins",
+            "false",
+            "report",
+            "### Traps\n\n- [map] Use shot.mjs, the other\n  way hangs. (2026-12-17)\n",
+            "### Decisions of the user\n\n- [ui] Keep it dark. (2026-12-18)\n",
+        ] {
+            assert!(
+                section.contains(needle),
+                "{slug}: no {needle:?} in:\n{section}"
+            );
+        }
+        assert!(!section.contains("How to run"), "{section}");
+        assert!(!section.contains("**Repo**"), "{section}");
+    }
+}
+
+#[test]
+fn test_spawn_reads_the_learnings_each_time_and_adds_no_section_without_entries() {
+    let env = SpawnTestEnv::new();
+    let (prompt, _) = env.first_message("none", &env.repo_dir, &[]);
+    assert!(!prompt.contains(HEADING), "{prompt}");
+
+    let assert_ok = env.run(&[
+        "brain",
+        "add-project",
+        "demo-repo",
+        "--repo",
+        env.repo_dir.to_str().unwrap(),
+    ]);
+    assert!(assert_ok.status.success());
+    let (prompt, _) = env.first_message("empty", &env.repo_dir, &[]);
+    assert!(!prompt.contains(HEADING), "{prompt}");
+
+    env.write_learnings("demo-repo", "## Traps\n\n- [a] First lesson.\n");
+    let (prompt, _) = env.first_message("first", &env.repo_dir, &[]);
+    assert!(prompt.contains("- [a] First lesson."), "{prompt}");
+
+    env.write_learnings("demo-repo", "## Traps\n\n- [b] Second lesson.\n");
+    let (prompt, _) = env.first_message("second", &env.repo_dir, &[]);
+    assert!(prompt.contains("- [b] Second lesson."), "{prompt}");
+    assert!(!prompt.contains("First lesson"), "{prompt}");
+}
+
+#[test]
+fn test_spawn_does_not_mix_two_repositories_of_the_same_folder_name() {
+    let env = SpawnTestEnv::new();
+    let other = env._root.path().join("elsewhere/demo-repo");
+    fs::create_dir_all(&other).unwrap();
+    init_git_repo(&other, &env.real_home);
+    // Named as the folder, but it says it belongs to `other`
+    env.write_learnings(
+        "demo-repo",
+        &format!(
+            "- **Repo**: `{}`\n\n## Traps\n\n- [o] Of the other one.\n",
+            other.display()
+        ),
+    );
+
+    let (prompt, _) = env.first_message("mine", &env.repo_dir, &[]);
+    assert!(!prompt.contains(HEADING), "{prompt}");
+    let (prompt, _) = env.first_message("theirs", &other, &[]);
+    assert!(prompt.contains("- [o] Of the other one."), "{prompt}");
+
+    // A file of any name belongs to the repository whose path it names
+    env.write_learnings(
+        "demo-mine",
+        &format!(
+            "- **Repo**: `{}`\n\n## Traps\n\n- [m] Of my own.\n",
+            env.repo_dir.display()
+        ),
+    );
+    let (prompt, _) = env.first_message("mine-two", &env.repo_dir, &[]);
+    assert!(prompt.contains("- [m] Of my own."), "{prompt}");
+    assert!(!prompt.contains("Of the other one"), "{prompt}");
+}
+
+#[test]
+fn test_spawn_gives_all_of_an_oversized_file_and_warns() {
+    let env = SpawnTestEnv::new();
+    let body = format!(
+        "## Traps\n\n- [big] {}\n- [end] The last one.\n",
+        "x".repeat(8192)
+    );
+    let file = env.write_learnings("demo-repo", &body);
+
+    let (prompt, stderr) = env.first_message("big", &env.repo_dir, &[]);
+    assert!(prompt.contains("- [end] The last one."));
+    assert!(prompt.contains(&"x".repeat(8192)));
+    let warning = stderr
+        .lines()
+        .find(|l| l.contains(file.to_str().unwrap()))
+        .unwrap_or_else(|| panic!("no warning: {stderr}"));
+    assert!(warning.contains(&body.len().to_string()), "{warning}");
+    assert!(warning.contains("cut"), "{warning}");
+
+    env.write_learnings("demo-repo", "## Traps\n\n- [small] Short.\n");
+    let (_, stderr) = env.first_message("small", &env.repo_dir, &[]);
+    assert!(!stderr.contains(file.to_str().unwrap()), "{stderr}");
+}
+
+#[test]
+fn test_spawn_refuses_linked_learnings_and_leaves_nothing() {
+    let env = SpawnTestEnv::new();
+    let outside = env._root.path().join("outside.md");
+    fs::write(&outside, "## Traps\n\n- [x] Secret.\n").unwrap();
+    let dir = env.config_dir.join("learnings");
+    fs::create_dir_all(&dir).unwrap();
+    std::os::unix::fs::symlink(&outside, dir.join("demo-repo.md")).unwrap();
+
+    let out = env.run(&[
+        "spawn",
+        "--name",
+        "linked",
+        "--repo",
+        env.repo_dir.to_str().unwrap(),
+        "--runtime",
+        "claude",
+        "--task",
+        "Count the ships",
+    ]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("symlink"), "{stderr}");
+    assert!(!env.data_dir.join("runs/linked").exists());
+    assert!(!env.repo_dir.join(".orq/linked").exists());
+}
+
+#[test]
+fn test_spawn_says_the_old_projects_folder_is_not_read() {
+    let env = SpawnTestEnv::new();
+    let projects = env.config_dir.join("projects");
+    fs::create_dir_all(&projects).unwrap();
+    fs::write(projects.join("demo-repo.md"), "- [old] Old notes.\n").unwrap();
+    let (prompt, stderr) = env.first_message("kid", &env.repo_dir, &[]);
+    assert!(!prompt.contains("Old notes"));
+    assert_eq!(
+        stderr
+            .lines()
+            .filter(|l| l.contains(projects.to_str().unwrap()) && l.contains("not read"))
+            .count(),
+        1,
+        "{stderr}"
+    );
 }

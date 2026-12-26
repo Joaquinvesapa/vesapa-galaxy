@@ -50,11 +50,11 @@ enum Commands {
     Ls(LsArgs),
     /// Inspect status of a child task (hc + worktree + report)
     Status(StatusArgs),
-    /// Read a child's report, learnings, or live screen
+    /// Read a child's report or live screen
     Read(ReadArgs),
     /// Send a follow-up message to a child via hc
     Send(SendArgs),
-    /// Capture learnings, prune tmp, stop hc terminal, and clean up worktree
+    /// Print the proposed learnings, prune tmp, stop hc terminal, and clean up worktree
     Close(CloseArgs),
     /// Open the live orchestration map window (or print state with `--json`)
     Map(Box<MapArgs>),
@@ -105,9 +105,9 @@ enum AccountsAction {
 enum BrainAction {
     /// Initialize ~/.config/vesapa-galaxy/ with default config.toml, ORCHESTRATOR.md, and role files
     Init(BrainInitArgs),
-    /// Scaffold projects/<name>.{md,learnings.md,open.md} in the Markdown brain
+    /// Scaffold learnings/<name>.md in the Markdown brain
     AddProject(BrainAddProjectArgs),
-    /// Show brain projects, estimated token sizes, and pending learnings
+    /// Show the learnings of each project, their sizes and estimated tokens
     Status(BrainStatusArgs),
 }
 
