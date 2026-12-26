@@ -747,6 +747,14 @@ fn test_c1_a_leader_spawns_only_workers_in_its_repo_with_its_own_files() {
     fs::write(tmp.join("kid.md"), "Kid task\n").unwrap();
     success(with_file(&tmp.join("kid.md")), "own task file");
     assert_eq!(env.meta("kid")["role"], "worker");
+
+    // It may have its children verified, with or without saying the role
+    for (name, extra) in [("v1", &[][..]), ("v2", &["--role", "verifier"][..])] {
+        let mut args = vec!["--reviews", "kid"];
+        args.extend(extra);
+        success(env.spawn_as(as_lead, name, &lead.worktree, &args), name);
+        assert_eq!(env.meta(name)["role"], "verifier");
+    }
 }
 
 // H1, H2, M2, L2: children ----------------------------------------------------------------------
@@ -2367,6 +2375,21 @@ fn test_n7_doubts_block_only_when_they_are_possible() {
     let err = env.refused(&["close", "lead2"]);
     assert!(err.contains("run 'old' with unreadable metadata"), "{err}");
     env.ok(&["close", "worker"]);
+
+    // Nor a verifier, which has no children either
+    env.spawn(None, "worker3", &[]);
+    env.spawn(None, "checker", &["--reviews", "worker3"]);
+    env.ok(&["close", "checker"]);
+
+    // A verifier from before there was such a role
+    env.spawn(None, "checker-old", &["--reviews", "worker3"]);
+    env.edit_meta("checker-old", |m| {
+        m.insert("role".into(), json!("worker"));
+    });
+    env.ok(&["status", "checker-old"]);
+    env.spawn(None, "of-old", &["--reviews", "checker-old"]);
+    env.ok(&["close", "of-old"]);
+    env.ok(&["close", "checker-old"]);
 
     // A live terminal in its chain still blocks a worker
     let worker = env.spawn(None, "worker2", &[]);
