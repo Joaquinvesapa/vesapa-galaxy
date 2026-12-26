@@ -1,6 +1,6 @@
 # Fixes for the outside review (issues #3 to #11)
 
-Status: **done** (2026-12-21). Approved with the proposals of D1 to D5, and `test/native-stub-hc` left for later. Issue 10 stays open for its two minor points.
+Status: **done** (2026-12-21). Approved with the proposals of D1 to D5, and `test/native-stub-hc` left for later. Issue 10 was closed later, with [noted-bugs-2.md](noted-bugs-2.md).
 
 ## Goal
 
