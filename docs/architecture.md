@@ -69,10 +69,16 @@ Portable and readable. It can live in a private Git repository, but the folder i
 │   ├── worker.md                rules for a worker
 │   ├── verifier.md              rules for a verifier
 │   └── sub-orchestrator.md      rules for a leader
-└── projects/
-    ├── atlas-api.md             what matters about the project
-    ├── atlas-api.learnings.md   inbox: what the workers learned, added by close
-    └── atlas-api.open.md        open items, one per line
+├── projects/
+│   ├── atlas-api.md             what matters about the project
+│   ├── atlas-api.learnings.md   inbox: what the workers learned, added by close
+│   └── atlas-api.open.md        open items, one per line
+└── designs/                     private UI designs (mode 0700 / 0600, never links)
+    └── login-new/
+        ├── design.json          project, brief, active state, designer, artboards, open_for_change, seen
+        ├── 01-split.html        published artboards (NN-name.html, 1 to 6)
+        ├── .previous/           each artboard before its last change (one step, for undo)
+        └── feedback.jsonl       user answers, one JSON object per line
 ```
 
 `brain init` writes copies of the built-in role files. From then on the copies win: a new version of the program does not change
@@ -97,6 +103,7 @@ It belongs to one computer and can hold credentials. It should never be publishe
 │       └── tmp/                 scratch space of the agent
 ├── locks/
 │   ├── login-flow.lock          one per run; it outlives the run
+│   ├── design.login-new.lock    one per design; never collides with run slugs
 │   └── .worktrees.lock          shared by all the runs
 ├── agy-accounts/
 │   └── work-1/                  home folder of an isolated agy account

@@ -44,7 +44,9 @@ Each command finds out who is calling. `hc` gives every program in its terminals
 | `read`, `status` | Any run | Itself, and the runs below it |
 | `send`, `close` | Any run | Only the runs below it, not itself |
 | `spawn` | Anything | Only a leader. Only workers and verifiers. Only in its own repository. `--task-file` only from its own folder |
-| `ls`, `map`, `brain`, `accounts`, `central` | Anything | Not restricted |
+| `design new`, `assign`, `change`, `undo`, `choose`, `wait`, `done`, `open` | Any design | Refused |
+| `design checkout`, `publish` | Any design | Only the run named in `designer` for that design |
+| `ls`, `map`, `brain`, `accounts`, `central`, `design ls`, `design show` | Anything | Not restricted |
 
 "Below it" means the runs that it started, the ones those started, and so on.
 
@@ -85,6 +87,7 @@ nothing blocked.
 |---|---|---|
 | `<slug>.lock` of the run | `close`, alone. `spawn`, alone, for the name it is creating | Two commands closing or creating the same run |
 | `<slug>.lock` of the parent | `spawn`, shared with other `spawn` | Closing a leader while it is starting a worker |
+| `design.<id>.lock` | Any writing `design` command, `checkout`, `wait` (when marking read) and `record_feedback`, alone | Two publishes or feedback writes racing on the same design |
 | `.worktrees.lock` | `spawn` and `close`, while they look at or change worktrees | Git failing because a worktree disappeared while it was looking |
 
 If `close` arrives while a leader is starting a worker, it waits, and then sees the worker and refuses. If `spawn` arrives while
@@ -217,9 +220,10 @@ Limits:
 ## Files and credentials
 
 - Folders with private state have mode `0700`, and files written by the program `0600`.
-- Symbolic links are refused, not followed, in the folder of the brain, the runs, the accounts, the locks, the reports and the notes.
+- Symbolic links are refused, not followed, in the folder of the brain, the designs store (and publish/checkout folders), the runs, the accounts, the locks, the reports and the notes.
   A lock file or a file of notes that is replaced by a link while it is being opened is refused too: a new file is created only if
   nothing is there, and an existing one must still be the same file once it is open.
+- `design publish` also refuses scripts, frames, embedded objects, `<link>`, `<base>`, `<meta http-equiv`, `on...=` event attributes and network URLs in `src`, `href`, `url()` or `@import` as an early check for designers; the actual isolation wall belongs to the map server.
 - Isolated accounts have links to your `.ssh` and `.gitconfig`. Nothing is copied. `accounts remove` deletes the links, not what they point to.
 - `accounts remove` refuses if there is a saved login or conversations, unless you pass `--force`.
 - A prompt is visible to other programs of your user: it is in `prompt.md`, and also in the arguments of the process. **Do not write

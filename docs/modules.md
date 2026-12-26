@@ -14,6 +14,7 @@ Every file of `src/`: what it owns, how it works inside, what it refuses, who us
 - [central.rs](#centralrs)
 - [spawn.rs](#spawnrs)
 - [lifecycle.rs](#lifecyclers)
+- [design/](#design)
 - [The map](#the-map)
 
 ## Who calls whom
@@ -24,6 +25,7 @@ flowchart TB
     central["central.rs"]
     spawn["spawn.rs"]
     life["lifecycle.rs"]
+    design["design/"]
     map["map/"]
     accounts["accounts.rs"]
     brain["brain.rs"]
@@ -34,6 +36,7 @@ flowchart TB
     main --> central
     main --> spawn
     main --> life
+    main --> design
     main --> map
     main --> accounts
     main --> brain
@@ -44,6 +47,7 @@ flowchart TB
     spawn --> worktree
     life --> guard
     life --> worktree
+    design --> guard
     guard --> hc
     map --> hc
 ```
@@ -64,7 +68,7 @@ Some rules hold in every file:
 result, as text or as JSON. `lib.rs` only declares the modules. `guard` and `worktree` are private to the crate.
 
 **How it works.** `run` works out the folders once, in a `Paths`, and passes it to everyone. Any error is printed as `Error: ...` and ends with code 1. The
-exception is `central --here`, which ends with the code of `claude`.
+exceptions are `central --here`, which ends with the code of `claude`, and `design wait`, which ends with code 3 when its timeout runs out.
 
 **Tests:** `tests/cli_smoke.rs` checks the help, the version and the options of each command.
 
@@ -72,9 +76,10 @@ exception is `central --here`, which ends with the code of `claude`.
 
 **Owns** where everything is, and which names are valid.
 
-- `Paths`: the real home, the folder of the brain and the folder of the state, with a function for each place, such as `run_dir`, `locks_dir` or `map_names_file`.
+- `Paths`: the real home, the folder of the brain and the folder of the state, with a function for each place, such as `run_dir`, `design_dir`, `locks_dir` or `map_names_file`.
 - `Paths::resolve`: an explicit option wins, then `XDG_CONFIG_HOME` or `XDG_DATA_HOME`, then the usual place in the home folder.
 - `validate_slug`: 1 to 32 characters, lowercase letters, digits, `-` and `_`, starting with a letter or a digit.
+- `validate_design_id`: the same rules as `validate_slug`.
 - `validate_account_name`: the same, and it cannot be `default` or `auto`.
 
 **The real home.** An isolated `agy` agent has a different `HOME`. So `VESAPA_GALAXY_REAL_HOME` wins over `HOME`, but only if it is an absolute path to a folder that exists.
@@ -130,7 +135,9 @@ of the system (`eaccess`), so groups and access lists count.
 **Owns** who may touch each run, which run is below which, and the locks. The ideas are in [safety.md](safety.md).
 
 - `RunLock`: the lock of a run, with `try_exclusive`, `wait_exclusive` and `wait_shared`, and the one for all the worktrees, `worktrees`.
+- `DesignLock`: exclusive lock `locks/design.<id>.lock` for one design.
 - `Caller` and `resolve_caller`: who is calling, from `HC_TERMINAL_ID` and the labels of that terminal.
+- `require_central` and `check_designer_or_central`: caller rules for `design` commands.
 - `check_access` with `Access::Look` or `Access::Act`: may the caller read, or act on, this run?
 - `check_run_may_spawn` and `check_task_file`: what a leader may start, and from where.
 - `RunTree`: all the runs and all the terminals at one moment. `tie_of_run` and `tie_of_terminal` answer with a `Tie`: `Unrelated`, `Descendant` or `Maybe`, with the reason.
@@ -142,7 +149,7 @@ another one, accepts only what is certain. Both remember where they have been, s
 
 **Refuses** when `hc` cannot say who is calling, when a run acts outside its tree, and when a lock file is a symbolic link.
 
-**Used by** `spawn.rs` and `lifecycle.rs`. The map server uses only `lock_file`. **Tests:** in the same file, and `test_c1_*`, `test_h1_*` to `test_h3_*`, `test_m2_*` and `test_n7_*` in `tests/guards.rs`.
+**Used by** `spawn.rs`, `lifecycle.rs` and `design/`. The map server uses only `lock_file`. **Tests:** in the same file, and `test_c1_*`, `test_h1_*` to `test_h3_*`, `test_m2_*` and `test_n7_*` in `tests/guards.rs`.
 
 ## accounts.rs
 
@@ -232,6 +239,22 @@ free, so that the advice works as written. Removing a terminal from `hc` is trie
 **Refuses** what is listed in [safety.md](safety.md#what-close-refuses).
 
 **Used by** `main.rs`. **Tests:** in the same file, `tests/lifecycle.rs`, and almost all of `tests/guards.rs`, which also runs the commands that the messages advise.
+
+## design/
+
+**Owns** the private design store under `<config_dir>/designs/<id>/` and every `vesapa-galaxy design ...` command.
+
+- `design/mod.rs`: `DesignAction`, data types (`Design`, `Artboard`, `ArtboardMeta`, `FeedbackEntry`, `FeedbackKind`, `FeedbackPoint`), lifecycle commands (`new_design`, `assign_design`, `list_designs`, `show_design`, `choose_design`, `wait_designs`, `done_design`, `open_design`), and the public `record_feedback` function shared by `design choose` and the map server.
+- `design/publish.rs`: `checkout_design`, `publish_design`, `change_design` and `undo_design`.
+- `design/store.rs`: symlink checks, private directory creation, `design.json` / `feedback.jsonl` I/O, and `commit_atomic_batch`, which stages every file as `0600`, renames `design.json` last, and rolls back earlier renames if any step fails.
+- `design/check.rs`: validation of project names, briefs, `NN-name.html` filenames, `artboards.json` entries (`200..=4000`), feedback text (at most 2000 characters, no control characters) and points (`0..=100`), plus the hand-written HTML/CSS safety scan.
+- `design/format.rs`: human-readable tables and summaries.
+
+**How it works.** Every write takes `DesignLock::wait_exclusive` for that design ID. `publish` validates the entire folder and reads every artboard into memory before touching the store, then stages and renames atomically with rollback on error. `wait` peeks for unread answers (`n > seen`), takes the design lock to mark them read in `design.json`, and returns them without dropping concurrent answers.
+
+**Refuses** symbolic links in both the store and the publish folder, traversal in names, wrong callers, new/renamed/missing artboards after the first publish (unless `--add` allows one new file), edits to artboards outside `open_for_change`, files over 512 KiB, and forbidden HTML/CSS constructs.
+
+**Used by** `main.rs` (and `record_feedback` is public for the map server). **Tests:** unit tests in `design/check.rs` and `design/mod.rs` (including halfway failure rollback), and integration tests in `tests/design.rs`.
 
 ## The map
 
