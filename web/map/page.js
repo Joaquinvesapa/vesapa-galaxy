@@ -33,6 +33,15 @@
   // many, their orbits shrink a little before the texts have to. How much to try, largest first.
   const FIT = [1, 0.9, 0.8], GROWTH = { 1: [2, 1.8, 1.6, 1.4, 1.2, ...FIT], 2: [1.6, 1.4, 1.2, ...FIT] };
   const remembered = (view) => { if (!seats.has(view)) seats.set(view, { angles: new Map(), moons: new Map() }); return seats.get(view); };
+  const OLD_GRAINS = [[-0.4, -0.3, 0.26], [0.3, -0.5, 0.18], [0.45, 0.2, 0.28], [-0.2, 0.5, 0.22], [-0.65, 0.2, 0.14], [0.05, 0, 0.16]];
+  // Many small granules, spread like sunflower seeds, flatter near the edge so that it looks like a ball.
+  const FINE_GRAINS = Array.from({ length: 210 }, (_, i) => {
+    const d = Math.sqrt((i + 0.5) / 210) * 0.95 + 0.02 * Math.sin(i * 5.1), t = i * 2.39996 + 0.12 * Math.sin(i * 3.7);
+    return [d * Math.cos(t), d * Math.sin(t), 0.018 + 0.04 * Math.sin(i * 7.3) ** 2, d, t];
+  });
+  const SUN_DEFS = `<radialGradient id="sun-big" cx=".42" cy=".38" r=".68"><stop offset="0" class="sb-a"/><stop offset=".45" class="sb-b"/><stop offset="1" class="sb-c"/></radialGradient>
+    <radialGradient id="sun-edge"><stop offset=".72" class="se-a"/><stop offset=".94" class="se-b"/><stop offset="1" class="se-c"/></radialGradient>
+    <radialGradient id="sun-halo"><stop offset=".62" class="sh-a"/><stop offset="1" class="sh-b"/></radialGradient>`;
 
   // The fleet, seen from above and flying to the right. Each trip takes the next one. engines: where the fire comes out, and its width.
   const both = (d) => `<g>${d}</g><g transform="scale(1 -1)">${d}</g>`;
@@ -69,21 +78,28 @@
       let rings = v.rings;
       const rx = (i) => (rings[i][0] * c.W) / 2, ry = (i) => rings[i][1] * (view === "tall" ? c.H : c.H / 2);
       const on = (i, a, s = 0) => { a += (s / rx(i)) * 57.3; return { x: sun.x + rx(i) * Math.cos(rad(a)), y: sun.y + ry(i) * Math.sin(rad(a)) }; };
-      const r = 40 * (c.mini ? Math.max(c.u, 0.7) : c.u);
+      const r0 = 40 * (c.mini ? Math.max(c.u, 0.7) : c.u);
+      const topOf = (k, r) => r * (k === 1 ? 1.5 : Layout.starReach(k) - 0.06) + 10;
       const lit = c.central.open !== false;
-      if (lit) glow(sun.x, sun.y, r * (c.alert ? 4 : 6.5), "rose");
-      // The star: a ball with slow granules, and two ragged coronas turning against each other.
-      const flames = (n, a, b, seed) => Array.from({ length: n * 2 }, (_, j) => {
-        const q = j % 2 ? a : a + (b - a) * (0.35 + 0.65 * Math.abs(Math.sin(j * seed))), t = (j * Math.PI) / n;
-        return `${j ? "L" : "M"}${f(q * Math.cos(t))} ${f(q * Math.sin(t))}`;
-      }).join("") + "Z";
-      const grains = [[-0.4, -0.3, 0.26], [0.3, -0.5, 0.18], [0.45, 0.2, 0.28], [-0.2, 0.5, 0.22], [-0.65, 0.2, 0.14], [0.05, 0, 0.16]]
-        .map(([x, y, k]) => `<ellipse class="grain" cx="${f(x * r)}" cy="${f(y * r)}" rx="${f(k * r)}" ry="${f(k * r * 0.6)}"/>`).join("");
-      const layer = (html, spin, cls) => ({ html, spin, cls, k: Math.ceil(r * 1.8), x: sun.x, y: sun.y });
-      const body = !lit ? [layer(`<circle class="ember" r="${f(r)}"/>`, 0)] : [layer(`<path class="flame" d="${flames(34, r * 1.02, r * 1.5, 1.7)}"/>`, 0.9), layer(`<path class="flame" d="${flames(23, r * 1.02, r * 1.7, 2.9)}"/>`, -0.6),
-        layer(`<circle r="${f(r)}" fill="url(#sun-ball)"/>${grains}`, 1.6)];
-      const top = r * 1.5 + 10;
-      place(centralLabel(c.central, c.workers), sun.x, sun.y, top, "b", { key: "central", cls: `central-label central ${lit ? "" : "central-off"}` });
+      const drawSun = (k, r) => {
+        const e = Layout.starReach(k), big = k > 1;
+        if (lit) glow(sun.x, sun.y, r * (6.5 - 3.7 * Math.min(1, (k - 1) / 1.6)) * (c.alert ? 0.62 : 1), "rose");
+        // The star: a ball with slow granules, a soft halo when enlarged, and two ragged coronas turning against each other.
+        const flames = (n, a, b, seed) => Array.from({ length: n * 2 }, (_, j) => {
+          const q = j % 2 ? a : a + (b - a) * (0.35 + 0.65 * Math.abs(Math.sin(j * seed))), t = (j * Math.PI) / n;
+          return `${j ? "L" : "M"}${f(q * Math.cos(t))} ${f(q * Math.sin(t))}`;
+        }).join("") + "Z";
+        const grains = big
+          ? FINE_GRAINS.map(([x, y, g, d, t], i) => `<ellipse class="grain ${i % 4 === 0 ? "hot" : i % 4 === 1 ? "cool" : "soft"}" transform="translate(${f(x * r)} ${f(y * r)}) rotate(${f((t * 180) / Math.PI)})" rx="${f(g * r * Math.sqrt(1 - d * d * 0.9))}" ry="${f(g * r)}"/>`).join("")
+          : OLD_GRAINS.map(([x, y, g]) => `<ellipse class="grain" cx="${f(x * r)}" cy="${f(y * r)}" rx="${f(g * r)}" ry="${f(g * r * 0.6)}"/>`).join("");
+        const layer = (html, spin, cls) => ({ html, spin, cls, k: Math.ceil(r * 1.8), x: sun.x, y: sun.y });
+        const n = Math.round(Math.sqrt(k) * 34), m = Math.round(Math.sqrt(k) * 23), slow = 1 / Math.sqrt(k);
+        if (!lit) return [layer(`<circle class="ember" r="${f(r)}"/>`, 0)];
+        return [layer(`<path class="flame" d="${flames(n, r * 1.02, r * (e - 0.2 / Math.sqrt(k)), 1.7)}"/>`, 0.9 * slow), layer(`<path class="flame" d="${flames(m, r * 1.02, r * e, 2.9)}"/>`, -0.6 * slow),
+          ...(big ? [layer(`<circle r="${f(r * 1.5)}" fill="url(#sun-halo)"/>`, 0)] : []),
+          layer(`<circle r="${f(r)}" fill="url(#${big ? "sun-big" : "sun-ball"})"/>${grains}`, 1.6 * slow),
+          ...(big ? [layer(`<circle r="${f(r)}" fill="url(#sun-edge)"/>`, 0)] : [])];
+      };
 
       // Every text is measured before anything is placed, so the layout knows how much room each one takes.
       const asks = [{ html: centralLabel(c.central, c.workers), cls: "central-label central side-b" }];
@@ -101,9 +117,13 @@
       });
       const beltAt = rocks.length ? ask(beltLabel(rocks.length), "planet side-b quiet") : -1;
       const sizes = c.measure(asks), box = (P, x, y, w, h) => ({ x: P.x + x, r: P.x + x + w, y: P.y + y, b: P.y + y + h });
-      const dock = () => ({ x: sun.x + r * 2.5, y: sun.y - r * 0.9, side: "r" });
-      const taken = [box(sun, -r * 1.75, -r * 1.75, r * 3.5, r * 3.5), box(sun, -sizes[0].w / 2, top, sizes[0].w, sizes[0].h)];
-      if (c.workers.some((w) => w.state === "review")) taken.push(box(dock(), -31 * c.su, -31 * c.su, 62 * c.su + 110, 62 * c.su));
+      const dockAt = (k, r) => (k === 1 ? { x: sun.x + r * 2.5, y: sun.y - r * 0.9, side: "r" } : { x: sun.x + r * Layout.starReach(k) * 0.86 + 34 * c.su, y: sun.y - r * Layout.starReach(k) * 0.5 - 20 * c.su, side: "r" });
+      const room = (k) => {
+        const r = r0 * k, e = r * (Layout.starReach(k) + 0.05);
+        const t = [box(sun, -e, -e, 2 * e, 2 * e), box(sun, -sizes[0].w / 2, topOf(k, r), sizes[0].w, sizes[0].h)];
+        if (c.workers.some((w) => w.state === "review")) t.push(box(dockAt(k, r), -31 * c.su, -31 * c.su, 62 * c.su + 110, 62 * c.su));
+        return t;
+      };
 
       const memory = remembered(view + (c.mini ? " mini" : "")), busy = new Set(plans.filter((x) => x.ws.length).map((x) => x.p._rawId));
       [...memory.moons.keys()].forEach((id) => busy.has(id) || memory.moons.delete(id));
@@ -124,28 +144,26 @@
         }));
         return { id, band: p.band, weight: ws.length, pad: 4, drift: Galaxy.DRIFT * u, forms };
       });
-      let plan, grown;
-      const tryOut = () => Layout.arrange([...turning(grown), ...still], { W: c.W, H: c.H, on, want: v.want, taken, memory: memory.angles });
-      for (grown of growth) {
-        plan = tryOut();
-        if (!plan.trouble) break;
-      }
+      let { star: k, grown, plan } = Layout.fitStar({ W: c.W, H: c.H, on, want: v.want, memory: memory.angles, growth, items: (g) => [...turning(g), ...still], taken: room });
       if (plan.trouble) { // no room: the orbits open up, the near one the most
         const open = (i, k) => v.rings[i].map((x, j) => x + (v.rings[i + 1][j] - x) * k);
         rings = [open(0, 0.7), open(1, 0.6), open(2, 0.4), v.rings[3]];
-        const closed = plan;
+        const closed = { plan, grown }, taken = room(k);
         for (grown of growth.filter((g) => g <= 1)) {
-          plan = tryOut();
+          plan = Layout.arrange([...turning(grown), ...still], { W: c.W, H: c.H, on, want: v.want, taken, memory: memory.angles });
           if (!plan.trouble) break;
         }
-        if (plan.trouble >= closed.trouble) { plan = closed; rings = v.rings; }
+        if (plan.trouble >= closed.plan.trouble) { plan = closed.plan; grown = closed.grown; rings = v.rings; }
       }
+      const r = r0 * k, dock = () => dockAt(k, r), clear = r * Math.max(Layout.starReach(k) + 0.05, k > 1 ? 1.5 : 0);
       plans.forEach(({ p, ws }) => { const s = plan.out.get(p._rawId); cluster(ws.length ? { ...c, u: c.u * grown, big: grown >= 1.3 } : c, p, (d) => on(p.band, s.angle, d), s.form.spec); });
       if (rocks.length) belt(c, on(3, plan.out.get(BELT).angle), rocks.length);
+      const body = drawSun(k, r);
+      place(centralLabel(c.central, c.workers), sun.x, sun.y, topOf(k, r), "b", { key: "central", cls: `central-label central ${lit ? "" : "central-off"}` });
       const svg = rings.map((_, i) => `<ellipse class="orbit ${i ? "far" : ""}" cx="${f(sun.x)}" cy="${f(sun.y)}" rx="${f(rx(i))}" ry="${f(ry(i))}"/>`).join("");
       const near = [...Array(120).keys()].map((k) => v.bandAt + (k % 2 ? -1 : 1) * Math.ceil(k / 2) * 3);
       // Only a drawing that is kept is remembered; a failed attempt must not move anybody later.
-      return { svg, keep: () => Layout.remember(memory.angles, plan), tight: plan.trouble > 0, sun: body, star: { ...sun, r }, dock, bands: rings.map((_, i) => near.map((a) => on(i, a))) };
+      return { svg, defs: SUN_DEFS, keep: () => Layout.remember(memory.angles, plan), tight: plan.trouble > 0, sun: body, star: { ...sun, r, clear }, dock, bands: rings.map((_, i) => near.map((a) => on(i, a))) };
     },
   });
 })();
