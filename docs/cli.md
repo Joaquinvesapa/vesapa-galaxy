@@ -556,7 +556,7 @@ All subcommands accept `--hc-bin <bin>` (or `VESAPA_GALAXY_HC_BIN`) to check who
 | `design ls [--all] [--json]` | Lists active designs and how many answers wait; `--all` adds finished ones. A damaged design is named in a warning and left out |
 | `design show <id> [--json]` | Prints one design, its folder, its artboards and its answers |
 | `design checkout <id> <dir>` | Copies the published artboards and `artboards.json` (`file`, `title`, `width`, `height`, `tradeoff`) into an empty or new folder ([where](#design-folders)) |
-| `design capture <id> <dir> <file>` | Writes `NN-name.png` beside `<dir>/NN-name.html`, at the width and height that `<dir>/artboards.json` gives it. See [below](#design-capture) |
+| `design capture <id> <dir> <file> [--scroll <P,...> [--screen <px>]]` | Writes `NN-name.png` beside `<dir>/NN-name.html`, at the width and height that `<dir>/artboards.json` gives it, or one screen of it at points of its scroll. See [below](#design-capture) |
 | `design publish <id> <dir> [--json]` | Checks the folder ([where](#design-folders)) and replaces what changed. See rules below |
 | `design change <id> <file>... [--add] [--json]` | Opens those artboards for one change and keeps their current version as the previous one. `--add` lets the next publish that changes something add one new artboard (up to 6 total); that publish uses it up whether it adds one or not |
 | `design undo <id> <file> [--json]` | Swaps an artboard with its previous version: content, title, size and trade-off. `version` goes up |
@@ -590,9 +590,16 @@ others go on; when every ID given is damaged, `wait` fails.
 
 It runs the scan of `publish` on the file and only then starts `chromium`, headless, without network, with a temporary profile
 that it deletes, for at most 30 seconds; its whole process group is ended. It opens a copy of the checked bytes, so the file
-has to be complete in itself. No option may follow its arguments (`--config-dir` and the like go before `design`). Without
+has to be complete in itself. No option may follow its arguments but `--scroll` and `--screen` (`--config-dir` and the like go
+before `design`).
+
+`--scroll 0,25,50,75,100` takes instead a picture of one screen at each of those points, as `NN-name.scroll-0.png` and so on:
+how the page looks in *Recorrer* ([proposals that move](map.md#proposals-that-move-with-the-scroll)). The screen is as wide as
+the artboard and `--screen` px tall (900; from 200 to 3000). The points are percents of the distance that can be scrolled, at
+most 11. The command line of `chromium` cannot scroll, so it is told what to do through its DevTools pipe (`--remote-debugging-pipe`,
+no port), with the scripts of the page turned off. `sh` has to be in the `PATH`. Without
 `chromium` in the `PATH` it says so; `VESAPA_GALAXY_CHROMIUM_BIN` names another program. Who may use it, and in which folders,
-is as for `checkout`. `publish` ignores the `NN-name.png` files of the folder.
+is as for `checkout`. `publish` ignores the `NN-name.png` and `NN-name.scroll-P.png` files of the folder.
 
 ### Design folders
 
@@ -609,7 +616,7 @@ It refuses without changing anything when:
 - the design does not exist, is not active, or the calling run is not its assigned designer;
 - after the first publish, a file is new (without `--add`), renamed or missing — the error names the published file to edit in place;
 - an artboard that is not in `open_for_change` differs from the published one;
-- an entry in the folder is a symbolic link, not a regular file, not `artboards.json`, `NN-name.html` or a capture `NN-name.png` (which is ignored), or an artboard exceeds 512 KiB; `artboards.json` lacks a required field, has fewer than 1 or more than 6 entries, or a width is outside `200..=4000` or a height outside `200..=12000` (a long page goes whole, as it scrolls);
+- an entry in the folder is a symbolic link, not a regular file, not `artboards.json`, `NN-name.html` or a capture `NN-name.png` or `NN-name.scroll-P.png` (which are ignored), or an artboard exceeds 512 KiB; `artboards.json` lacks a required field, has fewer than 1 or more than 6 entries, or a width is outside `200..=4000` or a height outside `200..=12000` (a long page goes whole, as it scrolls);
 - an artboard contains `<script`, `<iframe`, `<object`, `<embed`, `<link`, `<base`, `<frame`, `<frameset`, `<portal` or `<fencedframe`, or a `<meta` with `http-equiv` before its next `>`. These are looked for in the raw text, in any case, so also inside comments, `title`, `textarea`, `style` or quotes. The name has to end there (a space or new line, `/`, `>` or the end of the file): `<linear` and `<basefont` are allowed. To show one as text, write `&lt;link`;
 - an artboard has an `href` or `xlink:href` that is not empty and does not start with `#`, a `src`, `poster` or `srcset` that does not start with `data:`, or an SVG `attributeName` that names an `href` (or has a `&`). Nothing is decoded and nothing may stand before, and these are looked for in the raw text, so also inside comments. To show one as text, write `href&#61;`;
 - an artboard contains an `on...=` attribute, or a network reference (`http:`, `https:`, `//`) in CSS `url()` or CSS `@import` (`xmlns` attributes and URLs in plain text are allowed).
