@@ -70,6 +70,9 @@ const PROBE = `(() => {
   } else window.requestAnimationFrame = (f) => raf((t) => { if (P.now !== t) { P.now = t; P.ticks++; } P.calls++; f(t); });
   const G = WebGL2RenderingContext.prototype;
   for (const k of ["drawArrays", "drawElements", "drawArraysInstanced", "drawElementsInstanced"]) { const f = G[k]; G[k] = function (...a) { P.draws++; if (P.seen !== P.now) { P.seen = P.now; P.frames++; } return f.apply(this, a); }; }
+  P.held = 0; for (const [make, drop] of [["createBuffer", "deleteBuffer"], ["createVertexArray", "deleteVertexArray"], ["createProgram", "deleteProgram"], ["createTexture", "deleteTexture"]]) {
+    const m = G[make], d = G[drop]; G[make] = function () { P.held++; return m.call(this); }; G[drop] = function (x) { if (x) P.held--; return d.call(this, x); };
+  }
   const C = CanvasRenderingContext2D.prototype, clear = C.clearRect; C.clearRect = function (...a) { if (this.canvas.isConnected) P.flat++; return clear.apply(this, a); };
   const get = HTMLCanvasElement.prototype.getContext; HTMLCanvasElement.prototype.getContext = function (kind, ...a) { const c = get.call(this, kind, ...a); if (c && String(kind).startsWith("webgl") && !P.contexts.includes(c)) P.contexts.push(c); return c; };
   P.alive = () => P.contexts.filter((c) => !c.isContextLost()).length;
@@ -308,6 +311,15 @@ test("going from one sky to the other many times leaves nothing behind", async (
   await pause(300);
   same([most <= 1, await page.js("probe.alive()"), await page.js(`document.querySelectorAll(".space3d").length`)], [true, 0, 0], `contexts at once (${most}), contexts and boxes at the end`);
   ok(await page.js(`probe.contexts.length`) > 20, "it really opened them");
+  clean(page); await page.close();
+});
+
+test("workers that come and go all day leave nothing in the graphics card", async () => {
+  send(sky(CREW));
+  const page = await open(gpu, `${LIVE}?debug`, { before: PREFER }); await page.ready(); await pause(500);
+  const day = async (from) => { for (let i = from; i < from + 12; i++) { send(sky([...CREW, { slug: `day-${i}`, project: "paper-trail" }, { slug: `check-${i}`, project: "lumen-ui", reviews: "dark-theme", steps: [i % 6, 6] }, { slug: `ask-${i}`, project: PROJECTS[i % 5], state: "needs" }])); await pause(140); } send(sky(CREW)); await pause(900); };
+  await day(0); const first = await page.js("probe.held"); await day(12); await day(24);
+  same(await page.js("probe.held"), first, "buffers, programs and textures after two more rounds");
   clean(page); await page.close();
 });
 
