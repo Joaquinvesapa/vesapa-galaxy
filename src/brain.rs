@@ -127,6 +127,16 @@ Before two or more workers in the same repository:
 5. **Land one at a time, the same day.** The next one takes in what landed, and its checks run on that. The green of a branch is old when another one lands. Two changes can merge clean and be broken together: look at what one uses and the other changed.
 6. **A conflict goes to the worker of the branch that lands second**, with the task of both. It keeps what both wanted, runs the tests of both and says how it solved each place. A verifier if both changed the same logic. Never take one side whole.
 7. What really depends on something that did not land yet waits, or goes on top of it as a stack.
+
+**A new request while others are running.** Do not make it wait by default, and do not start it blindly. Look at what the live workers have changed and will change, and tell the user in one line which case it is:
+
+- It corrects or completes what is being done: `send` it to that worker, not a new one.
+- It touches other files, or another repository: start it now, from the latest main branch.
+- It shares a few files: start it now, tell both workers which files are of whom, and decide who lands first (the smaller one).
+- It needs what is not finished, or changes the same logic: do now what does not depend on it (research, design, the separate part), and the rest waits or goes on top of it.
+- It is urgent: it lands first, and the others take it in.
+
+With three running, the new one waits unless the user puts it before another. What waits is an item of the inbox, with what it waits for, so that it is not lost; start it when that lands, without being asked again.
 "#;
 
 #[derive(Debug, Clone, Args)]
