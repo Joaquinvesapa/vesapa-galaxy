@@ -5,7 +5,7 @@ import { labels, type Label } from "../labelBox";
 import { live } from "../live";
 import { get } from "../store";
 import { needsYou } from "../types";
-import { allBodies, body, DOCK, isTall, orbitAxes, orbitPlanes, ships, type Body, type MoonBody, type PlanetBody, type ShipBody } from "./world";
+import { allBodies, body, DOCK, isTall, orbitAxes, orbitPlanes, type Body, type MoonBody, type PlanetBody } from "./world";
 
 /* The texts are HTML over the canvas. Each one follows its body, looks for a free side, and steps out when there is
  * no room: a hidden name is one click away, two names on top of each other cannot be read at all. */
@@ -92,10 +92,11 @@ const spots = (l: Label, camera: PerspectiveCamera, w: number, h: number): Spot[
   ];
 };
 
-/** Another body is under this text: it gets a background of its own until the body has passed. */
-const crossed = (l: Label, x: number, y: number, all: Body[]) => {
-  for (const b of all) {
-    const s = seen.get(b.key)!, there = "show" in b ? (b as MoonBody | ShipBody).show : 1;
+/** Another body is under this text: it gets a background of its own until the body has passed. Not for a ship that flies, which is
+ *  gone in a moment and is there to be seen. */
+const crossed = (l: Label, x: number, y: number) => {
+  for (const b of allBodies()) {
+    const s = seen.get(b.key)!, there = "show" in b ? (b as MoonBody).show : 1;
     if (b.key === l.id || b.kind === "belt" || b.key === DOCK || s.z <= 0.1 || (live.fade.get(b.key) ?? 1) * there < 0.3) continue;
     if (Math.hypot(s.x - Math.min(Math.max(s.x, x), x + l.w), s.y - Math.min(Math.max(s.y, y), y + l.h)) < s.r) return true;
   }
@@ -115,9 +116,8 @@ const inside = (x: number, l: Label, w: number) => Math.min(Math.max(x, 8), Math
 
 let clock = 1, lastPlace: unknown = null, lastKey = "";
 export const placeLabels = (camera: PerspectiveCamera, w: number, h: number, dt: number, still: boolean) => {
-  const everybody = [...allBodies(), ...ships];
-  for (const b of everybody) look(b, camera, w, h);
-  seen.forEach((_, key) => { if (!body(key) && !key.startsWith("ship:")) seen.delete(key); });
+  for (const b of allBodies()) look(b, camera, w, h);
+  seen.forEach((_, key) => { if (!body(key)) seen.delete(key); });
   clock += dt;
   const { place } = get();
   const decide = still || clock > 0.12 || place !== lastPlace;
@@ -191,6 +191,6 @@ export const placeLabels = (camera: PerspectiveCamera, w: number, h: number, dt:
     if (l.kind === "worker" && get().place.kind !== "overview") y = Math.min(Math.max(y, 6), Math.max(6, h - l.h - 6));
     l.el.style.transform = `translate3d(${x.toFixed(1)}px, ${y.toFixed(1)}px, 0)`;
     l.el.classList.toggle("paired", live.hover === l.id);
-    if (l.kind !== "band") l.el.classList.toggle("crossed", crossed(l, x, y, everybody));
+    if (l.kind !== "band") l.el.classList.toggle("crossed", crossed(l, x, y));
   });
 };

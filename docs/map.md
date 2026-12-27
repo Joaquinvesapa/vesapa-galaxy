@@ -140,7 +140,7 @@ You travel instead of looking from above:
 A trip takes from 0.75 to 1.65 seconds, and you can change your mind on the way. If the worker that you are looking at is closed,
 you go back to its planet. When somebody needs you its moon turns gold at once, and the camera stays where it is.
 
-Ships fly for the same reasons as in 2D. When a body passes under a text, the text moves to a free side or gets a dark background.
+Ships fly for the same reasons as in 2D. When a moon or a planet passes under a text, the text moves to a free side or gets a dark background.
 
 - In a small window there is the same list as always, and the 3D comes back when there is room.
 - If the 3D cannot start, or breaks while you use it, the map goes back to 2D and says so. It does not forget that you chose 3D, and
