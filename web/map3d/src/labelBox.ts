@@ -28,4 +28,3 @@ export const register = (kind: LabelKind, id: string) => (el: HTMLElement | null
   sizes?.observe(el);
   return () => { sizes?.unobserve(el); labels.delete(key); };
 };
-

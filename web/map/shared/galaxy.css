@@ -278,7 +278,7 @@ button.label:hover .slug, .label.selected .slug { text-decoration: underline; te
 .p-more { color: var(--subtle); } .p-more:hover { color: var(--text); text-decoration: underline; text-decoration-color: var(--rose); text-underline-offset: 4px; }
 .labels3d .planet.here .p-name { font: 400 var(--fs-h2)/var(--lh-h2) var(--font-serif); color: var(--text); letter-spacing: var(--ls-h2); } .labels3d .planet.here .p-meta { font-size: var(--fs-body); color: var(--subtle); }
 .labels3d .planet.other .p-name { font-size: var(--fs-body-sm); line-height: 20px; font-weight: 400; color: var(--muted); } .labels3d .planet.other:hover .p-name { color: var(--text); }
-.labels3d .planet.other :is(.p-meta, .p-more, .p-design), .labels3d .planet.other ~ .p-design { display: none; }
+.labels3d .planet.other :is(.p-meta, .p-more, .p-design) { display: none; }
 
 /* Where you are, the way back, and the planets beside */
 .where { position: absolute; z-index: 3; top: var(--s-3); left: var(--s-5); display: flex; align-items: center; gap: var(--s-3); max-width: calc(100% - 2 * var(--s-3)); }
