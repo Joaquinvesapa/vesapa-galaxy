@@ -4,13 +4,14 @@
 (function (global) {
   if (typeof document === "undefined") return;
   const Board = global.GalaxyBoard, LIVE = document.documentElement.dataset.live === "1";
-  const POST_TIMEOUT_MS = 10000;
+  const POST_TIMEOUT_MS = 10000, WALK_WATCH_MS = 100, TAB_MS = 400;
   const esc = (s) => global.Galaxy.escapeHtml(s);
 
   let designs = [], waiting = 0, info = { attention: 0, disconnected: false }, current = null, view = null, entry = null, fly = 0;
   let asked = new URLSearchParams(location.search).get("design"); // the place to come back to after a reload
   const memory = new Map(); // design -> what it remembers: camera, selection, what the user is writing
   const nodes = new Map(); // key of a frame on the board -> { el, version }
+  let walk = null; // the proposal that is being walked through: { file, version, frame, held, tabbed, byKey, watch }
 
   const remember = (id) => {
     if (!memory.has(id)) memory.set(id, { cam: null, sel: null, before: null, pick: false, pin: null, draft: "", versions: new Map(), fresh: new Set(), lost: null, chosen: null, error: "", busy: false });
@@ -49,7 +50,11 @@
         <div class="dv-list"></div><div class="dv-info"></div><div class="acts dv-main"></div><div class="dv-central" role="status"></div>
         <div class="dv-ask"><h3></h3><textarea maxlength="2000" aria-label="Pedir un cambio" placeholder="Por ejemplo: hacela más compacta"></textarea><div class="acts"></div><p class="dv-error" role="alert"></p></div>
         <div class="dv-coms"></div><button class="dv-end" type="button" data-do="end">Terminar este diseño</button>
-      </aside>`;
+      </aside>
+      <div class="dv-walk" role="dialog" aria-modal="true" hidden>
+        <header><b></b><span role="status"></span><small>Rueda para recorrer · Esc para volver</small><button type="button" class="pri" data-do="leave">Volver</button></header>
+        <div class="dv-stage" tabindex="-1"><div class="dv-screen"></div></div>
+      </div>`;
     document.body.append(view);
     view.querySelector("textarea").addEventListener("input", (e) => { if (current) remember(current).draft = e.target.value; });
     view.addEventListener("click", click);
@@ -130,6 +135,63 @@
     $(".dv-empty").hidden = d.artboards.length > 0;
   };
 
+  /* ── Walking through a proposal: one frame at the height of a screen, which takes the mouse to scroll ── */
+  const sizeWalk = () => {
+    const a = design().artboards.find((x) => x._rawFile === walk.file), stage = $(".dv-stage"), screen = $(".dv-screen");
+    const { s, w, h } = Board.walkSize(a.width, stage.clientWidth, stage.clientHeight);
+    screen.style.width = `${w * s}px`; screen.style.height = `${h * s}px`;
+    walk.frame.width = w; walk.frame.height = h; walk.frame.style.transform = `scale(${s})`;
+  };
+
+  const drawWalk = (d) => {
+    const a = d.artboards.find((x) => x._rawFile === walk.file);
+    if (!a) { const file = walk.file; leave(); note(`La propuesta <b>${esc(file)}</b> ya no está.`); return; }
+    setHtml($(".dv-walk b"), a.title);
+    $(".dv-walk").setAttribute("aria-label", `Recorrer ${a._rawTitle}`);
+    if (walk.version !== a.version) { // a new frame, as on the board
+      /* walk frame */
+      const frame = document.createElement("iframe");
+      frame.setAttribute("sandbox", "");
+      frame.src = LIVE ? Board.frameUrl(d._rawId, walk.file, a.version, false) : "about:blank";
+      /* end of walk frame */
+      $(".dv-screen").replaceChildren(frame);
+      if (walk.version !== null) setHtml($(".dv-walk [role=status]"), "El diseñador publicó una versión nueva.");
+      walk.frame = frame; walk.version = a.version; walk.byKey = false;
+    }
+    walk.frame.title = a._rawTitle;
+    sizeWalk();
+  };
+
+  /* A sandboxed frame keeps the keys to itself, Escape too: after a click in it, the focus comes back. It stays
+   * there when Tab took it, so that the keyboard can scroll; Shift+Tab goes back. A click in a window that was not
+   * focused sends no event here, hence the watch. */
+  const reclaim = () => {
+    if (!walk) return;
+    if (document.activeElement !== walk.frame) { walk.byKey = false; return; }
+    walk.byKey ||= performance.now() - walk.tabbed < TAB_MS;
+    if (!walk.byKey) $(".dv-stage").focus({ preventScroll: true });
+  };
+  const behind = (on) => [".dv-top", ".dv-board", ".dv-side"].forEach((q) => { $(q).inert = on; });
+
+  const enter = () => {
+    const d = design(), m = remember(current);
+    if (!d.artboards.length) return;
+    walk = { file: artboard(d, m)._rawFile, version: null, frame: null, held: document.activeElement, tabbed: -Infinity, byKey: false, watch: setInterval(reclaim, WALK_WATCH_MS) };
+    setHtml($(".dv-walk [role=status]"), "");
+    $(".dv-walk").hidden = false; behind(true);
+    drawWalk(d);
+    $('[data-do="leave"]').focus({ preventScroll: true });
+  };
+  // The board was not touched: camera, selection and what was written are as they were.
+  const leave = () => {
+    if (!walk) return;
+    const { held, watch } = walk;
+    walk = null; clearInterval(watch);
+    $(".dv-screen").replaceChildren(); $(".dv-walk").hidden = true; behind(false);
+    const to = held?.isConnected && held !== document.body ? held : $('[data-do="walk"]') || $(".dv-board");
+    to.focus({ preventScroll: true });
+  };
+
   /* ── Header and side panel ──────────────────────────────────────────── */
   const STEP = { done: "hecho, en la misma propuesta", working: "el diseñador lo está haciendo", arrived: "llegó, todavía no lo empezó", "no-designer": "llegó, pero no hay diseñador" };
   const status = (d, m, a) => {
@@ -159,7 +221,7 @@
     $(".dv-board").classList.toggle("pick", m.pick);
     if (!a) return;
     setHtml($(".dv-info"), `<h2>${a.title}</h2><p>${a.tradeoff}</p>`);
-    setHtml($(".dv-main"), `${d.chosen === a._rawFile ? `<button type="button" data-do="unchoose"${off}>✓ Elegida · cambiar</button>` : `<button type="button" class="pri" data-do="choose"${off}>Elegir esta</button>`}${a.hasPrevious ? `<button type="button" data-do="before">${m.before === a._rawFile ? "Ocultar el antes" : "Ver antes"}</button><button type="button" data-do="undo"${off}>Deshacer cambio</button>` : ""}`);
+    setHtml($(".dv-main"), `${d.chosen === a._rawFile ? `<button type="button" data-do="unchoose"${off}>✓ Elegida · cambiar</button>` : `<button type="button" class="pri" data-do="choose"${off}>Elegir esta</button>`}<button type="button" data-do="walk"${info.disconnected ? " disabled" : ""}>Recorrer</button>${a.hasPrevious ? `<button type="button" data-do="before">${m.before === a._rawFile ? "Ocultar el antes" : "Ver antes"}</button><button type="button" data-do="undo"${off}>Deshacer cambio</button>` : ""}`);
     setHtml($(".dv-central"), `<b>Central</b><br>${status(d, m, a)}`);
     setHtml($(".dv-ask h3"), "Pedir un cambio");
     setHtml($(".dv-ask .acts"), `<button type="button" data-do="send"${off}>Enviar a Central</button><button type="button" data-do="pin">${m.pick ? "Tocá el diseño…" : m.pin ? "Mover el punto" : "Marcar un punto"}</button>`);
@@ -173,6 +235,7 @@
     if (!d.artboards.some((a) => a._rawFile === m.sel)) m.sel = d.artboards[0]?._rawFile ?? null;
     drawWorld(d, m); drawChrome(d, m);
     if (!m.cam && d.artboards.length) one(false); else put();
+    if (walk) drawWalk(d);
   };
 
   /* ── Opening, closing and actions ───────────────────────────────────── */
@@ -180,6 +243,7 @@
     if (!designs.some((d) => d._rawId === id)) return;
     if (!view) build();
     const was = view.hidden;
+    if (current !== id) leave();
     current = id; view.hidden = false; setUrl(id);
     if (was) { global.Galaxy.pause(true); document.querySelector(".app").inert = true; }
     draw(); $(".dv-board").focus({ preventScroll: true });
@@ -187,6 +251,7 @@
   const hide = () => {
     if (!view || view.hidden) return;
     const id = current;
+    leave();
     view.hidden = true; current = null; setUrl(null);
     nodes.forEach((n) => n.el.remove()); nodes.clear();
     document.querySelector(".app").inert = false; global.Galaxy.pause(false);
@@ -211,7 +276,7 @@
   };
 
   const acts = {
-    back: hide, in: () => zoom(1.25), out: () => zoom(0.8), all: () => all(), one: () => one(),
+    back: hide, walk: enter, leave, in: () => zoom(1.25), out: () => zoom(0.8), all: () => all(), one: () => one(),
     full: () => { const m = remember(current); if (m.cam) zoom(1 / m.cam.s); },
     choose: () => send("choose", { file: artboard(design(), remember(current))._rawFile }),
     unchoose: () => send("unchoose"),
@@ -291,12 +356,20 @@
 
   addEventListener("keydown", (e) => {
     if (!view || view.hidden) return;
+    if (walk) {
+      if (e.key === "Escape") { e.stopImmediatePropagation(); e.preventDefault(); leave(); } else if (e.key === "Tab") walk.tabbed = performance.now();
+      return;
+    }
+    if (e.key === "Escape" && e.repeat) return; // the key that left a walk, still held, does not close the view too
     if (e.key === "Escape") { e.stopImmediatePropagation(); if (remember(current).pick) acts.pin(); else hide(); return; }
     if (e.target.closest?.("textarea, input") || e.altKey || e.ctrlKey || e.metaKey) return;
     const pan = { ArrowLeft: [80, 0], ArrowRight: [-80, 0], ArrowUp: [0, 80], ArrowDown: [0, -80] }[e.key];
     const act = { "+": "in", "=": "in", "-": "out", 0: "full", 1: "all", 2: "one" }[e.key];
     if (pan) { e.preventDefault(); move(...pan); } else if (act) { e.preventDefault(); acts[act](); }
   }, true);
+
+  addEventListener("blur", () => setTimeout(reclaim)); // the focus went into a frame
+  addEventListener("resize", () => { if (walk) sizeWalk(); });
 
   // The mark on the map and the button of the header.
   document.addEventListener("click", (e) => {

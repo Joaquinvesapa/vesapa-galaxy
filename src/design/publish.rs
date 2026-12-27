@@ -262,10 +262,13 @@ pub fn publish_design(
             continue;
         }
         // The pictures that `design capture` leaves beside the files are not published
-        if name
-            .strip_suffix(".png")
-            .is_some_and(|stem| validate_artboard_filename(&format!("{stem}.html")).is_ok())
-        {
+        if name.strip_suffix(".png").is_some_and(|stem| {
+            let stem = match stem.rsplit_once(".scroll-") {
+                Some((stem, point)) if point.parse::<u8>().is_ok_and(|p| p <= 100) => stem,
+                _ => stem,
+            };
+            validate_artboard_filename(&format!("{stem}.html")).is_ok()
+        }) {
             continue;
         }
         validate_artboard_filename(&name).with_context(|| {

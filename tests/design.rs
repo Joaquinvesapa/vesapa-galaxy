@@ -2120,11 +2120,35 @@ const { spawn } = require('child_process');
 const dir = process.env.STUB_DIR;
 const args = process.argv.slice(2);
 fs.writeFileSync(`${dir}/chromium-args.json`, JSON.stringify(args));
-fs.copyFileSync(args[args.length - 1], `${dir}/chromium-opened.html`);
+const pipe = args.includes('--remote-debugging-pipe');
+if (!pipe) fs.copyFileSync(args[args.length - 1], `${dir}/chromium-opened.html`);
 if (process.env.STUB_HANG) {
   const child = spawn('sleep', ['60'], { stdio: 'ignore' });
   fs.writeFileSync(`${dir}/chromium-child.pid`, String(child.pid));
   setInterval(() => {}, 1000);
+} else if (pipe) {
+  // The protocol of DevTools on fd 3 and 4, one JSON message before each NUL byte.
+  const send = (m) => fs.writeSync(4, JSON.stringify(m) + '\0');
+  const seen = [];
+  let buf = '', y = 0;
+  new (require('net').Socket)({ fd: 3, readable: true, writable: false }).on('data', (d) => {
+    buf += d;
+    let at;
+    while ((at = buf.indexOf('\0')) >= 0) {
+      const m = JSON.parse(buf.slice(0, at));
+      buf = buf.slice(at + 1);
+      seen.push(m);
+      fs.writeFileSync(`${dir}/chromium-cdp.json`, JSON.stringify(seen));
+      let result = {};
+      if (m.method === 'Target.createTarget') result = { targetId: 't' };
+      if (m.method === 'Target.attachToTarget') result = { sessionId: 's' };
+      if (m.method === 'Page.navigate') fs.copyFileSync(new URL(m.params.url), `${dir}/chromium-opened.html`);
+      if (m.method === 'Runtime.evaluate') y = m.params.expression;
+      if (m.method === 'Page.captureScreenshot') result = { data: Buffer.from(`PNG ${y}`).toString('base64') };
+      send({ id: m.id, result });
+      if (m.method === 'Page.navigate') send({ method: 'Page.loadEventFired', params: {}, sessionId: 's' });
+    }
+  });
 } else {
   const shot = args.find((a) => a.startsWith('--screenshot=')).slice('--screenshot='.length);
   fs.writeFileSync(shot, 'PNG-BYTES');
@@ -2301,6 +2325,143 @@ fn test_capture_ends_a_chromium_that_does_not_end_and_its_group() {
     assert!(err.contains("did not finish"), "{err}");
     let pid = fs::read_to_string(env.stub_dir.join("chromium-child.pid")).unwrap();
     // Gone, or a zombie that its new parent has not reaped yet
+    let ended = || {
+        fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |stat| stat.contains(") Z "))
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !ended() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(ended(), "the child {pid} of chromium is still running");
+}
+
+#[test]
+fn test_capture_scroll_takes_one_picture_of_a_screen_at_each_point() {
+    let env = TestEnv::new();
+    let dir = capture_setup(&env);
+    let at = dir.to_str().unwrap();
+
+    let out = capture(
+        &env,
+        &["shot", at, "01-a.html", "--scroll", "0,50,100"],
+        &[],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let printed = String::from_utf8_lossy(&out.stdout);
+    for point in [0, 50, 100] {
+        let name = format!("01-a.scroll-{point}.png");
+        let picture = fs::read_to_string(dir.join(&name)).unwrap();
+        assert!(picture.starts_with("PNG "), "{picture}");
+        assert!(picture.contains(&format!("* {point} / 100")), "{picture}");
+        assert!(printed.contains(&name), "{printed}");
+    }
+    assert!(!dir.join("01-a.png").exists());
+
+    let args: Vec<String> =
+        serde_json::from_slice(&fs::read(env.stub_dir.join("chromium-args.json")).unwrap())
+            .unwrap();
+    for wanted in [
+        "--headless",
+        "--remote-debugging-pipe",
+        "--host-resolver-rules=MAP * ~NOTFOUND",
+        "--proxy-server=127.0.0.1:9",
+        "--proxy-bypass-list=<-loopback>",
+    ] {
+        assert!(args.iter().any(|a| a == wanted), "{wanted}: {args:?}");
+    }
+    assert!(!args.iter().any(|a| a.contains("remote-debugging-port")));
+    let asked: Vec<Value> =
+        serde_json::from_slice(&fs::read(env.stub_dir.join("chromium-cdp.json")).unwrap()).unwrap();
+    let position = |method: &str| asked.iter().position(|m| m["method"] == method).unwrap();
+    let call = |method: &str| &asked[position(method)]["params"];
+    assert_eq!(call("Emulation.setScriptExecutionDisabled")["value"], true);
+    assert!(position("Emulation.setScriptExecutionDisabled") < position("Page.navigate"));
+    let screen = call("Emulation.setDeviceMetricsOverride");
+    assert_eq!(
+        (&screen["width"], &screen["height"]),
+        (&640.into(), &900.into())
+    );
+    assert_eq!(
+        fs::read_to_string(env.stub_dir.join("chromium-opened.html")).unwrap(),
+        "<p>hello</p>"
+    );
+    // The pictures stay beside the files and do not stop a publish
+    env.run_ok(&["design", "publish", "shot", at]);
+
+    let out = capture(
+        &env,
+        &["shot", at, "01-a.html", "--scroll=25", "--screen", "2400"],
+        &[],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let asked: Vec<Value> =
+        serde_json::from_slice(&fs::read(env.stub_dir.join("chromium-cdp.json")).unwrap()).unwrap();
+    let screen = asked
+        .iter()
+        .find(|m| m["method"] == "Emulation.setDeviceMetricsOverride")
+        .unwrap();
+    assert_eq!(screen["params"]["height"], 2400);
+}
+
+#[test]
+fn test_capture_scroll_refusals_never_start_chromium_and_a_hang_ends() {
+    let env = TestEnv::new();
+    let dir = capture_setup(&env);
+    let at = dir.to_str().unwrap().to_string();
+    let base = ["shot", at.as_str(), "01-a.html"];
+    for (more, needle) in [
+        (&["--scroll", "101"][..], "101"),
+        (&["--scroll", "half"], "half"),
+        (&["--scroll", "0", "--screen", "3001"], "3001"),
+        (&["--screen", "900"], "--scroll"),
+        (
+            &["--scroll", "0", "--hc-bin", "/bin/true"],
+            "takes no options",
+        ),
+        (&["--scroll=--hc-bin", "/bin/true"], "invalid value"),
+        (&["--hc-bin=/bin/true", "--scroll", "0"], "takes no options"),
+    ] {
+        let out = capture(&env, &[&base[..], more].concat(), &[]);
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(!out.status.success(), "{more:?}");
+        assert!(err.contains(needle), "{more:?}: {err}");
+        assert!(
+            !env.stub_dir.join("chromium-args.json").exists(),
+            "{more:?}"
+        );
+    }
+
+    let scrolled = [&base[..], &["--scroll", "0"]].concat();
+    let out = capture(
+        &env,
+        &scrolled,
+        &[("VESAPA_GALAXY_CHROMIUM_BIN", "/nowhere/chromium")],
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("chromium is not installed"), "{err}");
+
+    let started = Instant::now();
+    let out = capture(
+        &env,
+        &scrolled,
+        &[
+            ("STUB_HANG", "1"),
+            ("VESAPA_GALAXY_CAPTURE_TIMEOUT_MS", "1500"),
+        ],
+    );
+    assert!(!out.status.success());
+    assert!(started.elapsed() < Duration::from_secs(20));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("did not finish"), "{err}");
+    let pid = fs::read_to_string(env.stub_dir.join("chromium-child.pid")).unwrap();
     let ended = || {
         fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |stat| stat.contains(") Z "))
     };

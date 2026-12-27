@@ -1128,13 +1128,39 @@ test("the frames of the artboards never get scripts or the origin of the map", (
   assert.doesNotMatch(view, /srcdoc|\.sandbox\b|removeAttribute\("sandbox"\)/);
 });
 
-test("the keyboard does not get into the frames of the artboards", () => {
-  const view = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "shared/designs.js"), "utf8");
+const viewSource = () => fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "shared/designs.js"), "utf8");
+// The one frame that takes the mouse and the keyboard: the page of "Recorrer", which has to scroll.
+const WALK_FRAME = /\/\* walk frame \*\/[\s\S]*?\/\* end of walk frame \*\//g;
+
+test("the keyboard does not get into the frames of the board", () => {
+  const view = viewSource().replace(WALK_FRAME, "");
   const frames = view.match(/createElement\("iframe"\)|<iframe[^>]*>/g);
   for (const [made, markup] of [[/setAttribute\("inert", ""\)/g, / inert[ >]/], [/setAttribute\("tabindex", "-1"\)/g, /tabindex="-1"/]]) {
     assert.equal((view.match(made) || []).length + frames.filter((f) => markup.test(f)).length, frames.length);
   }
   assert.doesNotMatch(view, /removeAttribute\("(inert|tabindex)"\)/);
+});
+
+test("only the walk has a frame that takes the mouse, sandboxed as the others", () => {
+  const found = viewSource().match(WALK_FRAME) || [];
+  assert.equal(found.length, 1);
+  const [walk] = found;
+  assert.equal(walk.match(/createElement\("iframe"\)/g).length, 1);
+  assert.match(walk, /setAttribute\("sandbox", ""\)/);
+  assert.doesNotMatch(walk, /inert|allow|srcdoc/);
+});
+
+test("a walk has the width of the artboard, scaled down to fit and never up, and the height of a screen", () => {
+  for (const [width, W, H] of [[1440, 1412, 1152], [1440, 1412, 2427], [1280, 2500, 1300], [390, 1412, 2427], [4000, 760, 900], [1920, 1412, 2427]]) {
+    const { s, w, h } = Board.walkSize(width, W, H);
+    assert.equal(w, width);
+    assert.equal(s, Math.min(1, W / width));
+    assert.ok(w * s <= W + 1e-6 && h * s <= H + 1e-6, `${width} in ${W}x${H} fits`);
+    // The page tells the walk from the board by this height, so no walk is taller.
+    assert.ok(h <= 3000);
+    if (H / s < 3000) assert.ok(H - h * s < 1, "as tall as the space there is");
+    else assert.equal(h, 3000);
+  }
 });
 
 test("a proposal much taller than the board is shown to its width, from its top", () => {

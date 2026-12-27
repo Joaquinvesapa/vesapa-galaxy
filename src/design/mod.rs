@@ -11,7 +11,7 @@ mod read;
 pub(crate) mod store;
 mod user;
 
-pub use capture::capture_design;
+pub use capture::{Scroll, capture_design};
 pub use chosen::{ChosenArtboard, read_chosen};
 pub use format::{
     format_change_result, format_design_show, format_designs_table, format_publish_result,
@@ -99,7 +99,7 @@ pub enum DesignAction {
         dir: PathBuf,
     },
     /// Take the picture of one artboard of a working folder, after the check of publish and without
-    /// network. No option may follow its arguments
+    /// network. No option may follow its arguments, except `--scroll` and `--screen`
     Capture {
         /// Design ID
         id: String,
@@ -107,6 +107,13 @@ pub enum DesignAction {
         dir: PathBuf,
         /// Artboard file, `NN-name.html`; the picture is `NN-name.png` beside it
         file: String,
+        /// Take pictures of one screen of the page at these points of its scroll, in percent (at
+        /// most 11), as `NN-name.scroll-P.png`
+        #[arg(long, value_delimiter = ',', num_args = 1, value_parser = clap::value_parser!(u32).range(0..=100))]
+        scroll: Vec<u32>,
+        /// Height of that screen, in px
+        #[arg(long, requires = "scroll", default_value_t = 900, value_parser = clap::value_parser!(u32).range(200..=3000))]
+        screen: u32,
     },
     /// Validate a working folder and replace changed artboards in the store
     Publish {

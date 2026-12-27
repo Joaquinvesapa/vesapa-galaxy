@@ -42,6 +42,15 @@
   // Where (x, y) falls on a rectangle of the screen, in percent with one decimal.
   const pointAt = (rect, x, y) => ({ x: +clamp(((x - rect.left) / rect.width) * 100, 0, 100).toFixed(1), y: +clamp(((y - rect.top) / rect.height) * 100, 0, 100).toFixed(1) });
 
+  /* The screen on which a page is walked through: as wide as its artboard and as tall as the room of W x H, both
+   * scaled down by s when it is wider than the room. Never taller than WALK_MAX, up to which a page knows that it
+   * is on a screen and not on the board (`@media (max-height: 3000px)`). */
+  const WALK_MAX = 3000;
+  const walkSize = (width, W, H) => {
+    const s = clamp(W / width, MIN, 1);
+    return { s, w: width, h: Math.min(WALK_MAX, Math.floor(H / s)) };
+  };
+
   const frameKey = (p) => `${p.was ? "was:" : ""}${p.file}`;
   /* What to do with the frames: loaded = Map of key -> version on screen. load = new or changed ones, drop = the
    * ones that have no place any more. Whatever is in neither stays as it is, without loading again. */
@@ -65,7 +74,7 @@
     return artboard && artboard.isOpen ? "working" : "arrived";
   };
 
-  const api = { GAP, MIN, MAX, places, fit, read, zoomAt, pan, wheelFactor, pointAt, frameKey, frames, changed, frameUrl, progress };
+  const api = { GAP, MIN, MAX, places, fit, read, zoomAt, pan, wheelFactor, pointAt, walkSize, frameKey, frames, changed, frameUrl, progress };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else global.GalaxyBoard = api;
 })(typeof window !== "undefined" ? window : globalThis);

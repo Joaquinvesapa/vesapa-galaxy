@@ -353,19 +353,38 @@ fn handle_design(paths: &Paths, hc_bin: String, action: DesignAction) -> Result<
             );
             Ok(ExitCode::SUCCESS)
         }
-        DesignAction::Capture { id, dir, file } => {
-            // An agent may run this without asking with any last argument, so nothing may follow:
-            // `--hc-bin` would name the program that says who is calling
+        DesignAction::Capture {
+            id,
+            dir,
+            file,
+            scroll,
+            screen,
+        } => {
+            // An agent may run this without asking with any last argument, so only the options of
+            // the scroll may follow: `--hc-bin` would name the program that says who is calling
             let mut after = std::env::args_os()
                 .skip_while(|a| a != "design")
                 .skip_while(|a| a != "capture");
-            if after.any(|a| a.as_encoded_bytes().starts_with(b"-")) {
+            let other = after.any(|a| {
+                let a = a.to_string_lossy();
+                let name = a.split_once('=').map_or(&*a, |(name, _)| name);
+                a.starts_with('-') && !matches!(name, "--scroll" | "--screen")
+            });
+            if other {
                 anyhow::bail!(
-                    "`design capture` takes no options after its arguments: `vesapa-galaxy design capture <id> <dir> <file>`"
+                    "`design capture` takes no options after its arguments but those of the scroll: `vesapa-galaxy design capture <id> <dir> <file> [--scroll 0,50,100 [--screen 900]]`"
                 );
             }
-            let picture = design::capture_design(paths, &hc, &id, &dir, &file)?;
-            println!("Captured {}", picture.display());
+            if scroll.len() > 11 {
+                anyhow::bail!("`design capture --scroll` takes at most 11 points");
+            }
+            let scroll = (!scroll.is_empty()).then_some(design::Scroll {
+                points: &scroll,
+                screen,
+            });
+            for picture in design::capture_design(paths, &hc, &id, &dir, &file, scroll)? {
+                println!("Captured {}", picture.display());
+            }
             Ok(ExitCode::SUCCESS)
         }
         DesignAction::Publish { id, dir, json } => {
