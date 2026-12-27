@@ -1086,6 +1086,20 @@ printf '%s\n' '{{"ok":true}}'
     assert!(page_resp.contains("data-live=\"1\""));
     assert!(!page_resp.contains("shared/data.js"));
 
+    // The 3D sky is one more file of the page: whole, under the same policy, and only with the cookie.
+    let sky = |cookie: &str| {
+        send_raw_http(
+            port,
+            format!("GET /3d/galaxy3d.js HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{cookie}Connection: close\r\n\r\n")
+                .as_bytes(),
+        )
+    };
+    let sky_resp = sky(&format!("Cookie: {cookie}\r\n"));
+    assert!(sky_resp.starts_with("HTTP/1.1 200 "));
+    assert!(sky_resp.contains("Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n"));
+    assert!(sky_resp.ends_with(include_str!("../web/map/3d/galaxy3d.js")));
+    assert!(sky("").starts_with("HTTP/1.1 403 "));
+
     let not_found = send_raw_http(
         port,
         format!("GET /nope HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n")

@@ -1,0 +1,458 @@
+// Development check of the 3D sky (no packages): node web/map/check3d.mjs [filter] [--shots=folder]
+// Opens the page in headless chromium, on the real graphics card when there is one: the demo from disk, and the live page from a
+// small server that sends the states each test needs, under the same content policy as the real one.
+import { spawn } from "node:child_process";
+import fs from "node:fs"; import http from "node:http"; import os from "node:os"; import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const here = path.dirname(fileURLToPath(import.meta.url)), only = process.argv.slice(2).find((a) => !a.startsWith("-")) || "";
+const shots = process.argv.find((a) => a.startsWith("--shots="))?.slice(8);
+const DEMO = `file://${path.join(here, "index.html")}`;
+const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/* ── The live page ──────────────────────────────────────────────────── */
+const CSP = /CSP_HEADER: &str = "([^"]+)"/.exec(fs.readFileSync(path.join(here, "../../src/map/http.rs"), "utf8"))[1];
+const TYPES = { ".js": "application/javascript", ".css": "text/css", ".html": "text/html" };
+let state = {}, asked = [];
+const streams = new Set();
+const server = http.createServer((req, res) => {
+  const url = new URL(req.url, "http://x").pathname;
+  asked.push(url);
+  if (url === "/events") { res.writeHead(200, { "Content-Type": "text/event-stream" }); streams.add(res); req.on("close", () => streams.delete(res)); res.write(`event: state\ndata: ${JSON.stringify(state)}\n\n`); return; }
+  if (url === "/open") { res.writeHead(200, { "Content-Type": "application/json" }); res.end('{"ok":true}'); return; }
+  const file = path.join(here, url === "/" ? "index.html" : url);
+  if (!file.startsWith(here) || !fs.existsSync(file)) { res.writeHead(404); res.end(); return; }
+  let body = fs.readFileSync(file, "utf8");
+  if (url === "/") body = body.replace('<html lang="es">', '<html lang="es" data-live="1">').replace('<script src="shared/data.js"></script>', "");
+  res.writeHead(200, { "Content-Type": TYPES[path.extname(file)], "Content-Security-Policy": CSP, "Cache-Control": "no-store" }); res.end(body);
+});
+await new Promise((r) => server.listen(0, "127.0.0.1", r));
+const LIVE = `http://127.0.0.1:${server.address().port}/`;
+const send = (next) => { state = next; streams.forEach((s) => s.write(`event: state\ndata: ${JSON.stringify(state)}\n\n`)); };
+
+const PLANETS = ["Saturno", "Júpiter", "Neptuno", "Urano", "Marte", "Tierra", "Venus", "Mercurio"], HOURS = [2, 50, 400, 5];
+const iso = (hours) => new Date(Date.now() - hours * 3600000).toISOString();
+const PROJECTS = ["atlas-api", "lumen-ui", "paper-trail", "night-bus", "field-notes", "tiny-shop", "harbor", "moss"];
+const sky = (workers = [], { projects = PROJECTS.slice(0, 5), ...more } = {}) => ({
+  centrals: [{ state: "idle", order: { text: "Revisá el flujo de acceso", at: iso(0.8) } }], closed: [],
+  projects: projects.map((id, i) => ({ id, planet: PLANETS[i], last_activity: iso(HOURS[i % 4]) })),
+  workers: workers.map((w) => ({ role: "worker", state: "working", live: true, created_at: iso(0.5), state_since: iso(0.1), ...w })), ...more,
+});
+const CREW = [
+  { slug: "search-index", alias: "Titán", project: "atlas-api", role: "sub-orchestrator", steps: [3, 7] }, { slug: "rate-limit", alias: "Rea", project: "atlas-api", parent: "search-index", steps: [2, 5] },
+  { slug: "login-flow", alias: "Jápeto", project: "atlas-api" }, { slug: "dark-theme", alias: "Europa", project: "lumen-ui", steps: [4, 5] },
+];
+
+/* ── Chromium ───────────────────────────────────────────────────────── */
+const opened = [];
+const launch = async (extra = []) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "galaxy-3d-check-"));
+  const ch = spawn("chromium", ["--headless", "--remote-debugging-port=0", `--user-data-dir=${dir}`, "--no-first-run", "--enable-gpu", "--use-angle=vulkan", "--enable-features=Vulkan", "--ignore-gpu-blocklist", ...extra, "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
+  const ws = new WebSocket(await new Promise((r) => { let b = ""; ch.stderr.on("data", (d) => { b += d; const m = b.match(/ws:\S+/); if (m) r(m[0]); }); }));
+  await new Promise((r) => (ws.onopen = r));
+  let id = 0;
+  const wait = new Map(), pages = new Map();
+  ws.onmessage = (e) => { const m = JSON.parse(e.data); if (m.id) { wait.get(m.id)(m); wait.delete(m.id); } else pages.get(m.sessionId)?.(m); };
+  const call = (method, params = {}, sessionId) => new Promise((r) => { wait.set(++id, r); ws.send(JSON.stringify({ id, method, params, sessionId })); });
+  const browser = { call, pages, close: async () => { ch.kill(); await new Promise((r) => (ch.exitCode === null && ch.signalCode === null ? ch.on("exit", r) : r())); fs.rmSync(dir, { recursive: true, force: true }); } };
+  opened.push(browser);
+  return browser;
+};
+
+// Counts from outside what is really drawn: frames of WebGL, contexts that are alive, and paint of the flat map.
+const PROBE = `(() => {
+  const P = window.probe = { frames: 0, draws: 0, flat: 0, ticks: 0, calls: 0, now: 0, seen: -1, contexts: [] };
+  const raf = window.requestAnimationFrame.bind(window), HZ = window.fakeHz;
+  if (HZ) { // a screen of that many refreshes per second
+    let n = 0, next = performance.now(); const list = new Map(), port = new MessageChannel();
+    port.port1.onmessage = () => { const t = performance.now(); if (t >= next) { next = Math.max(next + 1000 / HZ, t - 20); P.ticks++; P.now = t; const now = [...list.values()]; list.clear(); now.forEach((f) => { P.calls++; f(t); }); } port.port2.postMessage(0); };
+    window.requestAnimationFrame = (f) => { list.set(++n, f); return n; }; window.cancelAnimationFrame = (i) => list.delete(i); port.port2.postMessage(0);
+  } else window.requestAnimationFrame = (f) => raf((t) => { if (P.now !== t) { P.now = t; P.ticks++; } P.calls++; f(t); });
+  const G = WebGL2RenderingContext.prototype;
+  for (const k of ["drawArrays", "drawElements", "drawArraysInstanced", "drawElementsInstanced"]) { const f = G[k]; G[k] = function (...a) { P.draws++; if (P.seen !== P.now) { P.seen = P.now; P.frames++; } return f.apply(this, a); }; }
+  const C = CanvasRenderingContext2D.prototype, clear = C.clearRect; C.clearRect = function (...a) { if (this.canvas.isConnected) P.flat++; return clear.apply(this, a); };
+  const get = HTMLCanvasElement.prototype.getContext; HTMLCanvasElement.prototype.getContext = function (kind, ...a) { const c = get.call(this, kind, ...a); if (c && String(kind).startsWith("webgl") && !P.contexts.includes(c)) P.contexts.push(c); return c; };
+  P.alive = () => P.contexts.filter((c) => !c.isContextLost()).length;
+})();`;
+
+const open = async (browser, url, { size = [1600, 900], hz = 0, before = "", still = false } = {}) => {
+  const { browserContextId } = (await browser.call("Target.createBrowserContext")).result;
+  const { targetId } = (await browser.call("Target.createTarget", { url: "about:blank", browserContextId, width: size[0], height: size[1] })).result;
+  const { sessionId } = (await browser.call("Target.attachToTarget", { targetId, flatten: true })).result;
+  const errors = [], requests = [], call = (m, p) => browser.call(m, p, sessionId);
+  let loaded = () => {};
+  browser.pages.set(sessionId, (m) => {
+    if (m.method === "Runtime.exceptionThrown") errors.push(m.params.exceptionDetails.exception?.description || m.params.exceptionDetails.text);
+    if (m.method === "Log.entryAdded" && ["error", "warning"].includes(m.params.entry.level)) errors.push(m.params.entry.text);
+    if (m.method === "Runtime.consoleAPICalled" && ["error", "warning"].includes(m.params.type)) errors.push(m.params.args.map((a) => a.value ?? a.description).join(" "));
+    if (m.method === "Network.requestWillBeSent") requests.push(m.params.request.url);
+    if (m.method === "Page.loadEventFired") loaded();
+  });
+  for (const d of ["Page", "Runtime", "Log", "Network"]) await call(`${d}.enable`);
+  const page = {
+    errors, requests, call,
+    js: async (expression) => { const r = (await call("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true })).result; if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text); return r.result.value; },
+    until: async (expression, what = expression, ms = 9000) => { for (const end = Date.now() + ms; ;) { if (await page.js(`!!(${expression})`)) return; if (Date.now() > end) throw new Error(`never: ${what}`); await pause(40); } },
+    size: async (w, h) => { await call("Emulation.setDeviceMetricsOverride", { width: w, height: h, screenWidth: 2560, screenHeight: 1440, deviceScaleFactor: 1, mobile: false }); await pause(250); },
+    go: async (to = url) => { const ready = new Promise((r) => (loaded = r)); await call("Page.navigate", { url: to }); await ready; },
+    mouse: async (type, x, y, more = {}) => call("Input.dispatchMouseEvent", { type, x, y, button: "left", buttons: type === "mousePressed" ? 1 : 0, clickCount: 1, ...more }),
+    tap: async (x, y) => { await page.mouse("mouseMoved", x, y, { button: "none" }); await pause(60); await page.mouse("mousePressed", x, y); await page.mouse("mouseReleased", x, y); },
+    click: async (selector) => { const r = await page.js(`(() => { const n = document.querySelector(${JSON.stringify(selector)}); if (!n) return null; const b = n.getBoundingClientRect(); return [b.x + b.width / 2, b.y + b.height / 2]; })()`); if (!r) throw new Error(`nothing to click: ${selector}`); await page.tap(...r); },
+    key: async (key) => { for (const type of ["keyDown", "keyUp"]) await call("Input.dispatchKeyEvent", { type, key, code: key, windowsVirtualKeyCode: { Escape: 27, ArrowLeft: 37, ArrowRight: 39, Tab: 9, Enter: 13 }[key] }); },
+    shot: async (file) => fs.writeFileSync(file, Buffer.from((await call("Page.captureScreenshot", { format: "png" })).result.data, "base64")),
+    close: () => browser.call("Target.disposeBrowserContext", { browserContextId }),
+    // What the tests ask the sky.
+    in3d: () => page.js(`document.querySelector(".app").dataset.sky === "3d" && !!document.querySelector(".space.ready canvas")`),
+    ready: async () => { await page.until(`window.galaxia && galaxia.get().ready`, "the 3D sky is drawn"); await page.rest(); },
+    rest: async () => { await pause(120); await page.until(`galaxia.flight.progress >= 1`, "the camera arrives"); },
+    place: () => page.js(`(() => { const p = galaxia.get().place; return [p.kind, p.id].filter(Boolean).join(":"); })()`),
+    camera: () => page.js(`galaxia.camera.position.toArray().concat(galaxia.camera.quaternion.toArray())`),
+    detail: () => page.js(`document.querySelector(".panel").hidden ? null : document.querySelector("#panel-title").textContent`),
+    spot: (key) => page.js(`(() => { const s = galaxia.screen(${JSON.stringify(key)}), b = document.querySelector(".space canvas").getBoundingClientRect(); return [b.x + s.x, b.y + s.y, s.r]; })()`),
+    during: async (what, ms) => { const a = await page.js(`probe.${what}`); await pause(ms); return (await page.js(`probe.${what}`)) - a; },
+  };
+  if (still) await call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
+  await call("Page.addScriptToEvaluateOnNewDocument", { source: `${hz ? `window.fakeHz = ${hz};` : ""}${before}\n${PROBE}` });
+  await page.size(...size);
+  await page.go();
+  return page;
+};
+const PREFER = `try { localStorage.setItem("vesapa-galaxy.sky", "3d"); } catch (_) {}`;
+
+/* ── Tests ──────────────────────────────────────────────────────────── */
+const tests = [], test = (name, run) => tests.push([name, run]);
+const same = (a, b, what) => { if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error(`${what}: ${JSON.stringify(a)}, and not ${JSON.stringify(b)}`); };
+const ok = (x, what) => { if (!x) throw new Error(what); };
+// React Three Fiber still uses a clock that three.js calls old: a warning of the library, once for each canvas.
+const clean = (page) => same(page.errors.filter((e) => !e.startsWith("THREE.Clock:")), [], "errors in the console");
+let gpu;
+
+test("1. the first time it opens in 2D, and nothing of the 3D is loaded", async () => {
+  send(sky(CREW));
+  for (const url of [DEMO, LIVE]) {
+    const page = await open(gpu, url);
+    same(await page.js(`document.querySelectorAll(".dims button").length`), 2, "the button 2D/3D");
+    same(await page.js(`[...document.querySelectorAll(".dims button")].map((b) => [b.textContent, b.getAttribute("aria-pressed")])`), [["2D", "true"], ["3D", "false"]], "it says 2D");
+    await pause(400);
+    ok(await page.js(`document.querySelectorAll(".world .planet").length`) > 3, "the flat map is there");
+    same(page.requests.filter((r) => /galaxy3d/.test(r)), [], "files of the 3D");
+    same(await page.js(`[probe.contexts.length, !!window.Galaxy3D]`), [0, false], "contexts and code of the 3D");
+    clean(page); await page.close();
+  }
+});
+
+test("2. it remembers the last sky, and changes without loading the page again", async () => {
+  for (const url of [`${DEMO}?debug`, `${LIVE}?debug`]) {
+    const page = await open(gpu, url);
+    await page.js(`window.sameWindow = true`);
+    await page.click('.dims [data-view="3d"]'); await page.ready();
+    ok(await page.js(`window.sameWindow`), "the page was loaded again");
+    await page.go(); await page.ready();
+    ok(await page.in3d(), "after opening it again it is in 3D");
+    same(await page.js(`document.querySelector('.dims [data-view="3d"]').getAttribute("aria-pressed")`), "true", "the button says 3D");
+    await page.click('.dims [data-view="2d"]'); await page.go(); await pause(300);
+    same([await page.js(`document.querySelector(".app").dataset.sky`), await page.js(`probe.contexts.length`)], ["2d", 0], "and back in 2D");
+    clean(page); await page.close();
+  }
+});
+
+test("2b. without a place to remember it, the map works in 2D and also changes", async () => {
+  const page = await open(gpu, `${DEMO}?debug`, { before: `Object.defineProperty(window, "localStorage", { get() { throw new Error("denied"); } });` });
+  same(await page.js(`document.querySelector(".app").dataset.sky`), "2d", "sky");
+  await page.click('.dims [data-view="3d"]'); await page.ready();
+  clean(page); await page.close();
+});
+
+test("3. without WebGL it stays in 2D and says so, and keeps what was chosen", async () => {
+  const none = await launch(["--disable-3d-apis"]), page = await open(none, DEMO, { before: PREFER });
+  await page.until(`!document.querySelector(".notice").hidden`, "a notice");
+  ok(/3D/.test(await page.js(`document.querySelector(".notice").textContent`)), "the notice talks about the 3D");
+  ok(await page.js(`document.querySelectorAll(".world .planet").length`) > 3, "the flat map is there");
+  same(await page.js(`[localStorage.getItem("vesapa-galaxy.sky"), document.querySelector('.dims [data-view="2d"]').getAttribute("aria-pressed")]`), ["3d", "true"], "the choice, and what is seen");
+  await page.click('.dims [data-view="2d"]');
+  ok(await page.js(`document.querySelector(".notice").hidden`), "choosing 2D takes the notice away");
+  await none.close();
+});
+
+test("3b. when the graphics card drops it, or its file is missing, the same", async () => {
+  const page = await open(gpu, `${DEMO}?debug`, { before: PREFER }); await page.ready();
+  await page.js(`probe.contexts.at(-1).getExtension("WEBGL_lose_context").loseContext()`);
+  await page.until(`!document.querySelector(".notice").hidden && document.querySelectorAll(".world .planet").length > 3`, "the flat map with a notice");
+  same(await page.js(`[localStorage.getItem("vesapa-galaxy.sky"), document.querySelectorAll(".space3d").length]`), ["3d", 0], "the choice, and what is left of the 3D");
+  await page.click('.dims [data-view="3d"]'); await page.ready();
+  ok(await page.js(`document.querySelector(".notice").hidden`), "it can be tried again");
+  await page.close();
+  const lone = await open(gpu, "about:blank");
+  await lone.call("Network.setBlockedURLs", { urls: ["*galaxy3d.js*"] }); await lone.go(LIVE);
+  await lone.click('.dims [data-view="3d"]');
+  await lone.until(`!document.querySelector(".notice").hidden && document.querySelectorAll(".world .planet").length > 3`, "the flat map with a notice");
+  await lone.close();
+});
+
+test("4. in a small window there is the list, and with a larger one the 3D comes back", async () => {
+  send(sky(CREW));
+  const page = await open(gpu, `${LIVE}?debug`, { before: PREFER }); await page.ready();
+  await page.size(600, 900);
+  ok(await page.js(`document.querySelectorAll(".list .row").length === 4 && !document.querySelector(".space3d canvas")?.checkVisibility()`), "the list, and only the list");
+  same(await page.during("draws", 700), 0, "drawings of the 3D behind the list");
+  await page.size(1600, 900);
+  await page.until(`document.querySelector(".space3d canvas")?.checkVisibility() && !document.querySelector(".list")`, "the 3D is back");
+  ok(await page.during("frames", 700) > 8, "and it moves");
+  same(await page.js(`probe.contexts.filter((c) => !c.isContextLost()).length`), 1, "the same canvas");
+  clean(page); await page.close();
+  const small = await open(gpu, LIVE, { before: PREFER, size: [600, 900] });
+  ok(await small.js(`!window.Galaxy3D && document.querySelectorAll(".list .row").length === 4`), "opened small, the 3D is not even loaded");
+  await small.close();
+});
+
+test("5. twelve projects, four without a planet: eight planets and a belt with four", async () => {
+  const page = await open(gpu, `${DEMO}?debug&proyectos=12&workers=0`, { before: PREFER }); await page.ready();
+  same(await page.js(`[...galaxia.get().plan.planets.map((p) => p.name)].sort()`), [...PLANETS].sort(), "planets");
+  same(await page.js(`[...document.querySelectorAll(".labels3d .planet")].filter((n) => n.style.opacity === "1").length`), 9, "names that can be read");
+  same(await page.js(`document.querySelector('.labels3d [data-more=""]').textContent`), "Cinturón de asteroides4 proyectos", "the belt");
+  await page.click('.labels3d [data-more=""]'); ok(await page.js(`!!document.querySelector(".list [data-map]")`), "the belt opens the list");
+  clean(page); await page.close();
+});
+
+test("6. eight workers in a project: five moons and +3 más, which opens its list; and back to the 3D", async () => {
+  const page = await open(gpu, `${DEMO}?debug&proyectos=3&workers=8&reparto=uno`, { before: PREFER }); await page.ready();
+  same(await page.js(`galaxia.get().plan.moons.length`), 5, "moons");
+  same(await page.js(`document.querySelector(".labels3d .p-more").textContent`), "+3 más", "the rest");
+  await page.click(".labels3d .p-more");
+  same(await page.js(`document.querySelectorAll(".list .row").length`), 8, "the list has all of them");
+  same(await page.during("draws", 400), 0, "drawings behind the list");
+  await page.click("[data-map]");
+  await page.until(`document.querySelector(".space3d canvas")?.checkVisibility()`, "back to the 3D");
+  clean(page); await page.close();
+});
+
+test("7. a worker asks for permission: a golden moon with its sign, and the camera does not move", async () => {
+  for (const at of ["overview", "planet:lumen-ui"]) {
+    send(sky(CREW));
+    const page = await open(gpu, `${LIVE}?debug`, { before: PREFER }); await page.ready();
+    if (at !== "overview") { await page.click('.filter [data-filter="lumen-ui"]'); await page.rest(); await pause(1500); }
+    const before = await page.camera(), planet = await page.js(`galaxia.pos("p:lumen-ui").toArray()`);
+    send(sky(CREW.map((w) => (w.slug === "dark-theme" ? { ...w, state: "needs", ask: "permission", message: "Quiere borrar una carpeta" } : w))));
+    await page.until(`document.querySelector('.labels3d .worker[data-open="dark-theme"]')?.style.opacity === "1"`, "its label shows");
+    await pause(1500);
+    same([await page.camera(), await page.js(`galaxia.pos("p:lumen-ui").toArray()`), await page.place()], [before, planet, at], "camera and planet");
+    same(await page.js(`(() => { const n = document.querySelector('.labels3d .worker[data-open="dark-theme"]'); return [n.classList.contains("st-needs"), n.querySelector(".l-state").textContent.includes("pide permiso"), n.querySelector(".l-reason").textContent]; })()`), [true, true, "Quiere borrar una carpeta"], "its label");
+    // What is really painted: the sign is dark over gold, in the middle of its moon.
+    const seen = await page.js(`(() => { let hit = null; galaxia.scene.traverse((o) => { const u = o.material?.uniforms; if (u?.uSign?.value === 1 && u.uShow.value > 0.95) hit = "#" + u.uColor.value.getHexString("srgb-linear"); }); return hit; })()`);
+    same(seen, "#f6c177", "the color of the moon with the sign !");
+    same(await page.js(`document.querySelector(".app").classList.contains("alert")`), true, "the rest steps back");
+    clean(page); await page.close();
+  }
+});
+
+test("8. the worker being looked at is closed: its detail closes and the camera goes to its planet", async () => {
+  send(sky(CREW));
+  const page = await open(gpu, `${LIVE}?debug`, { before: PREFER }); await page.ready();
+  await page.click('.totals [data-jump="working"]'); await page.rest();
+  const first = await page.detail(); ok(first && (await page.place()) === `moon:${first}`, "a total of the header leads to a worker");
+  send(sky(CREW.filter((w) => w.slug !== first && w.parent !== first))); await pause(200);
+  const project = CREW.find((w) => w.slug === first).project;
+  same([await page.place(), await page.detail()], [`planet:${project}`, null], "place and detail");
+  await page.rest();
+  await page.click(".totals [data-jump]"); await pause(200);
+  send(sky([], { projects: ["moss"] })); await pause(200);
+  same([await page.place(), await page.detail()], ["overview", null], "when the project is gone too");
+  await page.rest(); clean(page); await page.close();
+});
+
+const SHIPS = `(() => { const out = []; galaxia.scene.traverse((o) => { if (o.userData.ship && o.visible) out.push([o.userData.ship, ...o.getWorldPosition(o.position.clone()).toArray().map((n) => +n.toFixed(3))]); }); return out; })()`;
+test("9. nobody does anything new: no ship flies", async () => {
+  send(sky([...CREW, { slug: "csv-import", project: "paper-trail", state: "review" }]));
+  const page = await open(gpu, `${LIVE}?debug`, { before: PREFER }); await page.ready();
+  const first = await page.js(SHIPS); await pause(3000);
+  same(first.map(([kind]) => kind), ["docked"], "ships: only the one that waits for a report to be reviewed");
+  same(await page.js(SHIPS), first, "and it does not move");
+  clean(page); await page.close();
+});
+
+test("10. on a screen of 200 Hz: about 30 frames per second at rest, and 60 on a trip", async () => {
+  send(sky(CREW));
+  const page = await open(gpu, `${LIVE}?debug`, { before: PREFER, hz: 200 }); await page.ready(); await pause(2200);
+  const hz = (await page.during("ticks", 2000)) / 2, calm = (await page.during("frames", 3000)) / 3;
+  await page.click('.filter [data-filter="lumen-ui"]'); await pause(150);
+  const trip = await page.during("frames", 1200) / 1.2, detail = `screen ${hz.toFixed(0)}, at rest ${calm.toFixed(0)}, on a trip ${trip.toFixed(0)}`;
+  ok(hz > 170, detail); ok(calm > 24 && calm < 36, detail); ok(trip > 48 && trip < 72, detail);
+  clean(page); await page.close();
+  return detail;
+});
+
+test("11. in 2D, in the designs or in a hidden window, the 3D draws nothing", async () => {
+  send(sky(CREW, { designs: [{ id: "login-nuevo", project: "lumen-ui", brief: "Uno", artboards: [{ file: "a.html", title: "Una", width: 800, height: 600, version: 1 }], requests: [] }] }));
+  const page = await open(gpu, `${LIVE}?debug`, { before: PREFER }); await page.ready();
+  ok(await page.during("frames", 500) > 5, "it draws while it is seen");
+  same(await page.during("flat", 700), 0, "and the flat map does not");
+  await page.js(`probe.from = [probe.ticks, probe.calls]`); await pause(700);
+  same(await page.js(`Math.round((probe.calls - probe.from[1]) / (probe.ticks - probe.from[0]))`), 1, "loops that go on while the 3D is seen");
+  await page.click(".to-designer"); await pause(100);
+  same(await page.during("draws", 800), 0, "drawings under the designs");
+  await page.key("ArrowRight"); same(await page.place(), "overview", "nor do the arrows travel there");
+  await page.key("Escape"); ok(await page.during("frames", 600) > 5, "it goes on after the designs");
+  await page.js(`Object.defineProperty(document, "hidden", { configurable: true, get: () => true }); document.dispatchEvent(new Event("visibilitychange"));`); await pause(100);
+  same(await page.during("draws", 800), 0, "drawings in a hidden window");
+  await page.js(`delete document.hidden; document.dispatchEvent(new Event("visibilitychange"));`); ok(await page.during("frames", 600) > 5, "it goes on when it is seen again");
+  await page.click('.dims [data-view="2d"]'); await pause(100);
+  same([await page.during("draws", 800), await page.js("probe.alive()"), await page.js(`document.querySelectorAll("canvas").length === document.querySelectorAll(".world canvas, .flights").length`)], [0, 0, true], "drawings, contexts and canvases in 2D");
+  ok(await page.during("flat", 1500) > 0, "and the flat map moves again");
+  clean(page); await page.close();
+});
+
+test("going from one sky to the other many times leaves nothing behind", async () => {
+  send(sky(CREW));
+  const page = await open(gpu, `${LIVE}?debug`); let most = 0;
+  for (let i = 0; i < 24; i++) { await page.click('.dims [data-view="3d"]'); if (i % 3) await page.until(`document.querySelector(".space.ready")`, "drawn"); else await pause(30); most = Math.max(most, await page.js("probe.alive()")); await page.click('.dims [data-view="2d"]'); }
+  await pause(300);
+  same([most <= 1, await page.js("probe.alive()"), await page.js(`document.querySelectorAll(".space3d").length`)], [true, 0, 0], `contexts at once (${most}), contexts and boxes at the end`);
+  ok(await page.js(`probe.contexts.length`) > 20, "it really opened them");
+  clean(page); await page.close();
+});
+
+test("a planet, a moon and a project of the header lead there; Escape and the arrows", async () => {
+  send(sky(CREW));
+  const page = await open(gpu, `${LIVE}?debug`, { before: PREFER }); await page.ready();
+  const [x, y, r] = await page.spot("p:lumen-ui"); await page.tap(x, y - r * 0.5); same(await page.place(), "planet:lumen-ui", "click on a planet"); await page.rest();
+  same(await page.js(`document.querySelector('.filter [aria-pressed="true"]').textContent`), "lumen-ui", "the header follows");
+  await page.click(".where-back"); same(await page.place(), "overview", "the button Volver"); await page.rest();
+  await page.click('.filter [data-filter="atlas-api"]'); same(await page.place(), "planet:atlas-api", "a project of the header"); await page.rest(); await pause(400);
+  const moon = await page.spot("w:login-flow"); await page.mouse("mouseMoved", moon[0], moon[1], { button: "none" }); await pause(700);
+  const now = await page.spot("w:login-flow"); await page.tap(now[0], now[1]);
+  same([await page.place(), await page.detail()], ["moon:login-flow", "login-flow"], "click on a moon"); await page.rest();
+  ok(await page.js(`!!document.querySelector(".panel [data-open-terminal]")`), "with the button of the terminal");
+  await page.click(".help"); await page.key("Escape"); same([await page.js(`document.querySelector(".legend").hidden`), await page.place()], [true, "moon:login-flow"], "Escape closes the help first");
+  await page.key("Escape"); same([await page.place(), await page.detail()], ["planet:atlas-api", null], "then goes to the planet");
+  await page.key("Escape"); await page.key("Escape"); same(await page.place(), "overview", "and to the whole map");
+  await page.key("ArrowRight"); same(await page.place(), "planet:atlas-api", "right"); await page.key("ArrowLeft"); same(await page.place(), "planet:field-notes", "left");
+  await page.js(`document.querySelector(".filter-select").style.display = "block"; document.querySelector(".filter-select select").focus()`); await page.key("ArrowRight");
+  ok(!/atlas-api/.test(await page.place()) || await page.js(`document.querySelector("select").value === "atlas-api"`), "with the focus on a field the arrows are for the field");
+  await page.click('.filter [data-filter=""]'); same(await page.place(), "overview", "Todos"); await page.rest();
+  await page.click('.totals [data-jump="working"]'); const one = await page.detail(); await page.rest(); await page.click('.totals [data-jump="working"]'); const two = await page.detail();
+  ok(one && two && one !== two, "a total goes to the next worker each time");
+  await page.click(".panel [data-close]"); ok((await page.place()).startsWith("planet:") && (await page.detail()) === null, "closing the detail goes up to the planet");
+  clean(page); await page.close();
+});
+
+test("a new state that only changes texts or steps changes them in place", async () => {
+  send(sky(CREW));
+  const page = await open(gpu, `${LIVE}?debug`, { before: PREFER }); await page.ready();
+  await page.click('.filter [data-filter="lumen-ui"]'); await page.rest(); await pause(1500);
+  await page.js(`window.was = { label: document.querySelector('.labels3d [data-open="dark-theme"]'), count: 0, plan: JSON.stringify(galaxia.get().plan.planets) }; galaxia.scene.traverse(() => was.count++)`);
+  const camera = await page.camera();
+  send(sky(CREW.map((w) => (w.slug === "dark-theme" ? { ...w, steps: [5, 5], message: "Otra cosa" } : w))));
+  await page.until(`document.querySelector('.labels3d [data-open="dark-theme"] .num').textContent === "5/5"`, "the new step"); await pause(500);
+  same(await page.js(`(() => { let n = 0; galaxia.scene.traverse(() => n++); return [n === was.count, was.label === document.querySelector('.labels3d [data-open="dark-theme"]'), was.plan === JSON.stringify(galaxia.get().plan.planets)]; })()`), [true, true, true], "scene, label and places");
+  same(await page.camera(), camera, "camera");
+  clean(page); await page.close();
+});
+
+test("names with signs of HTML read as they were written, and insert nothing", async () => {
+  send(sky([{ slug: "<b>hola</b>", alias: "a & b", project: "x <i>y</i> & z", state: "needs", ask: "question", message: '"><img src=x onerror=alert(1)> &amp;' }, { slug: "other", project: "x <i>y</i> & z" }], { projects: ["x <i>y</i> & z"], centrals: [{ state: "<u>raro</u>", order: { text: "1 < 2 && 3 > 2", at: iso(1) } }] }));
+  const page = await open(gpu, `${LIVE}?debug`, { before: PREFER }); await page.ready();
+  await page.click(".filter button:nth-child(2)"); await page.rest(); await page.until(`document.querySelector(".labels3d .worker")?.style.opacity === "1"`, "its label");
+  same(await page.js(`[".worker .slug", ".worker .alias", ".worker .l-reason", ".planet .p-name", ".c-state", ".c-order"].map((q) => document.querySelector(".labels3d " + q).textContent)`),
+    ["<b>hola</b>", "a & b", '"><img src=x onerror=alert(1)> &amp;', "x <i>y</i> & z", "<u>raro</u>", "“1 < 2 && 3 > 2”"], "texts of the sky");
+  same(await page.js(`document.querySelector(".where").textContent`), " VolverGalaxiax <i>y</i> & z Saturno", "where you are");
+  same(await page.js(`document.querySelectorAll(".space3d :is(b, u, img)").length`), 0, "tags that came from a name");
+  clean(page); await page.close();
+});
+
+test("Central closed, a sky without projects, and a worker without a project", async () => {
+  send({ centrals: [], projects: [], workers: [], closed: [] });
+  const page = await open(gpu, `${LIVE}?debug`, { before: PREFER }); await page.ready();
+  same(await page.js(`[document.querySelector(".labels3d .c-state").textContent, galaxia.get().plan.planets.length, !!document.querySelector(".travel")]`), ["no está abierta", 0, false], "only the star");
+  send(sky([{ slug: "loose", project: "" }], { projects: [] })); await page.until(`document.querySelector(".totals .st-working b")?.textContent === "1"`, "it counts in the totals");
+  await page.click(".totals .st-working"); same([await page.detail(), await page.place()], ["loose", "overview"], "its detail opens");
+  await page.key("Escape"); same(await page.detail(), null, "and closes");
+  clean(page); await page.close();
+});
+
+test("a worker behind +3 más opens its detail at its planet", async () => {
+  send(sky(Array.from({ length: 8 }, (_, i) => ({ slug: `w${i}`, project: "atlas-api", state: i > 6 ? "stopped" : "working" }))));
+  const page = await open(gpu, `${LIVE}?debug`, { before: PREFER }); await page.ready();
+  await page.click(".totals .st-stopped"); same([await page.place(), await page.detail()], ["planet:atlas-api", "w7"], "place and detail");
+  await page.key("Escape"); same([await page.place(), await page.detail()], ["planet:atlas-api", null], "Escape closes the detail");
+  await page.key("Escape"); same(await page.place(), "overview", "and then goes up");
+  clean(page); await page.close();
+});
+
+test("the mark of a design under its planet opens the designs", async () => {
+  const page = await open(gpu, `${DEMO}?debug&proyectos=3&workers=2&disenos=2`, { before: PREFER }); await page.ready();
+  await page.click('.labels3d [data-design="login-nuevo"]');
+  ok(await page.js(`!document.querySelector(".dv").hidden`), "the view of the designs"); same(await page.place(), "overview", "and the camera stays");
+  clean(page); await page.close();
+});
+
+test("with less motion nothing is animated, and each state shows in its place", async () => {
+  send(sky(CREW));
+  const page = await open(gpu, `${LIVE}?debug`, { before: PREFER, still: true }); await page.ready(); await pause(1500);
+  same(await page.during("draws", 900), 0, "drawings while nothing changes");
+  await page.click('.filter [data-filter="lumen-ui"]'); await pause(250); const camera = await page.camera(); await pause(500); same(await page.camera(), camera, "it arrives without flying");
+  send(sky(CREW.map((w) => (w.slug === "dark-theme" ? { ...w, state: "needs", ask: "permission" } : w))));
+  await page.until(`document.querySelector('.labels3d .st-needs[data-open="dark-theme"]')?.style.opacity === "1"`, "the new state"); await pause(1200);
+  same(await page.during("draws", 900), 0, "drawings after it");
+  clean(page); await page.close();
+});
+
+test("the button fits in the header, also in the compact map and in a narrow window", async () => {
+  for (const [w, h] of [[1231, 680], [840, 1371], [696, 1240], [1600, 900], [1920, 1000]]) for (const before of ["", PREFER]) for (const q of ["proyectos=8&workers=8&reparto=todos&alerta=1", "proyectos=12&workers=0", "proyectos=12&workers=20&reparto=todos"]) {
+    const page = await open(gpu, `${DEMO}?debug&${q}`, { size: [w, h], before }); if (before) await page.ready();
+    const [bar, room, rows, bare, wide, edge] = await page.js(`(() => {
+      const b = document.querySelector(".bar"), d = document.querySelector(".dims"), r = [...document.querySelectorAll(".dims, .help")].map((n) => n.getBoundingClientRect().right), now = [b.scrollWidth, b.clientWidth, b.offsetHeight];
+      d.style.display = "none"; const bare = [b.offsetHeight, b.scrollWidth]; d.style.display = ""; return [...now, ...bare, Math.max(...r)];
+    })()`), where = `${w}x${h} ${before ? "3D" : "2D"} ${q}`;
+    ok(bar <= Math.max(room, wide) && edge <= w, `${where}: ${bar} of ${room} (${wide} without it), up to ${edge}`);
+    if (before) ok(rows < 90, `${where}: ${rows} high`); else same(rows, bare, `${where}: height with the button, and without it`);
+    await page.close();
+  }
+});
+
+test("however many need the user, no text of the sky is over another", async () => {
+  for (const q of ["proyectos=12&workers=40&lider=1&verificador=1&pasos=1&alerta=1", "proyectos=8&workers=20&reparto=todos&disenos=4&alerta=1", "escenario=necesitan", "proyectos=3&workers=12&alerta=1"]) for (const size of [[1600, 900], [2560, 1330], [840, 1371]]) {
+    const page = await open(gpu, `${DEMO}?debug&${q}`, { before: PREFER, size }); await page.ready(); await pause(1500);
+    const over = await page.js(`(() => {
+      const all = [...document.querySelectorAll(".labels3d .label")].filter((n) => n.style.opacity === "1").map((n) => ({ name: n.textContent.slice(0, 24), b: n.getBoundingClientRect() })), out = [];
+      all.forEach((a, i) => all.slice(i + 1).forEach((c) => { const w = Math.min(a.b.right, c.b.right) - Math.max(a.b.left, c.b.left), h = Math.min(a.b.bottom, c.b.bottom) - Math.max(a.b.top, c.b.top); if (w > 6 && h > 6) out.push(a.name + " x " + c.name + " " + w.toFixed(0) + "," + h.toFixed(0)); }));
+      return [out, all.length];
+    })()`);
+    same(over[0], [], `${q} ${size.join("x")}`); ok(over[1] > 5, "there are texts");
+    clean(page); await page.close();
+  }
+});
+
+test("nobody stands between the camera and the worker being looked at", async () => {
+  send(sky([{ slug: "boss", project: "atlas-api", role: "sub-orchestrator" }, ...Array.from({ length: 4 }, (_, i) => ({ slug: `kid${i}`, project: "atlas-api", parent: "boss", state: i ? "working" : "needs", ask: "question" }))]));
+  const page = await open(gpu, `${LIVE}?debug`, { before: PREFER }); await page.ready();
+  await page.click(".totals .st-needs"); await page.rest(); await pause(2500);
+  // The other moon is taken right in front of it, as close as its orbit may bring it.
+  await page.js(`(() => { const b = galaxia.body("w:kid1"), g = galaxia.body("w:kid0"); window.hold = () => { b.off.add(g.pos.clone().lerp(galaxia.camera.position, 0.45).sub(b.pos)); requestAnimationFrame(hold); }; hold(); })()`); await pause(1500);
+  const [, , r] = await page.spot("w:kid1"); ok(r > 40, "it would cover it");
+  same(await page.js(`galaxia.fade("w:kid1") < 0.05 && galaxia.fade("w:kid0") > 0.95`), true, "it lets see through it");
+  clean(page); await page.close();
+});
+
+/* ── Run ────────────────────────────────────────────────────────────── */
+let bad = 0;
+const watch = setTimeout(async () => { console.error("timeout"); await Promise.all(opened.map((b) => b.close())); process.exit(1); }, 600000);
+gpu = await launch();
+if (shots) {
+  // The pictures of a review: node web/map/check3d.mjs --shots=/tmp/shots
+  fs.mkdirSync(shots, { recursive: true });
+  for (const [name, query, go] of [
+    ["1-vista-general", ""], ["2-alguien-te-necesita", "&escenario=necesitan"], ["3-doce-proyectos", "&proyectos=12&workers=6&pasos=1"], ["4-lider-y-verificador", "", '.filter [data-filter="vesapa-galaxy"]'],
+  ]) {
+    const page = await open(gpu, `${DEMO}?debug${query}`, { before: PREFER, size: [2560, 1330] }); await page.ready(); await pause(2500);
+    if (go) { await page.click(go); await page.rest(); await pause(2000); }
+    await page.shot(path.join(shots, `${name}.png`)); console.log(name, page.errors.join(" | ") || "without errors"); await page.close();
+  }
+} else for (const [name, run] of tests) {
+  if (!name.includes(only)) continue;
+  asked = [];
+  try { const more = await run(); console.log(`ok   ${name}${more ? `  (${more})` : ""}`); } catch (e) { bad++; console.log(`BAD  ${name}\n       ${e.message.split("\n")[0].slice(0, 400)}`); }
+}
+clearTimeout(watch);
+await Promise.all(opened.map((b) => b.close())); server.closeAllConnections(); server.close();
+if (!shots) console.log(bad ? `${bad} with problems` : "All good");
+process.exit(bad ? 1 : 0);
