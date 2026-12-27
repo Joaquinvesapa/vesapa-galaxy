@@ -78,6 +78,7 @@ cause: running it again until it passes hides a real race.
 
 - Keep 4 test threads (`RUST_TEST_THREADS=4`). With 12, the suite was a quarter faster and the CPU went from 80 to 95 degrees.
 - For something long, limit it: `CARGO_BUILD_JOBS=4 nice -n 15 cargo test ...`.
+- One headless browser at a time, closed when the check ends. Five at once, each drawing without pause, took a computer to 99 degrees.
 - Do not run two suites at the same time, or one while another agent runs its own, if it can wait.
 - Before you make something faster, measure: `cargo test` prints the time of each file. Report the time **and** the CPU time
   (`time cargo test ...`, user + sys). More threads improve only the first.
