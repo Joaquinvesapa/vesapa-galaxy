@@ -263,6 +263,7 @@ button.label:hover .slug, .label.selected .slug { text-decoration: underline; te
 .unready { opacity: 0; }
 .labels3d { overflow: hidden; pointer-events: none; z-index: 1; }
 .labels3d .label { left: 0; top: 0; align-items: flex-start; opacity: 0; transition: opacity .3s; will-change: transform; }
+.labels3d .label::before { content: ""; position: absolute; z-index: -1; inset: 0 -6px; border-radius: 6px; background: var(--base); box-shadow: 0 0 6px 3px var(--base); opacity: 0; transition: opacity .15s; } .labels3d .crossed::before { opacity: .93; } /* a body passes under the text */
 .labels3d :is(button.label, .label button) { pointer-events: auto; } .labels3d .label[inert], .labels3d .label[inert] button { pointer-events: none; }
 .labels3d .label[data-side="l"] { align-items: flex-end; text-align: right; } .labels3d .label:is([data-side="b"], .planet, .central) { align-items: center; text-align: center; }
 .labels3d .label:is(:hover, .paired, .selected) .slug { text-decoration: underline; text-decoration-color: var(--rose); text-underline-offset: 4px; text-decoration-thickness: 2px; }

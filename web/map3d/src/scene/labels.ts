@@ -91,6 +91,16 @@ const spots = (l: Label, camera: PerspectiveCamera, w: number, h: number): Spot[
   ];
 };
 
+/** Another body is under this text: it gets a background of its own until the body has passed. */
+const crossed = (l: Label, x: number, y: number) => {
+  for (const b of allBodies()) {
+    const s = seen.get(b.key)!;
+    if (b.key === l.id || b.kind === "belt" || s.z <= 0.1 || (live.fade.get(b.key) ?? 1) < 0.3) continue;
+    if (Math.hypot(s.x - Math.min(Math.max(s.x, x), x + l.w), s.y - Math.min(Math.max(s.y, y), y + l.h)) < s.r) return true;
+  }
+  return false;
+};
+
 /** Hidden labels keep following their body until they have faded out. */
 const fading = new WeakMap<HTMLElement, number>();
 const gone = (l: Label) => {
@@ -142,8 +152,9 @@ export const placeLabels = (camera: PerspectiveCamera, w: number, h: number, dt:
         const x = l.kind === "worker" ? inside(s.x + p.x, l, w) : s.x + p.x, y = s.y + p.y, box = { x, y, r: x + l.w, b: y + l.h };
         const hit = taken.reduce((sum, t, j) => sum + overlap(box, t, j < ui ? 10 : 5), 0) / area;
         const over = discs.reduce((sum, d) => sum + (d.id === l.id && l.kind !== "worker" ? 0 : overlap(box, d.box)), 0) / area;
+        const on = l.kind === "worker" && discs.some((d) => d.id !== l.id && overlap(box, d.box) > 0.004 * area); // it would hide who is there
         const out = 1 - Math.max(0, Math.min(box.r, w - 6) - Math.max(box.x, 6)) * Math.max(0, Math.min(box.b, h - 4) - Math.max(box.y, 4)) / area;
-        const k = hit * 9 + out * 12 + over * (l.kind === "band" ? 9 : 1.6) + (l.kind === "planet" && over > 0.004 ? (rank < 6 ? 2 : 0.5) : 0) + i * (l.kind === "planet" ? 0.12 : 0.05) - (l.shown && i === l.side ? 0.2 : 0);
+        const k = hit * 9 + out * 12 + over * (l.kind === "band" ? 9 : 1.6) + (l.kind === "planet" && over > 0.004 ? (rank < 6 ? 2 : 0.5) : 0) + (on ? 0.3 : 0) + i * (l.kind === "planet" ? 0.12 : 0.05) - (l.shown && i === l.side ? 0.2 : 0);
         if (k < cost) { cost = k; best = i; bestBox = box; }
       });
       // Two texts on top of each other cannot be read: whoever comes later steps out. Its moon still shines, with its sign.
@@ -178,5 +189,6 @@ export const placeLabels = (camera: PerspectiveCamera, w: number, h: number, dt:
     if (l.kind === "worker" && get().place.kind !== "overview") y = Math.min(Math.max(y, 6), Math.max(6, h - l.h - 6));
     l.el.style.transform = `translate3d(${x.toFixed(1)}px, ${y.toFixed(1)}px, 0)`;
     l.el.classList.toggle("paired", live.hover === l.id);
+    if (l.kind !== "band") l.el.classList.toggle("crossed", crossed(l, x, y));
   });
 };

@@ -381,6 +381,46 @@ test("12. a trip from one planet to another takes 1.65 s at most, and with a det
   return `${detail} s`;
 });
 
+test("20. a moon that passes under the text of another one leaves it readable", async () => {
+  const page = await open(gpu, `${DEMO}?debug&proyectos=3&workers=2&reparto=uno&estados=working,needs`, { before: PREFER, size: [2560, 1330] }); await page.ready();
+  await page.click('.filter [data-filter="vesapa-galaxy"]'); await page.rest(); await page.calm();
+  await page.until(`document.querySelector('.labels3d [data-open="aviso-al-padre"]').style.opacity === "1"`, "its text");
+  await page.js(`galaxia.live.hover = "nobody"`); await page.steady(`galaxia.pos("w:cierre-lideres").toArray()`, "the sky, stopped as under the pointer"); // so that only what the test moves is moving
+  // The letters are taken away, and the other texts with them, so that what is seen in their place is only what they are read against.
+  await page.js(`(() => {
+    const label = document.querySelector('.labels3d [data-open="aviso-al-padre"]'), lines = [".slug", ".l-state"].map((q) => label.querySelector(q)), inks = lines.map((n) => getComputedStyle(n).color.match(/[\\d.]+/g).slice(0, 3).map(Number));
+    document.head.append(Object.assign(document.createElement("style"), { textContent: '[data-open="aviso-al-padre"] * { color: transparent !important; text-shadow: none !important; } [data-open="aviso-al-padre"] .mark-box { opacity: 0; } .labels3d .label:not([data-open="aviso-al-padre"]) { visibility: hidden; }' }));
+    const light = (c) => { const [r, g, b] = c.map((v) => { v /= 255; return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; }); return 0.2126 * r + 0.7152 * g + 0.0722 * b; };
+    window.boxes = () => lines.map((n) => { const b = n.getBoundingClientRect(); return [b.x, b.y, b.width, b.height]; });
+    window.under = () => { const s = galaxia.screen("w:cierre-lideres"), b = document.querySelector(".space canvas").getBoundingClientRect(), t = label.getBoundingClientRect(), x = b.x + s.x, y = b.y + s.y; return Math.hypot(x - Math.max(t.left, Math.min(x, t.right)), y - Math.max(t.top, Math.min(y, t.bottom))) < s.r - 6; };
+    window.contrast = async (png, at) => { // the worst of both lines, without counting the odd star behind
+      const i = new Image(); i.src = "data:image/png;base64," + png; await i.decode(); const c = document.createElement("canvas"); c.width = i.width; c.height = i.height; const g = c.getContext("2d", { willReadFrequently: true }); g.drawImage(i, 0, 0);
+      return Math.min(...at.map((b, n) => { const d = g.getImageData(...b.map(Math.round)).data, all = []; for (let k = 0; k < d.length; k += 4) all.push(light([d[k], d[k + 1], d[k + 2]])); return (light(inks[n]) + 0.05) / (all.sort((x, y) => x - y)[Math.floor(all.length * 0.98)] + 0.05); }));
+    };
+    // Holds the other moon at a place of the window, with that radius. It does not glide back meanwhile.
+    window.hold = (place, size) => {
+      const b = galaxia.body("w:cierre-lideres"), s = galaxia.screen(b.key), box = document.querySelector(".space canvas").getBoundingClientRect(), [x, y] = place(), p = b.pos.clone().project(galaxia.camera);
+      b.off.multiplyScalar = () => b.off; p.x = (x - box.x) / box.width * 2 - 1; p.y = 1 - (y - box.y) / box.height * 2; p.unproject(galaxia.camera).sub(b.pos); b.off.add(p); b.pos.add(p); if (size) { b.r *= size / s.r; s.r = size; }
+      window.touched ||= under(); window.held = requestAnimationFrame(() => hold(place, size));
+    };
+    // Under the end of the text that is far from its own moon, and only a little.
+    window.tip = () => { const t = label.getBoundingClientRect(), own = galaxia.screen("w:aviso-al-padre").x, r = galaxia.screen("w:cierre-lideres").r - 20; return [t.left > own ? t.right + r : t.left - r, (t.top + t.bottom) / 2]; };
+  })()`);
+  const read = async () => { const [at, under] = await page.js("[boxes(), under()]"), png = (await page.call("Page.captureScreenshot", { format: "png" })).result.data; return { under, contrast: await page.js(`contrast(${JSON.stringify(png)}, ${JSON.stringify(at)})`) }; };
+  await page.steady("boxes()[0].map(Math.round)", "the text"); const free = await read(); ok(!free.under && free.contrast > 4, `the test itself: ${JSON.stringify(free)}`);
+  // One that stays under an end of the text: the text goes to another side, so both are seen.
+  await page.js("(() => { const at = tip(); hold(() => at); })()"); await page.until("touched", "it passes under the text"); await page.until("!under()", "the text goes to another side");
+  const aside = await page.steady("boxes()[0].map(Math.round)", "the text") && await read();
+  // One so large, all around its own moon, that no side is free: who needs the user keeps its text there.
+  const [x, y] = await page.spot("w:aviso-al-padre");
+  await page.js(`cancelAnimationFrame(held); hold(() => [${x}, ${y}], 420)`); await page.until("under()", "it is under the text"); await page.steady("boxes()[0].map(Math.round)", "the text"); await page.turns(20);
+  const over = await read(), detail = `contrast ${free.contrast.toFixed(1)} on the empty sky, ${aside.contrast.toFixed(1)} beside a moon and ${over.contrast.toFixed(1)} over one`;
+  same([aside.under, over.under], [false, true], "whether it is under the text");
+  ok(Math.min(aside.contrast, over.contrast) > free.contrast * 0.85, detail);
+  clean(page); await page.close();
+  return detail;
+});
+
 test("going from one sky to the other many times leaves nothing behind", async () => {
   send(sky(CREW));
   const page = await open(gpu, `${LIVE}?debug`); let most = 0;
