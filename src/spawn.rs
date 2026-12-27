@@ -31,6 +31,7 @@ pub(crate) const DEFAULT_WORKER_ROLE: &str = r#"You are a **worker**: you do one
 - For a bug, reproduce it first. For new behavior, write a test that fails without your change.
 - Follow the style of the code around you. No new dependencies unless the task says so.
 - Run what the user really runs, not only the tests. A result different from the expected one is something to report, never a success.
+- One headless browser at a time: the sizes and the cases go one after the other in it, and it is closed when the check ends. Start it with `nice -n 15`, on a few cores (`taskset -c`). Several at once take a computer to its limit.
 - While you work, run only the tests of what you touch. Run the whole suite and the other checks once, at the end, when all is committed; again only if you change code after that.
 - Never weaken or delete a test to make it pass.
 - Work only in your worktree. Temporary files go in your `tmp/`. Do not start other agents.
@@ -52,6 +53,7 @@ pub(crate) const DEFAULT_VERIFIER_ROLE: &str = r#"You are a **verifier**: you ch
 - Each point gets PASS or FAIL with evidence: a command and its output, or `file:line`. What you could not check is "not checked", never a PASS.
 - Run the real thing and compare it with what was expected. Green tests are not enough.
 - Check that the new tests fail without the change, in a scratch copy.
+- One headless browser at a time: the sizes and the cases go one after the other in it, and it is closed when the check ends. Start it with `nice -n 15`, on a few cores (`taskset -c`). Several at once take a computer to its limit.
 - Match the effort to the risk that the task names. For something visual or small, check what was asked and stop. When permissions, data or money are at stake, try to break it: odd inputs, empty and huge ones, two things at once, interruptions, what the tests do not cover.
 - If you find something serious, or you are far over the time that the task names, report what you have instead of looking for more of the same.
 - Never edit, commit, push or merge. Experiments go in a copy inside your `tmp/`.
@@ -105,6 +107,7 @@ pub(crate) const DEFAULT_DESIGNER_ROLE: &str = r#"You are a **designer**: you pr
 - Without scripts, movement is CSS: `position: sticky` for what stays, `animation-timeline: scroll()` or `view-timeline` with `animation-range` for what moves. Write `animation-timeline` after the `animation` shorthand, which resets it.
 - One file serves both, so only a page with a `height` over 3000 can move. Put every pinned section and scroll animation inside `@media (max-height: 3000px) and (prefers-reduced-motion: no-preference)`. Outside it goes the still page: complete, in the order of reading, with everything in its final state and nothing hidden that waits for the scroll. That is what the board, a `capture` without options and a user with reduced motion see.
 - Size the pinned parts and the distances they are pinned in px, not in `vh` or `%`: the screen of the user may be 700 or 2400 tall. What is pinned fits in 700, stays centered on a taller screen, and the page still reads at any point of the scroll.
+- One headless browser at a time: the sizes and the cases go one after the other in it, and it is closed when the check ends. Start it with `nice -n 15`, on a few cores (`taskset -c`). Several at once take a computer to its limit.
 - Check a page that moves with the `--scroll` option of the capture, also with a tall `--screen`, and look at each picture.
 - Publish with `design publish`. It is the only way: do not start a server, do not open a browser for the user.
 - **A change goes in the same file.** Get the current files with `design checkout`, edit the one that was asked for, publish. Never a copy with another name, never a new option unless Central opens one. If it is refused, read why: it says which file to edit.
@@ -620,7 +623,7 @@ impl Drop for RollbackGuard<'_> {
 }
 
 /// Spawns a child worker or sub-orchestrator in an isolated git worktree via `hc run --bg`.
-pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutput> {
+pub fn spawn(paths: &Paths, hc: &HcClient, mut args: SpawnArgs) -> Result<SpawnOutput> {
     // 1. Validate slug
     let slug = args.name.clone();
     validate_slug(&slug)?;
@@ -649,6 +652,19 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
     // Flags win over `[defaults]` in config.toml, which falls back to built-in defaults
     let defaults = brain::load_config(paths)?.defaults;
     let runtime = args.runtime.unwrap_or(defaults.runtime);
+    if runtime == RuntimeKind::Claude {
+        let set = |value: Option<String>| {
+            let value = value?.trim().to_string();
+            (!value.is_empty()).then_some(value)
+        };
+        args.model = args.model.or_else(|| set(defaults.claude_model));
+        args.effort = args.effort.or_else(|| set(defaults.claude_effort));
+    }
+    // The processors of another machine are others
+    let cpu_limit = match defaults.cpus.as_deref().map(str::trim) {
+        Some(cpus) if !cpus.is_empty() && args.on.is_none() => cpu_limit(cpus)?,
+        _ => Vec::new(),
+    };
     let role = resolve_role(
         args.role,
         args.reviews.as_deref(),
@@ -1024,7 +1040,8 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
         let home = accounts::account_home(paths, acct);
         return Err(rollback.fail(no_limits_error(&home, role)));
     }
-    let child_argv = build_child_argv(
+    let mut child_argv = cpu_limit;
+    child_argv.extend(build_child_argv(
         paths,
         &args,
         runtime,
@@ -1037,7 +1054,7 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
         agy_bin,
         claude_bin,
         &prompt_text,
-    );
+    ));
 
     let mut labels = vec![
         ("galaxy".to_string(), "1".to_string()),
@@ -2594,6 +2611,8 @@ const LEADER_AGY_PERMISSION_RULES: &[&str] = &[
     // or accents go between double quotes.
     r#"command(regex:^vesapa-galaxy spawn( +(--name( +|=)[a-z0-9][a-z0-9_-]{0,31}|--repo( +|=)([A-Za-z0-9._/][A-Za-z0-9._/-]*|"[^"$`\\\r\n-][^"$`\\\r\n]*")|--runtime( +|=)(agy|claude)|--role( +|=)(worker|verifier)|--account( +|=)[a-z0-9][a-z0-9_-]{0,31}|--model( +|=)[A-Za-z0-9][A-Za-z0-9._:-]*|--effort( +|=)(low|medium|high|xhigh|max)|--base-ref( +|=)[A-Za-z0-9._/][A-Za-z0-9._/-]*|--reviews( +|=)[a-z0-9][a-z0-9_-]{0,31}|--no-notify|--no-auto-trust|--json))* +--task-file( +|=)([A-Za-z0-9._/][A-Za-z0-9._/-]*|"[^"$`\\\r\n-][^"$`\\\r\n]*")( +(--name( +|=)[a-z0-9][a-z0-9_-]{0,31}|--repo( +|=)([A-Za-z0-9._/][A-Za-z0-9._/-]*|"[^"$`\\\r\n-][^"$`\\\r\n]*")|--runtime( +|=)(agy|claude)|--role( +|=)(worker|verifier)|--account( +|=)[a-z0-9][a-z0-9_-]{0,31}|--model( +|=)[A-Za-z0-9][A-Za-z0-9._:-]*|--effort( +|=)(low|medium|high|xhigh|max)|--base-ref( +|=)[A-Za-z0-9._/][A-Za-z0-9._/-]*|--reviews( +|=)[a-z0-9][a-z0-9_-]{0,31}|--no-notify|--no-auto-trust|--json))*$)"#,
     r#"command(regex:^vesapa-galaxy ls( +(--all|--json))*$)"#,
+    // Without `--repo`: git runs what the settings of a repository say
+    r#"command(regex:^vesapa-galaxy overlap( +(--json|[a-z0-9][a-z0-9_-]{0,31}))*$)"#,
     r#"command(regex:^vesapa-galaxy status( +--json)? +[a-z0-9][a-z0-9_-]{0,31}( +--json)?$)"#,
     r#"command(regex:^vesapa-galaxy read( +(--report|--screen|--lines( +|=)[0-9]+))* +[a-z0-9][a-z0-9_-]{0,31}( +(--report|--screen|--lines( +|=)[0-9]+))*$)"#,
     r#"command(regex:^vesapa-galaxy send +[a-z0-9][a-z0-9_-]{0,31} +MESSAGE$)"#,
@@ -2786,6 +2805,34 @@ fn build_child_argv(
             argv
         }
     }
+}
+
+/// What goes before the command of a child so that it, and all that it starts, runs only on `cpus` and
+/// gives way to the user. Every child gets the same ones, so together they never take more. A limit of
+/// a cgroup would not do: a browser moves itself out of it, and the processors are inherited.
+fn cpu_limit(cpus: &str) -> Result<Vec<String>> {
+    let looks_right = cpus.starts_with(|c: char| c.is_ascii_digit())
+        && cpus
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, ',' | '-' | ':'));
+    if !looks_right {
+        bail!(
+            "invalid [defaults].cpus {cpus:?} in config.toml: expected a list such as 0-3 or 0,2"
+        );
+    }
+    let out = Command::new("taskset")
+        .args(["-c", cpus, "true"])
+        .output()
+        .context("[defaults].cpus in config.toml needs `taskset` (util-linux)")?;
+    if !out.status.success() {
+        bail!(
+            "cannot use [defaults].cpus {cpus:?} of config.toml on this computer: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(["nice", "-n", "10", "taskset", "-c", cpus]
+        .map(String::from)
+        .to_vec())
 }
 
 fn normalize_claude_permission_mode(mode: &str) -> &str {
@@ -3045,6 +3092,10 @@ mod tests {
             "vesapa-galaxy ls --json",
             "vesapa-galaxy ls --all --json",
             "vesapa-galaxy ls --json --all",
+            // overlap
+            "vesapa-galaxy overlap",
+            "vesapa-galaxy overlap --json",
+            "vesapa-galaxy overlap kid-1 kid_2 --json",
             // status
             "vesapa-galaxy status kid-1",
             "vesapa-galaxy status kid-1 --json",
@@ -3112,6 +3163,11 @@ mod tests {
             "vesapa-galaxy spawn --name ver --repo /work/repo --reviews aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --task-file /tmp/t.md",
             // Forbidden flags on lifecycle commands
             "vesapa-galaxy ls --hc-bin /tmp/evil",
+            "vesapa-galaxy overlap --hc-bin /tmp/evil",
+            "vesapa-galaxy overlap kid-1 --repo /work/other",
+            "vesapa-galaxy overlap --repo=.",
+            "vesapa-galaxy overlap ../other",
+            "vesapa-galaxy overlap; id",
             "vesapa-galaxy --config-dir /tmp/cfg ls",
             "vesapa-galaxy --data-dir /tmp/data ls",
             "vesapa-galaxy status kid-1 --hc-bin /tmp/evil",

@@ -172,6 +172,7 @@ fn test_brain_init_creates_expected_files_and_is_idempotent_without_force() {
         "learnings/<repo>.md",
         "/compact",
         "## 7. Designs",
+        "## 8. Several at Once in One Repository",
         "--design <id>",
         "--builds <id>",
     ] {

@@ -34,6 +34,11 @@ runtime = "agy"
 role = "worker"
 # Default Antigravity account selector (`auto`, `default`, or isolated profile name)
 account = "auto"
+# Model and reasoning effort of the children that run on Claude Code; without them, those of your Claude Code settings
+# claude_model = "opus"
+# claude_effort = "high"
+# The only processors that all the children, and what they start, share (`lscpu -e`): the rest stays for you
+# cpus = "0-3"
 "#;
 
 pub const DEFAULT_ORCHESTRATOR_MD: &str = r#"# vesapa-galaxy Central Orchestrator
@@ -110,6 +115,29 @@ Every child is a live interactive terminal in `hc`. `herdr-app do` needs a `herd
 - If the designer died or you restarted: `vesapa-galaxy design ls` shows the open designs and their designers, `vesapa-galaxy ls` which runs live. Start a new one with `spawn --design <id>` (it gets the requests not done) and `wait` again.
 - To build one, spawn with `--builds <id>`: it needs a chosen proposal, and the verifier of that run (`--reviews`) gets the same file.
 - Only the user ends a design: run `vesapa-galaxy design done <id>` when they say so (or `wait` prints `done`), then tell the designer to write its report and close it.
+
+## 8. Several at Once in One Repository
+
+Before two or more workers in the same repository:
+
+1. **Look at the real clashes.** Take the last features of the same kind (`git log --name-only`) and see which files they share. Those are the shared part: lists, schema, types, dependencies, big central files.
+2. **Show the user a map**, short: what lands first (the shared part, small, alone), what goes in parallel, what waits and for what, and what they will have to decide in each piece. Wait for their answer. Two or three at once: the limit is what they can review.
+3. **Give each worker its files**, and name the shared ones that it may not change. If it needs one, it stops and says the exact change; you land that first. Say also what the others are doing.
+4. **What the computer shares**: a database, ports and outside accounts are not separated by a worktree. Give each worker its own, or turns.
+5. **Run `vesapa-galaxy overlap`** when a worker commits, when a new one starts and before you land: it says which files two of them changed and if they would conflict. It only looks.
+6. **Land one at a time, the same day.** The next one takes in what landed, and its checks run on that. The green of a branch is old when another one lands. Two changes can merge clean and be broken together: look at what one uses and the other changed.
+7. **A conflict goes to the worker of the branch that lands second**, with the task of both. It keeps what both wanted, runs the tests of both and says how it solved each place. A verifier if both changed the same logic. Never take one side whole.
+8. What really depends on something that did not land yet waits, or goes on top of it as a stack.
+
+**A new request while others are running.** Do not make it wait by default, and do not start it blindly. Look at what the live workers have changed and will change, and tell the user in one line which case it is:
+
+- It corrects or completes what is being done: `send` it to that worker, not a new one.
+- It touches other files, or another repository: start it now, from the latest main branch.
+- It shares a few files: start it now, tell both workers which files are of whom, and decide who lands first (the smaller one).
+- It needs what is not finished, or changes the same logic: do now what does not depend on it (research, design, the separate part), and the rest waits or goes on top of it.
+- It is urgent: it lands first, and the others take it in.
+
+With three running, the new one waits unless the user puts it before another. What waits is an item of the inbox, with what it waits for, so that it is not lost; start it when that lands, without being asked again.
 "#;
 
 #[derive(Debug, Clone, Args)]
@@ -188,6 +216,11 @@ pub struct DefaultsConfig {
     pub role: RoleKind,
     #[serde(default = "default_account")]
     pub account: String,
+    /// For the children on Claude Code, which else take the ones of its own settings.
+    pub claude_model: Option<String>,
+    pub claude_effort: Option<String>,
+    /// The processors that every child shares, as `taskset -c` takes them.
+    pub cpus: Option<String>,
 }
 
 impl Default for DefaultsConfig {
@@ -196,6 +229,9 @@ impl Default for DefaultsConfig {
             runtime: RuntimeKind::default(),
             role: RoleKind::default(),
             account: default_account(),
+            claude_model: None,
+            claude_effort: None,
+            cpus: None,
         }
     }
 }
@@ -321,11 +357,14 @@ pub fn load_config(paths: &Paths) -> Result<BrainConfig> {
             let cfg: BrainConfig = toml::from_str(&raw).with_context(|| {
                 format!("failed to parse TOML config {}", config_file.display())
             })?;
-            if let Some(raw_effort) = cfg.central.effort.as_deref() {
-                let trimmed = raw_effort.trim();
+            for (key, effort) in [
+                ("[central].effort", &cfg.central.effort),
+                ("[defaults].claude_effort", &cfg.defaults.claude_effort),
+            ] {
+                let trimmed = effort.as_deref().unwrap_or_default().trim();
                 if !trimmed.is_empty() && !VALID_EFFORT_LEVELS.contains(&trimmed) {
                     bail!(
-                        "invalid [central].effort {trimmed:?} in {}: expected one of {} (or \"\" to disable)",
+                        "invalid {key} {trimmed:?} in {}: expected one of {} (or \"\" to disable)",
                         config_file.display(),
                         VALID_EFFORT_LEVELS.join(", ")
                     );

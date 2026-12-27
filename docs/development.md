@@ -64,6 +64,7 @@ Most tests run the real program from outside, as a user would, with invented fol
 | `tests/brain_central.rs` | The brain, `config.toml`, starting Central |
 | `tests/spawn.rs` | Starting runs, prompts, permissions, undoing |
 | `tests/lifecycle.rs` | `ls`, `status`, `read`, `send` and `close` |
+| `tests/overlap.rs` | `overlap`, in real repositories |
 | `tests/guards.rs` | Every way of losing work that was found, one test for each |
 | `tests/map.rs` | The server of the map, with real connections |
 | `web/map/galaxy.test.mjs` | The page: texts, errands, routes and layout |

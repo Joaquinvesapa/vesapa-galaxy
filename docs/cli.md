@@ -11,6 +11,7 @@ The examples use invented names. In the JSON outputs, the paths are shortened: `
 | [`central`](#central) | Starts Central |
 | [`spawn`](#spawn) | Starts a worker, a leader, a verifier or a designer |
 | [`ls`](#ls) | Lists the runs |
+| [`overlap`](#overlap) | Shows which live runs change the same files, and which would conflict |
 | [`status`](#status) | Shows one run in detail |
 | [`read`](#read) | Prints the report or the screen of a run |
 | [`send`](#send) | Sends a message to a run |
@@ -188,8 +189,8 @@ vesapa-galaxy spawn --name login-screen --repo ~/work/atlas-api --builds login-n
 | `--runtime <agy or claude>` | Which agent. Default: `[defaults].runtime` |
 | `--role <worker, verifier, sub-orchestrator or designer>` | Worker, verifier, leader or designer. Default: `verifier` with `--reviews`, `designer` with `--design`, else `[defaults].role` |
 | `--account <name>` | Account of `agy`: `default`, `auto`, or an isolated one. Default: `[defaults].account`. Not with `--runtime claude` |
-| `--model <model>` | Model, passed to the agent as it is |
-| `--effort <level>` | Reasoning effort, passed as it is: `low`, `medium`, `high`, `xhigh` or `max` |
+| `--model <model>` | Model, passed to the agent as it is. Default, only with Claude Code: `[defaults].claude_model` |
+| `--effort <level>` | Reasoning effort, passed as it is: `low`, `medium`, `high`, `xhigh` or `max`. Default, only with Claude Code: `[defaults].claude_effort` |
 | `--mode <mode>` | Permission mode, such as `accept-edits`, `auto` or `plan`. For Claude Code, `accept-edits` is translated to its own name |
 | `--base-ref <ref>` | Where the branch starts. Default: the commit that `--repo` is on, or the branch of the reviewed run |
 | `--reviews <slug>` | Makes it the verifier of that run. Not with `--role worker` or `--role sub-orchestrator`, and `--role verifier` needs it. An `agy` verifier cannot use `--on` |
@@ -298,6 +299,87 @@ login-flow  agy      default  worker  live   done     orq/login-flow  yes
   }
 ]
 ```
+
+## overlap
+
+Says, before anything lands, which live runs of a repository change the same files and which would conflict.
+
+```text
+$ vesapa-galaxy overlap
+atlas-api (/work/atlas-api)
+Would conflict:
+  csv-import + login-flow: src/app.rs, src/old.rs (modify/delete); also share README.md
+  login-flow -> main: src/app.rs
+Share files, without a conflict:
+  csv-import + flaky-test: docs/usage.md (not compared: not committed in flaky-test)
+Clean: flaky-test + login-flow, csv-import -> main, flaky-test -> main
+Behind main: csv-import 3, login-flow 3
+Left out: login-flow-check (verifier of login-flow)
+```
+
+`a + b` are two runs, and `a -> main` is a run and the branch where it lands.
+
+| Argument or option | Meaning |
+|---|---|
+| `[SLUG]...` | One name: that run with every other one of its repository. Several: only among them |
+| `--repo <path>` | Only the repository of that folder, also with one run. Default: every repository with two or more live runs, or those of the names |
+| `--json` | Every file. The text shows the first ones |
+| `--hc-bin <bin>` | Another program for `hc` |
+
+It ends with code 0 with or without conflicts: it informs, and stops nothing. It needs Git 2.38 or later.
+
+**What it compares.** The commits of both, with a real merge in memory (`git merge-tree --write-tree`), so it follows renames as `git merge`
+does. What is not committed counts as changed, but nobody can merge it yet: those files say `not compared`. A merge without conflicts can
+still be broken, if one run uses what the other changed.
+
+**Where a run lands.** In the branch of the leader that started it. Without a leader, in the branch that the main checkout is on, or else in `main`
+or `master`. If its upstream, as it was fetched last, is ahead of that branch, the upstream counts (`login-flow -> origin/main`). If both have commits
+that the other lacks, the local one counts, and a note says so. It never fetches.
+
+**What it leaves out,** with the reason: verifiers and designers, which land nothing; runs with nothing new, with the worktree gone, in a detached `HEAD`,
+on a branch without commits, or in the middle of a merge, a rebase, a cherry-pick or a revert. If it is the main checkout that is in the middle of one, the
+last commit of its branch counts, and a note says so.
+
+**What it touches.** No worktree, index, branch or ref, and it takes no lock, so it can run while the workers commit. The objects of the merges go to a
+temporary folder, deleted at the end (if the command is killed, it stays in the temporary folder of the system, as `vesapa-galaxy-overlap-*`). One thing
+remains: when a merge gives an object that the repository already has, Git sets the date of that file to now, and nothing else.
+
+In the JSON, `landing` has the same fields as a pair, and `would_conflict` is `null` if the merge could not be tried, with the reason in `error`:
+
+```json
+{
+  "repositories": [
+    {
+      "repo_name": "atlas-api",
+      "repo_root": "/work/atlas-api",
+      "notes": [],
+      "runs": [
+        {
+          "slug": "login-flow",
+          "branch": "orq/login-flow",
+          "head": "fd99ca6...",
+          "uncommitted": [],
+          "left_out": null,
+          "landing": { "branch": "main", "behind": 3, "ahead": 1, "would_conflict": true }
+        }
+      ],
+      "pairs": [
+        {
+          "runs": ["csv-import", "login-flow"],
+          "base": "0a1b2c3...",
+          "shared": [{ "path": "README.md", "uncommitted_in": [] }],
+          "would_conflict": true,
+          "conflicts": [{ "path": "src/old.rs", "kinds": ["modify/delete"], "other_paths": [] }],
+          "error": null
+        }
+      ]
+    }
+  ],
+  "unplaced": []
+}
+```
+
+`runs` and `landing` are shortened here. `unplaced` has the live runs whose repository cannot be read.
 
 ## status
 
@@ -712,9 +794,12 @@ name = "Central"
 runtime = "agy"       # agy or claude
 role = "worker"       # worker or sub-orchestrator; a verifier needs --reviews, a designer --design
 account = "auto"      # auto, default, or an isolated account
+# claude_model = "opus"    # model of the children on Claude Code
+# claude_effort = "high"   # and their effort: low, medium, high, xhigh or max
+# cpus = "0-3"             # the only processors that all the children share
 ```
 
-`[central]` is for `central`, and `[defaults]` for `spawn`. The options of the command always win. Commenting out `effort` falls back to `"high"`; set `effort = ""` to start Claude Code without `--effort`. An unknown key is an error, so that a typing mistake is noticed. `account` is ignored with Claude Code.
+`[central]` is for `central`, and `[defaults]` for `spawn`. The options of the command always win. Commenting out `effort` falls back to `"high"`; set `effort = ""` to start Claude Code without `--effort`. An unknown key is an error, so that a typing mistake is noticed. `account` is ignored with Claude Code. Without `claude_model` and `claude_effort`, its children use the model and the effort of your Claude Code settings; `agy` never gets them. With `cpus` every child, and all that it starts (builds, tests, browsers), runs only on those processors and with low priority: together they never take more, however many they are. `lscpu -e` lists them; on a computer with two kinds, the slower ones heat less. It is not used with `--on`, and a child that is already running does not change.
 
 ## Environment variables
 

@@ -37,6 +37,16 @@ cargo install --path . --locked
 | How the suite is run | `cargo test --no-fail-fast` and `node --test web/map/galaxy.test.mjs` |
 | Isolation | Tests use temporary `--config-dir`, `--data-dir`, and fake `HOME`/binary stubs; they never touch the user's real `~/.config/vesapa-galaxy`, `~/.local/share/vesapa-galaxy`, or live `hc` sessions |
 
+Rules for every test, in short:
+
+- Test first: see it fail for the right reason, then make it pass.
+- While you work, run only the tests of what you touch. Run the whole suite once, at the end, and again only if the code changes after that.
+- Wait for events, not for fixed times. No test leaves a process running or touches what is real.
+- Keep the 4 test threads. Do not build with `--release` to test, and do not leave extra `target/` folders behind.
+- Never remove, ignore or weaken a test to make it pass.
+
+The details are in the `testing` skill, [`.claude/skills/testing/SKILL.md`](.claude/skills/testing/SKILL.md). Read it before you write, change or run tests.
+
 ## Code conventions
 
 - Errors that a user will read name the path or command involved.

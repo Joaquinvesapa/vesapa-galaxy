@@ -1097,11 +1097,98 @@ fn test_spawn_claude_ignores_config_account_but_rejects_account_flag() {
 }
 
 #[test]
+fn test_spawn_claude_takes_its_model_and_effort_from_config() {
+    let env = SpawnTestEnv::new();
+    add_account(&env, "acct-high");
+    let cfg =
+        "[defaults]\nruntime = \"claude\"\nclaude_model = \"opus\"\nclaude_effort = \"high\"\n";
+    let given = |args: &[String]| {
+        let after = |flag: &str| {
+            let at = args.iter().position(|a| a == flag)?;
+            args.get(at + 1).cloned()
+        };
+        (after("--model"), after("--effort"))
+    };
+    let some = |s: &str| Some(s.to_string());
+
+    let json = spawn_json(&spawn_with_config(&env, "cfg-model", Some(cfg), &[]));
+    assert_eq!(json["runtime"], "claude");
+    assert_eq!(given(&env.read_hc_run_args()), (some("opus"), some("high")));
+    let meta = fs::read_to_string(env.data_dir.join("runs/cfg-model/meta.json")).unwrap();
+    let meta: Value = serde_json::from_str(&meta).unwrap();
+    assert_eq!(meta["model"], "opus");
+    assert_eq!(meta["effort"], "high");
+
+    // The flags win
+    spawn_json(&spawn_with_config(
+        &env,
+        "flag-model",
+        Some(cfg),
+        &["--model", "sonnet", "--effort", "low"],
+    ));
+    assert_eq!(
+        given(&env.read_hc_run_args()),
+        (some("sonnet"), some("low"))
+    );
+
+    // They are names of Claude Code: `agy` does not get them
+    spawn_json(&spawn_with_config(
+        &env,
+        "agy-model",
+        Some(cfg),
+        &["--runtime", "agy"],
+    ));
+    assert_eq!(given(&env.read_hc_run_args()), (None, None));
+}
+
+#[test]
+fn test_spawn_keeps_every_agent_on_the_configured_cpus() {
+    let env = SpawnTestEnv::new();
+    add_account(&env, "acct-high");
+    let limited = |name: &str, cfg: &str, extra: &[&str]| {
+        spawn_json(&spawn_with_config(&env, name, Some(cfg), extra));
+        let args = env.read_hc_run_args();
+        let dash = args.iter().position(|a| a == "--").unwrap();
+        args[dash + 1..].to_vec()
+    };
+    let prefix = ["nice", "-n", "10", "taskset", "-c", "0"];
+
+    let cfg = "[defaults]\ncpus = \"0\"\n";
+    let claude = limited("cpus-claude", cfg, &["--runtime", "claude"]);
+    assert_eq!(claude[..6], prefix);
+    assert!(claude[6].ends_with("claude"), "{claude:?}");
+    let agy = limited("cpus-agy", cfg, &["--runtime", "agy"]);
+    assert_eq!(agy[..6], prefix);
+    assert_eq!(agy[6], "env");
+
+    let free = limited("cpus-free", "", &["--runtime", "claude"]);
+    assert!(!free.contains(&"taskset".to_string()), "{free:?}");
+}
+
+#[test]
+fn test_spawn_rejects_cpus_that_this_computer_does_not_have() {
+    let env = SpawnTestEnv::new();
+    for cpus in ["99999", "one", "0; id", "-p"] {
+        let cfg = format!("[defaults]\nruntime = \"claude\"\ncpus = \"{cpus}\"\n");
+        let out = spawn_with_config(&env, "bad-cpus", Some(&cfg), &[]);
+        assert!(!out.status.success(), "should reject: {cpus}");
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(
+            err.contains("[defaults].cpus") && err.contains(cpus),
+            "{err}"
+        );
+        assert!(!git_branch_exists(&env.repo_dir, "orq/bad-cpus"));
+        assert!(!env.data_dir.join("runs/bad-cpus").exists());
+    }
+}
+
+#[test]
 fn test_spawn_rejects_invalid_config_defaults_before_mutating() {
     let env = SpawnTestEnv::new();
     for cfg in [
         "[defaults]\nruntime = \"codex\"\n",
         "[defaults]\nrole = \"boss\"\n",
+        "[defaults]\nclaude_effort = \"hihg\"\n",
     ] {
         let out = spawn_with_config(&env, "bad-config", Some(cfg), &[]);
         assert!(!out.status.success(), "should reject: {cfg}");
@@ -2287,7 +2374,7 @@ fn test_spawn_agy_sub_orchestrator_gets_leader_rules_only_for_that_role_and_matc
         "worker must NOT receive leader vesapa-galaxy rules: {worker_allow:?}"
     );
 
-    // 2. Sub-orchestrator gets saved rules + hc send + own-slug progress + all 7 anchored leader rules
+    // 2. Sub-orchestrator gets saved rules + hc send + own-slug progress + all 8 anchored leader rules
     let leader_settings = settings_for(
         "leader-with-parent",
         &["--role", "sub-orchestrator"],
@@ -2309,11 +2396,12 @@ fn test_spawn_agy_sub_orchestrator_gets_leader_rules_only_for_that_role_and_matc
         leader_allow[2],
         r#"command(regex:^hc label leader-with-parent progress=[0-9]{1,2}/[0-9]{1,2}$)"#
     );
-    assert_eq!(leader_allow.len(), 10);
+    assert_eq!(leader_allow.len(), 11);
     for needle in [
         "^vesapa-galaxy spawn",
         "--task-file",
         "^vesapa-galaxy ls",
+        "^vesapa-galaxy overlap",
         "^vesapa-galaxy status",
         "^vesapa-galaxy read",
         "^vesapa-galaxy send",
@@ -2326,11 +2414,11 @@ fn test_spawn_agy_sub_orchestrator_gets_leader_rules_only_for_that_role_and_matc
         );
     }
 
-    // 3. Sub-orchestrator without parent terminal still gets saved rules + own-slug progress + 7 leader rules
+    // 3. Sub-orchestrator without parent terminal still gets saved rules + own-slug progress + 8 leader rules
     let leader_no_parent =
         settings_for("leader-no-parent", &["--role", "sub-orchestrator"], &[]).unwrap();
     let no_parent_allow = leader_no_parent["permissions"]["allow"].as_array().unwrap();
-    assert_eq!(no_parent_allow.len(), 9);
+    assert_eq!(no_parent_allow.len(), 10);
 
     // 4. Remote `--on` sub-orchestrator does not pass local `--settings`
     assert_eq!(
