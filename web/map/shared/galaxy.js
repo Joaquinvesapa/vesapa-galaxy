@@ -1346,9 +1346,12 @@
   };
   const loadSky = () => (sky.code ||= new Promise((done, fail) => {
     const script = document.createElement("script");
-    script.src = SKY_SRC; script.onload = () => done(global.Galaxy3D); script.onerror = () => { script.remove(); sky.code = null; fail(); };
+    script.src = SKY_SRC; script.onerror = () => fail(new Error(`${SKY_SRC} did not arrive`));
+    script.onload = () => (global.Galaxy3D ? done(global.Galaxy3D) : fail(new Error(`${SKY_SRC} arrived broken`)));
     document.head.append(script);
   }));
+  // Code that failed is not used again: the next time it is asked for from the start.
+  const dropSky = () => { document.querySelector(`script[src="${SKY_SRC}"]`)?.remove(); global.Galaxy3D = undefined; sky.code = null; };
   const forSky = () => ({ ...skyScene(scene()), stars: closedStars() });
   const openSky = () => {
     if (sky.box) return;
@@ -1361,7 +1364,10 @@
       if (!sky.space) { failSky("No se puede abrir la vista 3D: este navegador no tiene WebGL 2. Seguís en 2D."); return; }
       S.filter = "";
       markPlace(); motion();
-    }, () => { if (sky.box === box) failSky("No se pudo cargar la vista 3D. Seguís en 2D."); });
+    }).catch((error) => {
+      console.error(error); dropSky();
+      if (sky.box === box) failSky("No se pudo cargar la vista 3D. Seguís en 2D. Podés volver a tocar 3D para probar otra vez.");
+    });
   };
   const closeSky = () => { sky.space?.unmount(); sky.box?.remove(); sky.space = sky.box = null; };
   const failSky = (text) => { closeSky(); sky.error = text; render({ snap: true }); };

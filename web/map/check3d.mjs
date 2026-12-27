@@ -14,6 +14,7 @@ const pause = (ms) => new Promise((r) => setTimeout(r, ms));
 const CSP = /CSP_HEADER: &str = "([^"]+)"/.exec(fs.readFileSync(path.join(here, "../../src/map/http.rs"), "utf8"))[1];
 const TYPES = { ".js": "application/javascript", ".css": "text/css", ".html": "text/html" };
 let state = {};
+const instead = new Map(); // what the server answers in place of a file: path -> text
 const streams = new Set();
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, "http://x").pathname;
@@ -21,7 +22,7 @@ const server = http.createServer((req, res) => {
   if (url === "/open") { res.writeHead(200, { "Content-Type": "application/json" }); res.end('{"ok":true}'); return; }
   const file = path.join(here, url === "/" ? "index.html" : url);
   if (!file.startsWith(here) || !fs.existsSync(file)) { res.writeHead(404); res.end(); return; }
-  let body = fs.readFileSync(file, "utf8");
+  let body = instead.get(url) ?? fs.readFileSync(file, "utf8");
   if (url === "/") body = body.replace('<html lang="es">', '<html lang="es" data-live="1">').replace('<script src="shared/data.js"></script>', "");
   res.writeHead(200, { "Content-Type": TYPES[path.extname(file)], "Content-Security-Policy": CSP, "Cache-Control": "no-store" }); res.end(body);
 });
@@ -210,6 +211,24 @@ test("3b. when the graphics card drops it, or its file is missing, the same", as
   await lone.click('.dims [data-view="3d"]');
   await lone.until(`!document.querySelector(".notice").hidden && document.querySelectorAll(".world .planet").length > 3`, "the flat map with a notice");
   await lone.close();
+});
+
+test("3c. when its file comes broken, or fails on opening, the same; and choosing it again asks for it again", async () => {
+  for (const [why, code] of [["it does not define the sky", `throw new Error("broken file");`], ["it fails on opening", `window.Galaxy3D = { mount() { throw new Error("broken sky"); } };`]]) {
+    instead.set("/3d/galaxy3d.js", code);
+    const page = await open(gpu, `${LIVE}?debug`), asked = () => page.requests.filter((r) => /galaxy3d/.test(r)).length;
+    const stays = async (when) => {
+      await page.until(`!document.querySelector(".notice").hidden && document.querySelectorAll(".world .planet").length > 3`, `${why}, ${when}: the flat map with a notice`);
+      ok(/3D/.test(await page.js(`document.querySelector(".notice").textContent`)), `${why}, ${when}: the notice talks about the 3D`);
+      same(await page.js(`[localStorage.getItem("vesapa-galaxy.sky"), document.querySelector('.dims [data-view="2d"]').getAttribute("aria-pressed"), document.querySelectorAll(".space3d").length]`), ["3d", "true", 0], `${why}, ${when}: the choice, what is seen, and what is left of the 3D`);
+    };
+    await page.click('.dims [data-view="3d"]'); await stays("on choosing it");
+    await page.go(); await stays("on opening the map again");
+    instead.clear(); const before = asked();
+    await page.click('.dims [data-view="3d"]'); await page.ready();
+    same([asked() - before, await page.js(`document.querySelector(".notice").hidden`)], [1, true], `${why}: files asked for on trying again, and the notice is gone`);
+    await page.close();
+  }
 });
 
 test("4. in a small window there is the list, and with a larger one the 3D comes back", async () => {
@@ -490,7 +509,7 @@ if (shots) {
   }
 } else for (const [name, run] of tests) {
   if (!name.includes(only)) continue;
-  state = sky(CREW); // each test starts from the same state, whatever the one before sent
+  state = sky(CREW); instead.clear(); // each test starts from the same state, whatever the one before sent
   try { const more = await run(); console.log(`ok   ${name}${more ? `  (${more})` : ""}`); } catch (e) { bad++; console.log(`BAD  ${name}\n       ${e.message.split("\n")[0].slice(0, 400)}`); }
 }
 await Promise.all([...opened].map((b) => b.close())); server.closeAllConnections(); server.close();
