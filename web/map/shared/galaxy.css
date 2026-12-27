@@ -252,9 +252,6 @@ button.label:hover .slug, .label.selected .slug { text-decoration: underline; te
 @media (max-width: 1100px) { .mini .filter-select select, [data-mode="small"] .bar:has(.dims:not([hidden])) .filter-select select { max-width: 130px; } }
 @media (max-width: 900px) {
   .mini .bar { column-gap: 12px; } .mini .dims { margin-right: -6px; } .mini .bar:has(.to-designer) .filter-select select { max-width: 88px; }
-  [data-sky="3d"] .bar { gap: 0 12px; padding-inline: 12px; } [data-sky="3d"] :is(.brand, .closed-total, .filter) { display: none; } [data-sky="3d"] .filter-select { display: block; order: 1; margin-left: auto; }
-  [data-sky="3d"] :is(.dims, .help) { order: 2; margin-left: 0; } [data-sky="3d"] .dims { position: static; margin-right: -6px; } [data-sky="3d"] .to-designer { order: 1; }
-  [data-sky="3d"] .totals { gap: 0 12px; } [data-sky="3d"] .total { gap: 6px; } [data-sky="3d"] .filter-select select { max-width: 130px; }
 }
 
 /* The 3D sky: a canvas with the texts over it. Its labels take their look from the ones of the flat map */

@@ -458,9 +458,45 @@ test("the button fits in the header, also in the compact map and in a narrow win
       d.style.display = "none"; const bare = [b.offsetHeight, b.scrollWidth]; d.style.display = ""; return [...now, ...bare, Math.max(...r)];
     })()`), where = `${w}x${h} ${before ? "3D" : "2D"} ${q}`;
     ok(bar <= Math.max(room, wide) && edge <= w, `${where}: ${bar} of ${room} (${wide} without it), up to ${edge}`);
-    if (before) ok(rows < 90, `${where}: ${rows} high`); else same(rows, bare, `${where}: height with the button, and without it`);
+    same(rows, bare, `${where}: height with the button, and without it`);
     await page.close();
   }
+});
+
+test("the header of the 3D is the one of the 2D, with the same window and the same data", async () => {
+  const names = [...PROJECTS, "quiet-river", "blue-door", "long-way-home", "kit"], closed = ["one", "two", "three"].map((slug) => ({ slug, project: names[0], closed_at: iso(0) }));
+  const crew = (projects, workers, states) => sky(Array.from({ length: workers }, (_, i) => ({ slug: `task-${i}`, project: names[i % projects], state: states[i] || "working" })), { projects: names.slice(0, projects), closed });
+  const some = ["needs", "review"], every = ["needs", "error", "review", "stopped"];
+  const DATA = [[3, 4, some, ["1 te necesita", "2 trabajando", "1 terminó"]], [8, 20, some, ["1 te necesita", "18 trabajando", "1 terminó"]], [12, 6, some, ["1 te necesita", "4 trabajando", "1 terminó"]],
+    [5, 6, every, ["1 te necesita", "1 con error", "2 trabajando", "1 terminó", "1 frenó sin avisar"]]]; // in a narrow window the 2D takes three rows for these
+  // Every part that is seen, with its place. Of the button 2D/3D it only counts that it is there: each view offers the other one.
+  const look = (page) => page.js(`(() => {
+    const seen = (n) => n.checkVisibility() && n.offsetWidth > 0, bar = document.querySelector(".bar"), app = document.querySelector(".app");
+    const parts = [...bar.querySelectorAll(".brand, .total, .filter button, .filter-select select, .help, .dims")].filter(seen).map((n) => {
+      const b = n.getBoundingClientRect();
+      return n.matches(".dims") ? ["2D/3D"] : [n.matches("select") ? "select of " + n.options.length : n.textContent.trim().replace(/\\s+/g, " "), ...[b.x, b.y, b.width, b.height].map(Math.round)];
+    });
+    return { compact: app.classList.contains("mini") || app.dataset.mode === "small", height: bar.offsetHeight, parts };
+  })()`);
+  const two = await open(gpu, `${LIVE}?debug`), three = await open(gpu, `${LIVE}?debug`, { before: PREFER }); await three.ready(); let compact = 0, tallest = 0;
+  for (const [w, h] of [[700, 1240], [840, 1371], [900, 1371], [901, 1371], [1231, 680], [1600, 900]]) for (const [projects, workers, states, totals] of DATA) {
+    const where = `${w}x${h}, ${projects} projects and ${workers} workers`;
+    send(crew(projects, workers, states));
+    const [flat, deep] = await Promise.all([two, three].map(async (page) => {
+      await page.size(w, h);
+      await page.until(`document.querySelectorAll(".filter button").length === ${projects + 1} && document.querySelector(".totals .st-working b").textContent === "${workers - states.length}"`, "the new state"); await page.turns(3);
+      return look(page);
+    }));
+    same([await two.in3d(), await three.in3d()], [false, true], `${where}: which one is in 3D`);
+    // With no room for its drawing the 2D also makes its header smaller. The 3D does not need to: it may show the whole one.
+    const all = ["Galaxia", ...totals, "3 cerradas hoy", "Todos", ...names.slice(0, projects), "2D/3D", "?"], text = (x) => x.parts.map(([t]) => t);
+    if (flat.compact) { compact++; if (JSON.stringify(deep.parts) !== JSON.stringify(flat.parts)) same(text(deep), all, `${where}: neither the header of the 2D nor the whole one`); continue; }
+    same(text(flat), all, `${where}: the header of the 2D`);
+    same(deep.parts, flat.parts, `${where}: the header of the 3D`); same(deep.height, flat.height, `${where}: its height`); tallest = Math.max(tallest, flat.height);
+  }
+  ok(compact > 2 && compact < 16 && tallest > 110, `both headers of the 2D were compared, also with three rows (${compact} of 24 compact, up to ${tallest} high)`);
+  for (const page of [two, three]) { clean(page); await page.close(); }
+  return `${compact} of 24 compact in 2D, up to ${tallest} high`;
 });
 
 test("however many need the user, no text of the sky is over another", async () => {
