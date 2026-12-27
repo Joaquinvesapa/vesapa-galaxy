@@ -67,7 +67,7 @@ Most tests run the real program from outside, as a user would, with invented fol
 | `tests/guards.rs` | Every way of losing work that was found, one test for each |
 | `tests/map.rs` | The server of the map, with real connections |
 | `web/map/galaxy.test.mjs` | The page: texts, errands, routes and layout |
-| `web/map3d/test/` | The 3D view, without a browser: where each thing goes, where the camera goes, and texts |
+| `web/map3d/test/` | The 3D view, without a browser: where each thing goes, where the camera goes, the ways of the ships, and texts |
 
 The modules also have small tests of their own, for pure functions.
 
@@ -132,7 +132,7 @@ pnpm --dir web/map3d build         # writes web/map/3d/galaxy3d.js
 pnpm --dir web/map3d check:built   # writes nothing: fails if that file is not what the source gives
 ```
 
-What decides where things go is in `src/place.ts` and `src/journey.ts`, without three.js, and is tested with Node 22.18 or newer: `node --test web/map3d/test/*.test.mjs`.
+What decides where things go is in `src/place.ts`, `src/journey.ts` and `src/fleet.ts`, without three.js, and is tested with Node 22.18 or newer: `node --test web/map3d/test/*.test.mjs`.
 
 `node web/map/check3d.mjs` tries it in Chromium, on the real graphics card, in about four minutes: the demo, and the live page with invented states. It covers the button, the trips, what is drawn while nobody sees it, the pace, and that nothing is left in the graphics card. A text filters the tests, and `--shots=<folder>` takes pictures instead:
 

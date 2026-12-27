@@ -337,6 +337,7 @@ folder, and symbolic links.
 
 ### map/assets.rs
 
-**Owns** the files of the page, which are inside the binary. `live_index_html` turns the demo page into the live one: it removes the invented data and turns on the events. `asset_for_path` gives each file.
+**Owns** the files of the page, which are inside the binary. `live_index_html` turns the demo page into the live one: it removes the invented data and turns on the events. `asset_for_path` gives each file, also the 3D sky (`web/map/3d/galaxy3d.js`), which is
+compiled from `web/map3d/` and committed.
 
-**Tests:** in the same file. One of them checks that every script that the page asks for is served.
+**Tests:** in the same file. One of them checks that every script that the page asks for is served, and another one that the 3D sky is, without the page asking for it on opening.
