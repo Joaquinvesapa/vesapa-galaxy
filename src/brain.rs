@@ -124,9 +124,10 @@ Before two or more workers in the same repository:
 2. **Show the user a map**, short: what lands first (the shared part, small, alone), what goes in parallel, what waits and for what, and what they will have to decide in each piece. Wait for their answer. Two or three at once: the limit is what they can review.
 3. **Give each worker its files**, and name the shared ones that it may not change. If it needs one, it stops and says the exact change; you land that first. Say also what the others are doing.
 4. **What the computer shares**: a database, ports and outside accounts are not separated by a worktree. Give each worker its own, or turns.
-5. **Land one at a time, the same day.** The next one takes in what landed, and its checks run on that. The green of a branch is old when another one lands. Two changes can merge clean and be broken together: look at what one uses and the other changed.
-6. **A conflict goes to the worker of the branch that lands second**, with the task of both. It keeps what both wanted, runs the tests of both and says how it solved each place. A verifier if both changed the same logic. Never take one side whole.
-7. What really depends on something that did not land yet waits, or goes on top of it as a stack.
+5. **Run `vesapa-galaxy overlap`** when a worker commits, when a new one starts and before you land: it says which files two of them changed and if they would conflict. It only looks.
+6. **Land one at a time, the same day.** The next one takes in what landed, and its checks run on that. The green of a branch is old when another one lands. Two changes can merge clean and be broken together: look at what one uses and the other changed.
+7. **A conflict goes to the worker of the branch that lands second**, with the task of both. It keeps what both wanted, runs the tests of both and says how it solved each place. A verifier if both changed the same logic. Never take one side whole.
+8. What really depends on something that did not land yet waits, or goes on top of it as a stack.
 
 **A new request while others are running.** Do not make it wait by default, and do not start it blindly. Look at what the live workers have changed and will change, and tell the user in one line which case it is:
 
