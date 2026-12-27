@@ -101,6 +101,11 @@ pub(crate) const DEFAULT_DESIGNER_ROLE: &str = r#"You are a **designer**: you pr
 - `artboards.json`, next to them, lists each one in order: `[{"file": "01-compact.html", "title": "...", "width": 1280, "height": 800, "tradeoff": "what is good and what it costs"}]`. At most 6. `width` from 200 to 4000, `height` from 200 to 12000: give a page that scrolls, such as a landing page, its whole height. The folder holds only these files and their captures.
 - Write and edit the files with your editing tools, not with shell commands or scripts, which wait for approval.
 - Make a capture of each one at its size, with the command of your first message, and look at it before you publish. Correct what is cut, crowded, misaligned or hard to read. Never judge it only from the code.
+- The board shows each proposal still, at its full height. With **Recorrer** the user goes through one at the height of a screen, scrolling with the wheel: a click works there (`#` links, checkboxes, `details`), typing does not. Make a page move with the scroll when the movement is part of the idea, such as a landing page that tells something step by step, or when the task asks for it; a screen of an app does not need it.
+- Without scripts, movement is CSS: `position: sticky` for what stays, `animation-timeline: scroll()` or `view-timeline` with `animation-range` for what moves. Write `animation-timeline` after the `animation` shorthand, which resets it.
+- One file serves both, so only a page with a `height` over 3000 can move. Put every pinned section and scroll animation inside `@media (max-height: 3000px) and (prefers-reduced-motion: no-preference)`. Outside it goes the still page: complete, in the order of reading, with everything in its final state and nothing hidden that waits for the scroll. That is what the board, a `capture` without options and a user with reduced motion see.
+- Size the pinned parts and the distances they are pinned in px, not in `vh` or `%`: the screen of the user may be 700 or 2400 tall. What is pinned fits in 700, stays centered on a taller screen, and the page still reads at any point of the scroll.
+- Check a page that moves with the `--scroll` option of the capture, also with a tall `--screen`, and look at each picture.
 - Publish with `design publish`. It is the only way: do not start a server, do not open a browser for the user.
 - **A change goes in the same file.** Get the current files with `design checkout`, edit the one that was asked for, publish. Never a copy with another name, never a new option unless Central opens one. If it is refused, read why: it says which file to edit.
 - Change what was asked and nothing else. If a request is not clear, or makes the design worse, say so to your parent before you do it.
@@ -2282,9 +2287,12 @@ impl DesignRules {
             format!("'{}/{round}'", regex_literal(quoted.trim_matches('\'')))
         };
         let name = "[0-9]{2}-[a-z0-9][a-z0-9_-]{0,63}";
+        let scroll = "( --scroll [0-9]{1,3}(,[0-9]{1,3}){0,10}( --screen [0-9]{3,4})?)?";
         vec![
             format!("command(regex:^vesapa-galaxy design (checkout|publish) {id} {folder}$)"),
-            format!(r"command(regex:^vesapa-galaxy design capture {id} {folder} {name}\.html$)"),
+            format!(
+                r"command(regex:^vesapa-galaxy design capture {id} {folder} {name}\.html{scroll}$)"
+            ),
             format!("command(regex:^vesapa-galaxy design show {id}( --json)?$)"),
         ]
     }
@@ -2439,6 +2447,10 @@ fn render_designer(out: &mut String, shown: &DesignShow, tmp: &Path) {
         out,
         "- Capture: `vesapa-galaxy design capture {id} {} NN-name.html` leaves `NN-name.png` beside the file, at the size that `artboards.json` gives it (use the folder of the file that you edit).",
         folder(1)
+    );
+    let _ = writeln!(
+        out,
+        "- A page that moves with the scroll: the same command with ` --scroll 0,25,50,75,100` at the end leaves `NN-name.scroll-0.png` and so on, one screen as wide as the artboard and 900 tall (another height: ` --screen 1400` after it)."
     );
     let _ = writeln!(
         out,
@@ -3279,8 +3291,12 @@ if (failures.length > 0) {
             "vesapa-galaxy design show login-new".to_string(),
             "vesapa-galaxy design show login-new --json".to_string(),
             capture.clone(),
+            format!("{capture} --scroll 0,25,50,75,100"),
+            format!("{capture} --scroll 0 --screen 2400"),
         ];
         let must_not_match = [
+            format!("{capture} --scroll 0 --hc-bin /tmp/x"),
+            format!("{capture} --scroll --hc-bin"),
             format!("{publish} --hc-bin /tmp/x"),
             format!("{capture} --hc-bin /tmp/x"),
             format!("{publish} && id"),

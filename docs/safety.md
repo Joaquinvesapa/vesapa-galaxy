@@ -236,13 +236,14 @@ that change history are denied, and it writes in the folder of its run. It may r
 
 The rules are the whole command, so that none takes a further option such as `--hc-bin <program>`: in Claude Code a `*` in a
 rule matches any text. The one rule with a `*` is `design capture`, whose file name varies, and that command refuses every
-option after it. The requests of the user in the first message are text that the user typed in the map.
+option after it but `--scroll` and `--screen`, which take only numbers. The requests of the user in the first message are text that the user typed in the map.
 
 `design capture` is how the designer looks at what it made. The HTML is not opened before it is checked: the command runs the
 scan of `publish`, copies the checked bytes to a private folder that it deletes, and opens that copy with a headless chromium
 that has its own empty profile, resolves no name (`--host-resolver-rules`), sends what goes by address to a closed proxy, is
-ended with its process group after 30 seconds, and writes only the PNG beside the file. It may be used by whoever may
-`checkout`, in the same folders. It is not a wall either: the agent can still start a browser from its terminal, which asks
+ended with its process group after 30 seconds, and writes only the PNGs beside the file. With `--scroll` the same chromium is
+also told through a pipe, which only the command holds, to turn the scripts of the page off, to scroll and to take the pictures.
+It may be used by whoever may `checkout`, in the same folders. It is not a wall either: the agent can still start a browser from its terminal, which asks
 for approval.
 
 A design has one designer at work: `spawn --design` refuses while the run that the design names is running, and `close` takes
@@ -288,8 +289,10 @@ the files.
 
 - They are served only for a file that an active design lists, behind the cookie, from the store, never through a link.
 - Each one is shown in an `<iframe sandbox="">`: no scripts, no access to the map, no forms. `allow-scripts` and
-  `allow-same-origin` are never added; a test fails if one appears. The frames are also `inert`, so the keyboard does not
-  get into them: the map takes no click in them, and Tab and Enter would have followed a link.
+  `allow-same-origin` are never added; a test fails if one appears. The frames of the board are also `inert`, so the keyboard
+  does not get into them: the map takes no click in them, and Tab and Enter would have followed a link.
+- The one exception is the frame of *Recorrer*, which has to take the wheel: it is not `inert`, so a click and the keyboard
+  act in it. The same sandbox, policy and scan apply.
 - Its answer replaces the policy of the map with `sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:;
   font-src data:; form-action 'none'; base-uri 'none'; frame-ancestors 'self'`, which holds also when the address is opened by itself.
 - The page allows only frames of its own origin, so an artboard cannot navigate its frame elsewhere.
@@ -305,14 +308,19 @@ the files.
 also hidden after `<!-->`, `--!>` or a comment inside a `<title>`, scripts, `<meta http-equiv>`, and links with a scheme written
 as `&#104;ttp:`, `&#47;&#47;` or `ht&#9;tp:`. None was served, and no server got a request from one.
 
+In *Recorrer*, tried with Chromium on artboards that pass the scan: links to `#` and empty ones (also with `target` or
+`download`), `ping` on links and areas, forms (GET, POST, `formaction`), `:hover` styles with `image-set()` and a file field,
+by mouse (also with `ctrl`, `shift` and the middle button) and by keyboard. No outside server got anything. A `ctrl` or middle
+click on a link to `#` can open the artboard by itself in a new tab, with its own sandbox and policy.
+
 The policy and the sandbox do not stop everything by themselves. What follows gets out only from an artboard that got past the
 scan, and lets it tell an outside server that it was opened, with text that its author already wrote; it reads nothing from the
 map.
 
 - `<link rel="prerender">` sends one request without cookies, and `preconnect` and `dns-prefetch` resolve a name and open a
   connection, as soon as the artboard is shown.
-- A link, followed with the keyboard. In the map the frames are inert, so this takes the address of the artboard opened by
-  itself: there it navigates. Before the frames were inert, Tab and Enter in the map got a name resolved and a connection
+- A link to an outside address, followed. In *Recorrer* a click or the keyboard can open a connection to it, although the
+  policy blocks the page. On the board the frames are inert; the address of the artboard opened by itself navigates there. Before the frames were inert, Tab and Enter in the map got a name resolved and a connection
   opened, although the policy blocked the page.
 
 The scan reads HTML more simply than a browser does, so it is not proof that nothing else gets past. `<meta http-equiv>` is

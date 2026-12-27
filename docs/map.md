@@ -135,7 +135,7 @@ shown to its width and from its top, and the wheel goes down it; *Ver todo* show
 | `ctrl` + wheel, or a pinch | Zooms where the pointer is |
 | `+`, `-`, `0` | Zoom in, out, and real size |
 | `1`, `2`, or a double click | Fits all the proposals, or looks at the selected one |
-| `Esc` | Leaves the point you were about to mark, or goes back to the map |
+| `Esc` | Leaves the walk, or the point you were about to mark, or goes back to the map |
 
 In the side panel you choose a proposal (*Elegir esta*) or take the choice back, ask for a change (*Pedir un cambio*), with or
 without a point marked on the drawing, see the version before the last change beside the new one (*Ver antes*), undo it
@@ -145,6 +145,14 @@ with `design wait`. Asking for a change does not edit anything: Central opens th
 The panel says where a request is, from what the store and `hc` say: it arrived, the designer is on it (the artboard is open for
 change), it is done (the artboard was published after it), or there is no designer.
 
+*Recorrer* opens the selected proposal over the whole view, in a frame as wide as the proposal and as tall as there is room,
+scaled down when the window is narrower, never enlarged. Its page scrolls with the wheel, as in a browser, so a long page can
+[move with the scroll](#proposals-that-move-with-the-scroll). *Volver* or `Esc` go back to the board as it was. A click inside
+works (links to the same page, checkboxes, `details`), but the focus comes back to the view right after it, so that `Esc` still
+closes: you cannot type in a field of the proposal. To scroll with the keyboard, `Tab` into the page; there `Esc` is the page's,
+so go back with `Shift` + `Tab` first. When a new version is published it is loaded, from its top; if the proposal or the design
+goes away, the walk closes.
+
 When a proposal changes, only that one is loaded again, in its place. The camera, what you were writing and the focus stay, and
 the proposal is marked as just changed. The map underneath is not drawn while the view is open, but its state goes on: if a
 worker needs you, the header of the view says so, with a way back.
@@ -153,6 +161,28 @@ The address keeps the design (`?design=<id>`), so a reload stays there. An ID th
 says so. A design that cannot be read is left out, and the map says which one.
 
 The artboards are HTML written by an agent. How they are kept away from the rest is in [safety.md](safety.md#the-map-server).
+
+### Proposals that move with the scroll
+
+The same file is shown on the board at its full height, as a still picture, and in *Recorrer* at the height of a screen. A page
+tells them apart by that height:
+
+```css
+/* outside: the still page, complete, with everything in its final state */
+@media (max-height: 3000px) and (prefers-reduced-motion: no-preference) {
+  .story { height: 2400px; view-timeline: --story block; }           /* the distance it stays, in px */
+  .pinned { position: sticky; top: calc(50vh - 300px); height: 600px; } /* what stays, in px */
+  .step { animation: show linear both; animation-timeline: --story; animation-range: contain 0% contain 33%; }
+}
+```
+
+- Only a page whose `height` in `artboards.json` is over 3000 can do it: a shorter one matches the query on the board too.
+  *Recorrer* is never taller than 3000 px of the page.
+- It runs no scripts: `position: sticky`, `animation-timeline: scroll()` and `view-timeline` with `animation-range`.
+  `animation-timeline` goes after the `animation` shorthand, which resets it.
+- Pinned parts and the distances they stay are in px: a screen may be 700 or 2400 px tall.
+- With reduced motion the still page is shown.
+- `design capture` shows the still page; [`--scroll`](cli.md#design-capture) shows it moving.
 
 ## From hc to the window
 
@@ -394,6 +424,6 @@ How to run them is in [development.md](development.md#checks).
 - Workers on other machines do not appear.
 - Metadata from before `parent_run`, or a run without metadata, links a worker to its leader only through the terminals of `hc`. If the terminal of the leader is gone, that worker hangs from the planet.
 - The output of `herdr-app` has no limit on the disk, in a file that nobody can see, until it ends: 5 seconds at most for each action, but a process that it leaves behind can go on for longer.
-- Artboards run no scripts, so they cannot be clicked through: they are pictures made of HTML and CSS.
+- Artboards run no scripts, so what can be done in one, also in *Recorrer*, is what HTML and CSS do by themselves.
 - The fonts are not included. If IBM Plex is not installed, the page uses the ones of the system.
 - It can open terminals and record what you decide about a design, but not send messages or close workers. That is on purpose.
