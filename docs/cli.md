@@ -714,9 +714,10 @@ role = "worker"       # worker or sub-orchestrator; a verifier needs --reviews, 
 account = "auto"      # auto, default, or an isolated account
 # claude_model = "opus"    # model of the children on Claude Code
 # claude_effort = "high"   # and their effort: low, medium, high, xhigh or max
+# cpus = "0-3"             # the only processors that all the children share
 ```
 
-`[central]` is for `central`, and `[defaults]` for `spawn`. The options of the command always win. Commenting out `effort` falls back to `"high"`; set `effort = ""` to start Claude Code without `--effort`. An unknown key is an error, so that a typing mistake is noticed. `account` is ignored with Claude Code. Without `claude_model` and `claude_effort`, its children use the model and the effort of your Claude Code settings; `agy` never gets them.
+`[central]` is for `central`, and `[defaults]` for `spawn`. The options of the command always win. Commenting out `effort` falls back to `"high"`; set `effort = ""` to start Claude Code without `--effort`. An unknown key is an error, so that a typing mistake is noticed. `account` is ignored with Claude Code. Without `claude_model` and `claude_effort`, its children use the model and the effort of your Claude Code settings; `agy` never gets them. With `cpus` every child, and all that it starts (builds, tests, browsers), runs only on those processors and with low priority: together they never take more, however many they are. `lscpu -e` lists them; on a computer with two kinds, the slower ones heat less. It is not used with `--on`, and a child that is already running does not change.
 
 ## Environment variables
 

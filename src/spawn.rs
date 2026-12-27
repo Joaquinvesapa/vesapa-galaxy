@@ -660,6 +660,11 @@ pub fn spawn(paths: &Paths, hc: &HcClient, mut args: SpawnArgs) -> Result<SpawnO
         args.model = args.model.or_else(|| set(defaults.claude_model));
         args.effort = args.effort.or_else(|| set(defaults.claude_effort));
     }
+    // The processors of another machine are others
+    let cpu_limit = match defaults.cpus.as_deref().map(str::trim) {
+        Some(cpus) if !cpus.is_empty() && args.on.is_none() => cpu_limit(cpus)?,
+        _ => Vec::new(),
+    };
     let role = resolve_role(
         args.role,
         args.reviews.as_deref(),
@@ -1035,7 +1040,8 @@ pub fn spawn(paths: &Paths, hc: &HcClient, mut args: SpawnArgs) -> Result<SpawnO
         let home = accounts::account_home(paths, acct);
         return Err(rollback.fail(no_limits_error(&home, role)));
     }
-    let child_argv = build_child_argv(
+    let mut child_argv = cpu_limit;
+    child_argv.extend(build_child_argv(
         paths,
         &args,
         runtime,
@@ -1048,7 +1054,7 @@ pub fn spawn(paths: &Paths, hc: &HcClient, mut args: SpawnArgs) -> Result<SpawnO
         agy_bin,
         claude_bin,
         &prompt_text,
-    );
+    ));
 
     let mut labels = vec![
         ("galaxy".to_string(), "1".to_string()),
@@ -2797,6 +2803,34 @@ fn build_child_argv(
             argv
         }
     }
+}
+
+/// What goes before the command of a child so that it, and all that it starts, runs only on `cpus` and
+/// gives way to the user. Every child gets the same ones, so together they never take more. A limit of
+/// a cgroup would not do: a browser moves itself out of it, and the processors are inherited.
+fn cpu_limit(cpus: &str) -> Result<Vec<String>> {
+    let looks_right = cpus.starts_with(|c: char| c.is_ascii_digit())
+        && cpus
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, ',' | '-' | ':'));
+    if !looks_right {
+        bail!(
+            "invalid [defaults].cpus {cpus:?} in config.toml: expected a list such as 0-3 or 0,2"
+        );
+    }
+    let out = Command::new("taskset")
+        .args(["-c", cpus, "true"])
+        .output()
+        .context("[defaults].cpus in config.toml needs `taskset` (util-linux)")?;
+    if !out.status.success() {
+        bail!(
+            "cannot use [defaults].cpus {cpus:?} of config.toml on this computer: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(["nice", "-n", "10", "taskset", "-c", cpus]
+        .map(String::from)
+        .to_vec())
 }
 
 fn normalize_claude_permission_mode(mode: &str) -> &str {

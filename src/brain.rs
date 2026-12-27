@@ -37,6 +37,8 @@ account = "auto"
 # Model and reasoning effort of the children that run on Claude Code; without them, those of your Claude Code settings
 # claude_model = "opus"
 # claude_effort = "high"
+# The only processors that all the children, and what they start, share (`lscpu -e`): the rest stays for you
+# cpus = "0-3"
 "#;
 
 pub const DEFAULT_ORCHESTRATOR_MD: &str = r#"# vesapa-galaxy Central Orchestrator
@@ -194,6 +196,8 @@ pub struct DefaultsConfig {
     /// For the children on Claude Code, which else take the ones of its own settings.
     pub claude_model: Option<String>,
     pub claude_effort: Option<String>,
+    /// The processors that every child shares, as `taskset -c` takes them.
+    pub cpus: Option<String>,
 }
 
 impl Default for DefaultsConfig {
@@ -204,6 +208,7 @@ impl Default for DefaultsConfig {
             account: default_account(),
             claude_model: None,
             claude_effort: None,
+            cpus: None,
         }
     }
 }

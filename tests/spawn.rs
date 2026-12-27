@@ -1142,6 +1142,47 @@ fn test_spawn_claude_takes_its_model_and_effort_from_config() {
 }
 
 #[test]
+fn test_spawn_keeps_every_agent_on_the_configured_cpus() {
+    let env = SpawnTestEnv::new();
+    add_account(&env, "acct-high");
+    let limited = |name: &str, cfg: &str, extra: &[&str]| {
+        spawn_json(&spawn_with_config(&env, name, Some(cfg), extra));
+        let args = env.read_hc_run_args();
+        let dash = args.iter().position(|a| a == "--").unwrap();
+        args[dash + 1..].to_vec()
+    };
+    let prefix = ["nice", "-n", "10", "taskset", "-c", "0"];
+
+    let cfg = "[defaults]\ncpus = \"0\"\n";
+    let claude = limited("cpus-claude", cfg, &["--runtime", "claude"]);
+    assert_eq!(claude[..6], prefix);
+    assert!(claude[6].ends_with("claude"), "{claude:?}");
+    let agy = limited("cpus-agy", cfg, &["--runtime", "agy"]);
+    assert_eq!(agy[..6], prefix);
+    assert_eq!(agy[6], "env");
+
+    let free = limited("cpus-free", "", &["--runtime", "claude"]);
+    assert!(!free.contains(&"taskset".to_string()), "{free:?}");
+}
+
+#[test]
+fn test_spawn_rejects_cpus_that_this_computer_does_not_have() {
+    let env = SpawnTestEnv::new();
+    for cpus in ["99999", "one", "0; id", "-p"] {
+        let cfg = format!("[defaults]\nruntime = \"claude\"\ncpus = \"{cpus}\"\n");
+        let out = spawn_with_config(&env, "bad-cpus", Some(&cfg), &[]);
+        assert!(!out.status.success(), "should reject: {cpus}");
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(
+            err.contains("[defaults].cpus") && err.contains(cpus),
+            "{err}"
+        );
+        assert!(!git_branch_exists(&env.repo_dir, "orq/bad-cpus"));
+        assert!(!env.data_dir.join("runs/bad-cpus").exists());
+    }
+}
+
+#[test]
 fn test_spawn_rejects_invalid_config_defaults_before_mutating() {
     let env = SpawnTestEnv::new();
     for cfg in [
