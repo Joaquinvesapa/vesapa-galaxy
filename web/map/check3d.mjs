@@ -44,12 +44,15 @@ const CREW = [
 ];
 
 /* ── Chromium ───────────────────────────────────────────────────────── */
-// It is driven through a pipe, which closes with this script however it ends, and then Chromium ends too.
+// One at a time. It is driven through a pipe, which closes with this script however it ends: then Chromium ends too, and the
+// shell around it, which has a session of its own so that nothing cuts it short, deletes its folder.
+const RUN = `"$@"; code=$?; for i in 1 2 3 4 5; do rm -rf "$0" && break; sleep 0.2; done; exit $code`;
 const opened = [];
 const launch = async (extra = []) => {
+  if (opened.length) throw new Error("one browser at a time: close the other one first");
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "galaxy-3d-check-"));
-  const ch = spawn("chromium", ["--headless", "--remote-debugging-pipe", `--user-data-dir=${dir}`, "--no-first-run", "--enable-gpu", "--use-angle=vulkan", "--enable-features=Vulkan", "--ignore-gpu-blocklist", ...extra, "about:blank"], { stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"] });
-  const over = new Promise((r) => { ch.on("exit", r); ch.on("error", (e) => { console.error(`chromium: ${e.message}`); process.exit(1); }); });
+  const ch = spawn("sh", ["-c", RUN, dir, "chromium", "--headless", "--remote-debugging-pipe", `--user-data-dir=${dir}`, "--no-first-run", "--enable-gpu", "--use-angle=vulkan", "--enable-features=Vulkan", "--ignore-gpu-blocklist", ...extra, "about:blank"], { detached: true, stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"] });
+  const over = new Promise((r) => ch.on("exit", (code) => { if (code === 127) { console.error("chromium: not found"); process.exit(1); } r(); }));
   let id = 0, rest = "";
   const wait = new Map(), pages = new Map();
   ch.stdio[3].on("error", () => {}); // it ended first
@@ -58,13 +61,10 @@ const launch = async (extra = []) => {
     parts.map((p) => JSON.parse(p)).forEach((m) => { if (m.id) { wait.get(m.id)(m); wait.delete(m.id); } else pages.get(m.sessionId)?.(m); });
   });
   const call = (method, params = {}, sessionId) => new Promise((r) => { wait.set(++id, r); ch.stdio[3].write(`${JSON.stringify({ id, method, params, sessionId })}\0`); });
-  const drop = () => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-  const browser = { call, pages, kill: () => { ch.kill("SIGKILL"); try { drop(); } catch (_) { /* still writing: it is in the temporary folder */ } }, close: async () => { ch.kill(); await over; drop(); opened.splice(opened.indexOf(browser), 1); } };
+  const browser = { call, pages, close: async () => { ch.stdio[3].end(); await over; opened.splice(opened.indexOf(browser), 1); } };
   opened.push(browser);
   return browser;
 };
-process.on("exit", () => opened.forEach((b) => b.kill()));
-for (const end of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(end, () => process.exit(1));
 
 // Counts from outside what is really drawn: frames of WebGL, contexts that are alive, and paint of the flat map.
 const PROBE = `(() => {
@@ -188,14 +188,16 @@ test("2b. without a place to remember it, the map works in 2D and also changes",
 });
 
 test("3. without WebGL it stays in 2D and says so, and keeps what was chosen", async () => {
-  const none = await launch(["--disable-3d-apis"]), page = await open(none, DEMO, { before: PREFER });
-  await page.until(`!document.querySelector(".notice").hidden`, "a notice");
-  ok(/3D/.test(await page.js(`document.querySelector(".notice").textContent`)), "the notice talks about the 3D");
-  ok(await page.js(`document.querySelectorAll(".world .planet").length`) > 3, "the flat map is there");
-  same(await page.js(`[localStorage.getItem("vesapa-galaxy.sky"), document.querySelector('.dims [data-view="2d"]').getAttribute("aria-pressed")]`), ["3d", "true"], "the choice, and what is seen");
-  await page.click('.dims [data-view="2d"]');
-  ok(await page.js(`document.querySelector(".notice").hidden`), "choosing 2D takes the notice away");
-  await none.close();
+  await gpu.close(); gpu = await launch(["--disable-3d-apis"]);
+  try {
+    const page = await open(gpu, DEMO, { before: PREFER });
+    await page.until(`!document.querySelector(".notice").hidden`, "a notice");
+    ok(/3D/.test(await page.js(`document.querySelector(".notice").textContent`)), "the notice talks about the 3D");
+    ok(await page.js(`document.querySelectorAll(".world .planet").length`) > 3, "the flat map is there");
+    same(await page.js(`[localStorage.getItem("vesapa-galaxy.sky"), document.querySelector('.dims [data-view="2d"]').getAttribute("aria-pressed")]`), ["3d", "true"], "the choice, and what is seen");
+    await page.click('.dims [data-view="2d"]');
+    ok(await page.js(`document.querySelector(".notice").hidden`), "choosing 2D takes the notice away");
+  } finally { await gpu.close(); gpu = await launch(); }
 });
 
 test("3b. when the graphics card drops it, or its file is missing, the same", async () => {
@@ -243,7 +245,8 @@ test("4. in a small window there is the list, and with a larger one the 3D comes
   same(await page.js(`probe.contexts.filter((c) => !c.isContextLost()).length`), 1, "the same canvas");
   clean(page); await page.close();
   const small = await open(gpu, LIVE, { before: PREFER, size: [600, 900] });
-  ok(await small.js(`!window.Galaxy3D && document.querySelectorAll(".list .row").length === 4`), "opened small, the 3D is not even loaded");
+  await small.until(`document.querySelectorAll(".list .row").length === 4`, "the list, opened small"); await small.turns(3);
+  ok(await small.js(`!window.Galaxy3D && !document.querySelector(".space3d")`), "opened small, the 3D is not even loaded");
   await small.close();
 });
 
@@ -465,38 +468,40 @@ test("the button fits in the header, also in the compact map and in a narrow win
 
 test("the header of the 3D is the one of the 2D, with the same window and the same data", async () => {
   const names = [...PROJECTS, "quiet-river", "blue-door", "long-way-home", "kit"], closed = ["one", "two", "three"].map((slug) => ({ slug, project: names[0], closed_at: iso(0) }));
-  const crew = (projects, workers, states) => sky(Array.from({ length: workers }, (_, i) => ({ slug: `task-${i}`, project: names[i % projects], state: states[i] || "working" })), { projects: names.slice(0, projects), closed });
+  const design = { id: "login-nuevo", project: names[0], brief: "Uno", artboards: [{ file: "a.html", title: "Una", width: 800, height: 600, version: 1 }], requests: [] };
+  const crew = (projects, workers, states, designs = []) => sky(Array.from({ length: workers }, (_, i) => ({ slug: `task-${i}`, project: names[i % projects], state: states[i] || "working" })), { projects: names.slice(0, projects), closed, designs });
   const some = ["needs", "review"], every = ["needs", "error", "review", "stopped"];
   const DATA = [[3, 4, some, ["1 te necesita", "2 trabajando", "1 terminó"]], [8, 20, some, ["1 te necesita", "18 trabajando", "1 terminó"]], [12, 6, some, ["1 te necesita", "4 trabajando", "1 terminó"]],
-    [5, 6, every, ["1 te necesita", "1 con error", "2 trabajando", "1 terminó", "1 frenó sin avisar"]]]; // in a narrow window the 2D takes three rows for these
+    [5, 6, every, ["1 te necesita", "1 con error", "2 trabajando", "1 terminó", "1 frenó sin avisar"]], // in a narrow window the 2D takes three rows for these
+    [3, 4, some, ["1 te necesita", "2 trabajando", "1 terminó"], [design]]];
   // Every part that is seen, with its place. Of the button 2D/3D it only counts that it is there: each view offers the other one.
   const look = (page) => page.js(`(() => {
     const seen = (n) => n.checkVisibility() && n.offsetWidth > 0, bar = document.querySelector(".bar"), app = document.querySelector(".app");
-    const parts = [...bar.querySelectorAll(".brand, .total, .filter button, .filter-select select, .help, .dims")].filter(seen).map((n) => {
+    const parts = [...bar.querySelectorAll(".brand, .total, .filter button, .filter-select select, .to-designer, .help, .dims")].filter(seen).map((n) => {
       const b = n.getBoundingClientRect();
       return n.matches(".dims") ? ["2D/3D"] : [n.matches("select") ? "select of " + n.options.length : n.textContent.trim().replace(/\\s+/g, " "), ...[b.x, b.y, b.width, b.height].map(Math.round)];
     });
     return { compact: app.classList.contains("mini") || app.dataset.mode === "small", height: bar.offsetHeight, parts };
   })()`);
   const two = await open(gpu, `${LIVE}?debug`), three = await open(gpu, `${LIVE}?debug`, { before: PREFER }); await three.ready(); let compact = 0, tallest = 0;
-  for (const [w, h] of [[700, 1240], [840, 1371], [900, 1371], [901, 1371], [1231, 680], [1600, 900]]) for (const [projects, workers, states, totals] of DATA) {
-    const where = `${w}x${h}, ${projects} projects and ${workers} workers`;
-    send(crew(projects, workers, states));
+  for (const [w, h] of [[700, 1240], [840, 1371], [900, 1371], [901, 1371], [1231, 680], [1600, 900]]) for (const [projects, workers, states, totals, designs = []] of DATA) {
+    const where = `${w}x${h}, ${projects} projects, ${workers} workers and ${designs.length} designs`;
+    send(crew(projects, workers, states, designs));
     const [flat, deep] = await Promise.all([two, three].map(async (page) => {
       await page.size(w, h);
-      await page.until(`document.querySelectorAll(".filter button").length === ${projects + 1} && document.querySelector(".totals .st-working b").textContent === "${workers - states.length}"`, "the new state"); await page.turns(3);
+      await page.until(`document.querySelectorAll(".filter button").length === ${projects + 1} && document.querySelector(".totals .st-working b").textContent === "${workers - states.length}" && document.querySelectorAll(".to-designer").length === ${designs.length}`, "the new state"); await page.turns(3);
       return look(page);
     }));
     same([await two.in3d(), await three.in3d()], [false, true], `${where}: which one is in 3D`);
     // With no room for its drawing the 2D also makes its header smaller. The 3D does not need to: it may show the whole one.
-    const all = ["Galaxia", ...totals, "3 cerradas hoy", "Todos", ...names.slice(0, projects), "2D/3D", "?"], text = (x) => x.parts.map(([t]) => t);
+    const all = ["Galaxia", ...totals, "3 cerradas hoy", "Todos", ...names.slice(0, projects), "2D/3D", ...designs.map(() => "Designer 1"), "?"], text = (x) => x.parts.map(([t]) => t);
     if (flat.compact) { compact++; if (JSON.stringify(deep.parts) !== JSON.stringify(flat.parts)) same(text(deep), all, `${where}: neither the header of the 2D nor the whole one`); continue; }
     same(text(flat), all, `${where}: the header of the 2D`);
     same(deep.parts, flat.parts, `${where}: the header of the 3D`); same(deep.height, flat.height, `${where}: its height`); tallest = Math.max(tallest, flat.height);
   }
-  ok(compact > 2 && compact < 16 && tallest > 110, `both headers of the 2D were compared, also with three rows (${compact} of 24 compact, up to ${tallest} high)`);
+  ok(compact > 2 && compact < 16 && tallest > 110, `both headers of the 2D were compared, also with three rows (${compact} of 30 compact, up to ${tallest} high)`);
   for (const page of [two, three]) { clean(page); await page.close(); }
-  return `${compact} of 24 compact in 2D, up to ${tallest} high`;
+  return `${compact} of 30 compact in 2D, up to ${tallest} high`;
 });
 
 test("however many need the user, no text of the sky is over another", async () => {
