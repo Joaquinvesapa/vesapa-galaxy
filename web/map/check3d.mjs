@@ -13,11 +13,10 @@ const pause = (ms) => new Promise((r) => setTimeout(r, ms));
 /* ── The live page ──────────────────────────────────────────────────── */
 const CSP = /CSP_HEADER: &str = "([^"]+)"/.exec(fs.readFileSync(path.join(here, "../../src/map/http.rs"), "utf8"))[1];
 const TYPES = { ".js": "application/javascript", ".css": "text/css", ".html": "text/html" };
-let state = {}, asked = [];
+let state = {};
 const streams = new Set();
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, "http://x").pathname;
-  asked.push(url);
   if (url === "/events") { res.writeHead(200, { "Content-Type": "text/event-stream" }); streams.add(res); req.on("close", () => streams.delete(res)); res.write(`event: state\ndata: ${JSON.stringify(state)}\n\n`); return; }
   if (url === "/open") { res.writeHead(200, { "Content-Type": "application/json" }); res.end('{"ok":true}'); return; }
   const file = path.join(here, url === "/" ? "index.html" : url);
@@ -491,7 +490,7 @@ if (shots) {
   }
 } else for (const [name, run] of tests) {
   if (!name.includes(only)) continue;
-  asked = [];
+  state = sky(CREW); // each test starts from the same state, whatever the one before sent
   try { const more = await run(); console.log(`ok   ${name}${more ? `  (${more})` : ""}`); } catch (e) { bad++; console.log(`BAD  ${name}\n       ${e.message.split("\n")[0].slice(0, 400)}`); }
 }
 await Promise.all([...opened].map((b) => b.close())); server.closeAllConnections(); server.close();
