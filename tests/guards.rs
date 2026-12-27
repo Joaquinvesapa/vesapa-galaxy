@@ -3,7 +3,7 @@
 
 use serde_json::{Value, json};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -13,116 +13,292 @@ use tempfile::TempDir;
 
 const LIMIT: Duration = Duration::from_secs(40);
 
+/// The stand-in for `hc` is this test binary itself, run through the `hc` symlink of an `Env`. It is
+/// not a script: `close` calls `hc` many times, and starting an interpreter for each was most of the
+/// time of this file.
+///
 /// Files in `$STUB_DIR` change its behavior: `hang-<sub>`, `delay-<sub>` (ms), `exec-<sub>` (a shell
 /// line it runs and waits for first), `out-<sub>` and `err-<sub>` (raw answers), and `garble-run`
 /// (start the terminal, then answer what is not JSON). Terminals are `terms/<address>.json`.
-const STUB_HC: &str = r#"#!/usr/bin/env node
-const fs = require('fs');
-const dir = process.env.STUB_DIR;
-const [sub, ...args] = process.argv.slice(2);
-const at = (f) => `${dir}/${f}`;
-const has = (f) => fs.existsSync(at(f));
-const text = (f) => fs.readFileSync(at(f), 'utf8');
-const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-fs.appendFileSync(at('log'), JSON.stringify([sub, ...args]) + '\n');
-if (has(`hang-${sub}`)) sleep(20000);
-if (has(`delay-${sub}`)) sleep(Number(text(`delay-${sub}`)));
-if (has(`exec-${sub}`)) require('child_process').execFileSync('sh', ['-c', text(`exec-${sub}`)],
-  { stdio: ['ignore', 'ignore', 'inherit'] });
-if (has(`out-${sub}`)) { process.stdout.write(text(`out-${sub}`)); process.exit(0); }
-if (has(`err-${sub}`)) { process.stderr.write(text(`err-${sub}`)); process.exit(1); }
-const file = (a) => at(`terms/${a}.json`);
-// Another command may remove a terminal between the list and the read
-const load = (f) => { try { return [JSON.parse(text(f))]; } catch (err) {
-  if (err.code !== 'ENOENT') throw err; return []; } };
-const all = () => fs.readdirSync(at('terms')).flatMap((f) => load(`terms/${f}`));
-const save = (t) => {
-  fs.writeFileSync(at(`tmp-${process.pid}`), JSON.stringify(t));
-  fs.renameSync(at(`tmp-${process.pid}`), file(t.address));
-};
-const find = (target) => {
-  const found = all().filter((t) => t.address === target || t.name === target);
-  const t = found.find((t) => t.state === 'live') || found[0];
-  if (t) return t;
-  process.stderr.write(JSON.stringify({ error: {
-    hint: 'see `hc ls --all`', kind: 'not_found', message: `no terminal "${target}"` } }) + '\n');
-  process.exit(3);
-};
-const option = (name) => { const i = args.indexOf(name); return i < 0 ? undefined : args[i + 1]; };
-const labels = (argv) => Object.fromEntries(argv.flatMap((a, i) =>
-  a === '--label' ? [argv[i + 1].split(/=(.*)/s).slice(0, 2)] : []));
-const parseArgs = (argv, flags = [], valueOpts = []) => {
-  const opts = {};
-  const pos = [];
-  let afterDash = false;
-  for (let i = 0; i < argv.length; i++) {
-    const a = argv[i];
-    if (afterDash) { pos.push(a); continue; }
-    if (a === '--') { afterDash = true; continue; }
-    if (flags.includes(a)) { opts[a] = true; continue; }
-    if (valueOpts.includes(a)) { opts[a] = argv[++i]; continue; }
-    if (a.startsWith('-') && a.length > 1) {
-      process.stderr.write(`error: unexpected argument '${a}' found\n`);
-      process.exit(2);
+mod stub_hc {
+    use serde_json::{Map, Value, json};
+    use std::fs;
+    use std::io::{ErrorKind, Write};
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio, exit};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    /// Runs before `main`, so that the test harness never sees the arguments of `hc`. `STUB_DIR`
+    /// is set only for the commands of a test: with it, this binary must not run the tests again.
+    #[used]
+    #[unsafe(link_section = ".init_array")]
+    static ENTRY: extern "C" fn() = entry;
+
+    extern "C" fn entry() {
+        let Some(dir) = std::env::var_os("STUB_DIR") else {
+            return;
+        };
+        // `std::env::args` may not be ready this early
+        let raw = fs::read("/proc/self/cmdline").unwrap();
+        let args: Vec<String> = raw
+            .strip_suffix(b"\0")
+            .unwrap_or(&raw)
+            .split(|&b| b == 0)
+            .skip(1)
+            .map(|a| String::from_utf8_lossy(a).into_owned())
+            .collect();
+        exit(run(Path::new(&dir), &args));
     }
-    pos.push(a);
-  }
-  return { opts, pos };
-};
-if (sub === 'run') {
-  const own = args.slice(0, args.indexOf('--'));
-  let n = 10;
-  for (;; n++) {
-    try {
-      fs.closeSync(fs.openSync(at(`ids-${n}`), 'wx'));
-      break;
-    } catch (err) {
-      // Only a taken id is worth another try: the folder may be gone, and then this never ends
-      if (err.code !== 'EEXIST') throw err;
+
+    fn print(out: &str) -> i32 {
+        let mut stdout = std::io::stdout();
+        stdout.write_all(out.as_bytes()).unwrap();
+        stdout.flush().unwrap();
+        0
     }
-  }
-  const t = { address: `t${n}`, name: option('--name'), cwd: option('--cwd'), state: 'live',
-    parent: process.env.HC_TERMINAL_ID || null, labels: labels(own), turn: 0, created_ms: Date.now() };
-  save(t);
-  if (has('block-meta')) fs.mkdirSync(text('block-meta'));
-  console.log(has('garble-run') ? 'started, but this is not JSON' : JSON.stringify(t));
-} else if (sub === 'ls') {
-  const want = Object.entries(labels(args));
-  const terminals = all()
-    .filter((t) => args.includes('--all') || t.state === 'live')
-    .filter((t) => want.every(([k, v]) => (t.labels || {})[k] === v))
-    .map(({ labels, name, parent, status, ...t }) => ({
-      ...t, ...(name && { name }), ...(parent && { parent }), ...(status && { status: status.state }) }));
-  console.log(JSON.stringify({ hidden_finished: 0, machines: [], terminals }));
-} else if (sub === 'get') {
-  const { pos } = parseArgs(args, ['--json']);
-  // Like the real `hc get`, empty fields are null
-  const t = find(pos[0]);
-  console.log(JSON.stringify({ ...t, name: t.name || null, parent: t.parent || null,
-    status: t.status || null }));
-} else if (sub === 'kill') {
-  const { pos } = parseArgs(args);
-  save({ ...find(pos[0]), state: 'finished' });
-} else if (sub === 'rm') {
-  const { pos } = parseArgs(args);
-  fs.unlinkSync(file(find(pos[0]).address));
-} else if (sub === 'read') {
-  const { pos } = parseArgs(args, [], ['--lines']);
-  console.log(`screen of ${find(pos[0]).address}`);
-} else if (sub === 'keys') {
-  const { pos } = parseArgs(args);
-  find(pos[0]);
-} else if (sub === 'send') {
-  const { pos } = parseArgs(args, ['--force']);
-  if (pos.length < 2) {
-    process.stderr.write('error: the following required arguments were not provided:\n  <TEXT>\n');
-    process.exit(2);
-  }
-  find(pos[0]);
-} else {
-  process.exit(2);
+
+    fn fail(code: i32, message: &str) -> i32 {
+        std::io::stderr().write_all(message.as_bytes()).unwrap();
+        code
+    }
+
+    fn run(dir: &Path, argv: &[String]) -> i32 {
+        let (sub, args) = match argv.split_first() {
+            Some((sub, args)) => (sub.as_str(), args),
+            None => ("", argv),
+        };
+        let at = |f: String| dir.join(f);
+        let text = |f: String| fs::read_to_string(dir.join(f)).unwrap();
+        let has = |f: String| dir.join(f).exists();
+
+        let mut log = fs::File::options()
+            .append(true)
+            .create(true)
+            .open(dir.join("log"))
+            .unwrap();
+        let line = serde_json::to_string(argv).unwrap() + "\n";
+        log.write_all(line.as_bytes()).unwrap();
+
+        if has(format!("hang-{sub}")) {
+            std::thread::sleep(Duration::from_secs(20));
+        }
+        if has(format!("delay-{sub}")) {
+            let ms = text(format!("delay-{sub}")).parse().unwrap();
+            std::thread::sleep(Duration::from_millis(ms));
+        }
+        if has(format!("exec-{sub}")) {
+            let status = Command::new("sh")
+                .args(["-c", &text(format!("exec-{sub}"))])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .status()
+                .unwrap();
+            if !status.success() {
+                return fail(1, &format!("exec-{sub} failed: {status}\n"));
+            }
+        }
+        if has(format!("out-{sub}")) {
+            return print(&text(format!("out-{sub}")));
+        }
+        if has(format!("err-{sub}")) {
+            return fail(1, &text(format!("err-{sub}")));
+        }
+
+        match sub {
+            "run" => start(dir, args),
+            "ls" => list(dir, args),
+            "get" | "kill" | "rm" | "read" | "keys" | "send" => {
+                let (flags, values): (&[&str], &[&str]) = match sub {
+                    "get" => (&["--json"], &[]),
+                    "read" => (&[], &["--lines"]),
+                    "send" => (&["--force"], &[]),
+                    _ => (&[], &[]),
+                };
+                let pos = match positional(args, flags, values) {
+                    Ok(pos) => pos,
+                    Err(code) => return code,
+                };
+                if sub == "send" && pos.len() < 2 {
+                    return fail(
+                        2,
+                        "error: the following required arguments were not provided:\n  <TEXT>\n",
+                    );
+                }
+                let mut term = match find(dir, pos.first()) {
+                    Ok(term) => term,
+                    Err(code) => return code,
+                };
+                let address = term["address"].as_str().unwrap().to_string();
+                match sub {
+                    "get" => {
+                        // Like the real `hc get`, empty fields are null
+                        for key in ["name", "parent", "status"] {
+                            if !truthy(&term[key]) {
+                                term[key] = Value::Null;
+                            }
+                        }
+                        print(&format!("{term}\n"))
+                    }
+                    "kill" => {
+                        term["state"] = json!("finished");
+                        save(dir, &term);
+                        0
+                    }
+                    "rm" => {
+                        fs::remove_file(at(format!("terms/{address}.json"))).unwrap();
+                        0
+                    }
+                    "read" => print(&format!("screen of {address}\n")),
+                    _ => 0,
+                }
+            }
+            _ => 2,
+        }
+    }
+
+    fn truthy(v: &Value) -> bool {
+        !v.is_null() && v.as_str() != Some("")
+    }
+
+    fn start(dir: &Path, args: &[String]) -> i32 {
+        let dash = args.iter().position(|a| a == "--").unwrap_or(args.len());
+        let mut n = 10;
+        loop {
+            let id = fs::File::options()
+                .write(true)
+                .create_new(true)
+                .open(dir.join(format!("ids-{n}")));
+            match id {
+                Ok(_) => break,
+                // Only a taken id is worth another try: the folder may be gone, and then this
+                // never ends
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => n += 1,
+                Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+                    return fail(1, &format!("EACCES: cannot take an id: {e}\n"));
+                }
+                Err(e) => return fail(1, &format!("cannot take an id: {e}\n")),
+            }
+        }
+        let option = |name: &str| {
+            let i = args.iter().position(|a| a == name)?;
+            args.get(i + 1)
+        };
+        let parent = std::env::var("HC_TERMINAL_ID")
+            .ok()
+            .filter(|p| !p.is_empty());
+        let created = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let mut term = json!({"address": format!("t{n}"), "state": "live", "parent": parent,
+            "labels": labels(&args[..dash]), "turn": 0, "created_ms": created.as_millis() as u64});
+        for (key, flag) in [("name", "--name"), ("cwd", "--cwd")] {
+            if let Some(value) = option(flag) {
+                term[key] = json!(value);
+            }
+        }
+        save(dir, &term);
+        if dir.join("block-meta").exists() {
+            fs::create_dir(fs::read_to_string(dir.join("block-meta")).unwrap()).unwrap();
+        }
+        if dir.join("garble-run").exists() {
+            print("started, but this is not JSON\n")
+        } else {
+            print(&format!("{term}\n"))
+        }
+    }
+
+    fn labels(argv: &[String]) -> Map<String, Value> {
+        argv.windows(2)
+            .filter(|w| w[0] == "--label")
+            .filter_map(|w| w[1].split_once('='))
+            .map(|(k, v)| (k.to_string(), json!(v)))
+            .collect()
+    }
+
+    fn list(dir: &Path, args: &[String]) -> i32 {
+        let want = labels(args);
+        let every = args.iter().any(|a| a == "--all");
+        let terminals: Vec<Value> = all(dir)
+            .into_iter()
+            .filter(|t| every || t["state"] == "live")
+            .filter(|t| want.iter().all(|(k, v)| &t["labels"][k] == v))
+            .map(|mut t| {
+                let map = t.as_object_mut().unwrap();
+                map.remove("labels");
+                for key in ["name", "parent"] {
+                    if map.get(key).is_some_and(|v| !truthy(v)) {
+                        map.remove(key);
+                    }
+                }
+                if let Some(state) = map.remove("status").and_then(|s| s.get("state").cloned()) {
+                    map.insert("status".to_string(), state);
+                }
+                t
+            })
+            .collect();
+        let answer = json!({"hidden_finished": 0, "machines": [], "terminals": terminals});
+        print(&format!("{answer}\n"))
+    }
+
+    fn all(dir: &Path) -> Vec<Value> {
+        let mut files: Vec<PathBuf> = fs::read_dir(dir.join("terms"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        files.sort();
+        // Another command may remove a terminal between the list and the read
+        files
+            .iter()
+            .filter_map(|f| match fs::read(f) {
+                Ok(raw) => Some(serde_json::from_slice(&raw).unwrap()),
+                Err(e) if e.kind() == ErrorKind::NotFound => None,
+                Err(e) => panic!("{}: {e}", f.display()),
+            })
+            .collect()
+    }
+
+    fn save(dir: &Path, term: &Value) {
+        let tmp = dir.join(format!("tmp-{}", std::process::id()));
+        fs::write(&tmp, term.to_string()).unwrap();
+        let address = term["address"].as_str().unwrap();
+        fs::rename(tmp, dir.join(format!("terms/{address}.json"))).unwrap();
+    }
+
+    fn find(dir: &Path, target: Option<&String>) -> Result<Value, i32> {
+        let target = target.map_or("", String::as_str);
+        let mut found = all(dir);
+        found.retain(|t| t["address"] == target || t["name"] == target);
+        let live = found.iter().position(|t| t["state"] == "live").unwrap_or(0);
+        if live < found.len() {
+            return Ok(found.swap_remove(live));
+        }
+        let error = json!({"error": {"hint": "see `hc ls --all`", "kind": "not_found",
+            "message": format!("no terminal \"{target}\"")}});
+        Err(fail(3, &format!("{error}\n")))
+    }
+
+    fn positional(argv: &[String], flags: &[&str], values: &[&str]) -> Result<Vec<String>, i32> {
+        let mut pos = Vec::new();
+        let mut args = argv.iter();
+        let mut after_dash = false;
+        while let Some(a) = args.next() {
+            if after_dash {
+                pos.push(a.clone());
+            } else if a == "--" {
+                after_dash = true;
+            } else if values.contains(&a.as_str()) {
+                args.next();
+            } else if flags.contains(&a.as_str()) {
+            } else if a.starts_with('-') && a.len() > 1 {
+                return Err(fail(
+                    2,
+                    &format!("error: unexpected argument '{a}' found\n"),
+                ));
+            } else {
+                pos.push(a.clone());
+            }
+        }
+        Ok(pos)
+    }
 }
-"#;
 
 struct Env {
     root: TempDir,
@@ -147,7 +323,7 @@ impl Env {
             "[user]\n\tname = Test\n\temail = t@example.com\n[protocol \"file\"]\n\tallow = always\n",
         )
         .unwrap();
-        write_executable(&base.join("hc"), STUB_HC);
+        symlink(std::env::current_exe().unwrap(), base.join("hc")).unwrap();
         let env = Self {
             repo: base.join(name),
             root,
@@ -312,19 +488,6 @@ impl Run {
             json,
         }
     }
-}
-
-fn write_executable(path: &Path, content: &str) {
-    let mut writer = Command::new("sh")
-        .args(["-c", r#"cat > "$0" && chmod 755 "$0""#])
-        .arg(path)
-        .stdin(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stdin = writer.stdin.take().unwrap();
-    stdin.write_all(content.as_bytes()).unwrap();
-    drop(stdin);
-    assert!(writer.wait().unwrap().success());
 }
 
 /// A command in a process group of its own. If the test ends first, failed or timed out, the whole
@@ -2664,10 +2827,14 @@ fn test_m8_hc_that_hangs_ends_in_an_error() {
     let env = Env::new();
     let lead = env.lead("lead");
     env.behave("hang-ls", "");
+    // The limit of `hc ls` is 10 s: a shorter one, set as a user can, proves the same
+    let mut cmd = env.command(env!("CARGO_BIN_EXE_vesapa-galaxy"), None);
+    cmd.args(["close", "lead"])
+        .env("VESAPA_GALAXY_HC_TIMEOUT_MS", "2000");
     let start = Instant::now();
-    let err = env.refused(&["close", "lead"]);
-    assert!(err.contains("did not answer within 10000 ms"), "{err}");
-    assert!(start.elapsed() < Duration::from_secs(20));
+    let err = refused(finish(Running::start(cmd)), "close with a hung hc");
+    assert!(err.contains("did not answer within 2000 ms"), "{err}");
+    assert!(start.elapsed() < Duration::from_secs(10));
     assert!(lead.worktree.is_dir() && env.is_live(&lead.address));
 }
 
