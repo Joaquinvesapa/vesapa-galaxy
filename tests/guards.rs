@@ -2827,10 +2827,14 @@ fn test_m8_hc_that_hangs_ends_in_an_error() {
     let env = Env::new();
     let lead = env.lead("lead");
     env.behave("hang-ls", "");
+    // The limit of `hc ls` is 10 s: a shorter one, set as a user can, proves the same
+    let mut cmd = env.command(env!("CARGO_BIN_EXE_vesapa-galaxy"), None);
+    cmd.args(["close", "lead"])
+        .env("VESAPA_GALAXY_HC_TIMEOUT_MS", "2000");
     let start = Instant::now();
-    let err = env.refused(&["close", "lead"]);
-    assert!(err.contains("did not answer within 10000 ms"), "{err}");
-    assert!(start.elapsed() < Duration::from_secs(20));
+    let err = refused(finish(Running::start(cmd)), "close with a hung hc");
+    assert!(err.contains("did not answer within 2000 ms"), "{err}");
+    assert!(start.elapsed() < Duration::from_secs(10));
     assert!(lead.worktree.is_dir() && env.is_live(&lead.address));
 }
 
