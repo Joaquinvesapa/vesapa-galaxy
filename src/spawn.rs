@@ -620,7 +620,7 @@ impl Drop for RollbackGuard<'_> {
 }
 
 /// Spawns a child worker or sub-orchestrator in an isolated git worktree via `hc run --bg`.
-pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutput> {
+pub fn spawn(paths: &Paths, hc: &HcClient, mut args: SpawnArgs) -> Result<SpawnOutput> {
     // 1. Validate slug
     let slug = args.name.clone();
     validate_slug(&slug)?;
@@ -649,6 +649,14 @@ pub fn spawn(paths: &Paths, hc: &HcClient, args: SpawnArgs) -> Result<SpawnOutpu
     // Flags win over `[defaults]` in config.toml, which falls back to built-in defaults
     let defaults = brain::load_config(paths)?.defaults;
     let runtime = args.runtime.unwrap_or(defaults.runtime);
+    if runtime == RuntimeKind::Claude {
+        let set = |value: Option<String>| {
+            let value = value?.trim().to_string();
+            (!value.is_empty()).then_some(value)
+        };
+        args.model = args.model.or_else(|| set(defaults.claude_model));
+        args.effort = args.effort.or_else(|| set(defaults.claude_effort));
+    }
     let role = resolve_role(
         args.role,
         args.reviews.as_deref(),

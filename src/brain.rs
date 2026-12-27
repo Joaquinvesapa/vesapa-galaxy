@@ -34,6 +34,9 @@ runtime = "agy"
 role = "worker"
 # Default Antigravity account selector (`auto`, `default`, or isolated profile name)
 account = "auto"
+# Model and reasoning effort of the children that run on Claude Code; without them, those of your Claude Code settings
+# claude_model = "opus"
+# claude_effort = "high"
 "#;
 
 pub const DEFAULT_ORCHESTRATOR_MD: &str = r#"# vesapa-galaxy Central Orchestrator
@@ -188,6 +191,9 @@ pub struct DefaultsConfig {
     pub role: RoleKind,
     #[serde(default = "default_account")]
     pub account: String,
+    /// For the children on Claude Code, which else take the ones of its own settings.
+    pub claude_model: Option<String>,
+    pub claude_effort: Option<String>,
 }
 
 impl Default for DefaultsConfig {
@@ -196,6 +202,8 @@ impl Default for DefaultsConfig {
             runtime: RuntimeKind::default(),
             role: RoleKind::default(),
             account: default_account(),
+            claude_model: None,
+            claude_effort: None,
         }
     }
 }
@@ -321,11 +329,14 @@ pub fn load_config(paths: &Paths) -> Result<BrainConfig> {
             let cfg: BrainConfig = toml::from_str(&raw).with_context(|| {
                 format!("failed to parse TOML config {}", config_file.display())
             })?;
-            if let Some(raw_effort) = cfg.central.effort.as_deref() {
-                let trimmed = raw_effort.trim();
+            for (key, effort) in [
+                ("[central].effort", &cfg.central.effort),
+                ("[defaults].claude_effort", &cfg.defaults.claude_effort),
+            ] {
+                let trimmed = effort.as_deref().unwrap_or_default().trim();
                 if !trimmed.is_empty() && !VALID_EFFORT_LEVELS.contains(&trimmed) {
                     bail!(
-                        "invalid [central].effort {trimmed:?} in {}: expected one of {} (or \"\" to disable)",
+                        "invalid {key} {trimmed:?} in {}: expected one of {} (or \"\" to disable)",
                         config_file.display(),
                         VALID_EFFORT_LEVELS.join(", ")
                     );

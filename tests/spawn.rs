@@ -1097,11 +1097,57 @@ fn test_spawn_claude_ignores_config_account_but_rejects_account_flag() {
 }
 
 #[test]
+fn test_spawn_claude_takes_its_model_and_effort_from_config() {
+    let env = SpawnTestEnv::new();
+    add_account(&env, "acct-high");
+    let cfg =
+        "[defaults]\nruntime = \"claude\"\nclaude_model = \"opus\"\nclaude_effort = \"high\"\n";
+    let given = |args: &[String]| {
+        let after = |flag: &str| {
+            let at = args.iter().position(|a| a == flag)?;
+            args.get(at + 1).cloned()
+        };
+        (after("--model"), after("--effort"))
+    };
+    let some = |s: &str| Some(s.to_string());
+
+    let json = spawn_json(&spawn_with_config(&env, "cfg-model", Some(cfg), &[]));
+    assert_eq!(json["runtime"], "claude");
+    assert_eq!(given(&env.read_hc_run_args()), (some("opus"), some("high")));
+    let meta = fs::read_to_string(env.data_dir.join("runs/cfg-model/meta.json")).unwrap();
+    let meta: Value = serde_json::from_str(&meta).unwrap();
+    assert_eq!(meta["model"], "opus");
+    assert_eq!(meta["effort"], "high");
+
+    // The flags win
+    spawn_json(&spawn_with_config(
+        &env,
+        "flag-model",
+        Some(cfg),
+        &["--model", "sonnet", "--effort", "low"],
+    ));
+    assert_eq!(
+        given(&env.read_hc_run_args()),
+        (some("sonnet"), some("low"))
+    );
+
+    // They are names of Claude Code: `agy` does not get them
+    spawn_json(&spawn_with_config(
+        &env,
+        "agy-model",
+        Some(cfg),
+        &["--runtime", "agy"],
+    ));
+    assert_eq!(given(&env.read_hc_run_args()), (None, None));
+}
+
+#[test]
 fn test_spawn_rejects_invalid_config_defaults_before_mutating() {
     let env = SpawnTestEnv::new();
     for cfg in [
         "[defaults]\nruntime = \"codex\"\n",
         "[defaults]\nrole = \"boss\"\n",
+        "[defaults]\nclaude_effort = \"hihg\"\n",
     ] {
         let out = spawn_with_config(&env, "bad-config", Some(cfg), &[]);
         assert!(!out.status.success(), "should reject: {cfg}");

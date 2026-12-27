@@ -188,8 +188,8 @@ vesapa-galaxy spawn --name login-screen --repo ~/work/atlas-api --builds login-n
 | `--runtime <agy or claude>` | Which agent. Default: `[defaults].runtime` |
 | `--role <worker, verifier, sub-orchestrator or designer>` | Worker, verifier, leader or designer. Default: `verifier` with `--reviews`, `designer` with `--design`, else `[defaults].role` |
 | `--account <name>` | Account of `agy`: `default`, `auto`, or an isolated one. Default: `[defaults].account`. Not with `--runtime claude` |
-| `--model <model>` | Model, passed to the agent as it is |
-| `--effort <level>` | Reasoning effort, passed as it is: `low`, `medium`, `high`, `xhigh` or `max` |
+| `--model <model>` | Model, passed to the agent as it is. Default, only with Claude Code: `[defaults].claude_model` |
+| `--effort <level>` | Reasoning effort, passed as it is: `low`, `medium`, `high`, `xhigh` or `max`. Default, only with Claude Code: `[defaults].claude_effort` |
 | `--mode <mode>` | Permission mode, such as `accept-edits`, `auto` or `plan`. For Claude Code, `accept-edits` is translated to its own name |
 | `--base-ref <ref>` | Where the branch starts. Default: the commit that `--repo` is on, or the branch of the reviewed run |
 | `--reviews <slug>` | Makes it the verifier of that run. Not with `--role worker` or `--role sub-orchestrator`, and `--role verifier` needs it. An `agy` verifier cannot use `--on` |
@@ -712,9 +712,11 @@ name = "Central"
 runtime = "agy"       # agy or claude
 role = "worker"       # worker or sub-orchestrator; a verifier needs --reviews, a designer --design
 account = "auto"      # auto, default, or an isolated account
+# claude_model = "opus"    # model of the children on Claude Code
+# claude_effort = "high"   # and their effort: low, medium, high, xhigh or max
 ```
 
-`[central]` is for `central`, and `[defaults]` for `spawn`. The options of the command always win. Commenting out `effort` falls back to `"high"`; set `effort = ""` to start Claude Code without `--effort`. An unknown key is an error, so that a typing mistake is noticed. `account` is ignored with Claude Code.
+`[central]` is for `central`, and `[defaults]` for `spawn`. The options of the command always win. Commenting out `effort` falls back to `"high"`; set `effort = ""` to start Claude Code without `--effort`. An unknown key is an error, so that a typing mistake is noticed. `account` is ignored with Claude Code. Without `claude_model` and `claude_effort`, its children use the model and the effort of your Claude Code settings; `agy` never gets them.
 
 ## Environment variables
 
