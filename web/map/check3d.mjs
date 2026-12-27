@@ -534,15 +534,15 @@ test("20. a moon that passes under the text of another one leaves it readable", 
     window.hold = (place, size) => {
       const b = galaxia.body("w:cierre-lideres"), s = galaxia.screen(b.key), box = document.querySelector(".space canvas").getBoundingClientRect(), [x, y] = place(), p = b.pos.clone().project(galaxia.camera);
       b.off.multiplyScalar = () => b.off; p.x = (x - box.x) / box.width * 2 - 1; p.y = 1 - (y - box.y) / box.height * 2; p.unproject(galaxia.camera).sub(b.pos); b.off.add(p); b.pos.add(p); if (size) { b.r *= size / s.r; s.r = size; }
-      window.touched ||= under(); window.held = requestAnimationFrame(() => hold(place, size));
+      window.there = Math.hypot(box.x + s.x - x, box.y + s.y - y) < 2; window.held = requestAnimationFrame(() => hold(place, size));
     };
-    // Under the end of the text that is far from its own moon, and only a little.
+    // Under the end of the text that is far from its own moon, and only a little: 20 pixels.
     window.tip = () => { const t = label.getBoundingClientRect(), own = galaxia.screen("w:aviso-al-padre").x, r = galaxia.screen("w:cierre-lideres").r - 20; return [t.left > own ? t.right + r : t.left - r, (t.top + t.bottom) / 2]; };
   })()`);
   const read = async () => { const [at, under] = await page.js("[boxes(), under()]"), png = (await page.call("Page.captureScreenshot", { format: "png" })).result.data; return { under, contrast: await page.js(`contrast(${JSON.stringify(png)}, ${JSON.stringify(at)})`) }; };
   await page.steady("boxes()[0].map(Math.round)", "the text"); const free = await read(); ok(!free.under && free.contrast > 4, `the test itself: ${JSON.stringify(free)}`);
   // One that stays under an end of the text: the text goes to another side, so both are seen.
-  await page.js("(() => { const at = tip(); hold(() => at); })()"); await page.until("touched", "it passes under the text"); await page.until("!under()", "the text goes to another side");
+  await page.js("(() => { const at = tip(); hold(() => at); })()"); await page.until("there", "the moon is where the text was"); await page.until("!under()", "the text goes to another side");
   const aside = await page.steady("boxes()[0].map(Math.round)", "the text") && await read();
   // One so large, all around its own moon, that no side is free: who needs the user keeps its text there.
   const [x, y] = await page.spot("w:aviso-al-padre");
