@@ -233,6 +233,25 @@ test("3c. when its file comes broken, or fails on opening, the same; and choosin
   }
 });
 
+test("3d. when its texts or the way around fail, on opening it or later, the same", async () => {
+  const BREAK = `const make = Document.prototype.createElement; Document.prototype.createElement = function (name, ...a) { if (name === "nav") throw new Error("broken nav"); return make.call(this, name, ...a); };`;
+  const TEXT = `Galaxy.stateText = () => { throw new Error("broken text"); }`;
+  for (const [what, start, breaks, then, before = PREFER] of [
+    ["the texts, on opening", sky(CREW), TEXT, (page) => page.click('.dims [data-view="3d"]'), ""],
+    ["the texts, later", sky(CREW), TEXT, () => send(sky(CREW.slice(0, 2)))],
+    ["where you are", sky(CREW), BREAK, (page) => page.click('.filter [data-filter="lumen-ui"]')],
+    ["the arrows to travel", sky([], { projects: [] }), BREAK, () => send(sky(CREW))],
+  ]) {
+    send(start);
+    const page = await open(gpu, `${LIVE}?debug`, { before }); if (before) await page.ready();
+    await page.js(`void (() => { ${breaks} })()`); await then(page);
+    await page.until(`!document.querySelector(".notice").hidden && document.querySelectorAll(".world .planet").length > 3`, `${what}: the flat map with a notice`);
+    ok(/3D/.test(await page.js(`document.querySelector(".notice").textContent`)), `${what}: the notice talks about the 3D`);
+    same(await page.js(`[localStorage.getItem("vesapa-galaxy.sky"), document.querySelector('.dims [data-view="2d"]').getAttribute("aria-pressed"), document.querySelectorAll(".space3d").length, probe.alive()]`), ["3d", "true", 0, 0], `${what}: the choice, what is seen, and what is left of the 3D`);
+    await page.close();
+  }
+});
+
 test("4. in a small window there is the list, and with a larger one the 3D comes back", async () => {
   send(sky(CREW));
   const page = await open(gpu, `${LIVE}?debug`, { before: PREFER }); await page.ready();

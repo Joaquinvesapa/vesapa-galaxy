@@ -9,6 +9,7 @@ import type { Scene as SceneData } from "./types";
 import Labels from "./ui/Labels";
 import { Announcer, Travel, Where } from "./ui/Travel";
 
+/** Whatever breaks in the sky, be it the scene, its texts or the way around, takes the page back to the flat map. */
 class Guard extends Component<{ children: ReactNode }> {
   state = { failed: false };
   static getDerivedStateFromError() { return { failed: true }; }
@@ -20,7 +21,7 @@ function Sky() {
   const ready = useStore((s) => s.ready);
   return (
     <>
-      <div className={`space ${ready ? "ready" : ""}`}><Guard><Scene /></Guard></div>
+      <div className={`space ${ready ? "ready" : ""}`}><Scene /></div>
       {!ready && <p className="loading">Abriendo el mapa…</p>}
       <div className={ready ? "" : "unready"}><Labels /></div>
       <Where />
@@ -37,7 +38,7 @@ const mount = (box: HTMLElement, scene: SceneData, host: Host, at: { worker: str
   const only = <A extends unknown[]>(call: (...a: A) => void) => (...a: A) => { if (on) call(...a); };
   start(scene, { moved: only(host.moved), jump: only(host.jump), failed: (why) => setTimeout(() => { if (on) host.failed(why); }) }, at); // later: React may be in the middle of a drawing
   const root = createRoot(box);
-  root.render(<Sky />);
+  root.render(<Guard><Sky /></Guard>);
   return {
     update,
     /** Shows a worker or a project; an empty one is the whole map. */
