@@ -11,6 +11,7 @@ The examples use invented names. In the JSON outputs, the paths are shortened: `
 | [`central`](#central) | Starts Central |
 | [`spawn`](#spawn) | Starts a worker, a leader, a verifier or a designer |
 | [`ls`](#ls) | Lists the runs |
+| [`overlap`](#overlap) | Shows which live runs change the same files, and which would conflict |
 | [`status`](#status) | Shows one run in detail |
 | [`read`](#read) | Prints the report or the screen of a run |
 | [`send`](#send) | Sends a message to a run |
@@ -298,6 +299,87 @@ login-flow  agy      default  worker  live   done     orq/login-flow  yes
   }
 ]
 ```
+
+## overlap
+
+Says, before anything lands, which live runs of a repository change the same files and which would conflict.
+
+```text
+$ vesapa-galaxy overlap
+atlas-api (/work/atlas-api)
+Would conflict:
+  csv-import + login-flow: src/app.rs, src/old.rs (modify/delete); also share README.md
+  login-flow -> main: src/app.rs
+Share files, without a conflict:
+  csv-import + flaky-test: docs/usage.md (not compared: not committed in flaky-test)
+Clean: flaky-test + login-flow, csv-import -> main, flaky-test -> main
+Behind main: csv-import 3, login-flow 3
+Left out: login-flow-check (verifier of login-flow)
+```
+
+`a + b` are two runs, and `a -> main` is a run and the branch where it lands.
+
+| Argument or option | Meaning |
+|---|---|
+| `[SLUG]...` | One name: that run with every other one of its repository. Several: only among them |
+| `--repo <path>` | Only the repository of that folder, also with one run. Default: every repository with two or more live runs, or those of the names |
+| `--json` | Every file. The text shows the first ones |
+| `--hc-bin <bin>` | Another program for `hc` |
+
+It ends with code 0 with or without conflicts: it informs, and stops nothing. It needs Git 2.38 or later.
+
+**What it compares.** The commits of both, with a real merge in memory (`git merge-tree --write-tree`), so it follows renames as `git merge`
+does. What is not committed counts as changed, but nobody can merge it yet: those files say `not compared`. A merge without conflicts can
+still be broken, if one run uses what the other changed.
+
+**Where a run lands.** In the branch of the leader that started it. Without a leader, in the branch that the main checkout is on, or else in `main`
+or `master`. If its upstream, as it was fetched last, is ahead of that branch, the upstream counts (`login-flow -> origin/main`). If both have commits
+that the other lacks, the local one counts, and a note says so. It never fetches.
+
+**What it leaves out,** with the reason: verifiers and designers, which land nothing; runs with nothing new, with the worktree gone, in a detached `HEAD`,
+on a branch without commits, or in the middle of a merge, a rebase, a cherry-pick or a revert. If it is the main checkout that is in the middle of one, the
+last commit of its branch counts, and a note says so.
+
+**What it touches.** No worktree, index, branch or ref, and it takes no lock, so it can run while the workers commit. The objects of the merges go to a
+temporary folder, deleted at the end (if the command is killed, it stays in the temporary folder of the system, as `vesapa-galaxy-overlap-*`). One thing
+remains: when a merge gives an object that the repository already has, Git sets the date of that file to now, and nothing else.
+
+In the JSON, `landing` has the same fields as a pair, and `would_conflict` is `null` if the merge could not be tried, with the reason in `error`:
+
+```json
+{
+  "repositories": [
+    {
+      "repo_name": "atlas-api",
+      "repo_root": "/work/atlas-api",
+      "notes": [],
+      "runs": [
+        {
+          "slug": "login-flow",
+          "branch": "orq/login-flow",
+          "head": "fd99ca6...",
+          "uncommitted": [],
+          "left_out": null,
+          "landing": { "branch": "main", "behind": 3, "ahead": 1, "would_conflict": true }
+        }
+      ],
+      "pairs": [
+        {
+          "runs": ["csv-import", "login-flow"],
+          "base": "0a1b2c3...",
+          "shared": [{ "path": "README.md", "uncommitted_in": [] }],
+          "would_conflict": true,
+          "conflicts": [{ "path": "src/old.rs", "kinds": ["modify/delete"], "other_paths": [] }],
+          "error": null
+        }
+      ]
+    }
+  ],
+  "unplaced": []
+}
+```
+
+`runs` and `landing` are shortened here. `unplaced` has the live runs whose repository cannot be read.
 
 ## status
 

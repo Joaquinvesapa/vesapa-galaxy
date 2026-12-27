@@ -6,6 +6,7 @@ mod guard;
 pub mod hc;
 pub mod lifecycle;
 pub mod map;
+pub mod overlap;
 pub mod paths;
 pub mod spawn;
 mod worktree;

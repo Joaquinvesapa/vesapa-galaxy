@@ -270,7 +270,7 @@ sees it. So `spawn` starts it with a few rules, valid only for that session and 
 - `hc label <own slug> progress=3/7`, to report its steps;
 - `hc send <parent> "one line of plain text"`, to say that it finished. Only if an agent is running in the terminal of the parent at that moment,
   because a shell would run the text as a command;
-- for a leader, the safe forms of `spawn`, `ls`, `status`, `read`, `send`, `close` and `hc wait --children`. Never with `--force`,
+- for a leader, the safe forms of `spawn`, `ls`, `overlap` (without `--repo`), `status`, `read`, `send`, `close` and `hc wait --children`. Never with `--force`,
   `--delete-branch`, `--mode`, `--on`, or options that change programs or folders.
 
 Each rule describes the whole command and admits no other shell syntax. Anything else goes through the usual approval. If the saved

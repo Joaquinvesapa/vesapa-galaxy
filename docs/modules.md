@@ -14,6 +14,7 @@ Every file of `src/`: what it owns, how it works inside, what it refuses, who us
 - [central.rs](#centralrs)
 - [spawn.rs](#spawnrs)
 - [lifecycle.rs](#lifecyclers)
+- [overlap.rs](#overlaprs)
 - [design/](#design)
 - [The map](#the-map)
 
@@ -25,6 +26,7 @@ flowchart TB
     central["central.rs"]
     spawn["spawn.rs"]
     life["lifecycle.rs"]
+    overlap["overlap.rs"]
     design["design/"]
     map["map/"]
     accounts["accounts.rs"]
@@ -36,6 +38,7 @@ flowchart TB
     main --> central
     main --> spawn
     main --> life
+    main --> overlap
     main --> design
     main --> map
     main --> accounts
@@ -47,6 +50,9 @@ flowchart TB
     spawn --> worktree
     life --> guard
     life --> worktree
+    overlap --> life
+    overlap --> guard
+    overlap --> worktree
     design --> guard
     map --> design
     guard --> hc
@@ -243,6 +249,25 @@ free, so that the advice works as written. Removing a terminal from `hc` is trie
 **Refuses** what is listed in [safety.md](safety.md#what-close-refuses).
 
 **Used by** `main.rs`. **Tests:** in the same file, `tests/lifecycle.rs`, and almost all of `tests/guards.rs`, which also runs the commands that the messages advise.
+
+## overlap.rs
+
+**Owns** `overlap`: which live runs change the same files, and which would conflict.
+
+- `overlap`: takes the runs of `list_runs`, puts them together by the common git directory, and compares.
+- `inspect`: what a worktree has committed and what not, or why it cannot be compared.
+- `Repo::compare`: the files that both changed since `merge-base`, and what `merge-tree` says. The same for two runs and for a run and its landing.
+- `main_landing`, `leader_landing` and `Repo::or_upstream`: the branch where a run lands.
+- `format_overlap`: the text, with long lists cut.
+
+**How it works.** `Repo::output` runs Git with the repository in `--git-dir`, an empty temporary folder as the working folder, and the new objects in
+another one (`GIT_OBJECT_DIRECTORY`, with those of the repository as alternates). The working folder matters: a merge driver of the user writes its files there. Since there is no
+worktree to read `.gitattributes` from, `GIT_ATTR_SOURCE` names the commit that has them; Git before 2.41 ignores it, and then a file with `merge=union` may show a conflict that is not one.
+`status` runs with `--no-optional-locks`, because otherwise it writes the index. It is read before `HEAD`: what is committed in between counts twice, and not never.
+
+**Refuses** a Git older than 2.38, a name that is not a live run, and a `--repo` that is no repository. A run or a pair that cannot be read does not stop the others.
+
+**Used by** `main.rs`. **Tests:** in the same file, and `tests/overlap.rs`, which also checks that the repository stays the same, byte by byte.
 
 ## design/
 

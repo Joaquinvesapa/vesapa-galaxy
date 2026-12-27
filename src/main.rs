@@ -10,6 +10,7 @@ use vesapa_galaxy::design::{self, DesignAction};
 use vesapa_galaxy::hc::HcClient;
 use vesapa_galaxy::lifecycle::{self, CloseArgs, LsArgs, ReadArgs, SendArgs, StatusArgs};
 use vesapa_galaxy::map::{self, MapArgs};
+use vesapa_galaxy::overlap::{self, OverlapArgs};
 use vesapa_galaxy::paths::Paths;
 use vesapa_galaxy::spawn::{self, SpawnArgs};
 
@@ -50,6 +51,8 @@ enum Commands {
     Spawn(Box<SpawnArgs>),
     /// List active vesapa-galaxy children from hc labels
     Ls(LsArgs),
+    /// Show which live runs of a repository change the same files, and which would conflict
+    Overlap(OverlapArgs),
     /// Inspect status of a child task (hc + worktree + report)
     Status(StatusArgs),
     /// Read a child's report or live screen
@@ -159,6 +162,10 @@ fn run() -> Result<ExitCode> {
             handle_ls(&paths, args)?;
             Ok(ExitCode::SUCCESS)
         }
+        Commands::Overlap(args) => {
+            handle_overlap(&paths, args)?;
+            Ok(ExitCode::SUCCESS)
+        }
         Commands::Status(args) => {
             handle_status(&paths, args)?;
             Ok(ExitCode::SUCCESS)
@@ -240,6 +247,17 @@ fn handle_ls(paths: &Paths, args: LsArgs) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&entries)?);
     } else {
         print!("{}", lifecycle::format_runs_table(&entries));
+    }
+    Ok(())
+}
+
+fn handle_overlap(paths: &Paths, args: OverlapArgs) -> Result<()> {
+    let hc = HcClient::new(args.hc_bin.clone());
+    let found = overlap::overlap(paths, &hc, &args)?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&found)?);
+    } else {
+        print!("{}", overlap::format_overlap(&found, args.repo.as_deref()));
     }
     Ok(())
 }

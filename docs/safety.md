@@ -47,7 +47,7 @@ Each command finds out who is calling. `hc` gives every program in its terminals
 | `spawn` | Anything | Only a leader. Only workers and verifiers, never a designer. Only in its own repository. `--task-file` only from its own folder |
 | `design new`, `assign`, `change`, `undo`, `choose`, `wait`, `done`, `open` | Any design | Refused (the [map](#the-map-server) does `choose`, `undo` and `done` for you) |
 | `design checkout`, `publish`, `capture` | Any design | Only the run named in `designer` for that design |
-| `ls`, `map`, `brain`, `accounts`, `central`, `design ls`, `design show` | Anything | Not restricted |
+| `ls`, `overlap`, `map`, `brain`, `accounts`, `central`, `design ls`, `design show` | Anything | Not restricted |
 
 "Below it" means the runs that it started, the ones those started, and so on.
 
