@@ -10,3 +10,6 @@
 .daw-work/
 .daw-journal.jsonl
 .daw/**/__pycache__/
+
+# Packages to build the 3D sky. What it compiles to, web/map/3d/, is committed.
+/web/map3d/node_modules/

@@ -4,7 +4,7 @@
   const HAS_DOM = typeof document !== "undefined" && typeof window !== "undefined";
   const IS_LIVE = HAS_DOM && document.documentElement && document.documentElement.dataset.live === "1";
   const DATA = HAS_DOM ? window.GALAXY_DATA : null;
-  const LAYOUT = HAS_DOM ? window.GalaxyLayout : null;
+  const LAYOUT = HAS_DOM ? window.GalaxyLayout : typeof require === "function" ? require("./layout.js") : null;
   const MOTION = HAS_DOM ? window.GalaxyMotion : null;
   const PAINT = HAS_DOM ? window.GalaxyPaint : null;
   const params = HAS_DOM ? new URLSearchParams(location.search) : new URLSearchParams();
@@ -767,6 +767,8 @@
   const centralLabel = (c, ws) => `<span class="c-name">Central</span><span class="c-state">${c.state}</span><span class="c-sum">${summary(ws).replace(/(\d) /g, "$1\u00a0")}</span>${c.order ? `<span class="c-order">“${c.order}”</span>${c.ago ? `<span class="c-ago">tu última orden, ${agoSpan(c.orderAtMs, c.ago)}</span>` : ""}` : ""}`;
   // The workers of one planet that get a label and a moon: the ones that matter most, in the order of the list.
   const shown = (ws) => sorted({ workers: ws }).slice(0, LAYOUT.SHOWN);
+  // A scene as the 3D sky takes it: each project also says its orbit and which of its workers get a moon.
+  const skyScene = (sc) => ({ ...sc, projects: sc.projects.map((p) => ({ ...p, band: band(p), moons: shown(sc.workers.filter((w) => w._rawProject === p._rawId)).map((w) => w._rawId) })) });
 
   // The last order takes two lines at most; the whole text stays in its tooltip.
   const ORDER_LINES = 2;
@@ -1622,7 +1624,7 @@
   };
 
   const api = {
-    mount, cluster, shown, workerLabel, planetLabel, DRIFT, moreLabel, beltLabel, dockLabel, centralLabel, belt, place, glow, mark, stateText, sorted, attn, f, rad, shapeOf, scatter, PLANETS,
+    mount, cluster, shown, skyScene, workerLabel, planetLabel, DRIFT, moreLabel, beltLabel, dockLabel, centralLabel, belt, place, glow, mark, stateText, sorted, attn, f, rad, shapeOf, scatter, PLANETS,
     escapeHtml, adaptLiveState, adaptDesigns, designMarks, pause, formatDuration, formatAgo, isSameLocalDay, countClosedToday, liveTitle, postJson,
     renderTotalsHtml, renderFilterButtonsHtml, renderFilterOptionsHtml, renderListHtml, renderPanelHtml, renderLegendHtml, summary,
     STATE,
