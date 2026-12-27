@@ -18,7 +18,7 @@ const instead = new Map(); // what the server answers in place of a file: path -
 const streams = new Set();
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, "http://x").pathname;
-  if (url === "/events") { res.writeHead(200, { "Content-Type": "text/event-stream" }); streams.add(res); req.on("close", () => streams.delete(res)); res.write(`event: state\ndata: ${JSON.stringify(state)}\n\n`); return; }
+  if (url === "/events") { res.writeHead(200, { "Content-Type": "text/event-stream" }); streams.add(res); req.on("close", () => streams.delete(res)); res.write(`retry: 200\nevent: state\ndata: ${JSON.stringify(state)}\n\n`); return; }
   if (url === "/open") { res.writeHead(200, { "Content-Type": "application/json" }); res.end('{"ok":true}'); return; }
   const file = path.join(here, url === "/" ? "index.html" : url);
   if (!file.startsWith(here) || !fs.existsSync(file)) { res.writeHead(404); res.end(); return; }
@@ -142,6 +142,13 @@ const CAMERA = `galaxia.camera.position.toArray().concat(galaxia.camera.quaterni
 /** How long to look, in ms, before saying that nothing happens: the sky at its slowest draws 15 times meanwhile, and a trip, which
  *  moves the camera from its first frame, would be well on its way. */
 const NOTHING = 500;
+// What is seen of whoever comes and goes, in each frame: ships that fly, moons, stars of today, and the dock with its text.
+const WATCH = `window.watch = () => { window.film = []; const from = performance.now(), look = () => {
+  const now = { t: (performance.now() - from) / 1000, ships: [], moons: {}, stars: {}, dock: null, text: document.querySelector(".labels3d .dock-label")?.style.opacity === "1" };
+  galaxia.scene.traverse((o) => { const { ship, moon, star } = o.userData; if (!o.visible || !(ship || moon || star)) return; const at = o.getWorldPosition(o.position.clone()).toArray();
+    if (ship === "flying") now.ships.push({ id: o.id, at }); else if (ship === "docked") now.dock = at; else if (moon) now.moons[moon] = at; else if (star) now.stars[star] = at; });
+  film.push(now); window.filming = requestAnimationFrame(look); }; look(); };`;
+const far = (a, b = [0, 0, 0]) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
 const PREFER = `try { localStorage.setItem("vesapa-galaxy.sky", "3d"); } catch (_) {}`;
 
 /* ── Tests ──────────────────────────────────────────────────────────── */
@@ -339,8 +346,13 @@ test("10. on a screen of 200 Hz: about 30 frames per second at rest, and 60 on a
   const page = await open(gpu, `${LIVE}?debug`, { before: PREFER, hz: 200 }); await page.ready(); await page.calm();
   const hz = (await page.during("ticks", 2000)) / 2, calm = (await page.during("frames", 3000)) / 3;
   await page.click('.filter [data-filter="lumen-ui"]'); await page.until(`galaxia.flight.progress < 1`, "the trip begins");
-  const trip = await page.during("frames", 1200) / 1.2, detail = `screen ${hz.toFixed(0)}, at rest ${calm.toFixed(0)}, on a trip ${trip.toFixed(0)}`;
-  ok(hz > 170, detail); ok(calm > 24 && calm < 36, detail); ok(trip > 48 && trip < 72, detail);
+  const trip = await page.during("frames", 1200) / 1.2;
+  // With a ship in the air, and once it is back: only then does it draw more often.
+  await page.rest(); await page.js(`${WATCH} watch()`); send(sky([...CREW, { slug: "csv-import", project: "paper-trail" }])); await page.until("film.at(-1).ships.length", "a ship flies"); await pause(1600); // what is new also counts as movement for 1.5 s
+  const ship = await page.during("frames", 1500) / 1.5; ok(await page.js("film.at(-1).ships.length"), "the ship is still flying");
+  await page.until("!film.at(-1).ships.length", "it comes back", 15000); await page.js("cancelAnimationFrame(filming)"); await page.calm(); const after = await page.during("frames", 3000) / 3;
+  const detail = `screen ${hz.toFixed(0)}, at rest ${calm.toFixed(0)}, on a trip ${trip.toFixed(0)}, with a ship ${ship.toFixed(0)}, after it ${after.toFixed(0)}`;
+  ok(hz > 170, detail); for (const n of [calm, after]) ok(n > 24 && n < 36, detail); for (const n of [trip, ship]) ok(n > 48 && n < 72, detail);
   clean(page); await page.close();
   return detail;
 });
@@ -379,6 +391,126 @@ test("12. a trip from one planet to another takes 1.65 s at most, and with a det
   ok(end < -50 && aside / end > 0.95, `beside the detail at half of the trip: ${aside.toFixed(0)} of ${end.toFixed(0)}`);
   clean(page); await page.close();
   return `${detail} s`;
+});
+
+// Sends a state and films until every ship that left for it is back.
+const flight = async (page, next) => {
+  await page.js(`${WATCH} watch()`); send(next);
+  await page.until("film.some((f) => f.ships.length)", "a ship flies"); await page.until("!film.at(-1).ships.length", "the ship comes back", 15000); await page.turns(3);
+  return page.js("(cancelAnimationFrame(filming), film)");
+};
+const HOME = 9; // Central with its flames
+
+test("13. a project gets workers: a ship leaves Central and drops their moons", async () => {
+  send(sky(CREW));
+  const page = await open(gpu, `${LIVE}?debug`, { before: PREFER }); await page.ready();
+  const film = await flight(page, sky([...CREW, { slug: "csv-import", project: "paper-trail" }, { slug: "pdf-export", project: "paper-trail" }])), air = film.filter((f) => f.ships.length);
+  same(new Set(air.map((f) => f.ships[0].id)).size, 1, "ships for both"); same(Math.max(...air.map((f) => f.ships.length)), 1, "ships at once");
+  ok(far(air[0].ships[0].at) < HOME && far(air.at(-1).ships[0].at) < HOME, "it leaves Central and goes back");
+  for (const id of ["csv-import", "pdf-export"]) {
+    const seen = film.find((f) => f.moons[id]); ok(seen?.ships.length && seen.t > 1, `${id} waits for the ship (seen at ${seen?.t.toFixed(1)} s)`);
+    ok(far(seen.moons[id], seen.ships[0].at) < 1.5, `${id} shows ${far(seen.moons[id], seen.ships[0].at).toFixed(1)} away from the ship`);
+    const at = await page.js(`galaxia.body("w:${id}").base.toArray()`); ok(far(film.at(-1).moons[id], at) < 0.5, `${id} ends in its place`);
+  }
+  clean(page); await page.close();
+});
+
+test("14. a worker is closed: a ship picks it up, and once at home its star lights up", async () => {
+  send(sky(CREW));
+  const page = await open(gpu, `${LIVE}?debug`, { before: PREFER }); await page.ready();
+  const film = await flight(page, sky(CREW.filter((w) => w.slug !== "dark-theme"), { closed: [{ slug: "dark-theme", project: "lumen-ui", closed_at: iso(0) }] })), air = film.filter((f) => f.ships.length);
+  ok(far(air[0].ships[0].at) < HOME && far(air.at(-1).ships[0].at) < HOME, "it leaves Central and goes back");
+  const last = film.filter((f) => f.moons["dark-theme"]).at(-1), near = far(last.moons["dark-theme"], last.ships[0]?.at);
+  ok(last.t > 1 && near < 1.5, `its moon waits for the ship and gets into it (seen until ${last.t.toFixed(1)} s, ${near.toFixed(1)} away)`);
+  const lit = film.find((f) => f.stars["dark-theme"]), home = air.at(-1).t;
+  ok(lit && lit.t >= home - 0.1, `its star waits for the ship to be home (${lit?.t.toFixed(1)} and ${home.toFixed(1)} s)`);
+  await page.until(`!galaxia.get().gone.size && film && galaxia.get().plan.stars.length === 1`, "it is no longer there"); await page.calm();
+  same(await page.js(`(() => { let at = null, moons = 0; galaxia.scene.traverse((o) => { if (o.userData.star && o.visible) at = o.position.toArray(); if (o.userData.moon) moons++; }); return [at, moons]; })()`), [await page.js(`[...galaxia.get().plan.stars[0].at]`), 3], "the star is in its place, and the moon left the scene");
+  clean(page); await page.close();
+});
+
+test("15. a worker finishes: a ship brings its report and stays beside Central, with its text", async () => {
+  send(sky(CREW));
+  const page = await open(gpu, `${LIVE}?debug`, { before: PREFER }); await page.ready();
+  const film = await flight(page, sky(CREW.map((w) => (w.slug === "dark-theme" ? { ...w, state: "review" } : w)))), air = film.filter((f) => f.ships.length);
+  ok(far(air[0].ships[0].at, air[0].moons["dark-theme"]) < 1.5, `it leaves from the moon that finished (${far(air[0].ships[0].at, air[0].moons["dark-theme"]).toFixed(1)} away)`);
+  ok(air.every((f) => !f.dock && !f.text), "nobody waits beside Central while the report is on its way");
+  const dock = film.at(-1).dock; ok(dock && far(dock, air.at(-1).ships[0].at) < 1, "it stays where it landed");
+  await page.until(`document.querySelector(".labels3d .dock-label").style.opacity === "1"`, "its text"); same(await page.js(`document.querySelector(".labels3d .dock-label").textContent`), "terminó", "the text");
+  // Central closes that one just when another one finishes: somebody goes on waiting there all the time.
+  const next = await flight(page, sky(CREW.filter((w) => w.slug !== "dark-theme").map((w) => (w.slug === "login-flow" ? { ...w, state: "review" } : w))));
+  ok(next.every((f) => f.dock && f.text), "the one that was there does not go away meanwhile");
+  clean(page); await page.close();
+});
+
+test("16. a worker that had stopped goes back to work: a ship takes the order there", async () => {
+  const stopped = CREW.map((w) => (w.slug === "dark-theme" ? { ...w, state: "stopped" } : w)); send(sky(stopped));
+  const page = await open(gpu, `${LIVE}?debug`, { before: PREFER }); await page.ready();
+  const film = await flight(page, sky(CREW)), air = film.filter((f) => f.ships.length), close = Math.min(...air.map((f) => far(f.ships[0].at, f.moons["dark-theme"])));
+  ok(far(air[0].ships[0].at) < HOME && far(air.at(-1).ships[0].at) < HOME, "it leaves Central and goes back"); ok(close < 3, `it gets to its moon (${close.toFixed(1)} away)`);
+  ok(film.every((f) => f.moons["dark-theme"]) && !film.at(-1).dock, "the moon is always there, and nobody stays beside Central");
+  clean(page); await page.close();
+});
+
+test("17. a worker that needs you is golden at once, without waiting for any ship", async () => {
+  send(sky(CREW));
+  const page = await open(gpu, `${LIVE}?debug`, { before: PREFER }); await page.ready();
+  // Two new ones arrive together: one is at work, and the other one already asks for something.
+  const fresh = (state) => sky([...CREW, { slug: "csv-import", project: "paper-trail", state }, { slug: "pdf-export", project: "paper-trail", state: "needs", ask: "permission" }]);
+  const gold = (id) => `(() => { let hit = null; galaxia.scene.traverse((o) => { if (o.userData.moon === "${id}" && o.visible) o.traverse((x) => { const u = x.material?.uniforms; if (u?.uSign && u.uSign.value === 1 && u.uShow.value > 0.5) hit = "#" + u.uColor.value.getHexString("srgb-linear"); }); }); return hit === "#f6c177"; })()`;
+  await page.js(`${WATCH} watch()`); send(fresh("working"));
+  await page.until(gold("pdf-export"), "the golden moon with its sign"); const now = await page.js("film.at(-1)");
+  ok(!now.moons["csv-import"], "the other one is still waiting for its ship"); ok(now.t < 1.5, `golden after ${now.t.toFixed(1)} s`);
+  // And the one that was waiting asks for something too, with its ship still in the air.
+  await page.until("film.at(-1).ships.length", "its ship"); send(fresh("needs")); await page.until(gold("csv-import"), "golden too");
+  const [then, came] = await page.js(`[film.at(-1), film.filter((f) => f.moons["csv-import"]).length < film.length]`);
+  ok(then.ships.length && came, "before its ship is back");
+  ok(far(then.moons["csv-import"], await page.js(`galaxia.body("w:csv-import").base.toArray()`)) < 0.5, "and in its place");
+  clean(page); await page.close();
+});
+
+test("18. five projects change at once: three ships fly, and the rest shows up without one", async () => {
+  const five = PROJECTS.slice(0, 5); send(sky([], { projects: five }));
+  const page = await open(gpu, `${LIVE}?debug`, { before: PREFER }); await page.ready();
+  const film = await flight(page, sky(five.map((project) => ({ slug: `new-${project}`, project })), { projects: five })), first = (id) => film.find((f) => f.moons[id]);
+  same(Math.max(...film.map((f) => f.ships.length)), 3, "ships at once"); same(new Set(film.flatMap((f) => f.ships.map((x) => x.id))).size, 3, "ships in all");
+  const moons = five.map((p) => { const seen = first(`new-${p}`); return { t: seen?.t, ship: !!seen && seen.ships.some((x) => far(x.at, seen.moons[`new-${p}`]) < 3) }; });
+  same(moons.filter((m) => m.ship && m.t > 1).length, 3, `moons that came in a ship: ${JSON.stringify(moons)}`); same(moons.filter((m) => !m.ship && m.t < 1).length, 2, `moons that came without one: ${JSON.stringify(moons)}`);
+  same(Object.keys(film.at(-1).moons).length, 5, "moons at the end");
+  clean(page); await page.close();
+});
+
+test("19. on opening the map, and when the connection comes back, no ship flies: it shows how things are", async () => {
+  send(sky(CREW));
+  const page = await open(gpu, `${LIVE}?debug`, { before: PREFER }); await page.until("window.galaxia", "the 3D"); await page.js(`${WATCH} watch()`); await page.ready();
+  await page.until("film.at(-1).t > 2.5", "time for a ship to be on its way"); same(await page.js("film.filter((f) => f.ships.length).length"), 0, "ships on opening it");
+  state = sky([...CREW.slice(1, 3), { slug: "csv-import", project: "paper-trail" }]); await page.js("void (film.length = 0)"); streams.forEach((s) => s.end()); // the server goes away, and is there again with other workers
+  await page.until(`document.querySelector(".totals .st-working b").textContent === "3" && film.at(-1).moons["csv-import"]`, "the new state"); await pause(NOTHING * 2);
+  same(await page.js("film.filter((f) => f.ships.length).length"), 0, "ships when it comes back");
+  same(await page.js(`Object.keys(film.at(-1).moons).sort()`), ["csv-import", "login-flow", "rate-limit"], "moons");
+  // The same instrument, with something that does happen.
+  const film = await flight(page, sky(CREW.slice(1, 3))); ok(film.some((f) => f.ships.length), "a ship flies for what happens later");
+  clean(page); await page.close();
+});
+
+test("19b. what happens while nobody sees the sky brings no ships later", async () => {
+  const designs = [{ id: "login-nuevo", project: "lumen-ui", brief: "Uno", artboards: [{ file: "a.html", title: "Una", width: 800, height: 600, version: 1 }], requests: [] }];
+  const HIDE = (on) => `${on ? `Object.defineProperty(document, "hidden", { configurable: true, get: () => true })` : "delete document.hidden"}; document.dispatchEvent(new Event("visibilitychange"))`;
+  for (const [what, away, back, news = true] of [
+    ["the list", (page) => page.size(600, 900), (page) => page.size(1600, 900)], ["the designs", (page) => page.click(".to-designer"), (page) => page.key("Escape")],
+    ["a hidden window", (page) => page.js(HIDE(true)), (page) => page.js(HIDE(false))], ["a hidden window, with nothing new", (page) => page.js(HIDE(true)), (page) => page.js(HIDE(false)), false],
+  ]) {
+    send(sky(CREW, { designs }));
+    const page = await open(gpu, `${LIVE}?debug`, { before: PREFER }); await page.ready();
+    // One is on its way with a moon when nobody looks any more, and then somebody else arrives and another one leaves.
+    await page.js(`${WATCH} watch()`); send(sky([...CREW, { slug: "csv-import", project: "paper-trail" }], { designs })); await page.until("film.at(-1).ships.length", `${what}: a ship flies`);
+    await away(page); if (news) send(sky([...CREW.slice(1), { slug: "csv-import", project: "paper-trail" }, { slug: "pdf-export", project: "night-bus" }], { designs })); await page.until(`document.querySelector(".totals .st-working b").textContent === "5"`, `${what}: the new state`); await page.turns(4);
+    await page.js("void (film.length = 0)"); await back(page); await page.moves(); await page.js("void (film.length = 0)"); await pause(NOTHING * 2);
+    const film = await page.js("(cancelAnimationFrame(filming), film)");
+    same(film.filter((f) => f.ships.length).length, 0, `${what}: ships that come late`);
+    same([Object.keys(film[0].moons).sort(), Object.keys(film.at(-1).moons).length], [["csv-import", "dark-theme", "login-flow", ...(news ? ["pdf-export"] : []), "rate-limit", ...(news ? [] : ["search-index"])], 5], `${what}: who is there from the first moment`);
+    clean(page); await page.close();
+  }
 });
 
 test("20. a moon that passes under the text of another one leaves it readable", async () => {
@@ -525,6 +657,8 @@ test("with less motion nothing is animated, and each state shows in its place", 
   await page.send(sky(CREW.map((w) => (w.slug === "dark-theme" ? { ...w, state: "needs", ask: "permission" } : w))));
   await page.until(`document.querySelector('.labels3d .st-needs[data-open="dark-theme"]')?.style.opacity === "1"`, "the new state"); await page.steady("probe.draws", "the drawing");
   same(await page.during("draws", NOTHING), 0, "drawings after it");
+  await page.js(`${WATCH} watch()`); await page.send(sky([...CREW.slice(1), { slug: "csv-import", project: "paper-trail" }])); await page.until(`film.at(-1).moons["csv-import"]`, "the new moon"); await page.steady("probe.draws", "the drawing");
+  same(await page.js(`[film.filter((f) => f.ships.length).length, !!film.at(-1).moons["search-index"]]`), [0, false], "ships, and the moon that is gone");
   clean(page); await page.close();
 });
 

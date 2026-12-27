@@ -15,11 +15,11 @@ import { FOV } from "./world";
 
 /** Who is in the sky. It reads the plan inside the canvas, so a body and its drawing always come and go together. */
 function Bodies() {
-  const plan = useStore((s) => s.plan);
+  const plan = useStore((s) => s.plan), gone = useStore((s) => s.gone), moons = [...plan.moons.map((m) => m.id), ...gone.keys()];
   return (
     <>
       {plan.planets.map((p) => <Planet key={`${p.id} ${p.name}`} id={p.id} name={p.name} busy={p.band === 0} />)}
-      {plan.moons.map((m) => <Moon key={m.id} id={m.id} />)}
+      {moons.map((id) => <Moon key={id} id={id} />)}
       {plan.belt && <Belt count={plan.belt.count} />}
     </>
   );

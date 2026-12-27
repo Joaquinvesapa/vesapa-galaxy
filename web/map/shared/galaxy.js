@@ -1407,7 +1407,7 @@
     const tall = bar.offsetHeight; dims.hidden = true; const bare = bar.offsetHeight; dims.hidden = false;
     dims.classList.toggle("short", tall > bare);
   };
-  const renderSky = () => {
+  const renderSky = (errands) => {
     const focused = captureFocus(), scroll = panel.scrollTop, back = root.dataset.sky !== "3d";
     if (back) { // the flat map leaves the stage
       finish(); M = blank(); placed = false;
@@ -1422,7 +1422,7 @@
     drawn = signature();
     openSky(); sky.box.hidden = false;
     if (sky.space) {
-      sky.space.update(forSky());
+      sky.space.update(forSky(), errands);
       if (back) { if (S.selected) sky.space.visit(S.selected); else sky.space.leave(); } // the list may have opened or closed it
     }
     renderOpenPanel(scroll); markPlace(); restoreFocus(focused);
@@ -1558,7 +1558,7 @@
   const render = ({ errands = [], snap = false } = {}) => {
     tellDesigns();
     if (paused) return;
-    if (wants3d()) { renderSky(); return; }
+    if (wants3d()) { renderSky(errands); return; }
     if (sky.want && !sky.error) { if (sky.box) sky.box.hidden = true; } else closeSky(); // behind the list it only waits
     markSky(false);
     const from = placed && !snap && M.sky && root.dataset.mode !== "small" && !quiet() ? M : null, was = from && new Map(faces().map((e) => [e.key, look(e.n)]));
@@ -1625,7 +1625,7 @@
   const update = (errands = []) => {
     tellDesigns();
     if (paused) return;
-    if (root.dataset.sky === "3d") { render(); return; }
+    if (root.dataset.sky === "3d") { render({ errands }); return; }
     const notices = notice.hidden; updateNotice();
     if (root.dataset.mode === "small" || notices !== notice.hidden || signature() !== drawn || !retext()) { render({ errands }); return; }
     const focused = captureFocus(), scroll = panel.scrollTop;

@@ -1,8 +1,9 @@
 import { Euler, MathUtils, PerspectiveCamera, Quaternion, Vector3 } from "three";
 import type { Place } from "../journey";
 import { live } from "../live";
-import { LEAN, onOrbit, shapeOf, STAR_R, type Plan } from "../place";
-import { needsYou, type Band, type PlanetName, type Worker } from "../types";
+import { change, clock, comeOf, goOf, hangar, HANGAR, inAir, land, leaving, seenAt, shipAt, tick, type Spots, type Trip } from "../fleet";
+import { DOCK_AT, LEAN, onOrbit, shapeOf, STAR_R, type Plan } from "../place";
+import { needsYou, type Band, type Errand, type PlanetName, type Worker } from "../types";
 
 /* The bodies at this moment. Where each one belongs comes from the plan (place.ts); here they turn, and glide there from where
  * they were seen. No drawing: the scene reads these positions on every frame. */
@@ -39,9 +40,17 @@ export interface MoonBody extends Body {
   to: { r: number; reach: number; R: number };
   /** For its own craters. */
   seed: number;
+  /** Where it belongs. pos is where it is seen: a ship may be bringing it, or taking it. */
+  base: Vector3;
+  /** How much of it is seen, of its orbit, and of its size. */
+  show: number;
+  ring: number;
+  size: number;
 }
+/** A ship that flies: where it looks, how hard it pushes, how it leans, and how much of it is seen. */
+export interface ShipBody extends Body { to: Vector3; gas: number; turn: number; show: number }
 
-const { degToRad } = MathUtils;
+const { degToRad } = MathUtils, { mix, smooth } = GalaxyMotion;
 const TAU = Math.PI * 2;
 
 export const STAR = "star", DOCK = "dock", BELT = "belt";
@@ -81,18 +90,33 @@ export const orbitAxes = () => shapeOf(tall).orbits;
 const fixed = (key: string, kind: Body["kind"], pos: Vector3, r: number, reach: number) => bodies.set(key, { key, kind, pos, r, reach });
 fixed(STAR, "star", new Vector3(), STAR_R, STAR_R * 2);
 /** The ship that waits beside the star while there are reports to review. */
-fixed(DOCK, "ship", new Vector3(9.4, 3.6, 5), 1.75, 1.75);
+fixed(DOCK, "ship", new Vector3(...DOCK_AT), 1.75, 1.75);
 
-/** Takes a new plan. Whoever stays goes on from where it is seen; `snap` puts everybody in place at once. */
-export const sync = (s: { plan: Plan; alert: boolean; hot: Set<string>; workers: Map<string, Worker> }, snap: boolean) => {
-  const { plan } = s;
-  mood = s; tall = plan.tall;
-  const here = new Set([...plan.planets.map((p) => planetKey(p.id)), ...plan.moons.map((m) => moonKey(m.id)), STAR, DOCK, ...(plan.belt ? [BELT] : [])]);
+/** One for each place of the hangar. Apart from the bodies: nobody visits them, and no text looks for another side for them. */
+export const ships: ShipBody[] = Array.from({ length: HANGAR }, (_, i) => ({ key: `ship:${i}`, kind: "ship", pos: new Vector3(), r: 1, reach: 1, to: new Vector3(0, 0, 1), gas: 0, turn: 0, show: 0 }));
+
+/** Forgets whoever is neither in the plan nor waiting for its ship. */
+const prune = () => {
+  const here = new Set([...plan!.planets.map((p) => planetKey(p.id)), ...plan!.moons.map((m) => moonKey(m.id)), ...[...leaving()].map(moonKey), STAR, DOCK, ...(plan!.belt ? [BELT] : [])]);
   bodies.forEach((_, key) => { if (!here.has(key)) { bodies.delete(key); live.px.delete(key); live.fade.delete(key); if (live.hover === key) live.hover = null; } });
   planets.forEach((_, id) => here.has(planetKey(id)) || planets.delete(id));
   moons.forEach((_, id) => here.has(moonKey(id)) || moons.delete(id));
+};
+/** The moons that are gone and can still be seen. */
+export const ghosts = () => { const here = new Set(plan!.moons.map((m) => m.id)); return [...leaving()].filter((id) => moons.has(id) && !here.has(id)); };
 
-  plan.planets.forEach((p, i) => {
+let plan: Plan | null = null;
+export interface Next { plan: Plan; alert: boolean; hot: Set<string>; workers: Map<string, Worker> }
+/** Takes a new plan. Whoever stays goes on from where it is seen, and ships fly for what happened; without `errands` everybody
+ *  is in place at once. */
+export const sync = (s: Next, errands: Errand[] | null) => {
+  const snap = !errands, before = plan, needs = (w?: Worker) => ({ attn: !!w && needsYou(w) });
+  const was = new Map((before?.moons ?? []).filter((m) => moons.has(m.id)).map((m) => [m.id, needs(mood.workers.get(m.id))])), back = new Set(before ? ghosts() : []);
+  const settled = clock.now >= clock.wait && [...planets.values()].every((p) => p.off.length() < 0.05), reports = [...s.workers.values()].filter((w) => w.state === "review").length;
+  plan = s.plan; mood = s; tall = plan.tall;
+  if (snap) land(reports);
+
+  s.plan.planets.forEach((p, i) => {
     const at = new Vector3(...p.at), to = { r: p.r, reach: p.reach };
     let b = planets.get(p.id);
     if (!b) {
@@ -104,15 +128,15 @@ export const sync = (s: { plan: Plan; alert: boolean; hot: Set<string>; workers:
     if (snap) { b.off.set(0, 0, 0); b.r = p.r; b.reach = p.reach; } else b.off.copy(b.pos).sub(at);
     b.pos.copy(at).add(b.off);
   });
-  plan.moons.forEach((m) => {
+  s.plan.moons.forEach((m) => {
     const w = s.workers.get(m.id)!, host = m.host === null ? planets.get(m.project)! : moons.get(m.host)!, to = { r: m.r, reach: m.reach, R: m.R };
     const period = w.kind === "verificador" ? 24 + 4 * m.seat : m.depth > 1 ? 27 + 6 * m.seat : w.kind === "lider" ? 84 : 60 + 9 * m.seat;
     let b = moons.get(m.id);
-    const was = b && !snap ? b.pos.clone() : null, moved = b && b.host !== host;
+    const from = b && !snap ? b.pos.clone() : null, moved = b && (b.host !== host || back.has(m.id));
     if (!b) {
       b = {
-        key: moonKey(m.id), id: m.id, kind: "moon", project: m.project, host, pos: new Vector3(), off: new Vector3(), R: m.R, r: snap ? m.r : 0.01, reach: m.reach, to, plane: new Quaternion(), speed: 0, seed: seedOf(m.id),
-        angle: degToRad(40 + m.seat * 137.5 + m.depth * 160 + plan.planets.findIndex((p) => p.id === m.project) * 63),
+        key: moonKey(m.id), id: m.id, kind: "moon", project: m.project, host, pos: new Vector3(), off: new Vector3(), R: m.R, r: m.r, reach: m.reach, to, plane: new Quaternion(), speed: 0, seed: seedOf(m.id), base: new Vector3(), show: 1, ring: 1, size: 1,
+        angle: degToRad(40 + m.seat * 137.5 + m.depth * 160 + s.plan.planets.findIndex((p) => p.id === m.project) * 63),
       };
       moons.set(m.id, b); bodies.set(b.key, b);
     }
@@ -122,15 +146,65 @@ export const sync = (s: { plan: Plan; alert: boolean; hot: Set<string>; workers:
     if (snap || moved) b.R = m.R;
     if (snap) { b.r = m.r; b.reach = m.reach; b.off.set(0, 0, 0); }
     place(b);
-    if (was && moved) { b.off.add(was).sub(b.pos); place(b); } // around somebody else now: it glides there
+    if (from && moved) { b.off.add(from).sub(b.pos); place(b); } // around somebody else now, or back from its way out: it glides there
   });
   if (plan.belt) fixed(BELT, "belt", new Vector3(...plan.belt.at), plan.belt.reach * 0.5, plan.belt.reach);
+  if (errands) {
+    const lit = new Set(before?.stars.map((x) => x.id)), stars = new Set(s.plan.stars.map((x) => x.id).filter((id) => !lit.has(id)));
+    change({ was, is: new Map(s.plan.moons.map((m) => [m.id, needs(s.workers.get(m.id))])), errands, stars, settled, reports, spots });
+  }
+  prune();
   openAngles.clear();
   overview.stale = true; overview.snap ||= snap;
 };
 export const forget = () => { live.px.clear(); live.fade.clear(); live.hover = null; };
+/** What was in the air is over: everybody is where the state says. */
+export const finish = () => { if (plan) { land([...mood.workers.values()].filter((w) => w.state === "review").length); prune(); } };
 
-const place = (m: MoonBody) => m.pos.set(Math.cos(m.angle) * m.R, 0, Math.sin(m.angle) * m.R).applyQuaternion(m.plane).add(m.host.pos).add(m.off);
+/** The moons that a ship has to visit, around its planet. */
+const spots = (job: Errand): Spots | null => {
+  const p = planets.get(job.project);
+  if (!p) return null;
+  const at = (m: MoonBody) => ({ id: m.id, at: m.base.clone().sub(p.pos).toArray() }), here = plan!.moons.filter((m) => m.project === job.project).map((m) => m.id);
+  const some = (ids: string[]) => ids.flatMap((id) => moons.get(id) ?? []).map(at), others = [...job.order, ...job.report].filter((id) => here.includes(id));
+  return { planet: p.at.toArray(), body: p, drop: some(job.drop), pick: some(job.pick), others: some(others), any: some(here.slice(0, 1)) };
+};
+
+const seat = (h: Body) => ("base" in h ? (h as MoonBody).base : h.pos), out = new Vector3();
+/** A point of its orbit: that much further on, and that part of the way out from its host. */
+const onRing = (m: MoonBody, ahead: number, far: number, to: Vector3) => to.set(Math.cos(m.angle + ahead) * m.R * far, 0, Math.sin(m.angle + ahead) * m.R * far).applyQuaternion(m.plane).add(seat(m.host)).add(m.off);
+const place = (m: MoonBody) => m.pos.copy(onRing(m, 0, 1, m.base));
+
+/* A moon that comes waits for its ship, and then slides from it to its place; without one it comes out from behind its planet.
+ * One that goes waits for its ship and gets into it, or goes on its own to be a star, or hides behind its planet. */
+type OnWay = { from?: Vector3 };
+const travel = (m: MoonBody) => {
+  const come = comeOf(m.id), go = goOf(m.id), { now } = clock;
+  m.show = m.ring = m.size = 1;
+  if (come) {
+    const v = GalaxyMotion.arrival(come, now), here = now >= come.at, e = come as OnWay;
+    m.show = here ? v.body : 0; m.ring = here ? v.ring : 0; m.size = mix(0.5, 1, v.body);
+    if (!come.trip) onRing(m, (1 - v.out) * 2, v.out, m.pos);
+    else if (here) m.pos.addScaledVector((e.from ??= new Vector3(...shipAt(come.trip, come.at).at).sub(m.base)), v.slip);
+  } else if (go) {
+    const v = GalaxyMotion.departure(go, now, go.textAt), e = go as OnWay;
+    m.show = v.body; m.ring = v.ring; m.size = v.size;
+    if (go.trip) { if (v.lift) m.pos.lerp(out.set(...shipAt(go.trip, now).at), v.lift); }
+    else if (go.star) { const star = plan!.stars.find((s) => s.id === m.id); if (star) bow((e.from ??= m.pos.clone()), star.at, v.lift, m.pos); }
+    else onRing(m, (1 - v.out) * 2, v.out, m.pos);
+  }
+};
+/** On the way from one place to another, along a bow. */
+export const bow = (from: Vector3, to: [number, number, number], q: number, at: Vector3) => {
+  const k = smooth(Math.max(0, Math.min(1, q)));
+  return at.copy(from).lerp(out.set(...to), k).setY(at.y + from.distanceTo(out) * 0.12 * 4 * k * (1 - k));
+};
+const fly = (s: ShipBody, trip: Trip | null) => {
+  s.show = trip ? seenAt(trip, clock.now - trip.t) : 0;
+  if (!trip || !s.show) return;
+  const c = shipAt(trip, clock.now);
+  s.pos.set(...c.at); s.to.set(...c.to); s.gas = c.gas; s.turn = c.turn;
+};
 
 export const orbitPlanes = LEAN.map(([x, z]) => lean(x, z));
 
@@ -169,9 +243,10 @@ const shortest = (a: number) => MathUtils.euclideanModulo(a + Math.PI, TAU) - Ma
 
 /** Moves the sky. Who works, moves; the project where somebody needs you, waits. */
 export const advance = (dt: number, at: Place, still: boolean) => {
-  const { alert, hot, workers } = mood, calm = live.hover ? 0 : (at.kind === "moon" ? 0.35 : 1) * (alert ? 0.5 : 1);
+  if (!still) tick(dt); else if (inAir()) finish();
+  const { alert, hot, workers } = mood, waits = clock.now < clock.wait, calm = live.hover ? 0 : (at.kind === "moon" ? 0.35 : 1) * (alert ? 0.5 : 1);
   sky.rate += (calm - sky.rate) * (1 - Math.exp(-5 * dt));
-  const step = still ? 0 : dt * sky.rate, near = still ? 1 : 1 - Math.exp(-2.6 * dt);
+  const step = still ? 0 : dt * sky.rate, near = still ? 1 : waits ? 0 : 1 - Math.exp(-2.6 * dt);
   sky.time += step;
   planets.forEach((b) => {
     if (!hot.has(b.id)) b.spin += step * SPIN[b.name] * (b.band ? ASLEEP : 1);
@@ -180,15 +255,17 @@ export const advance = (dt: number, at: Place, still: boolean) => {
     b.r += (b.to.r - b.r) * near; b.reach += (b.to.reach - b.reach) * near;
   });
   moons.forEach((m) => { // hosts come first
-    const w = workers.get(m.id)!;
-    if (needsYou(w)) {
+    const w = workers.get(m.id); // none: it is gone, and goes on turning until its ship comes
+    if (w && needsYou(w)) {
       const d = shortest(openAngleOf(m) - m.angle);
       m.angle += still ? d : d * (1 - Math.exp(-2.4 * dt));
-    } else if (!hot.has(m.project) && w.state === "working") m.angle += step * m.speed;
+    } else if (!hot.has(m.project) && (!w || w.state === "working")) m.angle += step * m.speed;
     m.off.multiplyScalar(1 - near);
     m.r += (m.to.r - m.r) * near; m.reach += (m.to.reach - m.reach) * near; m.R += (m.to.R - m.R) * near;
     place(m);
   });
+  moons.forEach(travel);
+  ships.forEach((s, i) => fly(s, hangar[i]));
   (["d", "x", "z"] as const).forEach((k) => { overview[k] += (overview.to[k] - overview[k]) * near; });
 };
 
@@ -293,12 +370,12 @@ export const viewOf = (at: Place, look: Look, aspect: number, out: View) => {
     d = Math.max(b.r / (HALF * (tall ? 0.27 : 0.42)), wide / (HALF * aspect), b.reach / (HALF * 1.7));
     out.focus.copy(b.pos);
   } else if (moon) {
-    flat.copy(moon.pos).sub(moon.host.pos);
+    flat.copy(moon.base).sub(seat(moon.host));
     // From outside, with its planet (or its leader) behind and to one side.
     yaw = Math.atan2(flat.z, flat.x) + degToRad(tall ? 26 : 40);
     pitch = degToRad(9);
     d = (moon.r / HALF) * (tall ? 5.4 : 3.6);
-    out.focus.copy(moon.pos);
+    out.focus.copy(moon.base);
   } else if (at.kind === "belt" && bodies.has(BELT)) {
     const b = body(BELT)!;
     yaw = Math.atan2(b.pos.z, b.pos.x) + degToRad(24); pitch = degToRad(18); d = b.reach / (HALF * Math.min(0.8, aspect * 0.62));

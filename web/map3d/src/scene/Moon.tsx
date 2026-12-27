@@ -96,7 +96,7 @@ function Surface({ worker, hit }: { worker: Worker; hit: object }) {
     const target = stateColor(w.state);
     u.uColor.value.lerp(target, 1 - Math.exp(-6 * dt));
     u.uPhase.value = ease(u.uPhase.value, phaseOf(w), 6, dt);
-    u.uFade.value = live.fade.get(key) ?? 1;
+    u.uFade.value = (live.fade.get(key) ?? 1) * (moonBody(w._rawId)?.show ?? 1);
     u.uDetail.value = Math.min(1, Math.max(0, (px - 10) / 45));
     u.uDim.value = ease(u.uDim.value, over ? (alert && projectAt(place) !== w._rawProject ? 0.45 : 0.9) : 1, 4, dt);
     u.uPicked.value = live.hover === key || (place.kind === "moon" && place.id === w._rawId && px < 40) ? 1 : 0;
@@ -144,7 +144,7 @@ function Probe({ worker }: { worker: Worker }) {
 
 /** The local orbit, the trail and the body of one worker. */
 export default function Moon({ id }: { id: string }) {
-  const T = theme(), worker = useStore((s) => s.workers.get(id)!), spot = useStore((s) => s.plan.moons.find((m) => m.id === id)!), m = moonBody(id);
+  const T = theme(), worker = useStore((s) => (s.workers.get(id) ?? s.gone.get(id)?.worker)!), spot = useStore((s) => (s.plan.moons.find((m) => m.id === id) ?? s.gone.get(id)?.spot)!), m = moonBody(id);
   const at = useRef<Group>(null), path = useRef<Mesh>(null), tail = useRef<Mesh>(null), sign = useRef<Mesh>(null), glow = useRef<Mesh>(null), turn = useRef<Group>(null);
   const line = useMaterial(() => orbitParams(T.muted, 0, 0.7, 1.2, 1));
   const trail = useMaterial(() => trailParams(T.blue));
@@ -156,10 +156,10 @@ export default function Moon({ id }: { id: string }) {
   useFrame(({ camera, size }, dt) => {
     const { alert, place, arrived } = get(), needs = needsYou(worker), b = m, center = m.host.pos;
     at.current!.position.copy(b.pos);
-    at.current!.scale.setScalar(b.r);
-    const goal = goalOf(place), seen = ease(live.fade.get(m.key) ?? 1, goal && goal !== m && goal.kind === "moon" && arrived && blocks(m, camera.position, goal, 0.3) ? 0 : 1, 6, dt);
+    at.current!.scale.setScalar(b.r * b.size);
+    const goal = goalOf(place), seen = ease(live.fade.get(m.key) ?? 1, goal && goal !== m && goal.kind === "moon" && arrived && blocks(m, camera.position, goal, 0.3) ? 0 : 1, 6, dt), there = seen * m.show;
     live.fade.set(m.key, seen);
-    at.current!.visible = seen > 0.02;
+    at.current!.visible = there > 0.02;
     // Like the real Moon, it always shows the same face to its planet.
     turn.current!.quaternion.copy(m.plane).multiply(turnY(-m.angle, spin));
     path.current!.position.copy(center);
@@ -170,38 +170,39 @@ export default function Moon({ id }: { id: string }) {
     line.uniforms.uFar.value.set(camera.position.distanceTo(center), 0.6, 1);
     const mine = projectAt(place) === m.project;
     line.uniforms.uAlpha.value = ease(line.uniforms.uAlpha.value, alert && !mine ? 0.35 : 0.62, 4, dt);
+    line.uniforms.uRing.value = m.ring;
 
     tail.current!.position.copy(center);
     tail.current!.quaternion.copy(m.plane).multiply(turnY(-m.angle, spin));
     tail.current!.scale.set(m.R, m.R, m.speed < 0 ? -m.R : m.R);
-    trail.uniforms.uShow.value = ease(trail.uniforms.uShow.value, worker.state === "working" && seen > 0.5 ? 1 : 0, 5, dt);
-    tail.current!.visible = trail.uniforms.uShow.value > 0.01;
+    trail.uniforms.uShow.value = ease(trail.uniforms.uShow.value, worker.state === "working" && there > 0.5 ? 1 : 0, 5, dt);
+    tail.current!.visible = trail.uniforms.uShow.value > 0.01 && m.size > 0.99;
 
     const u = mark.uniforms, target = stateColor(worker.state);
     u.uColor.value.lerp(target, 1 - Math.exp(-6 * dt));
     u.uSign.value = SIGN[worker.state];
     u.uFrame.value = ease(u.uFrame.value, needs || worker.state === "stopped" ? 1 : 0, 6, dt);
     u.uShow.value = ease(u.uShow.value, worker.state === "working" ? 0 : alert && !needs && !mine ? 0.6 : 1, 6, dt);
-    sign.current!.visible = u.uShow.value > 0.01 && seen > 0.5;
+    sign.current!.visible = u.uShow.value > 0.01 && there > 0.5;
     toEye.copy(camera.position).sub(b.pos).normalize();
     // In front of the moon, and shrunk so that it still covers the same part of it.
-    const d = camera.position.distanceTo(b.pos), off = 1.03;
+    const d = camera.position.distanceTo(b.pos), off = 1.03, r = b.r * b.size;
     sign.current!.position.copy(toEye).multiplyScalar(off);
-    sign.current!.scale.setScalar((probe ? 1.9 : 2.4) * Math.max(0.1, (d - off * b.r) / d));
+    sign.current!.scale.setScalar((probe ? 1.9 : 2.4) * Math.max(0.1, (d - off * r) / d));
     // It faces the eye and not just the screen: away from the center, the ball would cut through it.
     face.setFromUnitVectors(ahead.set(0, 0, 1).applyQuaternion(camera.quaternion), toEye);
     sign.current!.quaternion.copy(camera.quaternion).premultiply(face);
 
     halo.uniforms.uColor.value.copy(target);
     halo.uniforms.uShow.value = ease(halo.uniforms.uShow.value, needs ? 1 : 0, 4, dt);
-    glow.current!.visible = halo.uniforms.uShow.value > 0.01 && seen > 0.5;
-    turn.current!.visible = !probe || seen > 0.5;
+    glow.current!.visible = halo.uniforms.uShow.value > 0.01 && there > 0.5;
+    turn.current!.visible = !probe || there > 0.5;
     glow.current!.quaternion.copy(camera.quaternion);
   });
 
   const hit = {
-    onClick: (e: ThreeEvent<MouseEvent>) => { if (tapped(e)) goWorker(id); },
-    onPointerOver: (e: ThreeEvent<PointerEvent>) => { e.stopPropagation(); live.hover = m.key; },
+    onClick: (e: ThreeEvent<MouseEvent>) => { if (m.show > 0.5 && tapped(e)) goWorker(id); },
+    onPointerOver: (e: ThreeEvent<PointerEvent>) => { if (m.show < 0.5) return; e.stopPropagation(); live.hover = m.key; },
     onPointerOut: () => { if (live.hover === m.key) live.hover = null; },
   };
   // The larger target around a moon never takes a click away from the planet behind it.
@@ -214,7 +215,7 @@ export default function Moon({ id }: { id: string }) {
     <>
       <mesh ref={path} geometry={orbitGeometry()} material={line} frustumCulled={false} raycast={() => null} renderOrder={-2} />
       <mesh ref={tail} geometry={tailShape} material={trail} frustumCulled={false} raycast={() => null} renderOrder={3} />
-      <group ref={at}>
+      <group ref={at} userData={{ moon: id }}>
         <group ref={turn}>{probe ? <Probe worker={worker} /> : <Surface worker={worker} hit={hit} />}</group>
         <mesh geometry={smallBall()} scale={probe ? 2.2 : 1.7} visible={false} {...(probe ? hit : nearby)} />
         <mesh ref={glow} geometry={quad()} material={halo} scale={6.6} raycast={() => null} renderOrder={-3} />

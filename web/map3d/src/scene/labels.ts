@@ -1,10 +1,11 @@
 import { Vector3, type PerspectiveCamera } from "three";
 import { projectAt } from "../journey";
+import { dock, textOf } from "../fleet";
 import { labels, type Label } from "../labelBox";
 import { live } from "../live";
 import { get } from "../store";
 import { needsYou } from "../types";
-import { allBodies, body, isTall, orbitAxes, orbitPlanes, type Body, type MoonBody, type PlanetBody } from "./world";
+import { allBodies, body, DOCK, isTall, orbitAxes, orbitPlanes, ships, type Body, type MoonBody, type PlanetBody, type ShipBody } from "./world";
 
 /* The texts are HTML over the canvas. Each one follows its body, looks for a free side, and steps out when there is
  * no room: a hidden name is one click away, two names on top of each other cannot be read at all. */
@@ -44,7 +45,7 @@ const wanted = (l: Label): number => {
   const { place, hot, arrived, workers } = get(), at = projectAt(place), whole = place.kind === "overview";
   if (l.kind === "band") return whole && arrived ? 1 : 0;
   if (l.kind === "central") return whole || place.kind === "central" ? 9 : 0;
-  if (l.kind === "dock") return whole || (place.kind === "central" && arrived) ? 5 : 0;
+  if (l.kind === "dock") return dock.coming ? 0 : whole || (place.kind === "central" && arrived) ? 5 : 0;
   if (l.kind === "belt") return place.kind === "belt" ? 8 : whole ? 6 : 0;
   const b = body(l.id);
   if (b?.kind === "planet") {
@@ -54,8 +55,8 @@ const wanted = (l: Label): number => {
     if (place.kind !== "overview" && !arrived) return 0;
     return whole ? (hot.has(id) ? 8.6 : 6) : 2; // with the counts of its workers, so before the text of each one
   }
-  const m = b as MoonBody | undefined, w = m && workers.get(m.id);
-  if (!m || !w) return 0;
+  const m = b as MoonBody | undefined, w = m && (workers.get(m.id) ?? get().gone.get(m.id)?.worker);
+  if (!m || !w || textOf(m.id) < 0.5) return 0; // it has not come yet, or its ship is about to take it
   if (place.kind === "moon" && place.id === m.id) return 10;
   if (at === m.project) return arrived ? (needsYou(w) ? 9.5 : 7) : 0;
   return whole && needsYou(w) ? 8.5 : 0;
@@ -82,7 +83,7 @@ const spots = (l: Label, camera: PerspectiveCamera, w: number, h: number): Spot[
     const clear = Math.max(down, s.r * Math.min(4, b.reach / b.r) * 0.72 + 8);
     return [{ x: -l.w / 2, y: down, side: "b" }, { x: -l.w / 2, y: clear, side: "b" }, { x: -l.w / 2, y: -up - l.h, side: "b" }, { x: up + 6, y: -l.h / 2, side: "r" }, { x: -up - 6 - l.w, y: -l.h / 2, side: "l" }];
   }
-  const worker = get().workers.get((b as MoonBody).id);
+  const { id } = b as MoonBody, worker = get().workers.get(id) ?? get().gone.get(id)?.worker;
   if (!worker) return [];
   const framed = needsYou(worker) || worker.state === "stopped", probe = worker.kind === "verificador", r = s.r * (probe ? 2.1 : framed ? 1.92 : 1.12) + 9, q = s.r * (probe ? 1.35 : framed ? 1.92 : 1.12) + 9;
   return [
@@ -92,10 +93,10 @@ const spots = (l: Label, camera: PerspectiveCamera, w: number, h: number): Spot[
 };
 
 /** Another body is under this text: it gets a background of its own until the body has passed. */
-const crossed = (l: Label, x: number, y: number) => {
-  for (const b of allBodies()) {
-    const s = seen.get(b.key)!;
-    if (b.key === l.id || b.kind === "belt" || s.z <= 0.1 || (live.fade.get(b.key) ?? 1) < 0.3) continue;
+const crossed = (l: Label, x: number, y: number, all: Body[]) => {
+  for (const b of all) {
+    const s = seen.get(b.key)!, there = "show" in b ? (b as MoonBody | ShipBody).show : 1;
+    if (b.key === l.id || b.kind === "belt" || b.key === DOCK || s.z <= 0.1 || (live.fade.get(b.key) ?? 1) * there < 0.3) continue;
     if (Math.hypot(s.x - Math.min(Math.max(s.x, x), x + l.w), s.y - Math.min(Math.max(s.y, y), y + l.h)) < s.r) return true;
   }
   return false;
@@ -114,8 +115,9 @@ const inside = (x: number, l: Label, w: number) => Math.min(Math.max(x, 8), Math
 
 let clock = 1, lastPlace: unknown = null, lastKey = "";
 export const placeLabels = (camera: PerspectiveCamera, w: number, h: number, dt: number, still: boolean) => {
-  for (const b of allBodies()) look(b, camera, w, h);
-  seen.forEach((_, key) => { if (!body(key)) seen.delete(key); });
+  const everybody = [...allBodies(), ...ships];
+  for (const b of everybody) look(b, camera, w, h);
+  seen.forEach((_, key) => { if (!body(key) && !key.startsWith("ship:")) seen.delete(key); });
   clock += dt;
   const { place } = get();
   const decide = still || clock > 0.12 || place !== lastPlace;
@@ -134,7 +136,7 @@ export const placeLabels = (camera: PerspectiveCamera, w: number, h: number, dt:
       return { x: r.left - stage.left, y: r.top - stage.top, r: r.right - stage.left, b: r.bottom - stage.top };
     });
     const ui = taken.length;
-    const { workers } = get(), framed = (b: Body) => b.kind === "moon" && needsYou(workers.get((b as MoonBody).id)!);
+    const { workers } = get(), framed = (b: Body) => { const w = b.kind === "moon" && workers.get((b as MoonBody).id); return !!w && needsYou(w); };
     const discs = [...allBodies()].filter((b) => seen.get(b.key)!.z > 0.1).map((b) => {
       const s = seen.get(b.key)!, k = b.kind === "planet" ? 0.85 : b.kind === "belt" ? 0.5 : framed(b) ? 1.75 : 1, wide = b.kind === "belt" ? 1.8 : b.kind === "planet" && (b as PlanetBody).name === "Saturno" ? 1.85 : k;
       return { id: b.key, box: { x: s.x - s.r * wide, y: s.y - s.r * k, r: s.x + s.r * wide, b: s.y + s.r * k } };
@@ -189,6 +191,6 @@ export const placeLabels = (camera: PerspectiveCamera, w: number, h: number, dt:
     if (l.kind === "worker" && get().place.kind !== "overview") y = Math.min(Math.max(y, 6), Math.max(6, h - l.h - 6));
     l.el.style.transform = `translate3d(${x.toFixed(1)}px, ${y.toFixed(1)}px, 0)`;
     l.el.classList.toggle("paired", live.hover === l.id);
-    if (l.kind !== "band") l.el.classList.toggle("crossed", crossed(l, x, y));
+    if (l.kind !== "band") l.el.classList.toggle("crossed", crossed(l, x, y, everybody));
   });
 };

@@ -2,12 +2,14 @@ import { useFrame, useThree } from "@react-three/fiber";
 import { useEffect, useMemo, useRef } from "react";
 import { BackSide, BufferGeometry, CubeCamera, Float32BufferAttribute, HalfFloatType, Mesh, Scene, ShaderMaterial, Shape, ShapeGeometry, Vector3, WebGLCubeRenderTarget, type WebGLRenderer } from "three";
 import { lite } from "../env";
+import { clock, goOf, riseOf, shipAt, starLit } from "../fleet";
 import { projectAt } from "../journey";
+import type { Vec } from "../place";
 import { get, useStore } from "../store";
 import { theme } from "../theme";
 import { ball, ease, orbitGeometry, orbitParams, useMaterial, useShape } from "./kit";
 import { NOISE } from "./glsl";
-import { orbitAxes, orbitPlanes, planetBody } from "./world";
+import { bow, orbitAxes, orbitPlanes, planetBody } from "./world";
 
 const random = (seed: number) => () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
 
@@ -108,7 +110,21 @@ function Orbit({ band }: { band: number }) {
   return <mesh ref={mesh} quaternion={orbitPlanes[band]} geometry={orbitGeometry()} material={mat} frustumCulled={false} raycast={() => null} renderOrder={-3} />;
 }
 
-/** Tasks closed today: still, four-pointed, and a bit larger than any other star. */
+/** Seconds that a star takes to its place, on its own or from the ship that brought it. */
+const SOAR = 1.6, FROM_SHIP = 1;
+const start = new Vector3();
+/** How much of a star of today is seen, and where: the ones that have just been closed come from where their moon was. */
+const arrive = (id: string, to: Vec, at: Vector3) => {
+  const go = goOf(id) as { at: number; star?: boolean; from?: Vector3 } | undefined, rise = riseOf(id), { now } = clock;
+  at.set(...to);
+  if (go?.star) { if (!go.from) return 0; bow(go.from, to, (now - go.at) / SOAR, at); return Math.min(1, ((now - go.at) / SOAR) * 2.2); }
+  if (!rise?.trip) return starLit(id);
+  if (now < rise.at) return 0;
+  bow(start.set(...shipAt(rise.trip, rise.at).at), to, (now - rise.at) / FROM_SHIP, at);
+  return 1;
+};
+
+/** Tasks closed today: four-pointed, and a bit larger than any other star. Once in their place they stay still. */
 function Closed() {
   const T = theme(), group = useRef<Mesh>(null), stars = useStore((s) => s.plan.stars);
   const shape = useShape(() => {
@@ -125,15 +141,17 @@ function Closed() {
   const at = new Vector3();
   useFrame(({ camera }, dt) => {
     mat.uniforms.uShow.value = ease(mat.uniforms.uShow.value, get().alert ? 0.45 : 0.9, 4, dt);
-    group.current!.children.forEach((m) => {
+    group.current!.children.forEach((m, i) => {
+      const lit = arrive(stars[i].id, stars[i].at, m.position);
+      m.visible = lit > 0.01;
       m.quaternion.copy(camera.quaternion);
       // They keep a readable size from far away, and never get in the way from close.
-      m.scale.setScalar(Math.min(1.15, m.getWorldPosition(at).distanceTo(camera.position) * 0.0062));
+      m.scale.setScalar(Math.min(1.15, m.getWorldPosition(at).distanceTo(camera.position) * 0.0062) * Math.max(0.01, lit));
     });
   });
   return (
     <group ref={group as never}>
-      {stars.map((s) => <mesh key={s.id} position={s.at} geometry={shape} material={mat} raycast={() => null} />)}
+      {stars.map((s) => <mesh key={s.id} userData={{ star: s.id }} geometry={shape} material={mat} raycast={() => null} />)}
     </group>
   );
 }

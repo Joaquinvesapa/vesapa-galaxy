@@ -2,8 +2,9 @@ import { useFrame, useThree } from "@react-three/fiber";
 import { useEffect, useMemo, useRef } from "react";
 import { MathUtils, Vector3, type Object3D, type PerspectiveCamera } from "three";
 import type { Place } from "../journey";
+import { inAir } from "../fleet";
 import { live } from "../live";
-import { get, reshape, set, subscribe } from "../store";
+import { get, letGo, reshape, set, subscribe } from "../store";
 import { reducedMotion } from "../env";
 import { avoid, Flight } from "./flight";
 import { advance, allBodies, body, fitOverview, FOV, isTall, limitsOf, viewOf, type Look, type View } from "./world";
@@ -72,6 +73,8 @@ export default function Director() {
     fitOverview(w, h);
 
     advance(dt, place, still);
+    letGo();
+    if (inAir()) live.livelyUntil = Math.max(live.livelyUntil, performance.now() + 250); // only while something flies
 
     // The panel takes a part of the window: what you are looking at moves to the middle of the rest.
     const box = document.querySelector<HTMLElement>(".panel:not([hidden])")?.getBoundingClientRect();

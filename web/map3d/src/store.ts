@@ -1,9 +1,9 @@
 import { useSyncExternalStore } from "react";
 import { HOME, projectAt, samePlace, settle, step, travelTo, up, visit, workerAt, type Place } from "./journey";
 import { live } from "./live";
-import { plan as makePlan, type Plan } from "./place";
-import { forget, sync } from "./scene/world";
-import { needsYou, type Project, type Scene, type Worker, type WorkerState } from "./types";
+import { plan as makePlan, type MoonSpot, type Plan } from "./place";
+import { finish, forget, ghosts, sync } from "./scene/world";
+import { needsYou, type Errand, type Project, type Scene, type Worker, type WorkerState } from "./types";
 
 export type { Place };
 
@@ -22,6 +22,8 @@ interface State {
   plan: Plan;
   workers: Map<string, Worker>;
   projects: Map<string, Project>;
+  /** Moons that are gone and can still be seen, as they were: their ship is on its way. */
+  gone: Map<string, { worker: Worker; spot: MoonSpot }>;
   /** Somebody needs the user, and in which projects. */
   alert: boolean;
   hot: Set<string>;
@@ -63,13 +65,20 @@ export const start = (scene: Scene, to: Host, at: { worker: string | null; proje
   host = to;
   const plan = makePlan(scene, { tall: state?.plan.tall }, state?.plan);
   live.hover = null; live.livelyUntil = 0;
-  state = { ...read(scene), plan, place: at.worker ? visit(at.worker, scene, plan) : travelTo(at.project, plan), arrived: true, ready: false, running: true };
-  sync(state, true);
+  state = { ...read(scene), plan, place: at.worker ? visit(at.worker, scene, plan) : travelTo(at.project, plan), gone: new Map(), arrived: true, ready: false, running: true };
+  sync(state, null);
 };
 
-export const update = (scene: Scene) => {
+const stillSeen = () => new Map(ghosts().flatMap((id) => {
+  const worker = state.workers.get(id), spot = state.plan.moons.find((m) => m.id === id), was = state.gone.get(id) ?? (worker && spot && { worker, spot });
+  return was ? [[id, was] as const] : [];
+}));
+
+/** errands: what happened since the state before. While nobody sees the sky, everything just is where it is. */
+export const update = (scene: Scene, errands: Errand[] = []) => {
   const next = { ...state, ...read(scene), plan: makePlan(scene, { tall: state.plan.tall, keep: workerAt(state.place) }, state.plan) };
-  sync(next, false);
+  sync(next, state.running ? errands : null);
+  next.gone = stillSeen();
   const place = settle(state.place, scene, next.plan), stays = place === state.place;
   set({ ...next, place, arrived: stays && state.arrived });
   if (!stays) host.moved(workerAt(place), projectAt(place));
@@ -79,9 +88,18 @@ export const update = (scene: Scene) => {
 export const reshape = (tall: boolean) => {
   if (tall === state.plan.tall) return;
   const plan = makePlan(state.scene, { tall, keep: workerAt(state.place) }, state.plan);
-  sync({ ...state, plan }, true);
-  set({ plan });
+  sync({ ...state, plan }, null);
+  set({ plan, gone: new Map() });
 };
+
+/** Nobody sees it, or somebody does again. What was in the air is over: later there are no ships that come late. */
+export const run = (running: boolean) => {
+  if (running === state.running) return;
+  if (!running) finish();
+  set({ running, gone: stillSeen() });
+};
+/** The moons whose ship took them leave the scene. */
+export const letGo = () => { if (state.gone.size && ghosts().length !== state.gone.size) set({ gone: stillSeen() }); };
 
 export const go = (place: Place) => {
   if (samePlace(place, state.place)) return;

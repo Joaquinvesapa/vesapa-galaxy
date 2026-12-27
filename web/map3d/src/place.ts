@@ -84,6 +84,8 @@ export const onOrbit = (tall: boolean, band: Band, angle: number): Vec => {
 export const STAR_R = 4.2;
 /** Central with its flames: nobody comes closer. */
 export const STAR_ROOM = 9;
+/** Where the ship that brought a report waits, beside the star. */
+export const DOCK_AT: Vec = [9.4, 3.6, 5];
 const RADIUS: Record<PlanetName | "", number> = { Saturno: 3, "Júpiter": 2.8, Neptuno: 2.35, Urano: 1.75, Tierra: 1.6, Marte: 1.4, Venus: 1.55, Mercurio: 1.25, "": 1.5 };
 /** Where the rings of a planet end, in radiuses of it. */
 const RINGED: Partial<Record<PlanetName | "", number>> = { Saturno: 1.97, Urano: 1.66 };

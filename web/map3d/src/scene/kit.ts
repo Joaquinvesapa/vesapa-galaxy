@@ -75,7 +75,7 @@ export const orbitGeometry = () => once("orbit", () => {
 export const orbitParams = (color: Color, dash: number, alpha: number, width: number, holes: number): ShaderMaterialParameters => ({
   defines: { HOLES: holes },
   uniforms: {
-    uAxes: { value: new Vector3(1, 1, 0) }, uColor: { value: color }, uAlpha: { value: alpha }, uPixel: { value: 1 },
+    uAxes: { value: new Vector3(1, 1, 0) }, uColor: { value: color }, uAlpha: { value: alpha }, uRing: { value: 1 }, uPixel: { value: 1 },
     uWidth: { value: width }, uDash: { value: dash }, uFar: { value: new Vector3(0, 1, 1) },
     uHoles: { value: Array.from({ length: holes }, () => new Vector4()) },
   },
@@ -92,7 +92,7 @@ export const orbitParams = (color: Color, dash: number, alpha: number, width: nu
       gl_Position = projectionMatrix * p;
     }`,
   fragmentShader: /* glsl */ `
-    uniform vec3 uColor, uFar; uniform vec4 uHoles[HOLES]; uniform float uAlpha, uDash, uWidth; varying float vSide, vAt, vDepth; varying vec3 vW;
+    uniform vec3 uColor, uFar; uniform vec4 uHoles[HOLES]; uniform float uAlpha, uRing, uDash, uWidth; varying float vSide, vAt, vDepth; varying vec3 vW;
     void main() {
       float a = smoothstep(uWidth * 0.5 + 0.6, uWidth * 0.5 - 0.4, abs(vSide));
       if (uDash > 0.0) { float d = abs(fract(vAt * uDash) - 0.5), e = fwidth(vAt * uDash); a *= smoothstep(0.14 + e, 0.14 - e, d); }
@@ -100,7 +100,7 @@ export const orbitParams = (color: Color, dash: number, alpha: number, width: nu
       a *= mix(uFar.z, uFar.y, smoothstep(0.62, 1.5, vDepth / max(uFar.x, 1.0))) * smoothstep(1.0, 6.0, vDepth);
       // The line opens where a body stands on it, instead of running it through.
       for (int i = 0; i < HOLES; i++) if (uHoles[i].w > 0.0) a *= smoothstep(1.15, 2.3, length(vW - uHoles[i].xyz) / uHoles[i].w);
-      gl_FragColor = vec4(uColor, a * uAlpha);
+      gl_FragColor = vec4(uColor, a * uAlpha * uRing);
     }`,
   transparent: true, depthWrite: false, side: DoubleSide,
 });

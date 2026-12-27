@@ -69,10 +69,10 @@ function Planet({ id }: { id: string }) {
 }
 
 function Moon({ id }: { id: string }) {
-  const w = useStore((s) => s.workers.get(id)) as Worker | undefined, picked = useStore((s) => s.place.kind === "moon" && s.place.id === id);
+  const w = useStore((s) => s.workers.get(id) ?? s.gone.get(id)?.worker) as Worker | undefined, here = useStore((s) => s.workers.has(id)), picked = useStore((s) => s.place.kind === "moon" && s.place.id === id);
   if (!w) return null;
   return (
-    <button type="button" ref={refOf("worker", moonKey(id))} data-attn={needsYou(w) || undefined} data-open={id} className={`label worker st-${w.state} ${picked ? "selected" : ""}`} {...hover(moonKey(id))}>
+    <button type="button" ref={refOf("worker", moonKey(id))} data-attn={needsYou(w) || undefined} data-open={here ? id : undefined} className={`label worker st-${w.state} ${picked ? "selected" : ""}`} {...hover(moonKey(id))}>
       <span className="l-name"><span className="slug">{id}</span>{w.alias && <> <i className="alias">{plain(w.alias)}</i></>}</span>
       <span className="l-state"><Mark state={w.state} /><span>{Galaxy.stateText(w)}</span>{w.steps && w.state !== "review" && <span className="num">{w.steps[0]}/{w.steps[1]}</span>}{w.createdAtMs != null && <Since ms={w.createdAtMs} />}</span>
       {needsYou(w) && w.reason && <span className="l-reason">{plain(w.reason)}</span>}
@@ -83,7 +83,7 @@ function Moon({ id }: { id: string }) {
 const Fixed = ({ kind, id, children }: { kind: LabelKind; id: string; children: ReactNode }) => <span ref={refOf(kind, id)} className="label band">{children}</span>;
 
 export default function Labels() {
-  const plan = useStore((s) => s.plan), reviews = useStore((s) => s.scene.workers.filter((w) => w.state === "review").length), belt = useStore((s) => s.place.kind === "belt");
+  const plan = useStore((s) => s.plan), gone = useStore((s) => s.gone), reviews = useStore((s) => s.scene.workers.filter((w) => w.state === "review").length), belt = useStore((s) => s.place.kind === "belt");
   return (
     <div className="labels3d">
       {BANDS.map((b, i) => <Fixed key={b} kind="band" id={String(i)}>{b}</Fixed>)}
@@ -91,7 +91,7 @@ export default function Labels() {
       {reviews > 0 && <button type="button" ref={refOf("dock", DOCK)} className="label dock-label" data-jump="review" {...hover(DOCK)}><span className="slug">{Galaxy.dockLabel(reviews)}</span></button>}
       {plan.planets.map((p) => <Planet key={p.id} id={p.id} />)}
       {plan.belt && <button type="button" ref={refOf("belt", BELT)} className={`label planet quiet ${belt ? "here" : ""}`} data-more="" dangerouslySetInnerHTML={{ __html: Galaxy.beltLabel(plan.belt.count) }} />}
-      {plan.moons.map((m) => <Moon key={m.id} id={m.id} />)}
+      {[...plan.moons.map((m) => m.id), ...gone.keys()].map((id) => <Moon key={id} id={id} />)}
     </div>
   );
 }

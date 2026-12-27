@@ -4,7 +4,7 @@ import { hasWebGL } from "./env";
 import { projectAt } from "./journey";
 import { clearShapes } from "./scene/kit";
 import Scene from "./scene/Scene";
-import { back, forget, goProject, goWorker, leaveWorker, page, set, start, travel, update, useStore, get, type Host } from "./store";
+import { back, forget, goProject, goWorker, leaveWorker, page, run, start, travel, update, useStore, get, type Host } from "./store";
 import type { Scene as SceneData } from "./types";
 import Labels from "./ui/Labels";
 import { Announcer, Travel, Where } from "./ui/Travel";
@@ -44,7 +44,7 @@ const mount = (box: HTMLElement, scene: SceneData, host: Host, at: { worker: str
     /** Shows a worker or a project; an empty one is the whole map. */
     visit: goWorker, travel: goProject, step: travel, back, leave: leaveWorker,
     project: () => projectAt(get().place) ?? "",
-    run: (running: boolean) => { if (running !== get().running) set({ running }); },
+    run,
     /** Leaves nothing behind: neither the canvas nor its place in the graphics card. */
     unmount: () => { on = false; root.unmount(); clearShapes(); forget(); },
   };

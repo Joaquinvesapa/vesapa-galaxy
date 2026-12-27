@@ -1,15 +1,16 @@
 import { useFrame } from "@react-three/fiber";
 import { useRef, type Ref } from "react";
-import { ExtrudeGeometry, Group, LatheGeometry, Mesh, Shape, Vector2 } from "three";
-import { live } from "../live";
+import { BufferGeometry, ConeGeometry, DoubleSide, Euler, ExtrudeGeometry, Float32BufferAttribute, Group, LatheGeometry, Mesh, Quaternion, Shape, Vector2, Vector3 } from "three";
 import { reducedMotion } from "../env";
+import { clock, dock, hangar, HANGAR, MODELS, seenAt, shipAt } from "../fleet";
+import { live } from "../live";
 import { get, page, useStore } from "../store";
 import { theme } from "../theme";
-import { ease, partParams, quad, shared, smallBall, useMaterial } from "./kit";
-import { body, DOCK, planetBody } from "./world";
+import { ease, partParams, quad, shared, smallBall, useMaterial, useShape } from "./kit";
+import { body, DOCK, planetBody, ships } from "./world";
 import { tapped } from "./pointer";
 
-type Model = "rocket" | "steel";
+type Model = (typeof MODELS)[number];
 const none = () => null;
 
 const lathe = (key: string, pts: [number, number][]) => shared(key, () => new LatheGeometry(pts.map(([r, z]) => new Vector2(r, z)), 36).rotateX(Math.PI / 2));
@@ -53,24 +54,93 @@ function Craft({ model, dim = 1 }: { model: Model; dim?: number }) {
   );
 }
 
-/** Beside the star, in a green ring: there is a report for Central to review. */
+const AT_DOCK = new Euler(-Math.PI / 2 + 0.25, 0.35, 0), docked = new Quaternion().setFromEuler(AT_DOCK), SIZE = 0.92;
+const nose = new Vector3(0, 0, 1), ahead = new Vector3(), lean = new Quaternion(), LINKS = 40;
+
+/** One of the ships that fly: see fleet.ts. It is always in the scene, so that the first trip does not have to wait for the graphics
+ *  card, but nothing of it is drawn, nor worked out, while it is on the ground. */
+function Flying({ i }: { i: number }) {
+  const T = theme(), ship = useRef<Group>(null), flame = useRef<Mesh>(null), trail = useRef<Mesh>(null), s = ships[i];
+  const alert = useStore((st) => st.alert);
+  const fire = useMaterial(() => ({
+    uniforms: { a: { value: T.text }, b: { value: T.rose }, uShow: { value: 0 } },
+    vertexShader: /* glsl */ `varying float vY; varying vec3 vN, vV; void main() { vY = uv.y; vec4 v = modelViewMatrix * vec4(position, 1.0); vN = normalMatrix * normal; vV = -v.xyz; gl_Position = projectionMatrix * v; }`,
+    fragmentShader: /* glsl */ `uniform vec3 a, b; uniform float uShow; varying float vY; varying vec3 vN, vV; void main() { float f = abs(dot(normalize(vN), normalize(vV))); gl_FragColor = vec4(mix(a, b, smoothstep(0.0, 0.55, vY)), (1.0 - vY) * f * uShow); }`,
+    transparent: true, depthWrite: false,
+  }));
+  const cone = shared("flame", () => new ConeGeometry(0.19, 1, 20, 1, true).translate(0, 0.5, 0).rotateX(-Math.PI / 2));
+  // A ribbon over the way already flown, which always shows its wide side: brighter where the engine pushed, thinner with age.
+  const wake = useShape(() => {
+    const g = new BufferGeometry(), twice = (make: (n: number, side: number) => number[]) => Array.from({ length: LINKS * 2 }, (_, k) => make(k >> 1, k % 2 ? 1 : -1)).flat();
+    for (const [name, size] of [["position", 3], ["along", 3], ["show", 1]] as const) g.setAttribute(name, new Float32BufferAttribute(new Float32Array(LINKS * 2 * size), size));
+    g.setAttribute("age", new Float32BufferAttribute(twice((n) => [n / (LINKS - 1)]), 1));
+    g.setAttribute("side", new Float32BufferAttribute(twice((_, side) => [side]), 1));
+    g.setIndex(Array.from({ length: LINKS - 1 }, (_, n) => [2 * n, 2 * n + 1, 2 * n + 2, 2 * n + 1, 2 * n + 3, 2 * n + 2]).flat());
+    return g;
+  }, []);
+  const smoke = useMaterial(() => ({
+    uniforms: { a: { value: T.text }, b: { value: T.rose }, uSize: { value: 1 }, uDim: { value: 1 } },
+    vertexShader: /* glsl */ `attribute vec3 along; attribute float age, side, show; uniform float uSize; varying float vA, vS, vSide;
+      void main() { vA = age; vS = show; vSide = side; vec4 v = modelViewMatrix * vec4(position, 1.0); v.xyz += normalize(cross(v.xyz, mat3(modelViewMatrix) * along) + 1e-6) * side * uSize * (0.3 - 0.2 * age); gl_Position = projectionMatrix * v; }`,
+    fragmentShader: /* glsl */ `uniform vec3 a, b; uniform float uDim; varying float vA, vS, vSide; void main() { gl_FragColor = vec4(mix(a, b, smoothstep(0.0, 0.25, vA)), 0.5 * pow(1.0 - vA, 1.6) * smoothstep(1.0, 0.1, abs(vSide)) * vS * uDim); }`,
+    transparent: true, depthWrite: false, side: DoubleSide,
+  }));
+  useFrame(({ camera }) => {
+    const trip = hangar[i], g = ship.current!;
+    g.visible = !!trip && s.show > 0.01;
+    trail.current!.visible = !!trip;
+    if (!trip) return;
+    const t = clock.now - trip.t;
+    g.position.copy(s.pos);
+    g.quaternion.setFromUnitVectors(nose, ahead.copy(s.to)).multiply(lean.setFromAxisAngle(nose, -s.turn * 0.7));
+    // The one that brings the first report stays: it ends just like the ship that waits there.
+    const stays = trip.home && dock.coming ? GalaxyMotion.smooth(GalaxyMotion.clamp((t - trip.end + 0.8) / 0.8)) : 0;
+    if (stays) g.quaternion.slerp(docked, stays);
+    // It keeps a readable size from far away, like the stars of today.
+    const big = Math.max(SIZE, Math.min(1.9, camera.position.distanceTo(s.pos) * 0.0095));
+    g.scale.setScalar(GalaxyMotion.mix(big, SIZE, stays) * Math.max(0.001, s.show));
+    fire.uniforms.uShow.value = 0.95 * (1 - stays) * (alert ? 0.5 : 1);
+    flame.current!.scale.set(1, 1, (0.5 + 1.6 * s.gas) * (1 + 0.09 * Math.sin(t * 47) + 0.06 * Math.sin(t * 83)));
+    // The trail is where the ship was a moment ago, so it needs no memory.
+    const { position, along, show } = wake.attributes;
+    for (let n = 0; n < LINKS; n++) {
+      const then = t - (n / (LINKS - 1)) * GalaxyMotion.LINGER, c = shipAt(trip, trip.t + then), light = then < 0 || then > trip.end ? 0 : seenAt(trip, then) * (0.35 + 0.65 * c.gas);
+      for (const k of [2 * n, 2 * n + 1]) { position.setXYZ(k, c.at[0] - c.to[0] * big, c.at[1] - c.to[1] * big, c.at[2] - c.to[2] * big); along.setXYZ(k, ...c.to); show.setX(k, light); }
+    }
+    position.needsUpdate = along.needsUpdate = show.needsUpdate = true;
+    smoke.uniforms.uSize.value = big;
+    smoke.uniforms.uDim.value = alert ? 0.5 : 1;
+  });
+  return (
+    <>
+      <group ref={ship} visible={false} userData={{ ship: "flying" }}>
+        <Craft model={MODELS[i % MODELS.length]} dim={alert ? 0.5 : 1} />
+        <mesh ref={flame} geometry={cone} material={fire} position={[0, 0, MODELS[i % MODELS.length] === "steel" ? -1.4 : -0.95]} raycast={none} />
+      </group>
+      <mesh ref={trail} visible={false} geometry={wake} material={smoke} frustumCulled={false} raycast={none} />
+    </>
+  );
+}
+
+/** Beside the star, in a green ring: there is a report for Central to review. While the first one is on its way there is nobody. */
 function Docked() {
-  const T = theme(), b = body(DOCK)!, ring = useRef<Mesh>(null), group = useRef<Group>(null);
+  const T = theme(), b = body(DOCK)!, ring = useRef<Mesh>(null), group = useRef<Group>(null), crafts = useRef<Group>(null);
   const alert = useStore((s) => s.alert);
   const mat = useMaterial(() => ({
-    uniforms: { uColor: { value: T.green }, uShow: { value: 1 } },
+    uniforms: { uColor: { value: T.green }, uShow: { value: 0 } },
     vertexShader: /* glsl */ `varying vec2 vP; void main() { vP = position.xy * 1.1; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
     fragmentShader: /* glsl */ `uniform vec3 uColor; uniform float uShow; varying vec2 vP; void main() { float e = fwidth(vP.x), d = abs(length(vP) - 1.0), w = max(min(0.03, e * 1.5), e); gl_FragColor = vec4(uColor, smoothstep(w + e, w, d) * uShow); }`,
     transparent: true, depthWrite: false,
   }));
   useFrame(({ camera }, dt) => {
     ring.current!.quaternion.copy(camera.quaternion);
-    mat.uniforms.uShow.value = ease(mat.uniforms.uShow.value, alert ? 0.45 : 1, 4, dt);
-    group.current!.visible = get().place.kind !== "moon";
+    mat.uniforms.uShow.value = dock.coming ? 0 : reducedMotion.matches ? 1 : ease(mat.uniforms.uShow.value, alert ? 0.45 : 1, 4, dt);
+    group.current!.visible = !dock.coming && get().place.kind !== "moon";
+    crafts.current!.children.forEach((c, i) => { c.visible = i === dock.model; }); // the one that brought the last report
   });
   return (
     <group ref={group} position={b.pos} userData={{ ship: "docked" }}>
-      <group rotation={[-Math.PI / 2 + 0.25, 0.35, 0]} scale={0.92}><Craft model="rocket" dim={alert ? 0.5 : 1} /></group>
+      <group ref={crafts} rotation={AT_DOCK} scale={SIZE}>{MODELS.map((m) => <group key={m}><Craft model={m} dim={alert ? 0.5 : 1} /></group>)}</group>
       <mesh ref={ring} geometry={quad()} material={mat} scale={b.r * 1.1} raycast={none} />
       <mesh geometry={smallBall()} scale={b.r} visible={false} onClick={(e) => tapped(e) && page().jump("review")} onPointerOver={() => { live.hover = DOCK; }} onPointerOut={() => { if (live.hover === DOCK) live.hover = null; }} />
     </group>
@@ -90,11 +160,12 @@ function Parked({ project }: { project: string }) {
   return <group ref={g as Ref<Group>} userData={{ ship: "parked" }} rotation={[-Math.PI / 2, 0, 0.5]}><Craft model="steel" dim={0.75} /></group>;
 }
 
-/** The ships that wait: one beside the star and one under each planet that needs you. None flies on its own. */
+/** The ships that fly for something that happened, and the ones that wait: one beside the star and one under each planet that needs you. */
 export default function Ships() {
   const planets = useStore((s) => s.plan.planets), reports = useStore((s) => s.scene.workers.some((w) => w.state === "review"));
   return (
     <>
+      {Array.from({ length: HANGAR }, (_, i) => <Flying key={i} i={i} />)}
       {reports && <Docked />}
       {planets.map((p) => <Parked key={p.id} project={p.id} />)}
     </>
