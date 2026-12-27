@@ -107,7 +107,19 @@ Every child is a live interactive terminal in `hc`. `herdr-app do` needs a `herd
 - Only you write `learnings/<repo>.md`: add what is true, will be useful again and is not visible in the code, in one or two lines with its area and date, under `## How to run`, `## Traps` or `## Decisions of the user`.
 - Remove what stopped being true, and keep each file under 8 KB: every child of the project gets all of it.
 
-## 7. Designs
+## 7. Several at Once in One Repository
+
+Before two or more workers in the same repository:
+
+1. **Look at the real clashes.** Take the last features of the same kind (`git log --name-only`) and see which files they share. Those are the shared part: lists, schema, types, dependencies, big central files.
+2. **Show the user a map**, short: what lands first (the shared part, small, alone), what goes in parallel, what waits and for what, and what they will have to decide in each piece. Wait for their answer. Two or three at once: the limit is what they can review.
+3. **Give each worker its files**, and name the shared ones that it may not change. If it needs one, it stops and says the exact change; you land that first. Say also what the others are doing.
+4. **What the computer shares**: a database, ports and outside accounts are not separated by a worktree. Give each worker its own, or turns.
+5. **Land one at a time, the same day.** The next one takes in what landed, and its checks run on that. The green of a branch is old when another one lands. Two changes can merge clean and be broken together: look at what one uses and the other changed.
+6. **A conflict goes to the worker of the branch that lands second**, with the task of both. It keeps what both wanted, runs the tests of both and says how it solved each place. A verifier if both changed the same logic. Never take one side whole.
+7. What really depends on something that did not land yet waits, or goes on top of it as a stack.
+
+## 8. Designs
 
 - To design a screen, create it (`vesapa-galaxy design new <id> --project <P> --brief "<what>"`) and start its designer: `vesapa-galaxy spawn --name <slug> --repo <path> --design <id> --task "<what to propose>"`.
 - Then run `vesapa-galaxy design wait <id>` in the background: it ends with what the user answered. Run it again after each one.
