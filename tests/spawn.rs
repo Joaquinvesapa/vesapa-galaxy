@@ -2374,7 +2374,7 @@ fn test_spawn_agy_sub_orchestrator_gets_leader_rules_only_for_that_role_and_matc
         "worker must NOT receive leader vesapa-galaxy rules: {worker_allow:?}"
     );
 
-    // 2. Sub-orchestrator gets saved rules + hc send + own-slug progress + all 7 anchored leader rules
+    // 2. Sub-orchestrator gets saved rules + hc send + own-slug progress + all 8 anchored leader rules
     let leader_settings = settings_for(
         "leader-with-parent",
         &["--role", "sub-orchestrator"],
@@ -2396,11 +2396,12 @@ fn test_spawn_agy_sub_orchestrator_gets_leader_rules_only_for_that_role_and_matc
         leader_allow[2],
         r#"command(regex:^hc label leader-with-parent progress=[0-9]{1,2}/[0-9]{1,2}$)"#
     );
-    assert_eq!(leader_allow.len(), 10);
+    assert_eq!(leader_allow.len(), 11);
     for needle in [
         "^vesapa-galaxy spawn",
         "--task-file",
         "^vesapa-galaxy ls",
+        "^vesapa-galaxy overlap",
         "^vesapa-galaxy status",
         "^vesapa-galaxy read",
         "^vesapa-galaxy send",
@@ -2413,11 +2414,11 @@ fn test_spawn_agy_sub_orchestrator_gets_leader_rules_only_for_that_role_and_matc
         );
     }
 
-    // 3. Sub-orchestrator without parent terminal still gets saved rules + own-slug progress + 7 leader rules
+    // 3. Sub-orchestrator without parent terminal still gets saved rules + own-slug progress + 8 leader rules
     let leader_no_parent =
         settings_for("leader-no-parent", &["--role", "sub-orchestrator"], &[]).unwrap();
     let no_parent_allow = leader_no_parent["permissions"]["allow"].as_array().unwrap();
-    assert_eq!(no_parent_allow.len(), 9);
+    assert_eq!(no_parent_allow.len(), 10);
 
     // 4. Remote `--on` sub-orchestrator does not pass local `--settings`
     assert_eq!(

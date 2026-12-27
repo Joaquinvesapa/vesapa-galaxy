@@ -2611,6 +2611,8 @@ const LEADER_AGY_PERMISSION_RULES: &[&str] = &[
     // or accents go between double quotes.
     r#"command(regex:^vesapa-galaxy spawn( +(--name( +|=)[a-z0-9][a-z0-9_-]{0,31}|--repo( +|=)([A-Za-z0-9._/][A-Za-z0-9._/-]*|"[^"$`\\\r\n-][^"$`\\\r\n]*")|--runtime( +|=)(agy|claude)|--role( +|=)(worker|verifier)|--account( +|=)[a-z0-9][a-z0-9_-]{0,31}|--model( +|=)[A-Za-z0-9][A-Za-z0-9._:-]*|--effort( +|=)(low|medium|high|xhigh|max)|--base-ref( +|=)[A-Za-z0-9._/][A-Za-z0-9._/-]*|--reviews( +|=)[a-z0-9][a-z0-9_-]{0,31}|--no-notify|--no-auto-trust|--json))* +--task-file( +|=)([A-Za-z0-9._/][A-Za-z0-9._/-]*|"[^"$`\\\r\n-][^"$`\\\r\n]*")( +(--name( +|=)[a-z0-9][a-z0-9_-]{0,31}|--repo( +|=)([A-Za-z0-9._/][A-Za-z0-9._/-]*|"[^"$`\\\r\n-][^"$`\\\r\n]*")|--runtime( +|=)(agy|claude)|--role( +|=)(worker|verifier)|--account( +|=)[a-z0-9][a-z0-9_-]{0,31}|--model( +|=)[A-Za-z0-9][A-Za-z0-9._:-]*|--effort( +|=)(low|medium|high|xhigh|max)|--base-ref( +|=)[A-Za-z0-9._/][A-Za-z0-9._/-]*|--reviews( +|=)[a-z0-9][a-z0-9_-]{0,31}|--no-notify|--no-auto-trust|--json))*$)"#,
     r#"command(regex:^vesapa-galaxy ls( +(--all|--json))*$)"#,
+    // Without `--repo`: git runs what the settings of a repository say
+    r#"command(regex:^vesapa-galaxy overlap( +(--json|[a-z0-9][a-z0-9_-]{0,31}))*$)"#,
     r#"command(regex:^vesapa-galaxy status( +--json)? +[a-z0-9][a-z0-9_-]{0,31}( +--json)?$)"#,
     r#"command(regex:^vesapa-galaxy read( +(--report|--screen|--lines( +|=)[0-9]+))* +[a-z0-9][a-z0-9_-]{0,31}( +(--report|--screen|--lines( +|=)[0-9]+))*$)"#,
     r#"command(regex:^vesapa-galaxy send +[a-z0-9][a-z0-9_-]{0,31} +MESSAGE$)"#,
@@ -3090,6 +3092,10 @@ mod tests {
             "vesapa-galaxy ls --json",
             "vesapa-galaxy ls --all --json",
             "vesapa-galaxy ls --json --all",
+            // overlap
+            "vesapa-galaxy overlap",
+            "vesapa-galaxy overlap --json",
+            "vesapa-galaxy overlap kid-1 kid_2 --json",
             // status
             "vesapa-galaxy status kid-1",
             "vesapa-galaxy status kid-1 --json",
@@ -3157,6 +3163,11 @@ mod tests {
             "vesapa-galaxy spawn --name ver --repo /work/repo --reviews aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --task-file /tmp/t.md",
             // Forbidden flags on lifecycle commands
             "vesapa-galaxy ls --hc-bin /tmp/evil",
+            "vesapa-galaxy overlap --hc-bin /tmp/evil",
+            "vesapa-galaxy overlap kid-1 --repo /work/other",
+            "vesapa-galaxy overlap --repo=.",
+            "vesapa-galaxy overlap ../other",
+            "vesapa-galaxy overlap; id",
             "vesapa-galaxy --config-dir /tmp/cfg ls",
             "vesapa-galaxy --data-dir /tmp/data ls",
             "vesapa-galaxy status kid-1 --hc-bin /tmp/evil",

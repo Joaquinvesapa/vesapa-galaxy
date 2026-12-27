@@ -192,6 +192,7 @@ src/                 the program
   main.rs            commands and options
   spawn.rs           starting a run, and undoing it when it fails
   lifecycle.rs       ls, status, read, send, close
+  overlap.rs         which live runs would conflict
   guard.rs           who may touch what, the tree of runs, locks
   worktree.rs        what spawn and close ask Git
   hc.rs              the only place that talks to hc
