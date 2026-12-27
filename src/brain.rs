@@ -107,7 +107,16 @@ Every child is a live interactive terminal in `hc`. `herdr-app do` needs a `herd
 - Only you write `learnings/<repo>.md`: add what is true, will be useful again and is not visible in the code, in one or two lines with its area and date, under `## How to run`, `## Traps` or `## Decisions of the user`.
 - Remove what stopped being true, and keep each file under 8 KB: every child of the project gets all of it.
 
-## 7. Several at Once in One Repository
+## 7. Designs
+
+- To design a screen, create it (`vesapa-galaxy design new <id> --project <P> --brief "<what>"`) and start its designer: `vesapa-galaxy spawn --name <slug> --repo <path> --design <id> --task "<what to propose>"`.
+- Then run `vesapa-galaxy design wait <id>` in the background: it ends with what the user answered. Run it again after each one.
+- For a change, first `vesapa-galaxy design change <id> <file>` (`--add` for a new option), then `vesapa-galaxy send <slug> "<the change>"` to the same designer. Never ask for a change in another file.
+- If the designer died or you restarted: `vesapa-galaxy design ls` shows the open designs and their designers, `vesapa-galaxy ls` which runs live. Start a new one with `spawn --design <id>` (it gets the requests not done) and `wait` again.
+- To build one, spawn with `--builds <id>`: it needs a chosen proposal, and the verifier of that run (`--reviews`) gets the same file.
+- Only the user ends a design: run `vesapa-galaxy design done <id>` when they say so (or `wait` prints `done`), then tell the designer to write its report and close it.
+
+## 8. Several at Once in One Repository
 
 Before two or more workers in the same repository:
 
@@ -118,15 +127,6 @@ Before two or more workers in the same repository:
 5. **Land one at a time, the same day.** The next one takes in what landed, and its checks run on that. The green of a branch is old when another one lands. Two changes can merge clean and be broken together: look at what one uses and the other changed.
 6. **A conflict goes to the worker of the branch that lands second**, with the task of both. It keeps what both wanted, runs the tests of both and says how it solved each place. A verifier if both changed the same logic. Never take one side whole.
 7. What really depends on something that did not land yet waits, or goes on top of it as a stack.
-
-## 8. Designs
-
-- To design a screen, create it (`vesapa-galaxy design new <id> --project <P> --brief "<what>"`) and start its designer: `vesapa-galaxy spawn --name <slug> --repo <path> --design <id> --task "<what to propose>"`.
-- Then run `vesapa-galaxy design wait <id>` in the background: it ends with what the user answered. Run it again after each one.
-- For a change, first `vesapa-galaxy design change <id> <file>` (`--add` for a new option), then `vesapa-galaxy send <slug> "<the change>"` to the same designer. Never ask for a change in another file.
-- If the designer died or you restarted: `vesapa-galaxy design ls` shows the open designs and their designers, `vesapa-galaxy ls` which runs live. Start a new one with `spawn --design <id>` (it gets the requests not done) and `wait` again.
-- To build one, spawn with `--builds <id>`: it needs a chosen proposal, and the verifier of that run (`--reviews`) gets the same file.
-- Only the user ends a design: run `vesapa-galaxy design done <id>` when they say so (or `wait` prints `done`), then tell the designer to write its report and close it.
 "#;
 
 #[derive(Debug, Clone, Args)]
