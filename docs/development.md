@@ -141,7 +141,7 @@ node web/map/check3d.mjs "belt"
 node web/map/check3d.mjs --shots=/tmp/map-3d
 ```
 
-It measures frames per second, so run it alone. With `?debug` in the address, the page leaves the camera and the scene in `window.galaxia`.
+It measures frames per second, so run it alone. With `?debug` in the address of the demo, the page leaves the camera and the scene in `window.galaxia`.
 
 ### The real page
 
