@@ -19,7 +19,8 @@ You need:
 - **Rust 1.89 or newer**, with `rustfmt` and `clippy`. The code uses edition 2024 and the file locks of the standard library.
 - **Git**, because the tests create real repositories.
 - **Node**, for the tests of the map and for the stand-in of `hc` in `tests/guards.rs`.
-- **Chromium**, only for the layout check of the map.
+- **Chromium**, only for the checks of the map in a browser.
+- **pnpm**, only to change the 3D view of the map. Building the program does not need it.
 
 You do not need `hc`, `agy`, `claude` or `herdr-app` to run the tests.
 
@@ -39,6 +40,7 @@ cargo fmt --check
 cargo clippy --all-targets --no-deps -- -D warnings
 cargo test --no-fail-fast
 node --test web/map/galaxy.test.mjs
+node --test web/map3d/test/*.test.mjs
 ```
 
 If it changes how the map looks or moves, also this one, which takes one or two minutes:
@@ -46,6 +48,8 @@ If it changes how the map looks or moves, also this one, which takes one or two 
 ```sh
 node web/map/check.mjs
 ```
+
+If it changes the 3D view, or what `galaxy.js` gives it, also the ones in [The 3D view](#the-3d-view).
 
 To make the tests gentler on the computer, limit how many run at once: `RUST_TEST_THREADS=4 cargo test --no-fail-fast`.
 
@@ -63,6 +67,7 @@ Most tests run the real program from outside, as a user would, with invented fol
 | `tests/guards.rs` | Every way of losing work that was found, one test for each |
 | `tests/map.rs` | The server of the map, with real connections |
 | `web/map/galaxy.test.mjs` | The page: texts, errands, routes and layout |
+| `web/map3d/test/` | The 3D view, without a browser: where each thing goes, where the camera goes, and texts |
 
 The modules also have small tests of their own, for pure functions.
 
@@ -116,7 +121,31 @@ node web/map/check.mjs "workers=5&reparto=todos" -v
 
 It needs a Node with `WebSocket` included. With Node 20, add `--experimental-websocket`.
 
-**The real page.** The files are inside the binary, so build again to see a change with real data. Opening the map with the new binary replaces the server of the old one.
+### The 3D view
+
+Its source is in `web/map3d/` (TypeScript, React and three.js), and what the page loads is `web/map/3d/galaxy3d.js`, one plain script compiled from it. **That file is committed**, so `cargo install` needs no Node: after a change, compile it and commit both.
+
+```sh
+pnpm --dir web/map3d install --frozen-lockfile   # once
+pnpm --dir web/map3d typecheck
+pnpm --dir web/map3d build         # writes web/map/3d/galaxy3d.js
+pnpm --dir web/map3d check:built   # writes nothing: fails if that file is not what the source gives
+```
+
+What decides where things go is in `src/place.ts` and `src/journey.ts`, without three.js, and is tested with Node 22.18 or newer: `node --test web/map3d/test/*.test.mjs`.
+
+`node web/map/check3d.mjs` tries it in Chromium, on the real graphics card, in about four minutes: the demo, and the live page with invented states. It covers the button, the trips, what is drawn while nobody sees it, the pace, and that nothing is left in the graphics card. A text filters the tests, and `--shots=<folder>` takes pictures instead:
+
+```sh
+node web/map/check3d.mjs "belt"
+node web/map/check3d.mjs --shots=/tmp/map-3d
+```
+
+It measures frames per second, so run it alone. With `?debug` in the address, the page leaves the camera and the scene in `window.galaxia`.
+
+### The real page
+
+The files are inside the binary, so build again to see a change with real data. Opening the map with the new binary replaces the server of the old one.
 
 Automatic captures of the live page need a fixed wait. The page keeps a connection open, so a tool that waits for the network to be quiet never ends.
 
