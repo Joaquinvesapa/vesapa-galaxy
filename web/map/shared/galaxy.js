@@ -5,7 +5,7 @@
   const IS_LIVE = HAS_DOM && document.documentElement && document.documentElement.dataset.live === "1";
   const DATA = HAS_DOM ? window.GALAXY_DATA : null;
   const LAYOUT = HAS_DOM ? window.GalaxyLayout : typeof require === "function" ? require("./layout.js") : null;
-  const MOTION = HAS_DOM ? window.GalaxyMotion : null;
+  const MOTION = HAS_DOM ? window.GalaxyMotion : typeof require === "function" ? require("./motion.js") : null;
   const PAINT = HAS_DOM ? window.GalaxyPaint : null;
   const params = HAS_DOM ? new URLSearchParams(location.search) : new URLSearchParams();
 
@@ -958,6 +958,27 @@
   // They fly for what happened between two states (see errandsBetween): they drop new moons, pick up closed ones, take an
   // order or bring a report. One ship waits at the planet of whoever needs the user, and one at Central while there is
   // something to review.
+  /* What both skies share. The trip of an errand around the planet P: drop and pick are the moons it comes for, others whoever it
+   * has something for, and any is one of its moons when there is nobody else. All of them with their place as above() gives it. */
+  const tripOf = (job, { S, gate, P, u, dock, texts, drop, pick, others, any }) => {
+    const visit = [...drop, ...pick], list = visit.length ? visit : others.length ? others : any;
+    if (!list.length) return null;
+    const rs = list.map((m) => m.r).sort((x, y) => x - y), back = pick.length && !drop.length, only = !visit.length && !job.order.length, home = job.review ? dock : null;
+    const way = MOTION.route({
+      S, gate, P, u, n: Math.max(1, visit.length), texts, home, from: only ? list[0].a : null,
+      r0: only ? list[0].r : back ? rs.at(-1) : rs[0], r1: only ? list[0].r : back ? rs[0] : rs.at(-1),
+    });
+    const meet = MOTION.meetings(way, visit), of = (some) => new Map(some.map((m) => [m.id, meet.get(m.id)]));
+    return { ...way, drop: of(drop), pick: of(pick), only, home };
+  };
+  // Whether every report that waits at Central is still on its way, and when the last one lands.
+  const reportsComing = (air, count, now) => {
+    const on = air.filter((t) => t.review && now < t.t + t.end);
+    return { coming: on.length > 0 && on.reduce((n, t) => n + t.reports, 0) >= count, land: Math.max(...on.map((t) => t.t + t.end)) };
+  };
+  // How much of a star of today is lit, from 0 to 1: one that is on its way lights up when it gets there.
+  const starLit = (traffic, id, now) => { const e = traffic.rise.get(id); return !e ? 1 : MOTION.clamp(e.trip || traffic.go.get(id)?.star ? (now - e.at - 0.95) / 0.15 : now - e.at); };
+
   const traffic = MOTION && MOTION.traffic(), SIZE = 1.35; // SIZE: pixels of a ship per unit of its drawing
   let trips = 0, lastReport = null;
   const hulls = new Set(), berths = new Map(); // ships in the air, and which one waits at each place
@@ -995,17 +1016,11 @@
     if (!P) return null;
     const spot = (m) => ({ id: m.w._rawId, ...MOTION.above(m.gx ?? m.bx, m.gy ?? m.by) }), here = (ids) => M.moons.filter((m) => ids.includes(m.w._rawId)).map((m) => ({ id: m.w._rawId, ...MOTION.above(m.bx, m.by) }));
     const drop = here(job.drop), pick = job.pick.filter((id) => was.has(id)).map((id) => spot(was.get(id))), others = here([...job.order, ...job.report]);
-    const visit = [...drop, ...pick], list = visit.length ? visit : others.length ? others : here(M.moons.filter((m) => m.project === p).map((m) => m.w._rawId)).slice(0, 1);
-    if (!list.length) return null;
-    const rs = list.map((m) => m.r).sort((x, y) => x - y), back = pick.length && !drop.length, only = !visit.length && !job.order.length, { star, su } = M.sky;
-    const home = job.review ? M.sky.dock() : null, model = nextShip();
-    const way = MOTION.route({
-      S: star, gate: star.r * 1.1, P, u: su, n: Math.max(1, visit.length), texts, home, from: only ? list[0].a : null,
-      r0: only ? list[0].r : back ? rs.at(-1) : rs[0], r1: only ? list[0].r : back ? rs[0] : rs.at(-1),
-    });
-    const meet = MOTION.meetings(way, visit), of = (some) => new Map(some.map((m) => [m.id, meet.get(m.id)]));
-    if (job.review) lastReport = model;
-    const trip = { ...way, drop: of(drop), pick: of(pick), only, S: { ...star }, home, z: SIZE * su, engines: page.ships[model].engines, el: hull(model, "event") };
+    const { star, su } = M.sky, any = here(M.moons.filter((m) => m.project === p).map((m) => m.w._rawId)).slice(0, 1);
+    const way = tripOf(job, { S: star, gate: star.r * 1.1, P, u: su, dock: M.sky.dock(), texts, drop, pick, others, any });
+    if (!way) return null;
+    const model = nextShip(); if (job.review) lastReport = model;
+    const trip = { ...way, S: { ...star }, z: SIZE * su, engines: page.ships[model].engines, el: hull(model, "event") };
     hulls.add(trip);
     return trip;
   };
@@ -1231,11 +1246,11 @@
     M.glows.forEach((g) => { if (g.moon) { const m = g.moon, q = m.project; g.n.style.transform = shift(q.now.x + m.x - q.P.x - m.bx, q.now.y + m.y - q.P.y - m.by); } });
     // The only report is still on its way: nothing is waiting at Central yet.
     if (M.dock) {
-      const on = M.dock.lit ? [] : traffic.air.filter((t) => t.review && T < t.t + t.end), coming = on.length > 0 && on.reduce((n, t) => n + t.reports, 0) >= M.dock.count, land = Math.max(...on.map((t) => t.t + t.end));
+      const { coming, land } = reportsComing(M.dock.lit ? [] : traffic.air, M.dock.count, T);
       if (coming !== M.dock.coming) { M.dock.coming = coming; [M.dock.ring, M.dock.label].forEach((n) => n.classList.toggle("waiting", coming)); }
       M.dock.el.firstElementChild.style.opacity = coming ? f(MOTION.smooth(MOTION.clamp((T - land + 0.4) / 0.4))) : "";
     }
-    M.stars.forEach((s) => { const e = traffic.rise.get(s.id), o = !e ? 1 : MOTION.clamp(e.trip || traffic.go.get(s.id)?.star ? (T - e.at - 0.95) / 0.15 : T - e.at); if (o !== s.o) { s.o = o; s.n.style.opacity = o === 1 ? "" : f(o); } });
+    M.stars.forEach((s) => { const o = starLit(traffic, s.id, T); if (o !== s.o) { s.o = o; s.n.style.opacity = o === 1 ? "" : f(o); } });
     runFades(); paint();
   };
   // The canvas behind the moons: light of the engines, flashes, and moons on their way to be stars.
@@ -1737,7 +1752,7 @@
   };
 
   const api = {
-    mount, cluster, shown, skyScene, workerLabel, planetLabel, DRIFT, moreLabel, beltLabel, dockLabel, centralLabel, belt, place, glow, mark, stateText, sorted, attn, f, rad, shapeOf, scatter, PLANETS,
+    mount, cluster, shown, skyScene, tripOf, reportsComing, starLit, workerLabel, planetLabel, DRIFT, moreLabel, beltLabel, dockLabel, centralLabel, belt, place, glow, mark, stateText, sorted, attn, f, rad, shapeOf, scatter, PLANETS,
     escapeHtml, adaptLiveState, adaptDesigns, designMarks, pause, formatDuration, formatAgo, isSameLocalDay, countClosedToday, liveTitle, postJson,
     renderTotalsHtml, renderFilterButtonsHtml, renderFilterOptionsHtml, renderListHtml, renderPanelHtml, renderLegendHtml, summary,
     STATE,
