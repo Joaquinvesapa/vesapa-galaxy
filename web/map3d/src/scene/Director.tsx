@@ -115,7 +115,7 @@ export default function Director() {
     // A spring without bounce, so that changing its mind does not show either.
     const pull = (x: "x" | "y", v: "vx" | "vy") => {
       if (still) { s.shift[x] = free[x]; return; }
-      const c = 5.2, a = c * c * (free[x] - s.shift[x]) - 2 * c * s.shift[v];
+      const c = 10.4, a = c * c * (free[x] - s.shift[x]) - 2 * c * s.shift[v];
       s.shift[v] += a * dt; s.shift[x] += s.shift[v] * dt;
     };
     pull("x", "vx"); pull("y", "vy");

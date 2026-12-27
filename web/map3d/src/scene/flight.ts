@@ -54,7 +54,7 @@ export class Flight {
       this.gap.copy(this.raw).sub(view.pos);
       this.push.copy(this.speed);
       const far = this.gap.length();
-      this.T = MathUtils.clamp(1.5 + far * 0.02, 1.5, 3.3);
+      this.T = MathUtils.clamp(0.75 + far * 0.01, 0.75, 1.65);
       this.lift = Math.min(16, far * 0.17);
       this.t = 0;
     }

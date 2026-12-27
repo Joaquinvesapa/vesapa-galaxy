@@ -346,6 +346,22 @@ test("11. in 2D, in the designs or in a hidden window, the 3D draws nothing", as
   clean(page); await page.close();
 });
 
+test("12. a trip from one planet to another takes 1.65 s at most, and with a detail open too", async () => {
+  send(sky(CREW));
+  const page = await open(gpu, `${LIVE}?debug`, { before: PREFER }); await page.ready();
+  // From the click to the last step of the camera, and how far aside it is for the detail at half of the trip, in pixels.
+  await page.js(`addEventListener("click", () => { const from = performance.now(); let left = false, half = null; window.trip = null; const look = () => { const at = galaxia.flight.progress; left ||= at < 1; if (left && at >= 0.5) half ??= galaxia.camera.view.offsetX; if (left && at >= 1) window.trip = [(performance.now() - from) / 1000, half]; else requestAnimationFrame(look); }; look(); }, true)`);
+  const times = [], travel = async (selector) => { await page.click(selector); await page.until("window.trip", "the camera arrives"); const [time, aside] = await page.js("window.trip"); times.push(time); return aside; };
+  for (const id of ["atlas-api", "lumen-ui", "night-bus", "paper-trail", "field-notes", "atlas-api"]) await travel(`.filter [data-filter="${id}"]`);
+  // From a planet to its own moon, which is the shortest trip.
+  const aside = await travel('.totals [data-jump="working"]'), end = await page.steady("galaxia.camera.view.offsetX", "the camera beside the detail");
+  const detail = times.map((t) => t.toFixed(2)).join(", ");
+  ok(Math.max(...times) < 1.65 + 0.1, `seconds: ${detail}`); // and the frames in which it is seen to leave and to arrive
+  ok(end < -50 && aside / end > 0.95, `beside the detail at half of the trip: ${aside.toFixed(0)} of ${end.toFixed(0)}`);
+  clean(page); await page.close();
+  return `${detail} s`;
+});
+
 test("going from one sky to the other many times leaves nothing behind", async () => {
   send(sky(CREW));
   const page = await open(gpu, `${LIVE}?debug`); let most = 0;
