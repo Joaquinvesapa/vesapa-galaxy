@@ -135,7 +135,7 @@ pnpm --dir web/map3d check:built   # writes nothing: fails if that file is not w
 
 What decides where things go is in `src/place.ts`, `src/journey.ts` and `src/fleet.ts`, without three.js, and is tested with Node 22.18 or newer: `node --test web/map3d/test/*.test.mjs`.
 
-`node web/map/check3d.mjs` tries it in Chromium, on the real graphics card, in about four minutes: the demo, and the live page with invented states. It covers the button, the trips, what is drawn while nobody sees it, the pace, and that nothing is left in the graphics card. A text filters the tests, and `--shots=<folder>` takes pictures instead:
+`node web/map/check3d.mjs` tries it in Chromium, on the real graphics card, in about six minutes: the demo, and the live page with invented states. It covers the button, the trips, the ships, what is drawn while nobody sees it, the pace, and that nothing is left in the graphics card. A text filters the tests, and `--shots=<folder>` takes pictures instead:
 
 ```sh
 node web/map/check3d.mjs "belt"

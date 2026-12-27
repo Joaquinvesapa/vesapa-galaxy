@@ -1,6 +1,6 @@
 import { useFrame } from "@react-three/fiber";
 import { useRef, type Ref } from "react";
-import { BufferGeometry, ConeGeometry, DoubleSide, Euler, ExtrudeGeometry, Float32BufferAttribute, Group, LatheGeometry, Mesh, Quaternion, Shape, Vector2, Vector3 } from "three";
+import { BufferGeometry, type Camera, ConeGeometry, DoubleSide, Euler, ExtrudeGeometry, Float32BufferAttribute, Group, LatheGeometry, Mesh, Quaternion, Shape, Vector2, Vector3 } from "three";
 import { reducedMotion } from "../env";
 import { clock, dock, hangar, HANGAR, MODELS, seenAt, shipAt } from "../fleet";
 import { live } from "../live";
@@ -57,10 +57,55 @@ function Craft({ model, dim = 1 }: { model: Model; dim?: number }) {
 const AT_DOCK = new Euler(-Math.PI / 2 + 0.25, 0.35, 0), docked = new Quaternion().setFromEuler(AT_DOCK), SIZE = 0.92;
 const nose = new Vector3(0, 0, 1), ahead = new Vector3(), lean = new Quaternion(), LINKS = 40;
 
+/** It keeps a readable size from far away, like the stars of today. */
+const sizeOf = (camera: Camera, at: Vector3) => Math.max(SIZE, Math.min(1.9, camera.position.distanceTo(at) * 0.0095));
+
+/** What the engines leave behind, all in one shape: a ribbon over the way that each ship has just flown, which always shows its wide
+ *  side. Brighter where the engine pushed, and thinner with age. */
+function Trails() {
+  const T = theme(), mesh = useRef<Mesh>(null), alert = useStore((s) => s.alert);
+  const shape = useShape(() => {
+    const g = new BufferGeometry(), all = HANGAR * LINKS, twice = (make: (n: number, side: number) => number) => Array.from({ length: all * 2 }, (_, k) => make(k >> 1, k % 2 ? 1 : -1));
+    for (const [name, size] of [["position", 3], ["along", 3], ["show", 1], ["wide", 1]] as const) g.setAttribute(name, new Float32BufferAttribute(new Float32Array(all * 2 * size), size));
+    g.setAttribute("age", new Float32BufferAttribute(twice((n) => (n % LINKS) / (LINKS - 1)), 1));
+    g.setAttribute("side", new Float32BufferAttribute(twice((_, side) => side), 1));
+    g.setIndex(Array.from({ length: all }, (_, n) => ((n + 1) % LINKS ? [2 * n, 2 * n + 1, 2 * n + 2, 2 * n + 1, 2 * n + 3, 2 * n + 2] : [])).flat());
+    return g;
+  }, []);
+  const smoke = useMaterial(() => ({
+    uniforms: { a: { value: T.text }, b: { value: T.rose }, uDim: { value: 1 } },
+    vertexShader: /* glsl */ `attribute vec3 along; attribute float age, side, show, wide; varying float vA, vS, vSide;
+      void main() { vA = age; vS = show; vSide = side; vec4 v = modelViewMatrix * vec4(position, 1.0); v.xyz += normalize(cross(v.xyz, mat3(modelViewMatrix) * along) + 1e-6) * side * wide * (0.3 - 0.2 * age); gl_Position = projectionMatrix * v; }`,
+    fragmentShader: /* glsl */ `uniform vec3 a, b; uniform float uDim; varying float vA, vS, vSide; void main() { gl_FragColor = vec4(mix(a, b, smoothstep(0.0, 0.25, vA)), 0.5 * pow(1.0 - vA, 1.6) * smoothstep(1.0, 0.1, abs(vSide)) * vS * uDim); }`,
+    transparent: true, depthWrite: false, side: DoubleSide,
+  }));
+  useFrame(({ camera }) => {
+    mesh.current!.visible = hangar.some(Boolean);
+    if (!mesh.current!.visible) return;
+    const { position, along, show, wide } = shape.attributes;
+    // Each ribbon is where its ship was a moment ago, so it needs no memory.
+    hangar.forEach((trip, i) => {
+      const big = trip ? sizeOf(camera, ships[i].pos) : 0;
+      for (let n = 0; n < LINKS; n++) {
+        const k = 2 * (i * LINKS + n), then = trip ? clock.now - trip.t - (n / (LINKS - 1)) * GalaxyMotion.LINGER : -1;
+        if (!trip || then < 0 || then > trip.end) { show.setX(k, 0); show.setX(k + 1, 0); if (!trip) continue; }
+        const c = shipAt(trip, trip.t + then);
+        for (const at of [k, k + 1]) {
+          position.setXYZ(at, c.at[0] - c.to[0] * big, c.at[1] - c.to[1] * big, c.at[2] - c.to[2] * big); along.setXYZ(at, ...c.to); wide.setX(at, big);
+          if (then >= 0 && then <= trip.end) show.setX(at, seenAt(trip, then) * (0.35 + 0.65 * c.gas));
+        }
+      }
+    });
+    position.needsUpdate = along.needsUpdate = show.needsUpdate = wide.needsUpdate = true;
+    smoke.uniforms.uDim.value = alert ? 0.5 : 1;
+  });
+  return <mesh ref={mesh} visible={false} geometry={shape} material={smoke} frustumCulled={false} raycast={none} />;
+}
+
 /** One of the ships that fly: see fleet.ts. It is always in the scene, so that the first trip does not have to wait for the graphics
  *  card, but nothing of it is drawn, nor worked out, while it is on the ground. */
 function Flying({ i }: { i: number }) {
-  const T = theme(), ship = useRef<Group>(null), flame = useRef<Mesh>(null), trail = useRef<Mesh>(null), s = ships[i];
+  const T = theme(), ship = useRef<Group>(null), flame = useRef<Mesh>(null), s = ships[i];
   const alert = useStore((st) => st.alert);
   const fire = useMaterial(() => ({
     uniforms: { a: { value: T.text }, b: { value: T.rose }, uShow: { value: 0 } },
@@ -69,26 +114,9 @@ function Flying({ i }: { i: number }) {
     transparent: true, depthWrite: false,
   }));
   const cone = shared("flame", () => new ConeGeometry(0.19, 1, 20, 1, true).translate(0, 0.5, 0).rotateX(-Math.PI / 2));
-  // A ribbon over the way already flown, which always shows its wide side: brighter where the engine pushed, thinner with age.
-  const wake = useShape(() => {
-    const g = new BufferGeometry(), twice = (make: (n: number, side: number) => number[]) => Array.from({ length: LINKS * 2 }, (_, k) => make(k >> 1, k % 2 ? 1 : -1)).flat();
-    for (const [name, size] of [["position", 3], ["along", 3], ["show", 1]] as const) g.setAttribute(name, new Float32BufferAttribute(new Float32Array(LINKS * 2 * size), size));
-    g.setAttribute("age", new Float32BufferAttribute(twice((n) => [n / (LINKS - 1)]), 1));
-    g.setAttribute("side", new Float32BufferAttribute(twice((_, side) => [side]), 1));
-    g.setIndex(Array.from({ length: LINKS - 1 }, (_, n) => [2 * n, 2 * n + 1, 2 * n + 2, 2 * n + 1, 2 * n + 3, 2 * n + 2]).flat());
-    return g;
-  }, []);
-  const smoke = useMaterial(() => ({
-    uniforms: { a: { value: T.text }, b: { value: T.rose }, uSize: { value: 1 }, uDim: { value: 1 } },
-    vertexShader: /* glsl */ `attribute vec3 along; attribute float age, side, show; uniform float uSize; varying float vA, vS, vSide;
-      void main() { vA = age; vS = show; vSide = side; vec4 v = modelViewMatrix * vec4(position, 1.0); v.xyz += normalize(cross(v.xyz, mat3(modelViewMatrix) * along) + 1e-6) * side * uSize * (0.3 - 0.2 * age); gl_Position = projectionMatrix * v; }`,
-    fragmentShader: /* glsl */ `uniform vec3 a, b; uniform float uDim; varying float vA, vS, vSide; void main() { gl_FragColor = vec4(mix(a, b, smoothstep(0.0, 0.25, vA)), 0.5 * pow(1.0 - vA, 1.6) * smoothstep(1.0, 0.1, abs(vSide)) * vS * uDim); }`,
-    transparent: true, depthWrite: false, side: DoubleSide,
-  }));
   useFrame(({ camera }) => {
     const trip = hangar[i], g = ship.current!;
     g.visible = !!trip && s.show > 0.01;
-    trail.current!.visible = !!trip;
     if (!trip) return;
     const t = clock.now - trip.t;
     g.position.copy(s.pos);
@@ -96,29 +124,15 @@ function Flying({ i }: { i: number }) {
     // The one that brings the first report stays: it ends just like the ship that waits there.
     const stays = trip.home && dock.coming ? GalaxyMotion.smooth(GalaxyMotion.clamp((t - trip.end + 0.8) / 0.8)) : 0;
     if (stays) g.quaternion.slerp(docked, stays);
-    // It keeps a readable size from far away, like the stars of today.
-    const big = Math.max(SIZE, Math.min(1.9, camera.position.distanceTo(s.pos) * 0.0095));
-    g.scale.setScalar(GalaxyMotion.mix(big, SIZE, stays) * Math.max(0.001, s.show));
+    g.scale.setScalar(GalaxyMotion.mix(sizeOf(camera, s.pos), SIZE, stays) * Math.max(0.001, s.show));
     fire.uniforms.uShow.value = 0.95 * (1 - stays) * (alert ? 0.5 : 1);
     flame.current!.scale.set(1, 1, (0.5 + 1.6 * s.gas) * (1 + 0.09 * Math.sin(t * 47) + 0.06 * Math.sin(t * 83)));
-    // The trail is where the ship was a moment ago, so it needs no memory.
-    const { position, along, show } = wake.attributes;
-    for (let n = 0; n < LINKS; n++) {
-      const then = t - (n / (LINKS - 1)) * GalaxyMotion.LINGER, c = shipAt(trip, trip.t + then), light = then < 0 || then > trip.end ? 0 : seenAt(trip, then) * (0.35 + 0.65 * c.gas);
-      for (const k of [2 * n, 2 * n + 1]) { position.setXYZ(k, c.at[0] - c.to[0] * big, c.at[1] - c.to[1] * big, c.at[2] - c.to[2] * big); along.setXYZ(k, ...c.to); show.setX(k, light); }
-    }
-    position.needsUpdate = along.needsUpdate = show.needsUpdate = true;
-    smoke.uniforms.uSize.value = big;
-    smoke.uniforms.uDim.value = alert ? 0.5 : 1;
   });
   return (
-    <>
-      <group ref={ship} visible={false} userData={{ ship: "flying" }}>
-        <Craft model={MODELS[i % MODELS.length]} dim={alert ? 0.5 : 1} />
-        <mesh ref={flame} geometry={cone} material={fire} position={[0, 0, MODELS[i % MODELS.length] === "steel" ? -1.4 : -0.95]} raycast={none} />
-      </group>
-      <mesh ref={trail} visible={false} geometry={wake} material={smoke} frustumCulled={false} raycast={none} />
-    </>
+    <group ref={ship} visible={false} userData={{ ship: "flying" }}>
+      <Craft model={MODELS[i % MODELS.length]} dim={alert ? 0.5 : 1} />
+      <mesh ref={flame} geometry={cone} material={fire} position={[0, 0, MODELS[i % MODELS.length] === "steel" ? -1.4 : -0.95]} raycast={none} />
+    </group>
   );
 }
 
@@ -165,7 +179,8 @@ export default function Ships() {
   const planets = useStore((s) => s.plan.planets), reports = useStore((s) => s.scene.workers.some((w) => w.state === "review"));
   return (
     <>
-      {Array.from({ length: HANGAR }, (_, i) => <Flying key={i} i={i} />)}
+      {hangar.map((_, i) => <Flying key={i} i={i} />)}
+      <Trails />
       {reports && <Docked />}
       {planets.map((p) => <Parked key={p.id} project={p.id} />)}
     </>
