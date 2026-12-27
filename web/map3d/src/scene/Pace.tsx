@@ -1,6 +1,7 @@
 import { useThree } from "@react-three/fiber";
 import { useEffect } from "react";
 import { live } from "../live";
+import { page } from "../store";
 
 /** Frames per second while something is happening, and while the sky just turns on its own. */
 const LIVELY = 60, CALM = 30;
@@ -20,7 +21,8 @@ export default function Pace() {
       const every = Math.max(1, Math.round(1000 / (now < live.livelyUntil ? LIVELY : CALM) / refresh));
       if (++waited < every) return;
       waited = 0;
-      advance(now / 1000);
+      // Out of React nobody else would notice, and the sky would stay still for ever.
+      try { advance(now / 1000); } catch (error) { cancelAnimationFrame(id); console.error(error); page().failed("broken"); }
     };
     id = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(id);

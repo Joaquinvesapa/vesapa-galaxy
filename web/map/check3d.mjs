@@ -247,6 +247,7 @@ test("3d. when its texts or the way around fail, on opening it or later, the sam
     ["the texts, on opening", sky(CREW), TEXT, (page) => page.click('.dims [data-view="3d"]'), ""],
     ["the texts, later", sky(CREW), TEXT, () => send(sky(CREW.slice(0, 2)))],
     ["where you are", sky(CREW), BREAK, (page) => page.click('.filter [data-filter="lumen-ui"]')],
+    ["the place of the texts, in a frame", sky(CREW), `Object.defineProperty(galaxia.body("star"), "r", { get() { throw new Error("broken frame"); } })`, () => {}],
     ["the arrows to travel", sky([], { projects: [] }), BREAK, () => send(sky(CREW))],
   ]) {
     send(start);
