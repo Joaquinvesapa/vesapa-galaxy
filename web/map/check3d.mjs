@@ -496,25 +496,30 @@ test("14b. every task closed today is seen as a whole star in the whole map, and
   }
 });
 
+// The one that something happens to has others around its planet, on both sides of it: so it matters to which moon the ship goes.
+const TEAM = [...CREW, { slug: "icon-set", project: "lumen-ui" }, { slug: "type-scale", project: "lumen-ui" }, { slug: "motion-kit", project: "lumen-ui" }], MATES = ["dark-theme", "icon-set", "type-scale", "motion-kit"];
+const near = (all) => Object.entries(all).map(([id, d]) => `${id} ${d.toFixed(1)}`).join(", ");
 test("15. a worker finishes: a ship brings its report and stays beside Central, with its text", async () => {
-  send(sky(CREW));
+  send(sky(TEAM));
   const page = await open(gpu, `${LIVE}?debug`, { before: PREFER }); await page.ready();
-  const film = await flight(page, sky(CREW.map((w) => (w.slug === "dark-theme" ? { ...w, state: "review" } : w)))), air = film.filter((f) => f.ships.length);
-  ok(far(air[0].ships[0].at, air[0].moons["dark-theme"]) < 1.5, `it leaves from the moon that finished (${far(air[0].ships[0].at, air[0].moons["dark-theme"]).toFixed(1)} away)`);
+  const film = await flight(page, sky(TEAM.map((w) => (w.slug === "dark-theme" ? { ...w, state: "review" } : w)))), air = film.filter((f) => f.ships.length);
+  const from = Object.fromEntries(MATES.map((id) => [id, far(air[0].ships[0].at, air[0].moons[id])])), others = MATES.filter((id) => id !== "dark-theme").map((id) => from[id]);
+  ok(from["dark-theme"] < 1.5 && Math.min(...others) > 3, `it leaves from the moon that finished, and not from another one of its planet (away: ${near(from)})`);
   ok(air.every((f) => !f.dock && !f.text), "nobody waits beside Central while the report is on its way");
   const dock = film.at(-1).dock; ok(dock && far(dock, air.at(-1).ships[0].at) < 1, "it stays where it landed");
   await page.until(`document.querySelector(".labels3d .dock-label").style.opacity === "1"`, "its text"); same(await page.js(`document.querySelector(".labels3d .dock-label").textContent`), "terminó", "the text");
   // Central closes that one just when another one finishes: somebody goes on waiting there all the time.
-  const next = await flight(page, sky(CREW.filter((w) => w.slug !== "dark-theme").map((w) => (w.slug === "login-flow" ? { ...w, state: "review" } : w))));
+  const next = await flight(page, sky(TEAM.filter((w) => w.slug !== "dark-theme").map((w) => (w.slug === "login-flow" ? { ...w, state: "review" } : w))));
   ok(next.every((f) => f.dock && f.text), "the one that was there does not go away meanwhile");
   clean(page); await page.close();
 });
 
 test("16. a worker that had stopped goes back to work: a ship takes the order there", async () => {
-  const stopped = CREW.map((w) => (w.slug === "dark-theme" ? { ...w, state: "stopped" } : w)); send(sky(stopped));
+  const stopped = TEAM.map((w) => (w.slug === "dark-theme" ? { ...w, state: "stopped" } : w)); send(sky(stopped));
   const page = await open(gpu, `${LIVE}?debug`, { before: PREFER }); await page.ready();
-  const film = await flight(page, sky(CREW)), air = film.filter((f) => f.ships.length), close = Math.min(...air.map((f) => far(f.ships[0].at, f.moons["dark-theme"])));
-  ok(far(air[0].ships[0].at) < HOME && far(air.at(-1).ships[0].at) < HOME, "it leaves Central and goes back"); ok(close < 3, `it gets to its moon (${close.toFixed(1)} away)`);
+  const film = await flight(page, sky(TEAM)), air = film.filter((f) => f.ships.length), close = Object.fromEntries(MATES.map((id) => [id, Math.min(...air.map((f) => far(f.ships[0].at, f.moons[id])))]));
+  ok(far(air[0].ships[0].at) < HOME && far(air.at(-1).ships[0].at) < HOME, "it leaves Central and goes back");
+  ok(close["dark-theme"] < 3 && MATES.every((id) => close["dark-theme"] <= close[id]), `it gets to its moon, and not to another one of its planet (away: ${near(close)})`);
   ok(film.every((f) => f.moons["dark-theme"]) && !film.at(-1).dock, "the moon is always there, and nobody stays beside Central");
   clean(page); await page.close();
 });
