@@ -44,15 +44,16 @@ const CREW = [
 ];
 
 /* ── Chromium ───────────────────────────────────────────────────────── */
-// One at a time. It is driven through a pipe, which closes with this script however it ends: then Chromium ends too, and the
-// shell around it, which has a session of its own so that nothing cuts it short, deletes its folder.
-const RUN = `"$@"; code=$?; for i in 1 2 3 4 5; do rm -rf "$0" && break; sleep 0.2; done; exit $code`;
+// One at a time. It is driven through a pipe, which closes with this script however it ends: then Chromium ends too, and the shell
+// around it deletes its folder. That shell hangs from nobody and has a session of its own, so whoever cuts this script short, with
+// everything that hangs from it, does not reach it.
+const RUN = `command -v "$1" > /dev/null || exit 127; ("$@"; for i in 1 2 3 4 5; do rm -rf "$0" && break; sleep 0.2; done) &`;
 const opened = [];
 const launch = async (extra = []) => {
   if (opened.length) throw new Error("one browser at a time: close the other one first");
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "galaxy-3d-check-"));
   const ch = spawn("sh", ["-c", RUN, dir, "chromium", "--headless", "--remote-debugging-pipe", `--user-data-dir=${dir}`, "--no-first-run", "--enable-gpu", "--use-angle=vulkan", "--enable-features=Vulkan", "--ignore-gpu-blocklist", ...extra, "about:blank"], { detached: true, stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"] });
-  const over = new Promise((r) => ch.on("exit", (code) => { if (code === 127) { console.error("chromium: not found"); process.exit(1); } r(); }));
+  ch.on("exit", (code) => { if (code === 127) { fs.rmdirSync(dir); console.error("chromium: not found"); process.exit(1); } });
   let id = 0, rest = "";
   const wait = new Map(), pages = new Map();
   ch.stdio[3].on("error", () => {}); // it ended first
@@ -61,7 +62,7 @@ const launch = async (extra = []) => {
     parts.map((p) => JSON.parse(p)).forEach((m) => { if (m.id) { wait.get(m.id)(m); wait.delete(m.id); } else pages.get(m.sessionId)?.(m); });
   });
   const call = (method, params = {}, sessionId) => new Promise((r) => { wait.set(++id, r); ch.stdio[3].write(`${JSON.stringify({ id, method, params, sessionId })}\0`); });
-  const browser = { call, pages, close: async () => { ch.stdio[3].end(); await over; opened.splice(opened.indexOf(browser), 1); } };
+  const browser = { call, pages, close: async () => { ch.stdio[3].end(); for (const end = Date.now() + 9000; fs.existsSync(dir) && Date.now() < end;) await pause(20); /* the last thing that goes */ opened.splice(opened.indexOf(browser), 1); } };
   opened.push(browser);
   return browser;
 };
