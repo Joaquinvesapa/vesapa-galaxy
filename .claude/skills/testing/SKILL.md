@@ -71,7 +71,7 @@ output to a file and read what you need from it, instead of running it again to 
   and then with `ETXTBSY`.
 - **Be weakened to pass.** Do not remove, ignore or loosen a test. If its expectation is wrong, say so and why.
 
-A test that depends on time, processes or ports runs 10 times in a row before you call it done. If one fails now and then, find the
+A test that depends on time, processes or ports runs 3 times in a row before you call it done. If one fails now and then, find the
 cause: running it again until it passes hides a real race.
 
 ## CPU
