@@ -4,8 +4,8 @@
   const HAS_DOM = typeof document !== "undefined" && typeof window !== "undefined";
   const IS_LIVE = HAS_DOM && document.documentElement && document.documentElement.dataset.live === "1";
   const DATA = HAS_DOM ? window.GALAXY_DATA : null;
-  const LAYOUT = HAS_DOM ? window.GalaxyLayout : null;
-  const MOTION = HAS_DOM ? window.GalaxyMotion : null;
+  const LAYOUT = HAS_DOM ? window.GalaxyLayout : typeof require === "function" ? require("./layout.js") : null;
+  const MOTION = HAS_DOM ? window.GalaxyMotion : typeof require === "function" ? require("./motion.js") : null;
   const PAINT = HAS_DOM ? window.GalaxyPaint : null;
   const params = HAS_DOM ? new URLSearchParams(location.search) : new URLSearchParams();
 
@@ -547,6 +547,10 @@
       notice.className = "notice notice-warn";
       notice.textContent = "Sin datos de hc por ahora. Reintentando…";
       notice.hidden = false;
+    } else if (sky.error) {
+      notice.className = "notice notice-warn";
+      notice.textContent = sky.error;
+      notice.hidden = false;
     } else if (scene().brokenDesigns?.length) {
       notice.className = "notice notice-warn";
       notice.innerHTML = `Diseño dañado, no se muestra: ${scene().brokenDesigns.join(", ")}`;
@@ -573,6 +577,7 @@
         <h1 class="brand">Galaxia</h1>
         <div class="totals" aria-live="polite"></div>
         <nav class="filter" aria-label="Filtrar por proyecto"></nav>
+        <div class="dims" role="group" aria-label="Vista del mapa"><button type="button" data-view="2d" title="Ver el mapa en 2D">2D</button><button type="button" data-view="3d" title="Ver el mapa en 3D">3D</button></div>
         <button class="help" type="button" data-legend aria-expanded="false" aria-controls="legend" aria-label="Qué significa cada dibujo" title="Qué significa cada dibujo">?</button>
         <label class="filter-select"><span class="sr">Proyecto</span><select></select></label>
       </header>
@@ -588,7 +593,7 @@
     labels = root.querySelector(".labels"); world = root.querySelector(".world"); flights = root.querySelector(".flights"); panel = root.querySelector(".panel"); legend = root.querySelector(".legend");
 
     root.addEventListener("click", (e) => {
-      const t = e.target.closest("[data-scenario],[data-act],[data-open],[data-filter],[data-jump],[data-close],[data-open-terminal],[data-more],[data-map],[data-legend],[data-legend-close]");
+      const t = e.target.closest("[data-scenario],[data-act],[data-open],[data-filter],[data-jump],[data-close],[data-open-terminal],[data-more],[data-map],[data-view],[data-legend],[data-legend-close]");
       if (!legend.hidden && !e.target.closest(".legend") && !(t && "legend" in t.dataset)) toggleLegend(false, false);
       if (!t) return;
       if ("legend" in t.dataset) { toggleLegend(legend.hidden); return; }
@@ -596,13 +601,12 @@
       if (t.dataset.scenario && !IS_LIVE) { S.scenario = t.dataset.scenario; S.filter = ""; S.liveScene = null; demo = null; close(); sim = 0; placed = false; turnsOf.clear(); drifts.clear(); homes.clear(); page.forget?.(); render(); }
       else if (t.dataset.act) { demo = DATA.demo.act(demoState(), t.dataset.act); receive(demo); }
       else if (t.hasAttribute("data-open-terminal")) { openTerminal(); }
+      else if (t.dataset.view) chooseSky(t.dataset.view === "3d");
       else if ("more" in t.dataset) { S.asList = true; S.filter = t.dataset.more; render(); labels.querySelector("[data-map]")?.focus(); }
-      else if ("map" in t.dataset) { const id = S.filter; S.asList = false; S.filter = ""; render(); [...labels.querySelectorAll("[data-more]")].find((n) => n.dataset.more === id)?.focus(); }
+      else if ("map" in t.dataset) { const id = S.filter; S.asList = false; S.filter = ""; render(); [...stage.querySelectorAll("[data-more]")].find((n) => n.dataset.more === id)?.focus(); }
       else if (t.dataset.open) open(t.dataset.open);
-      else if (t.dataset.jump) {
-        const list = scene().workers.filter((w) => w.state === t.dataset.jump);
-        if (list.length) open(list[(list.findIndex((w) => w._rawId === S.selected) + 1) % list.length]._rawId);
-      } else if ("filter" in t.dataset) { S.filter = t.dataset.filter; applyFilter(); }
+      else if (t.dataset.jump) jump(t.dataset.jump);
+      else if ("filter" in t.dataset) filterBy(t.dataset.filter);
       else close();
     });
     // Pointing at a label or at its moon lights up both and the line between them.
@@ -611,9 +615,20 @@
       M.moons.forEach((m) => [m.el, m.tie, m.label].forEach((x) => x.classList.toggle("paired", m.w._rawId === id)));
     };
     ["pointerover", "pointerout", "focusin"].forEach((k) => stage.addEventListener(k, pair));
-    root.querySelector("select").addEventListener("change", (e) => { S.filter = e.target.value; applyFilter(); });
-    addEventListener("keydown", (e) => { if (e.key === "Escape") { if (legend.hidden) close(); else toggleLegend(false); } });
+    root.querySelector("select").addEventListener("change", (e) => filterBy(e.target.value));
+    addEventListener("keydown", (e) => {
+      if (e.key === "Escape") { if (!legend.hidden) toggleLegend(false); else if (inSpace()) sky.space.back(); else close(); return; }
+      const way = { ArrowRight: 1, ArrowLeft: -1 }[e.key];
+      if (!way || !inSpace() || paused || e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || e.target.closest?.("select, input, textarea")) return;
+      e.preventDefault(); sky.space.step(way);
+    });
   };
+  // The next worker in a state, after the one whose detail is open.
+  const jump = (state) => {
+    const list = scene().workers.filter((w) => w.state === state);
+    if (list.length) open(list[(list.findIndex((w) => w._rawId === S.selected) + 1) % list.length]._rawId);
+  };
+  const filterBy = (id) => { if (inSpace()) sky.space.travel(id); else { S.filter = id; applyFilter(); } };
 
   const toggleLegend = (show, refocus = true) => {
     const button = root.querySelector("[data-legend]");
@@ -629,6 +644,7 @@
     if (live() && S.filter && !ps.some((p) => p._rawId === S.filter)) S.filter = "";
     root.querySelector(".filter").innerHTML = renderFilterButtonsHtml(ps);
     root.querySelector("select").innerHTML = renderFilterOptionsHtml(ps);
+    fitDims();
     if (!IS_LIVE) {
       root.querySelectorAll("[data-scenario]").forEach((b) => b.setAttribute("aria-pressed", b.dataset.scenario === S.scenario));
       root.querySelectorAll("[data-act]").forEach((b) => { b.disabled = !DATA.demo.can(demoState(), b.dataset.act); });
@@ -653,7 +669,7 @@
   const renderSelectedPanel = () => {
     if (!S.selected) return;
     const w = byId(S.selected);
-    if (!w) { close(); return; }
+    if (!w) { hideDetail(); return; }
     panel.innerHTML = renderPanelHtml(w, scene(), Date.now(), {
       isLive: live(),
       disconnected: S.disconnected,
@@ -662,7 +678,10 @@
     });
   };
 
-  const open = (id) => {
+  // In the 3D sky the detail is part of where the camera is: it opens on the way there, and closes on the way back.
+  const open = (id) => { if (inSpace()) sky.space.visit(id); else showDetail(id); };
+  const close = () => { if (inSpace()) sky.space.leave(); else hideDetail(); };
+  const showDetail = (id) => {
     const w = byId(id); if (!w) return;
     if (panel.hidden) lastFocus = document.activeElement;
     if (S.selected !== id) { S.openError = ""; S.opening = false; }
@@ -730,6 +749,7 @@
   // The detail takes the corner that covers the least: never the selected worker, nor another one that needs the user.
   const dock = () => {
     if (root.dataset.mode !== "wide") { delete panel.dataset.corner; return; }
+    if (root.dataset.sky === "3d") { panel.dataset.corner = "top left"; return; } // the camera makes room for it there
     const cost = (corner) => {
       panel.dataset.corner = corner;
       const b = panel.getBoundingClientRect();
@@ -742,7 +762,7 @@
     const best = ["top right", "top left", "bottom right", "bottom left"].map((k) => [cost(k), k]).sort((a, b) => a[0] - b[0])[0];
     panel.dataset.corner = best[1];
   };
-  const close = () => {
+  const hideDetail = () => {
     if (panel.hidden) return;
     const id = S.selected;
     panel.hidden = true; S.selected = null; S.openError = ""; S.opening = false; markSelected();
@@ -767,6 +787,8 @@
   const centralLabel = (c, ws) => `<span class="c-name">Central</span><span class="c-state">${c.state}</span><span class="c-sum">${summary(ws).replace(/(\d) /g, "$1\u00a0")}</span>${c.order ? `<span class="c-order">“${c.order}”</span>${c.ago ? `<span class="c-ago">tu última orden, ${agoSpan(c.orderAtMs, c.ago)}</span>` : ""}` : ""}`;
   // The workers of one planet that get a label and a moon: the ones that matter most, in the order of the list.
   const shown = (ws) => sorted({ workers: ws }).slice(0, LAYOUT.SHOWN);
+  // A scene as the 3D sky takes it: each project also says its orbit and which of its workers get a moon.
+  const skyScene = (sc) => ({ ...sc, projects: sc.projects.map((p) => ({ ...p, band: band(p), moons: shown(sc.workers.filter((w) => w._rawProject === p._rawId)).map((w) => w._rawId) })) });
 
   // The last order takes two lines at most; the whole text stays in its tooltip.
   const ORDER_LINES = 2;
@@ -936,6 +958,27 @@
   // They fly for what happened between two states (see errandsBetween): they drop new moons, pick up closed ones, take an
   // order or bring a report. One ship waits at the planet of whoever needs the user, and one at Central while there is
   // something to review.
+  /* What both skies share. The trip of an errand around the planet P: drop and pick are the moons it comes for, others whoever it
+   * has something for, and any is one of its moons when there is nobody else. All of them with their place as above() gives it. */
+  const tripOf = (job, { S, gate, P, u, dock, texts, drop, pick, others, any }) => {
+    const visit = [...drop, ...pick], list = visit.length ? visit : others.length ? others : any;
+    if (!list.length) return null;
+    const rs = list.map((m) => m.r).sort((x, y) => x - y), back = pick.length && !drop.length, only = !visit.length && !job.order.length, home = job.review ? dock : null;
+    const way = MOTION.route({
+      S, gate, P, u, n: Math.max(1, visit.length), texts, home, from: only ? list[0].a : null,
+      r0: only ? list[0].r : back ? rs.at(-1) : rs[0], r1: only ? list[0].r : back ? rs[0] : rs.at(-1),
+    });
+    const meet = MOTION.meetings(way, visit), of = (some) => new Map(some.map((m) => [m.id, meet.get(m.id)]));
+    return { ...way, drop: of(drop), pick: of(pick), only, home };
+  };
+  // Whether every report that waits at Central is still on its way, and when the last one lands.
+  const reportsComing = (air, count, now) => {
+    const on = air.filter((t) => t.review && now < t.t + t.end);
+    return { coming: on.length > 0 && on.reduce((n, t) => n + t.reports, 0) >= count, land: Math.max(...on.map((t) => t.t + t.end)) };
+  };
+  // How much of a star of today is lit, from 0 to 1: one that is on its way lights up when it gets there.
+  const starLit = (traffic, id, now) => { const e = traffic.rise.get(id); return !e ? 1 : MOTION.clamp(e.trip || traffic.go.get(id)?.star ? (now - e.at - 0.95) / 0.15 : now - e.at); };
+
   const traffic = MOTION && MOTION.traffic(), SIZE = 1.35; // SIZE: pixels of a ship per unit of its drawing
   let trips = 0, lastReport = null;
   const hulls = new Set(), berths = new Map(); // ships in the air, and which one waits at each place
@@ -973,17 +1016,11 @@
     if (!P) return null;
     const spot = (m) => ({ id: m.w._rawId, ...MOTION.above(m.gx ?? m.bx, m.gy ?? m.by) }), here = (ids) => M.moons.filter((m) => ids.includes(m.w._rawId)).map((m) => ({ id: m.w._rawId, ...MOTION.above(m.bx, m.by) }));
     const drop = here(job.drop), pick = job.pick.filter((id) => was.has(id)).map((id) => spot(was.get(id))), others = here([...job.order, ...job.report]);
-    const visit = [...drop, ...pick], list = visit.length ? visit : others.length ? others : here(M.moons.filter((m) => m.project === p).map((m) => m.w._rawId)).slice(0, 1);
-    if (!list.length) return null;
-    const rs = list.map((m) => m.r).sort((x, y) => x - y), back = pick.length && !drop.length, only = !visit.length && !job.order.length, { star, su } = M.sky;
-    const home = job.review ? M.sky.dock() : null, model = nextShip();
-    const way = MOTION.route({
-      S: star, gate: star.r * 1.1, P, u: su, n: Math.max(1, visit.length), texts, home, from: only ? list[0].a : null,
-      r0: only ? list[0].r : back ? rs.at(-1) : rs[0], r1: only ? list[0].r : back ? rs[0] : rs.at(-1),
-    });
-    const meet = MOTION.meetings(way, visit), of = (some) => new Map(some.map((m) => [m.id, meet.get(m.id)]));
-    if (job.review) lastReport = model;
-    const trip = { ...way, drop: of(drop), pick: of(pick), only, S: { ...star }, home, z: SIZE * su, engines: page.ships[model].engines, el: hull(model, "event") };
+    const { star, su } = M.sky, any = here(M.moons.filter((m) => m.project === p).map((m) => m.w._rawId)).slice(0, 1);
+    const way = tripOf(job, { S: star, gate: star.r * 1.1, P, u: su, dock: M.sky.dock(), texts, drop, pick, others, any });
+    if (!way) return null;
+    const model = nextShip(); if (job.review) lastReport = model;
+    const trip = { ...way, S: { ...star }, z: SIZE * su, engines: page.ships[model].engines, el: hull(model, "event") };
     hulls.add(trip);
     return trip;
   };
@@ -1209,11 +1246,11 @@
     M.glows.forEach((g) => { if (g.moon) { const m = g.moon, q = m.project; g.n.style.transform = shift(q.now.x + m.x - q.P.x - m.bx, q.now.y + m.y - q.P.y - m.by); } });
     // The only report is still on its way: nothing is waiting at Central yet.
     if (M.dock) {
-      const on = M.dock.lit ? [] : traffic.air.filter((t) => t.review && T < t.t + t.end), coming = on.length > 0 && on.reduce((n, t) => n + t.reports, 0) >= M.dock.count, land = Math.max(...on.map((t) => t.t + t.end));
+      const { coming, land } = reportsComing(M.dock.lit ? [] : traffic.air, M.dock.count, T);
       if (coming !== M.dock.coming) { M.dock.coming = coming; [M.dock.ring, M.dock.label].forEach((n) => n.classList.toggle("waiting", coming)); }
       M.dock.el.firstElementChild.style.opacity = coming ? f(MOTION.smooth(MOTION.clamp((T - land + 0.4) / 0.4))) : "";
     }
-    M.stars.forEach((s) => { const e = traffic.rise.get(s.id), o = !e ? 1 : MOTION.clamp(e.trip || traffic.go.get(s.id)?.star ? (T - e.at - 0.95) / 0.15 : T - e.at); if (o !== s.o) { s.o = o; s.n.style.opacity = o === 1 ? "" : f(o); } });
+    M.stars.forEach((s) => { const o = starLit(traffic, s.id, T); if (o !== s.o) { s.o = o; s.n.style.opacity = o === 1 ? "" : f(o); } });
     runFades(); paint();
   };
   // The canvas behind the moons: light of the engines, flashes, and moons on their way to be stars.
@@ -1303,6 +1340,93 @@
       if (free(x, y, min * (1 - k / 1200))) spots.push({ ...homeless.shift(), x, y });
     }
     return spots;
+  };
+
+  /* ── The 3D sky ─────────────────────────────────────────────────────── */
+  /* Another drawing of the same scene, only inside the stage: header, detail, help, notices, list and designs are the ones of
+   * always. It comes in a file of its own (compiled from web/map3d), asked for the first time it is going to be seen.
+   * want: what the user chose. space: the sky while it is open. error: why it cannot be, until the user chooses again. */
+  const SKY_KEY = "vesapa-galaxy.sky", SKY_SRC = "3d/galaxy3d.js";
+  const sky = { want: false, error: "", space: null, box: null, code: null };
+  // Without a place to remember it (a browser that denies it), the map just opens in 2D.
+  const recallSky = () => { try { return localStorage.getItem(SKY_KEY) === "3d"; } catch (_) { return false; } };
+  const rememberSky = () => { try { localStorage.setItem(SKY_KEY, sky.want ? "3d" : "2d"); } catch (_) { /* only this time, then */ } };
+  const wants3d = () => sky.want && !sky.error && pickMode() !== "small";
+  const inSpace = () => !!sky.space && root.dataset.sky === "3d";
+
+  const chooseSky = (three) => {
+    sky.want = three; sky.error = ""; rememberSky();
+    if (S.asList) { S.asList = false; S.filter = ""; }
+    render({ snap: true });
+  };
+  const loadSky = () => (sky.code ||= new Promise((done, fail) => {
+    const script = document.createElement("script");
+    script.src = SKY_SRC; script.onerror = () => fail(new Error(`${SKY_SRC} did not arrive`));
+    script.onload = () => (global.Galaxy3D ? done(global.Galaxy3D) : fail(new Error(`${SKY_SRC} arrived broken`)));
+    document.head.append(script);
+  }));
+  // Code that failed is not used again: the next time it is asked for from the start.
+  const dropSky = () => { document.querySelector(`script[src="${SKY_SRC}"]`)?.remove(); global.Galaxy3D = undefined; sky.code = null; };
+  const forSky = () => ({ ...skyScene(scene()), stars: closedStars() });
+  const openSky = () => {
+    if (sky.box) return;
+    const box = sky.box = document.createElement("div");
+    box.className = "space3d"; box.innerHTML = '<p class="loading">Abriendo el mapa…</p>';
+    stage.append(box);
+    loadSky().then((code) => {
+      if (sky.box !== box) return; // 2D again meanwhile
+      sky.space = code.mount(box, forSky(), { moved: skyMoved, jump, failed: () => failSky("La vista 3D se cortó. Seguís en 2D. Podés volver a tocar 3D para probar otra vez.") }, { worker: S.selected, project: S.filter });
+      if (!sky.space) { failSky("No se puede abrir la vista 3D: este navegador no tiene WebGL 2. Seguís en 2D."); return; }
+      S.filter = "";
+      markPlace(); motion();
+    }).catch((error) => {
+      console.error(error); dropSky();
+      if (sky.box === box) failSky("No se pudo cargar la vista 3D. Seguís en 2D. Podés volver a tocar 3D para probar otra vez.");
+    });
+  };
+  const closeSky = () => { sky.space?.unmount(); sky.box?.remove(); sky.space = sky.box = null; };
+  const failSky = (text) => { closeSky(); sky.error = text; render({ snap: true }); };
+  // The camera goes to another place: the detail and the header follow.
+  const skyMoved = (worker) => { if (worker) showDetail(worker); else hideDetail(); markPlace(); };
+  const markPlace = () => {
+    if (!inSpace()) return;
+    const at = sky.space.project();
+    root.querySelectorAll("[data-filter]").forEach((b) => b.setAttribute("aria-pressed", b.dataset.filter === at));
+    root.querySelector("select").value = at;
+  };
+  const markSky = (three) => {
+    root.dataset.sky = three ? "3d" : "2d";
+    root.querySelectorAll("[data-view]").forEach((b) => b.setAttribute("aria-pressed", (b.dataset.view === "3d") === (sky.want && !sky.error)));
+    const dims = root.querySelector(".dims"); if (dims) dims.hidden = naturalMode() === "small"; // there is only the list there
+  };
+  // The button never makes the header taller: with no room for both names it only shows the other one.
+  const fitDims = () => {
+    const bar = root.querySelector(".bar"), dims = root.querySelector(".dims");
+    if (!bar || !dims || dims.hidden) return;
+    dims.classList.remove("short");
+    const tall = bar.offsetHeight; dims.hidden = true; const bare = bar.offsetHeight; dims.hidden = false;
+    dims.classList.toggle("short", tall > bare);
+  };
+  const renderSky = (errands) => {
+    const focused = captureFocus(), scroll = panel.scrollTop, back = root.dataset.sky !== "3d";
+    if (back) { // the flat map leaves the stage
+      finish(); M = blank(); placed = false;
+      [labels, svg, halos, world].forEach((n) => { n.innerHTML = ""; });
+      root.classList.remove("tight", "mini"); root.dataset.level = 0;
+    }
+    root.dataset.mode = pickMode(); markSky(true);
+    root.classList.toggle("alert", scene().workers.some(attn));
+    root.classList.toggle("xl", stage.clientWidth * stage.clientHeight > 2.6e6);
+    updateNotice(); chrome();
+    root.style.setProperty("--stage-top", `${stage.getBoundingClientRect().top}px`);
+    drawn = signature();
+    openSky(); sky.box.hidden = false;
+    if (sky.space) {
+      sky.space.update(forSky(), errands);
+      if (back) { if (S.selected) sky.space.visit(S.selected); else sky.space.leave(); } // the list may have opened or closed it
+    }
+    renderOpenPanel(scroll); markPlace(); restoreFocus(focused);
+    motion();
   };
 
   /* ── Compact list ───────────────────────────────────────────────────── */
@@ -1434,6 +1558,9 @@
   const render = ({ errands = [], snap = false } = {}) => {
     tellDesigns();
     if (paused) return;
+    if (wants3d()) { renderSky(errands); return; }
+    if (sky.want && !sky.error) { if (sky.box) sky.box.hidden = true; } else closeSky(); // behind the list it only waits
+    markSky(false);
     const from = placed && !snap && M.sky && root.dataset.mode !== "small" && !quiet() ? M : null, was = from && new Map(faces().map((e) => [e.key, look(e.n)]));
     const prevList = labels.querySelector(".list"), listScroll = prevList ? prevList.scrollTop : 0, panelScroll = panel.scrollTop;
     const focused = captureFocus();
@@ -1464,7 +1591,7 @@
   };
   const renderOpenPanel = (scroll) => {
     if (!S.selected) return;
-    if (!byId(S.selected)) { close(); return; }
+    if (!byId(S.selected)) { hideDetail(); return; }
     renderSelectedPanel(); panel.scrollTop = scroll; dock();
   };
 
@@ -1498,6 +1625,7 @@
   const update = (errands = []) => {
     tellDesigns();
     if (paused) return;
+    if (root.dataset.sky === "3d") { render({ errands }); return; }
     const notices = notice.hidden; updateNotice();
     if (root.dataset.mode === "small" || notices !== notice.hidden || signature() !== drawn || !retext()) { render({ errands }); return; }
     const focused = captureFocus(), scroll = panel.scrollTop;
@@ -1578,14 +1706,15 @@
   };
   const motion = () => {
     cancelAnimationFrame(raf); raf = 0;
-    if (root.dataset.mode === "small") return;
+    sky.space?.run(inSpace() && !paused && !document.hidden);
+    if (root.dataset.mode === "small" || root.dataset.sky === "3d") return;
     if (quiet()) { finish(); seek(sim); turnGlobes(0); M.glows.forEach((g) => { g.n.style.opacity = 1; }); } else raf = requestAnimationFrame(loop);
   };
 
   const tickClocks = () => {
     if (document.hidden || paused || !root) return;
     // Time alone can move a project to a further orbit, turn the day, or make a text outgrow its room.
-    if (live() && root.dataset.mode !== "small" && (signature() !== drawn || !retext())) render();
+    if (live() && root.dataset.mode !== "small" && (signature() !== drawn || (root.dataset.sky !== "3d" && !retext()))) render();
     const nowMs = Date.now();
     root.querySelectorAll("[data-min]").forEach((n) => { n.textContent = clock(+n.dataset.min); });
     root.querySelectorAll("[data-since-ms]").forEach((n) => {
@@ -1604,6 +1733,7 @@
 
   const mount = (p) => {
     page = p; build();
+    sky.want = recallSky();
     root.addEventListener("pointermove", (e) => { pointer = { x: e.clientX, y: e.clientY }; });
     document.documentElement.addEventListener("pointerleave", () => { pointer = null; });
     let size = "", wait = 0;
@@ -1622,7 +1752,7 @@
   };
 
   const api = {
-    mount, cluster, shown, workerLabel, planetLabel, DRIFT, moreLabel, beltLabel, dockLabel, centralLabel, belt, place, glow, mark, stateText, sorted, attn, f, rad, shapeOf, scatter, PLANETS,
+    mount, cluster, shown, skyScene, tripOf, reportsComing, starLit, workerLabel, planetLabel, DRIFT, moreLabel, beltLabel, dockLabel, centralLabel, belt, place, glow, mark, stateText, sorted, attn, f, rad, shapeOf, scatter, PLANETS,
     escapeHtml, adaptLiveState, adaptDesigns, designMarks, pause, formatDuration, formatAgo, isSameLocalDay, countClosedToday, liveTitle, postJson,
     renderTotalsHtml, renderFilterButtonsHtml, renderFilterOptionsHtml, renderListHtml, renderPanelHtml, renderLegendHtml, summary,
     STATE,

@@ -46,6 +46,15 @@ jobs:
       - name: Run map tests
         run: node --test web/map/galaxy.test.mjs
 
+      - name: Run 3D map tests
+        run: node --test web/map3d/test/*.test.mjs
+
+      - name: Check the 3D map (types, and that what is committed is what its source gives)
+        run: |
+          npx --yes pnpm@12.15.0 --dir web/map3d install --frozen-lockfile
+          npx --yes pnpm@12.15.0 --dir web/map3d typecheck
+          npx --yes pnpm@12.15.0 --dir web/map3d check:built
+
   msrv:
     name: MSRV (Rust 1.89)
     runs-on: ubuntu-latest

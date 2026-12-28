@@ -238,3 +238,56 @@ button.label:hover .slug, .label.selected .slug { text-decoration: underline; te
   .live[data-mode="small"] .filter { display: flex; }
   .live[data-mode="small"] .filter-select { display: none; }
 }
+
+/* 2D or 3D. In the header, beside the help */
+.dims { display: flex; flex: none; order: 2; border: 1px solid var(--muted); border-radius: var(--r-pill); overflow: hidden; }
+.dims button { height: 26px; padding: 0 10px; border-radius: 0; color: var(--subtle); font-size: var(--fs-code); } .dims button:hover { color: var(--text); }
+.dims [aria-pressed="true"] { background: var(--selection); color: var(--text); } .dims button:focus-visible { outline-offset: -2px; border-radius: var(--r-pill); }
+@media (min-width: 1501px) { .dims.short { margin: 0 -14px 0 -20px; } .dims.short button { padding: 0 6px; font-size: var(--fs-caption); } .dims.short button[aria-pressed="true"] { display: none; } }
+/* With less room only the other one shows, at the end of the row of the projects: the header keeps its height */
+@media (max-width: 1500px) {
+  .dims { position: absolute; right: var(--s-4); bottom: 7px; background: var(--base); } .dims button { padding: 0 6px; font-size: var(--fs-caption); } .dims button[aria-pressed="true"] { display: none; }
+  .mini .dims, [data-mode="small"] .dims { position: static; margin: 0 -8px 0 0; } .mini .bar { column-gap: 17px; }
+}
+@media (max-width: 1100px) { .mini .filter-select select, [data-mode="small"] .bar:has(.dims:not([hidden])) .filter-select select { max-width: 130px; } }
+@media (max-width: 900px) {
+  .mini .bar { column-gap: 12px; } .mini .dims { margin-right: -6px; } .mini .bar:has(.to-designer) .filter-select select { max-width: 88px; }
+}
+
+/* The 3D sky: a canvas with the texts over it. Its labels take their look from the ones of the flat map */
+[data-sky="3d"] .stage > :is(.halos, .sky, .flights, .world, .labels) { display: none; }
+.space3d, .space, .labels3d { position: absolute; inset: 0; } .space3d { z-index: 1; overflow: hidden; }
+.space { opacity: 0; transition: opacity .9s; } .space.ready { opacity: 1; }
+.space canvas { display: block; touch-action: none; cursor: grab; outline: none; } .space canvas.dragging { cursor: grabbing; }
+.loading { position: absolute; inset: 0; display: grid; place-items: center; font: italic 400 var(--fs-h4)/var(--lh-h4) var(--font-serif); color: var(--subtle); }
+.unready { opacity: 0; }
+.labels3d { overflow: hidden; pointer-events: none; z-index: 1; }
+.labels3d .label { left: 0; top: 0; align-items: flex-start; opacity: 0; transition: opacity .3s; will-change: transform; }
+.labels3d .label::before { content: ""; position: absolute; z-index: -1; inset: 0 -6px; border-radius: 6px; background: var(--base); box-shadow: 0 0 6px 3px var(--base); opacity: 0; transition: opacity .15s; } .labels3d .crossed::before { opacity: .93; } /* a body passes under the text */
+.labels3d :is(button.label, .label button) { pointer-events: auto; } .labels3d .label[inert], .labels3d .label[inert] button { pointer-events: none; }
+.labels3d .label[data-side="l"] { align-items: flex-end; text-align: right; } .labels3d .label:is([data-side="b"], .planet, .central) { align-items: center; text-align: center; }
+.labels3d .label:is(:hover, .paired, .selected) .slug { text-decoration: underline; text-decoration-color: var(--rose); text-underline-offset: 4px; text-decoration-thickness: 2px; }
+.labels3d .worker.selected :is(.l-state, .l-reason) { display: none; } /* the detail says it */
+.labels3d .band { transform: none; padding: 2px 14px; background: radial-gradient(closest-side, var(--base) 55%, transparent); }
+.labels3d .central { max-width: 250px; } .labels3d .c-order { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.labels3d.crowded .l-reason { display: none; }
+.mark-box { display: inline-flex; } .p-go { display: flex; flex-direction: column; align-items: center; text-align: center; }
+.p-count { display: inline-flex; gap: var(--s-2); } .p-count > span { display: inline-flex; align-items: center; gap: 5px; }
+.p-more { color: var(--subtle); } .p-more:hover { color: var(--text); text-decoration: underline; text-decoration-color: var(--rose); text-underline-offset: 4px; }
+.labels3d .planet.here .p-name { font: 400 var(--fs-h2)/var(--lh-h2) var(--font-serif); color: var(--text); letter-spacing: var(--ls-h2); } .labels3d .planet.here .p-meta { font-size: var(--fs-body); color: var(--subtle); }
+.labels3d .planet.other .p-name { font-size: var(--fs-body-sm); line-height: 20px; font-weight: 400; color: var(--muted); } .labels3d .planet.other:hover .p-name { color: var(--text); }
+.labels3d .planet.other :is(.p-meta, .p-more, .p-design) { display: none; }
+
+/* Where you are, the way back, and the planets beside */
+.where { position: absolute; z-index: 3; top: var(--s-3); left: var(--s-5); display: flex; align-items: center; gap: var(--s-3); max-width: calc(100% - 2 * var(--s-3)); }
+.where-back { display: inline-flex; align-items: center; gap: var(--s-2); min-height: var(--control-height); padding: 0 var(--s-3) 0 12px; background: var(--surface); border: 1px solid var(--muted); font-weight: 500; } .where-back:hover { border-color: var(--text); background: var(--overlay); }
+.where ol { list-style: none; display: flex; align-items: center; min-width: 0; white-space: nowrap; color: var(--subtle); padding: 3px 10px; margin-left: -8px; background: color-mix(in srgb, var(--base) 78%, transparent); }
+.where li { display: flex; align-items: baseline; gap: 6px; min-width: 0; } .where li + li::before { content: "/"; color: var(--muted); padding: 0 4px 0 var(--s-2); }
+.where li button { min-height: 32px; } .where li button:hover { color: var(--text); text-decoration: underline; text-decoration-color: var(--rose); text-underline-offset: 4px; }
+.where [aria-current] { color: var(--text); font-weight: 500; } .where i { color: var(--subtle); font-weight: 400; }
+.travel { position: absolute; z-index: 2; left: 50%; bottom: var(--s-3); transform: translateX(-50%); display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: var(--s-3); }
+.travel button { display: inline-flex; align-items: center; gap: var(--s-2); min-height: var(--control-height); min-width: 132px; padding: 0 12px; color: var(--subtle); background: color-mix(in srgb, var(--base) 82%, transparent); border: 1px solid var(--border); white-space: nowrap; }
+.travel button:last-child { justify-content: flex-end; } .travel button:hover { color: var(--text); border-color: var(--muted); }
+.travel ol { list-style: none; padding: 0; display: flex; gap: 8px; } .travel li { width: 5px; height: 5px; border-radius: 50%; background: var(--muted); opacity: .6; } .travel li.on { background: var(--text); opacity: 1; outline: 1px solid var(--rose); outline-offset: 3px; }
+[data-sky="3d"] .panel[data-corner="top left"] { top: calc(var(--stage-top) + 68px); max-height: calc(100% - var(--stage-top) - 148px); }
+[data-sky="3d"][data-mode="tall"]:has(.panel:not([hidden])) .travel { display: none; }

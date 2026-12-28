@@ -14,6 +14,8 @@ const GALAXY_JS: &str = include_str!("../../web/map/shared/galaxy.js");
 const BOARD_JS: &str = include_str!("../../web/map/shared/board.js");
 const DESIGNS_JS: &str = include_str!("../../web/map/shared/designs.js");
 const DESIGNS_CSS: &str = include_str!("../../web/map/shared/designs.css");
+/// The 3D sky, compiled from `web/map3d` and committed, so that building the program needs no Node.
+const GALAXY_3D_JS: &str = include_str!("../../web/map/3d/galaxy3d.js");
 
 pub struct StaticAsset {
     pub content_type: &'static str,
@@ -86,6 +88,10 @@ pub fn asset_for_path(path: &str) -> Option<StaticAsset> {
             content_type: "application/javascript; charset=utf-8",
             body: Cow::Borrowed(GALAXY_JS),
         }),
+        "/3d/galaxy3d.js" => Some(StaticAsset {
+            content_type: "application/javascript; charset=utf-8",
+            body: Cow::Borrowed(GALAXY_3D_JS),
+        }),
         _ => None,
     }
 }
@@ -126,5 +132,23 @@ mod tests {
         assert!(asset_for_path("/shared/planets.css").is_some());
         assert!(asset_for_path("/shared/galaxy.css").is_some());
         assert!(asset_for_path("/shared/designs.css").is_some());
+    }
+
+    #[test]
+    fn test_the_3d_sky_is_served_but_the_page_only_asks_for_it_when_it_is_chosen() {
+        let script = GALAXY_JS
+            .split("SKY_SRC = \"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .expect("galaxy.js names the script of the 3D sky");
+        assert!(
+            !live_index_html().contains(script),
+            "index.html must not load {script}: the map opens in 2D without it"
+        );
+        let asset = asset_for_path(&format!("/{script}")).unwrap_or_else(|| {
+            panic!("galaxy.js asks for {script}, but the server does not have it")
+        });
+        assert_eq!(asset.content_type, "application/javascript; charset=utf-8");
+        assert!(asset.body.contains("Galaxy3D"));
     }
 }

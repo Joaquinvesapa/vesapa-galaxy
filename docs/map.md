@@ -9,6 +9,7 @@ The texts of the map are in Spanish. They are translated here the first time the
 
 - [The visual language](#the-visual-language)
 - [Using it](#using-it)
+- [In 3D](#in-3d)
 - [Designs](#designs)
 - [From hc to the window](#from-hc-to-the-window)
 - [The Rust side](#the-rust-side)
@@ -88,6 +89,8 @@ The four take turns. They have no meaning of their own: what matters is where th
 
 The button `?` explains every drawing inside the map.
 
+All this is the same in [3D](#in-3d), with two of the four ships.
+
 ## Using it
 
 | You do | It does |
@@ -116,6 +119,35 @@ The map changes with the window:
 ![The list for small windows: one row for each worker, with its state, project and time](images/map-list.png)
 
 If the system asks for less motion (`prefers-reduced-motion`), nothing is animated, and each state appears in its place.
+
+## In 3D
+
+The button *2D / 3D* in the header changes the sky without loading the page again. The map opens in 2D, and after that in the
+one you chose last: the browser remembers it. Only the sky changes. The header, the detail with *Abrir terminal*, the help, the
+list and the designs are the same, and so is what is shown: states, steps, leaders, verifiers, designs, the asteroid belt and the
+tasks closed today.
+
+You travel instead of looking from above:
+
+| You do | It does |
+|---|---|
+| Click a planet, or its project in the header | Goes there. The names of its workers show when you arrive |
+| Click a moon, or a total at the top | Goes there and opens its detail |
+| Escape, or *Volver* | Closes the help, and then goes up: from a moon to its planet, and from there to the whole map |
+| Left and right arrows, or the buttons at the bottom | Goes to the planet before or after |
+| Drag, and turn the wheel | Looks around, and gets closer |
+
+A trip takes from 0.75 to 1.65 seconds, and you can change your mind on the way. If the worker that you are looking at is closed,
+you go back to its planet. When somebody needs you its moon turns gold at once, and the camera stays where it is.
+
+Ships fly for the same reasons as in 2D. When a moon or a planet passes under a text, the text moves to a free side or gets a dark background.
+
+The tasks closed today go to free sky, as in 2D: in the whole map you see all of them, whatever the size of the window. A star that is
+already there stays when others come. It moves only if the window changes, or if a planet or a text needs its place.
+
+- In a small window there is the same list as always, and the 3D comes back when there is room.
+- If the 3D cannot start, or breaks while you use it, the map goes back to 2D and says so. It does not forget that you chose 3D, and
+  the button tries again.
 
 ## Designs
 
@@ -327,7 +359,7 @@ Error messages never include the address with the token.
 
 ## The page
 
-It lives in `web/map/`, with no packages and no build step. The binary includes the files. Opened from disk, the same page shows invented data
+It lives in `web/map/`, with no packages and no build step, except for [the 3D view](#the-3d-view). The binary includes the files. Opened from disk, the same page shows invented data
 and has buttons to make things happen.
 
 | File | What it does | Touches the page |
@@ -342,6 +374,7 @@ and has buttons to make things happen.
 | `shared/paint.js` | Planets, flames, sparks and flashes on canvas | Only the canvas it is given |
 | `shared/data.js` | Invented data for the demo. The server does not serve it | |
 | `shared/tokens.css`, `planets.css`, `galaxy.css` | Colors, palettes of the planets and style | |
+| `3d/galaxy3d.js` | The 3D sky, compiled from `web/map3d/`. Asked for the first time that you choose 3D | Only inside the sky |
 
 `layout.js`, `motion.js` and `board.js` only receive data and return data, so they are tested with Node, without a browser.
 
@@ -379,6 +412,35 @@ One loop moves everything, at 30 frames per second at most. It stops with a hidd
 
 When a new state only changes texts, such as a step or a message, they are replaced in place and nothing is drawn again.
 
+### The 3D view
+
+This part does have packages (three.js, React and React Three Fiber) and is compiled, into one plain script that is committed. So
+the program is built without Node, and the page keeps its content policy: nothing inline and nothing from outside. How to
+compile it is in [development.md](development.md#the-3d-view).
+
+`galaxy.js` is still in charge. It opens the 3D sky inside the stage with `Galaxy3D.mount`, gives it each new state with what happened
+since the one before, and hears from it where the camera goes. In 2D the 3D sky does not exist: it leaves the graphics card.
+
+| File of `web/map3d/src/` | What it does |
+|---|---|
+| `main.tsx`, `store.ts` | The door to `galaxy.js`, and the state: scene, plan and place of the camera |
+| `place.ts` | Where each planet, moon and star goes, so that nobody touches anybody, and whoever was there stays |
+| `journey.ts` | Where the camera goes with each click, with Escape, and when somebody leaves |
+| `fleet.ts` | The ships: the ways of `motion.js` with their height, and who is in the air |
+| `scene/world.ts` | The bodies at each moment: how they turn, glide, come and go |
+| `scene/Director.tsx`, `flight.ts`, `labels.ts` | On each frame: the sky, then the camera, then the texts and the stars of today around them |
+| `scene/` (the rest) | The drawings |
+| `ui/` | The texts over the sky, where you are, and the arrows |
+
+`place.ts`, `journey.ts` and `fleet.ts` do not use three.js, so they are tested with Node, without a browser.
+
+**The ships follow the rules of the flat map**, not a copy of them: `errandsBetween`, `route`, `meetings` and `traffic` of `motion.js`, and
+`tripOf` of `galaxy.js`. Those rules work on a plane, and this sky seen from above is that plane.
+
+**It draws only what is needed.** 60 frames per second while the camera travels or a ship flies, and 30 the rest of the time, also on a screen
+of 200 Hz. Nothing at all in the list, under the designs or in a hidden window; what was in the air then is over, and later you see how things
+are, without ships that come late. The clouds are painted once. Ships that are on the ground cost nothing to the graphics card.
+
 ## How a change becomes movement
 
 The rule is: **the new state is drawn at once, in its final place. Movement only decides how each thing gets there from where you were seeing it.** So an
@@ -413,6 +475,8 @@ Some decisions:
 
 - The Rust side: tests in each file and in `tests/map.rs`, with a stand-in for `hc` and real connections to the server.
 - The page without a browser: `node --test web/map/galaxy.test.mjs`. Escaping of texts, states, errands, smoothness of the routes, and that no moon is ever lost or repeated.
+- The 3D view without a browser: `node --test web/map3d/test/*.test.mjs`. Where each thing goes, where the camera goes, and the ways of the ships.
+- The 3D view in a browser: `node web/map/check3d.mjs` clicks, sends states and looks at what is really drawn, in Chromium with the graphics card.
 - The page in a browser: `node web/map/check.mjs` opens it in Chromium, in 8 window sizes with 149 cases each, and looks for texts or bodies that overlap, and for errors.
 
 How to run them is in [development.md](development.md#checks).
@@ -420,6 +484,7 @@ How to run them is in [development.md](development.md#checks).
 ## Limits
 
 - The texts are only in Spanish.
+- The 3D view needs WebGL 2, and has only been tried in Chromium.
 - It shows one Central. If there are several, the first one.
 - Workers on other machines do not appear.
 - Metadata from before `parent_run`, or a run without metadata, links a worker to its leader only through the terminals of `hc`. If the terminal of the leader is gone, that worker hangs from the planet.
