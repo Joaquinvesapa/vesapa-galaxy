@@ -39,26 +39,6 @@ pub(crate) fn kill_point(step: &str) {
 #[cfg(not(test))]
 pub(crate) fn kill_point(_step: &str) {}
 
-/// A test can make a change fail, as a full disk would, with everything written but `design.json`
-/// not yet replaced.
-#[cfg(test)]
-pub(crate) mod seam {
-    use std::cell::Cell;
-
-    thread_local! {
-        static FAIL: Cell<bool> = const { Cell::new(false) };
-    }
-
-    pub(crate) fn fail_before_rename(fail: bool) {
-        FAIL.set(fail);
-    }
-
-    pub(crate) fn check() -> anyhow::Result<()> {
-        anyhow::ensure!(!FAIL.get(), "simulated disk failure");
-        Ok(())
-    }
-}
-
 /// Everything `design.json` holds.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Record {
@@ -451,5 +431,25 @@ fn sweep(artboards: &Path, record: &Record) {
         if fs::remove_file(entry.path()).is_ok() {
             kill_point("unnamed file removed");
         }
+    }
+}
+
+/// A test can make a change fail, as a full disk would, with everything written but `design.json`
+/// not yet replaced.
+#[cfg(test)]
+pub(crate) mod seam {
+    use std::cell::Cell;
+
+    thread_local! {
+        static FAIL: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(crate) fn fail_before_rename(fail: bool) {
+        FAIL.set(fail);
+    }
+
+    pub(crate) fn check() -> anyhow::Result<()> {
+        anyhow::ensure!(!FAIL.get(), "simulated disk failure");
+        Ok(())
     }
 }
