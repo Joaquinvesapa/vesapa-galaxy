@@ -417,6 +417,44 @@ test("13. a project gets workers: a ship leaves Central and drops their moons", 
   clean(page); await page.close();
 });
 
+// The stars of today as they are seen: painted in a color that nobody else has, and looked for in a picture of the window. Each one
+// is a spot with its box. over: the planets, texts, buttons and edges that each box touches. moons: the ones that are passing by.
+const STARS = `(() => {
+  const inside = (a, b) => a.x < b.right && a.x + a.w > b.left && a.y < b.bottom && a.y + a.h > b.top;
+  window.tint = () => { galaxia.scene.traverse((o) => { if (o.userData.star) { const u = o.material.uniforms; if (!u.tinted) { u.uColor.value = u.uColor.value.clone().setRGB(0, 1, 0); u.tinted = { value: 1 }; } } }); galaxia.live.wake(); };
+  window.starsIn = async (png) => {
+    const i = await createImageBitmap(new Blob([Uint8Array.from(atob(png), (x) => x.charCodeAt(0))])), W = i.width, H = i.height, c = document.createElement("canvas"); c.width = W; c.height = H; const g = c.getContext("2d", { willReadFrequently: true }); g.drawImage(i, 0, 0);
+    const d = g.getImageData(0, 0, W, H).data, green = new Uint8Array(W * H), spots = [];
+    for (let k = 0; k < W * H; k++) green[k] = d[4 * k + 1] > 1.8 * Math.max(d[4 * k], d[4 * k + 2]) + 10 ? 1 : 0;
+    for (let k = 0; k < W * H; k++) if (green[k]) {
+      const todo = [k]; let n = 0, l = W, r = 0, t = H, b = 0; green[k] = 0;
+      while (todo.length) { const at = todo.pop(), x = at % W, y = (at - x) / W; n++; l = Math.min(l, x); r = Math.max(r, x); t = Math.min(t, y); b = Math.max(b, y); for (let v = -2; v <= 2; v++) for (let u = -2; u <= 2; u++) { const q = at + v * W + u; if (x + u >= 0 && x + u < W && green[q]) { green[q] = 0; todo.push(q); } } }
+      if (n > 3) spots.push({ x: l, y: t, w: r - l + 1, h: b - t + 1 });
+    }
+    const stage = document.querySelector(".space3d").getBoundingClientRect(), seen = (n) => n.checkVisibility() && (!n.matches(".label") || n.style.opacity === "1");
+    const things = [...document.querySelectorAll(".labels3d .label, .travel, .bar")].filter(seen).map((n) => [n.textContent.trim().slice(0, 20), n.getBoundingClientRect()]);
+    for (const { id, name } of galaxia.get().plan.planets) { const s = galaxia.screen("p:" + id), r = s.r * (name === "Saturno" ? 1.6 : 1); things.push([id, { x: stage.x + s.x - r, y: stage.y + s.y - r, right: stage.x + s.x + r, bottom: stage.y + s.y + r }]); }
+    spots.forEach((s) => { s.over = things.filter(([, b]) => inside(s, b)).map(([t]) => t); if (s.x <= stage.left || s.y <= stage.top || s.x + s.w >= stage.right || s.y + s.h >= stage.bottom) s.over.push("the edge"); });
+    return spots;
+  };
+})()`;
+/** How large each star should be seen, and the ones that a moon is passing in front of, which is allowed. */
+const EXPECTED = `galaxia.get().scene.stars.map(({ id }) => { let o; galaxia.scene.traverse((x) => { if (x.userData.star === id) o = x; }); const box = document.querySelector(".space canvas").getBoundingClientRect(), p = o.getWorldPosition(o.position.clone()), far = p.distanceTo(galaxia.camera.position), r = o.scale.x / far * box.height / 2 / Math.tan(galaxia.camera.fov * Math.PI / 360), q = p.clone().project(galaxia.camera), x = box.x + (q.x + 1) / 2 * box.width, y = box.y + (1 - q.y) / 2 * box.height;
+  return { id, r, x, y, at: [q.x * box.width / 2, q.y * box.height / 2, box.width, box.height], moon: [...galaxia.get().plan.moons].some((m) => { const s = galaxia.screen("w:" + m.id); return Math.hypot(box.x + s.x - x, box.y + s.y - y) < s.r * 2.2 + r; }) }; })`;
+const starsSeen = async (page, where) => {
+  await page.js(STARS);
+  // Until nothing glides any more; and again when a moon was just passing.
+  for (let left = 12; ; left--) {
+    await page.js("tint()"); await page.turns(3);
+    const want = await page.js(EXPECTED), spots = await page.js(`starsIn(${JSON.stringify((await page.call("Page.captureScreenshot", { format: "png" })).result.data)})`);
+    const whole = spots.filter((s) => want.some((w) => s.w > w.r * 1.3 && s.h > w.r * 1.3)), bad = spots.filter((s) => s.over.length);
+    if (want.some((w) => w.moon) && left && whole.length < want.length) { await pause(400); continue; }
+    ok(whole.length === want.length, `${where}: ${whole.length} of ${want.length} stars are seen whole (${JSON.stringify(want.map((w) => [w.id, Math.round(w.x), Math.round(w.y)]))})`);
+    ok(!bad.length, `${where}: a star is under ${JSON.stringify(bad)}`);
+    return want;
+  }
+};
+
 test("14. a worker is closed: a ship picks it up, and once at home its star lights up", async () => {
   send(sky(CREW));
   const page = await open(gpu, `${LIVE}?debug`, { before: PREFER }); await page.ready();
@@ -426,9 +464,36 @@ test("14. a worker is closed: a ship picks it up, and once at home its star ligh
   ok(last.t > 1 && near < 1.5, `its moon waits for the ship and gets into it (seen until ${last.t.toFixed(1)} s, ${near.toFixed(1)} away)`);
   const lit = film.find((f) => f.stars["dark-theme"]), home = air.at(-1).t;
   ok(lit && lit.t >= home - 0.1, `its star waits for the ship to be home (${lit?.t.toFixed(1)} and ${home.toFixed(1)} s)`);
-  await page.until(`!galaxia.get().gone.size && film && galaxia.get().plan.stars.length === 1`, "it is no longer there"); await page.calm();
-  same(await page.js(`(() => { let at = null, moons = 0; galaxia.scene.traverse((o) => { if (o.userData.star && o.visible) at = o.position.toArray(); if (o.userData.moon) moons++; }); return [at, moons]; })()`), [await page.js(`[...galaxia.get().plan.stars[0].at]`), 3], "the star is in its place, and the moon left the scene");
+  ok(far(lit.stars["dark-theme"], air.at(-1).ships[0].at) < 1.5, `its star comes out of the ship (${far(lit.stars["dark-theme"], air.at(-1).ships[0].at).toFixed(1)} away)`);
+  await page.until("!galaxia.get().gone.size", "it is no longer there"); await page.calm();
+  same(await page.js(`(() => { let stars = 0, moons = 0; galaxia.scene.traverse((o) => { if (o.userData.star && o.visible) stars++; if (o.userData.moon) moons++; }); return [stars, moons]; })()`), [1, 3], "stars, and moons left in the scene");
+  // It stays in sight, and not only while it passes.
+  await page.steady(`${EXPECTED}.map((s) => [Math.round(s.x), Math.round(s.y)])`, "the star"); const [there] = await starsSeen(page, "once in its place"); await pause(NOTHING * 2); const [later] = await starsSeen(page, "later");
+  ok(Math.hypot(later.x - there.x, later.y - there.y) < 1.5, "it stays there");
   clean(page); await page.close();
+});
+
+const closedToday = (n) => Array.from({ length: n }, (_, i) => ({ slug: `done-${i}`, project: "atlas-api", closed_at: iso((n - i) / 3600) }));
+const TWELVE = [...PROJECTS, "quiet-river", "blue-door", "long-way-home", "kit"];
+test("14b. every task closed today is seen as a whole star in the whole map, and stays where it is when others come", async () => {
+  // A few of each: how many projects, and how many closed. The rest of the combinations are in place.test.mjs, without a browser.
+  for (const [size, n, all] of [[[1600, 900], 3, [1, 2, 9]], [[2560, 1330], 1, [1, 5]], [[1231, 1371], 8, [1, 9]], [[840, 1371], 12, [1, 30]], [[1412, 2492], 8, [1, 30]]]) {
+    // From one that asks for something to a full map, with moons that stand still and texts that belong to them.
+    const projects = TWELVE.slice(0, n), states = ["working", "needs", "review", "working", "stopped", "working", "error"], few = CREW.filter((w) => projects.includes(w.project)).map((w) => (w.slug === "login-flow" ? { ...w, state: "needs", ask: "permission" } : w));
+    const crew = n < 8 ? few : Array.from({ length: 2 * n }, (_, i) => ({ slug: `task-${i}`, project: projects[(i * 5) % n], state: states[i % 7], ask: "permission", message: "Quiere borrar una carpeta" }));
+    send(sky(crew, { projects, closed: closedToday(1) }));
+    const page = await open(gpu, `${LIVE}?debug`, { before: PREFER, size }); await page.ready(); let was = [];
+    for (const many of all) {
+      const where = `${size.join("x")}, ${n} projects and ${many} closed`;
+      if (many > 1) await page.send(sky(crew, { projects, closed: closedToday(30).slice(0, many) }));
+      await page.calm(); await page.steady(`${EXPECTED}.map((s) => [Math.round(s.x), Math.round(s.y)])`, `${where}: the stars`);
+      const now = await starsSeen(page, where);
+      // The header may take another row with a larger number, and leave a bit less for the sky: a star keeps its part of it.
+      for (const w of was) { const { at } = now.find((x) => x.id === w.id), jump = Math.hypot(at[0] - w.at[0] * at[2] / w.at[2], at[1] - w.at[1] * at[3] / w.at[3]); ok(jump < 1.5, `${where}: ${w.id} jumped ${jump.toFixed(0)} pixels when others came`); }
+      was = now;
+    }
+    clean(page); await page.close();
+  }
 });
 
 test("15. a worker finishes: a ship brings its report and stays beside Central, with its text", async () => {

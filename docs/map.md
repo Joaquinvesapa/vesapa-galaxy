@@ -142,6 +142,9 @@ you go back to its planet. When somebody needs you its moon turns gold at once, 
 
 Ships fly for the same reasons as in 2D. When a moon or a planet passes under a text, the text moves to a free side or gets a dark background.
 
+The tasks closed today go to free sky, as in 2D: in the whole map you see all of them, whatever the size of the window. A star that is
+already there stays when others come. It moves only if the window changes, or if a planet or a text needs its place.
+
 - In a small window there is the same list as always, and the 3D comes back when there is room.
 - If the 3D cannot start, or breaks while you use it, the map goes back to 2D and says so. It does not forget that you chose 3D, and
   the button tries again.
@@ -425,7 +428,7 @@ since the one before, and hears from it where the camera goes. In 2D the 3D sky 
 | `journey.ts` | Where the camera goes with each click, with Escape, and when somebody leaves |
 | `fleet.ts` | The ships: the ways of `motion.js` with their height, and who is in the air |
 | `scene/world.ts` | The bodies at each moment: how they turn, glide, come and go |
-| `scene/Director.tsx`, `flight.ts`, `labels.ts` | On each frame: the sky, then the camera, then the texts |
+| `scene/Director.tsx`, `flight.ts`, `labels.ts` | On each frame: the sky, then the camera, then the texts and the stars of today around them |
 | `scene/` (the rest) | The drawings |
 | `ui/` | The texts over the sky, where you are, and the arrows |
 

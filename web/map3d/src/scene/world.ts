@@ -150,7 +150,7 @@ export const sync = (s: Next, errands: Errand[] | null) => {
   });
   if (plan.belt) fixed(BELT, "belt", new Vector3(...plan.belt.at), plan.belt.reach * 0.5, plan.belt.reach);
   if (errands) {
-    const lit = new Set(before?.stars.map((x) => x.id)), stars = new Set(s.plan.stars.map((x) => x.id).filter((id) => !lit.has(id)));
+    const lit = new Set(before?.stars), stars = new Set(s.plan.stars.filter((id) => !lit.has(id)));
     change({ was, is: new Map(s.plan.moons.map((m) => [m.id, needs(s.workers.get(m.id))])), errands, stars, settled, reports, spots });
   }
   prune();
@@ -190,7 +190,7 @@ const travel = (m: MoonBody) => {
     const v = GalaxyMotion.departure(go, now, go.textAt), e = go as OnWay;
     m.show = v.body; m.ring = v.ring; m.size = v.size;
     if (go.trip) { if (v.lift) m.pos.lerp(out.set(...shipAt(go.trip, now).at), v.lift); }
-    else if (go.star) { const star = plan!.stars.find((s) => s.id === m.id); if (star) bow((e.from ??= m.pos.clone()), star.at, v.lift, m.pos); }
+    else if (go.star) { const star = starAt(m.id); if (star) bow((e.from ??= m.pos.clone()), star, v.lift, m.pos); }
     else onRing(m, (1 - v.out) * 2, v.out, m.pos);
   }
 };
@@ -267,6 +267,7 @@ export const advance = (dt: number, at: Place, still: boolean) => {
   moons.forEach(travel);
   ships.forEach((s, i) => fly(s, hangar[i]));
   (["d", "x", "z"] as const).forEach((k) => { overview[k] += (overview.to[k] - overview[k]) * near; });
+  today.forEach((s) => { s.at[0] += (s.home[0] - s.at[0]) * near; s.at[1] += (s.home[1] - s.at[1]) * near; });
 };
 
 /** Whether a body stands between the camera and what is being looked at. room: how much of it has to stay clear, in radiuses. */
@@ -346,6 +347,42 @@ export const fitOverview = (w: number, h: number) => {
   overview.to = { d: hi, x: focus.x, z: focus.z };
   if (overview.snap) Object.assign(overview, overview.to);
   overview.snap = false;
+  fitCam.position.copy(polar(YAW, pitch, hi, p3)).add(focus);
+  fitCam.lookAt(focus);
+  fitCam.updateMatrixWorld();
+};
+/** The camera of the whole map, where it stays when nobody turns it. */
+export const homeCamera = fitCam;
+/** The camera in use is there, or almost: whatever is still is where it is going to be. */
+export const atHome = () => (["d", "x", "z"] as const).every((k) => Math.abs(overview.to[k] - overview[k]) < 0.1);
+
+/* ── Tasks closed today ─────────────────────────────────────────────── */
+
+/* The place of a star is a place of the window in the view of the whole map (see scatter), so there it is always seen, however the
+ * camera has to stand for the planets to fit. Behind that place, it is in space like everybody else. */
+const today = new Map<string, { at: [number, number]; home: [number, number] }>();
+export const starHomes = () => new Map([...today].map(([id, s]) => [id, s.home]));
+/** One that arrives is there at once, and one that has to move glides. */
+export const settleStars = (homes: Map<string, [number, number]>) => {
+  today.forEach((_, id) => homes.has(id) || today.delete(id));
+  homes.forEach((home, id) => { const s = today.get(id); if (s) s.home = home; else today.set(id, { at: [...home], home }); });
+};
+/** Some farther than others: when the camera travels, they pass at different speeds. */
+const deepOf = (id: string) => 1 + 0.3 * (seedOf(id) % 1);
+/** How large a star is, by its distance: a readable size from far away, and never in the way from close. */
+export const starSize = (far: number) => Math.min(1.15, far * 0.0062);
+/** Pixels from the middle of the closest one to its points. */
+export const starReach = (h: number) => ((starSize(overview.to.d) / overview.to.d) * h) / 2 / HALF;
+const across = new Vector3(), upward = new Vector3(), spot: [number, number, number] = [0, 0, 0];
+export const starAt = (id: string) => {
+  const s = today.get(id);
+  if (!s) return null;
+  const pitch = pitchOf(), far = overview.d * deepOf(id), half = far * HALF;
+  polar(YAW, pitch, 1, across); // towards the camera
+  upward.set(0, Math.cos(pitch), -Math.sin(pitch)).multiplyScalar((1 - 2 * s.at[1]) * half);
+  across.multiplyScalar(overview.d - far).add(upward);
+  spot[0] = overview.x + across.x + (2 * s.at[0] - 1) * half * fitCam.aspect; spot[1] = across.y; spot[2] = overview.z + across.z;
+  return spot;
 };
 
 /** Of the day and the night of a planet, how much of each the camera sees. */

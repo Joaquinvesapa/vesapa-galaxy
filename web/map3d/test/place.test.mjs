@@ -6,7 +6,7 @@ import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
 const Galaxy = require("../../map/shared/galaxy.js");
 globalThis.GalaxyLayout = require("../../map/shared/layout.js");
-const { plan, STAR_ROOM } = await import("../src/place.ts");
+const { FULL, plan, scatter, STAR_ROOM } = await import("../src/place.ts");
 
 const NAMES = ["Saturno", "Júpiter", "Neptuno", "Urano", "Marte", "Tierra", "Venus", "Mercurio"];
 const ago = (hours) => new Date(Date.now() - hours * 3600000).toISOString();
@@ -140,14 +140,49 @@ test("a sky without projects, and workers without a project, break nothing", () 
   assert.deepEqual(loose.moons.map((m) => m.id), ["w1"]);
 });
 
-test("each task closed today is a star with a place of its own, and keeps it", () => {
-  const stars = many(30, (i) => ({ id: `t${i}` })), first = plan(sky(many(8), [], { stars: stars.slice(0, 20) })), next = plan(sky(many(8), [], { stars: stars.slice(3) }), {}, first);
-  assert.equal(first.stars.length, 20);
-  assert.equal(next.stars.length, 27);
-  next.stars.forEach((a, i) => {
-    const b = first.stars.find((x) => x.id === a.id);
-    if (b) assert.deepEqual(a.at, b.at);
-    assert.ok(far(a.at, [0, 0, 0]) > 20, "not on the star of Central");
-    next.stars.slice(i + 1).forEach((c) => assert.ok(far(a.at, c.at) > 3, `${a.id} on ${c.id}`));
-  });
+// The sky of a window with so many projects: Central and the arrows with their texts, and each planet with its text, all over it.
+// Nobody may be covered by those; a wider ring around each planet, where its moons pass, is only better left alone.
+const WINDOWS = [[1600, 850], [2560, 1280], [1231, 1285], [840, 1285], [1412, 2440]].map(([w, h]) => ({ w, h })), [WINDOW] = WINDOWS, SIZE = 12;
+const box = (x, y, w, h, more = {}) => ({ x, y, r: x + w, b: y + h, cost: FULL, ...more });
+const taken = ({ w, h }, projects, seed) => {
+  const rnd = random(seed), disc = (x, y, r, more) => box(x - r, y - r, 2 * r, 2 * r, { round: true, ...more });
+  return [disc(w / 2, h * 0.4, 90), box(w / 2 - 125, h * 0.4 + 60, 250, 120), box(w / 2 - 200, h - 56, 400, 40), ...many(projects).flatMap(() => {
+    const x = 80 + rnd() * (w - 160), y = 60 + rnd() * (h - 200), r = 14 + rnd() * 40;
+    return [disc(x, y, r), box(x - 75, y + r + 8, 150, 46), disc(x, y, r * 2, { cost: 2 })];
+  })];
+};
+const stars = (n) => many(n, (i) => `t${i}`), pixels = ([u, v], { w, h } = WINDOW) => [u * w, v * h];
+const under = (a, [x, y]) => {
+  if (!a.round) return x > a.x - SIZE && x < a.r + SIZE && y > a.y - SIZE && y < a.b + SIZE;
+  return Math.hypot(x - (a.x + a.r) / 2, y - (a.y + a.b) / 2) < (a.r - a.x) / 2 + SIZE - 0.01;
+};
+
+test("each task closed today is a star that is seen whole, apart from the others, in any window and with any number of projects", () => {
+  for (const size of WINDOWS) for (const projects of [1, 3, 8, 12]) for (const n of [1, 2, 5, 9, 30]) for (let seed = 1; seed <= 10; seed++) {
+    const areas = taken(size, projects, seed), at = [...scatter(stars(n), size, SIZE, areas, new Map())];
+    assert.deepEqual(at.map(([id]) => id), stars(n));
+    at.forEach(([id, home], i) => {
+      const [x, y] = pixels(home, size), name = `${size.w}x${size.h}, ${projects} projects, sky ${seed}: ${id} of ${n}`;
+      assert.ok(x >= SIZE && x <= size.w - SIZE && y >= SIZE && y <= size.h - SIZE, `${name} is out of the window`);
+      areas.filter((a) => a.cost >= FULL).forEach((a) => assert.ok(!under(a, [x, y]), `${name} is covered`));
+      at.slice(i + 1).forEach(([other, o]) => assert.ok(far([x, y], pixels(o, size)) >= 2 * SIZE, `${name} is on ${other}`));
+    });
+  }
+});
+
+test("a star stays where it is when others come and go, and moves only when something takes its place or the window leaves it out", () => {
+  const areas = taken(WINDOW, 8, 3), first = scatter(stars(5), WINDOW, SIZE, areas, new Map());
+  const more = scatter([...stars(30).slice(1)], WINDOW, SIZE, areas, first);
+  stars(5).slice(1).forEach((id) => assert.deepEqual(more.get(id), first.get(id), `${id} when 25 others came and one left`));
+  const [x, y] = pixels(first.get("t2")), text = box(x - 40, y - 8, 90, 20), next = scatter(stars(5), WINDOW, SIZE, [...areas, text], first);
+  assert.ok(!under(text, pixels(next.get("t2"))), "a text came to its place");
+  stars(5).filter((id) => id !== "t2").forEach((id) => assert.deepEqual(next.get(id), first.get(id), `${id}, far from that text`));
+  const narrow = { w: 60, h: 850 }, [nx] = pixels(scatter(["t0"], narrow, SIZE, [], new Map([["t0", [0.95, 0.5]]])).get("t0"), narrow);
+  assert.ok(nx <= narrow.w - SIZE, "it would be cut by the edge of the window");
+});
+
+test("a star goes where a text may come later only when there is no other place", () => {
+  const later = box(0, 0, 1200, 850, { cost: 1 }), at = (areas) => [...scatter(stars(4), WINDOW, SIZE, areas, new Map()).values()].map((p) => pixels(p));
+  assert.ok(at([later]).every((p) => !under(later, p)));
+  assert.ok(at([later, box(1190, 0, 410, 850)]).every((p) => under(later, p) && p[0] < 1190 - SIZE), "but never under what is there now");
 });

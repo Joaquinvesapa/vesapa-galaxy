@@ -130,7 +130,8 @@ export default function Director() {
     const turning = Math.abs(s.want.yaw - s.look.yaw) + Math.abs(s.want.pitch - s.look.pitch) + Math.abs(s.want.zoom - s.look.zoom) > 1e-3;
     if (turning || flight.progress < 1 || Math.abs(s.shift.vx) + Math.abs(s.shift.vy) > 1) live.livelyUntil = Math.max(live.livelyUntil, performance.now() + 250);
 
-    placeLabels(camera, w, h, dt, still);
+    const calm = Math.abs(s.look.yaw) + Math.abs(s.look.pitch) + Math.abs(s.look.zoom - 1) < 1e-3 && Math.abs(s.shift.x) + Math.abs(s.shift.y) < 0.5;
+    placeLabels(camera, w, h, dt, still, place.kind === "overview" && !box && calm && flight.progress >= 1);
     if (!ready) set({ ready: true });
 
     // Without movement the scene is drawn only when something changes.

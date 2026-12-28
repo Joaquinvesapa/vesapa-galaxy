@@ -40,7 +40,8 @@ export interface Plan {
   belt: { ids: string[]; count: number; angle: number; at: Vec; reach: number } | null;
   /** Workers without a moon of their own, by project. */
   more: Map<string, number>;
-  stars: { id: string; seat: number; at: Vec }[];
+  /** Tasks closed today. Where each one goes depends on the window: see scatter. */
+  stars: string[];
   angles: { wide: Angles; tall: Angles };
   rings: Map<string, Map<string, number>>;
 }
@@ -88,7 +89,7 @@ export const STAR_ROOM = 9;
 export const DOCK_AT: Vec = [9.4, 3.6, 5];
 const RADIUS: Record<PlanetName | "", number> = { Saturno: 3, "Júpiter": 2.8, Neptuno: 2.35, Urano: 1.75, Tierra: 1.6, Marte: 1.4, Venus: 1.55, Mercurio: 1.25, "": 1.5 };
 /** Where the rings of a planet end, in radiuses of it. */
-const RINGED: Partial<Record<PlanetName | "", number>> = { Saturno: 1.97, Urano: 1.66 };
+export const RINGED: Partial<Record<PlanetName | "", number>> = { Saturno: 1.97, Urano: 1.66 };
 const BELT_REACH = 8, GAP = 1;
 /** Room that is kept around a planet when it gets its place, so that it can grow later: with workers, and without. */
 const ROOM = { busy: 15, quiet: 8 };
@@ -200,11 +201,41 @@ const arrange = (items: Item[], tall: boolean, was?: Angles) => {
 
 /* ── Tasks closed today ─────────────────────────────────────────────── */
 
-const FIRST_STARS: Vec[] = [[-34, 12, -66], [14, 14, -62], [-18, -6, 24], [29, -6, 31], [-52, -4, 44], [27, -7, 46], [66, -6, 22], [48, 12, -52], [-40, 14, -66]];
-const starAt = (seat: number, tall: boolean): Vec => {
-  const i = seat - FIRST_STARS.length, a = rad(20 + i * 137.508), d = 36 + 50 * ((i * 0.618034) % 1), high = 7 + 9 * ((i * 0.381966) % 1);
-  const [x, y, z] = FIRST_STARS[seat] ?? [Math.cos(a) * d, Math.sin(a) < 0 ? high : -high, Math.sin(a) * d * 0.78];
-  return tall ? [x * 0.42, y, z] : [x, y, z];
+/** A part of the window, in pixels. round: only the ellipse inside of it. cost: how bad it is for a star to be there. */
+export interface Area { x: number; y: number; r: number; b: number; round?: boolean; cost: number }
+/** From this cost on, a star would not be seen there. */
+export const FULL = 100;
+/** Pixels around a star that arrives, so that a text may grow a bit later without moving it. */
+const ELBOW = 12;
+const halton = (i: number, base: number) => { let v = 0; for (let k = 1 / base; i; k /= base) { v += k * (i % base); i = Math.floor(i / base); } return v; };
+const touches = (a: Area, x: number, y: number, m: number) =>
+  a.round
+    ? ((x - (a.x + a.r) / 2) / ((a.r - a.x) / 2 + m)) ** 2 + ((y - (a.y + a.b) / 2) / ((a.b - a.y) / 2 + m)) ** 2 < 1
+    : x > a.x - m && x < a.r + m && y > a.y - m && y < a.b + m;
+
+/** Where each star of today is seen in the view of the whole map, as a part of the window. As in the flat map they go to free sky: one
+ *  that has a home stays there while it is free, and the others take the first good place, always the same ones. size: how far a star
+ *  reaches from its middle, in pixels. */
+export const scatter = (ids: string[], { w, h }: { w: number; h: number }, size: number, areas: Area[], homes: Map<string, [number, number]>) => {
+  const out = new Map<string, [number, number]>(), full = areas.filter((a) => a.cost >= FULL), wide = Math.sqrt((w * h) / Math.max(9, ids.length)) * 0.55;
+  ids.forEach((id) => {
+    const home = homes.get(id), [x, y] = home ? [home[0] * w, home[1] * h] : [-1, -1];
+    if (home && x >= size && x <= w - size && y >= size && y <= h - size && !full.some((a) => touches(a, x, y, size))) out.set(id, home);
+  });
+  ids.filter((id) => !out.has(id)).forEach((id) => {
+    const edge = size + ELBOW;
+    let best: [number, number] = [0.5, 0.5], least = Infinity;
+    for (let k = 7; k < 900 && least > 0; k++) {
+      const x = edge + halton(k, 2) * (w - 2 * edge), y = edge + halton(k, 3) * (h - 2 * edge);
+      let near = Infinity, cost = 0;
+      out.forEach(([u, v]) => { near = Math.min(near, Math.hypot(u * w - x, v * h - y)); });
+      if (near < wide) cost = near < 2 * edge ? FULL : 1 - near / wide;
+      for (const a of areas) { if (cost >= least) break; if (touches(a, x, y, size + ELBOW)) cost += a.cost * (touches(a, x, y, size) ? 1 : 0.1); }
+      if (cost < least) { least = cost; best = [x / w, y / h]; }
+    }
+    out.set(id, best);
+  });
+  return out;
 };
 
 /** keep: the worker that is being looked at. It never loses its moon to a more urgent one. */
@@ -239,12 +270,12 @@ export const plan = (scene: Scene, { tall = false, keep = null }: { tall?: boole
     s.moons.forEach((m) => moons.push({ ...m, R: m.R * k, r: m.r * k, reach: m.reach * k }));
     s.rings.forEach((seats, name) => rings.set(name, seats));
   });
-  const spot = placed.get(BELT), seats = GalaxyLayout.seats(scene.stars.map((s) => s.id), was && new Map(was.stars.map((s) => [s.id, s.seat])));
+  const spot = placed.get(BELT);
   return {
     tall, planets, moons, rings,
     belt: spot ? { ids: rocks.map((p) => p._rawId), count: rocks.length, angle: spot.angle, at: spot.at, reach: share.get(BELT)! } : null,
     more: new Map(systems.map((s): [string, number] => [s.p._rawId, (count.get(s.p._rawId) ?? 0) - s.shown]).filter(([, n]) => n > 0)),
-    stars: [...seats].map(([id, seat]) => ({ id, seat, at: starAt(seat, tall) })),
+    stars: scene.stars.map((s) => s.id),
     angles: { wide: was?.angles.wide ?? new Map(), tall: was?.angles.tall ?? new Map(), [side]: new Map([...placed].map(([key, { it, angle }]) => [key, { band: it.band, angle }])) },
   };
 };

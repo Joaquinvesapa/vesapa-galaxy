@@ -3,9 +3,10 @@ import { projectAt } from "../journey";
 import { dock, textOf } from "../fleet";
 import { labels, type Label } from "../labelBox";
 import { live } from "../live";
+import { FULL, RINGED, scatter, type Area } from "../place";
 import { get } from "../store";
 import { needsYou } from "../types";
-import { allBodies, body, DOCK, isTall, orbitAxes, orbitPlanes, type Body, type MoonBody, type PlanetBody } from "./world";
+import { allBodies, atHome, BELT, body, DOCK, homeCamera, isTall, orbitAxes, orbitPlanes, settleStars, STAR, starHomes, starReach, type Body, type MoonBody, type PlanetBody } from "./world";
 
 /* The texts are HTML over the canvas. Each one follows its body, looks for a free side, and steps out when there is
  * no room: a hidden name is one click away, two names on top of each other cannot be read at all. */
@@ -18,12 +19,15 @@ interface Seen { x: number; y: number; r: number; z: number; hidden: boolean }
 const seen = new Map<string, Seen>();
 export const seenOf = (key: string) => seen.get(key);
 
-const look = (b: Body, camera: PerspectiveCamera, w: number, h: number) => {
-  v.copy(b.pos).applyMatrix4(camera.matrixWorldInverse);
+const see = (pos: Vector3, r: number, camera: PerspectiveCamera, w: number, h: number, s: Seen) => {
+  v.copy(pos).applyMatrix4(camera.matrixWorldInverse);
   const z = -v.z, focal = h / 2 / Math.tan((camera.fov * Math.PI) / 360);
   v.applyMatrix4(camera.projectionMatrix);
-  const s = seen.get(b.key) ?? { x: 0, y: 0, r: 0, z: 0, hidden: false };
-  s.x = ((v.x + 1) / 2) * w; s.y = ((1 - v.y) / 2) * h; s.z = z; s.r = z > 0.1 ? (b.r / z) * focal : 0;
+  s.x = ((v.x + 1) / 2) * w; s.y = ((1 - v.y) / 2) * h; s.z = z; s.r = z > 0.1 ? (r / z) * focal : 0;
+  return s;
+};
+const look = (b: Body, camera: PerspectiveCamera, w: number, h: number) => {
+  const s = see(b.pos, b.r, camera, w, h, seen.get(b.key) ?? { x: 0, y: 0, r: 0, z: 0, hidden: false });
   seen.set(b.key, s);
   live.px.set(b.key, s.r);
 };
@@ -63,7 +67,7 @@ const wanted = (l: Label): number => {
 };
 
 const TALL_X: Partial<Record<string, number>> = { Saturno: 1.5, Urano: 1.62 };
-const spots = (l: Label, camera: PerspectiveCamera, w: number, h: number): Spot[] => {
+const spots = (l: Label, camera: PerspectiveCamera, w: number, h: number, s = seen.get(l.id)): Spot[] => {
   if (l.kind === "band") {
     const i = Number(l.id), [a, b] = orbitAxes()[i];
     return (isTall() ? [62, 75, 118, 105, -75] : [-66, -74, -58, -82, 60, 120]).map((deg) => {
@@ -72,7 +76,7 @@ const spots = (l: Label, camera: PerspectiveCamera, w: number, h: number): Spot[
       return { x: ((c.x + 1) / 2) * w - l.w / 2, y: ((1 - c.y) / 2) * h - l.h / 2, side: "c" };
     });
   }
-  const s = seen.get(l.id), b = body(l.id);
+  const b = body(l.id);
   if (!s || !b) return [];
   if (l.kind === "central") return [{ x: -l.w / 2, y: s.r * 1.42 + 6, side: "b" }];
   if (l.kind === "dock") return [{ x: s.r * 1.1 + 8, y: -l.h / 2, side: "r" }, { x: -s.r * 1.1 - 8 - l.w, y: -l.h / 2, side: "l" }];
@@ -103,6 +107,51 @@ const crossed = (l: Label, x: number, y: number) => {
   return false;
 };
 
+/* ── The stars of today ─────────────────────────────────────────────── */
+
+/* They go to the sky that is free in the view of the whole map: out of the bodies, and of the texts and moons that stay still. */
+const drawn = new Map<string, [number, number]>(), before = new Map<string, [number, number]>(), held = new Map<string, Area>();
+let heldIn = "";
+const round = (x: number, y: number, rx: number, ry: number, cost: number): Area => ({ x: x - rx, y: y - ry, r: x + rx, b: y + ry, round: true, cost });
+/** home: the camera is there, and nobody turned it. From anywhere else what was seen there still counts. */
+const placeStars = (w: number, h: number, home: boolean) => {
+  const { plan, workers, hot } = get();
+  if (heldIn !== `${w}x${h}`) { heldIn = `${w}x${h}`; held.clear(); before.clear(); }
+  if (home && atHome()) {
+    const there = new Set(["travel"]), hold = (key: string, x: number, y: number, area: Area) => {
+      const was = before.get(key);
+      there.add(key); before.set(key, [x, y]);
+      if (was && Math.hypot(was[0] - x, was[1] - y) < 1) held.set(key, area);
+    };
+    labels.forEach((l, key) => { const at = drawn.get(key); if (l.shown && at) hold(key, ...at, { x: at[0], y: at[1], r: at[0] + l.w, b: at[1] + l.h, cost: FULL }); });
+    plan.moons.forEach((m) => {
+      const b = body(`w:${m.id}`), s = seen.get(`w:${m.id}`), k = workers.get(m.id);
+      if (b && s && k && (k.state !== "working" || hot.has(m.project))) hold(b.key, s.x, s.y, round(s.x, s.y, s.r * 2.1, s.r * 2.1, FULL));
+    });
+    held.forEach((_, key) => { if (!there.has(key)) { held.delete(key); before.delete(key); } });
+  }
+  if (!plan.stars.length) { settleStars(new Map()); return; }
+  const nav = document.querySelector<HTMLElement>(".travel");
+  if (nav?.offsetWidth && (home || !held.has("travel"))) { const x = w / 2 - nav.offsetWidth / 2; held.set("travel", { x, y: nav.offsetTop, r: x + nav.offsetWidth, b: nav.offsetTop + nav.offsetHeight, cost: FULL }); }
+  const areas = [...held.values()], from = (pos: Vector3, r: number) => see(pos, r, homeCamera, w, h, { x: 0, y: 0, r: 0, z: 0, hidden: false }), at = new Map<string, Seen>();
+  const disc = (key: string, pos: Vector3, r: number, wide: number, high: number) => { const s = from(pos, r); at.set(key, s); areas.push(round(s.x, s.y, s.r * wide, s.r * high, FULL)); return s; };
+  disc(STAR, body(STAR)!.pos, body(STAR)!.r, 1.75, 1.75);
+  disc(DOCK, body(DOCK)!.pos, body(DOCK)!.r, 1.2, 1.2);
+  const belt = body(BELT);
+  if (belt) disc(BELT, belt.pos, belt.r, 2, 1);
+  plan.planets.forEach((p) => {
+    const b = body(`p:${p.id}`) as PlanetBody, k = (RINGED[p.name] ?? 1) + 0.08, s = disc(b.key, b.at, p.r, k, k), all = s.r * (p.reach / p.r);
+    areas.push(round(s.x, s.y, all, all * 0.8, 2)); // its moons pass there
+  });
+  // A text may go to any of its sides later: better not there either, if there is room.
+  labels.forEach((l) => {
+    if (l.kind === "worker") return;
+    const s = l.kind === "band" ? { x: 0, y: 0 } : at.get(l.id);
+    if (s) spots(l, homeCamera, w, h, at.get(l.id)).forEach((p) => areas.push({ x: s.x + p.x, y: s.y + p.y, r: s.x + p.x + l.w, b: s.y + p.y + l.h, cost: 1 }));
+  });
+  settleStars(scatter(plan.stars, { w, h }, starReach(h) + 2, areas, starHomes()));
+};
+
 /** Hidden labels keep following their body until they have faded out. */
 const fading = new WeakMap<HTMLElement, number>();
 const gone = (l: Label) => {
@@ -115,7 +164,8 @@ const gone = (l: Label) => {
 const inside = (x: number, l: Label, w: number) => Math.min(Math.max(x, 8), Math.max(8, w - l.w - 8));
 
 let clock = 1, lastPlace: unknown = null, lastKey = "";
-export const placeLabels = (camera: PerspectiveCamera, w: number, h: number, dt: number, still: boolean) => {
+/** home: the camera shows the whole map, and stays there. */
+export const placeLabels = (camera: PerspectiveCamera, w: number, h: number, dt: number, still: boolean, home: boolean) => {
   for (const b of allBodies()) look(b, camera, w, h);
   seen.forEach((_, key) => { if (!body(key)) seen.delete(key); });
   clock += dt;
@@ -141,6 +191,8 @@ export const placeLabels = (camera: PerspectiveCamera, w: number, h: number, dt:
       const s = seen.get(b.key)!, k = b.kind === "planet" ? 0.85 : b.kind === "belt" ? 0.5 : framed(b) ? 1.75 : 1, wide = b.kind === "belt" ? 1.8 : b.kind === "planet" && (b as PlanetBody).name === "Saturno" ? 1.85 : k;
       return { id: b.key, box: { x: s.x - s.r * wide, y: s.y - s.r * k, r: s.x + s.r * wide, b: s.y + s.r * k } };
     });
+    // The names of the orbits have where to choose, so it is them who leave the stars of today alone.
+    const reach = starReach(h) + 2, stars = home ? [...starHomes().values()].map(([u, q]): Box => ({ x: u * w - reach, y: q * h - reach, r: u * w + reach, b: q * h + reach })) : [];
     const order = [...labels.values()].map((l) => ({ l, rank: wanted(l) })).sort((a, b) => b.rank - a.rank);
     order.forEach(({ l, rank }) => {
       const s = l.kind === "band" ? { x: 0, y: 0, z: 1, r: 1 } : seen.get(l.id) ?? { x: 0, y: 0, z: 0, r: 0 };
@@ -153,7 +205,7 @@ export const placeLabels = (camera: PerspectiveCamera, w: number, h: number, dt:
       all.forEach((p, i) => {
         const x = l.kind === "worker" ? inside(s.x + p.x, l, w) : s.x + p.x, y = s.y + p.y, box = { x, y, r: x + l.w, b: y + l.h };
         const hit = taken.reduce((sum, t, j) => sum + overlap(box, t, j < ui ? 10 : 5), 0) / area;
-        const over = discs.reduce((sum, d) => sum + (d.id === l.id && l.kind !== "worker" ? 0 : overlap(box, d.box)), 0) / area;
+        const over = discs.reduce((sum, d) => sum + (d.id === l.id && l.kind !== "worker" ? 0 : overlap(box, d.box)), 0) / area + (l.kind === "band" ? stars.reduce((sum, b) => sum + overlap(box, b), 0) / area : 0);
         const on = l.kind === "worker" && discs.some((d) => d.id !== l.id && overlap(box, d.box) > 0.004 * area); // it would hide who is there
         const out = 1 - Math.max(0, Math.min(box.r, w - 6) - Math.max(box.x, 6)) * Math.max(0, Math.min(box.b, h - 4) - Math.max(box.y, 4)) / area;
         const k = hit * 9 + out * 12 + over * (l.kind === "band" ? 9 : 1.6) + (l.kind === "planet" && over > 0.004 ? (rank < 6 ? 2 : 0.5) : 0) + (on ? 0.3 : 0) + i * (l.kind === "planet" ? 0.12 : 0.05) - (l.shown && i === l.side ? 0.2 : 0);
@@ -176,8 +228,10 @@ export const placeLabels = (camera: PerspectiveCamera, w: number, h: number, dt:
         if (show) l.placed = false;
       }
     });
+    placeStars(w, h, home);
   }
-  labels.forEach((l) => {
+  drawn.clear();
+  labels.forEach((l, key) => {
     if (gone(l)) return;
     const all = spots(l, camera, w, h), p = all[Math.min(Math.max(0, l.side), all.length - 1)], s = l.kind === "band" ? { x: 0, y: 0 } : seen.get(l.id);
     if (!p || !s) return;
@@ -190,6 +244,7 @@ export const placeLabels = (camera: PerspectiveCamera, w: number, h: number, dt:
     if (l.kind !== "band" && l.kind !== "dock") x = inside(x, l, w);
     if (l.kind === "worker" && get().place.kind !== "overview") y = Math.min(Math.max(y, 6), Math.max(6, h - l.h - 6));
     l.el.style.transform = `translate3d(${x.toFixed(1)}px, ${y.toFixed(1)}px, 0)`;
+    drawn.set(key, [x, y]);
     l.el.classList.toggle("paired", live.hover === l.id);
     if (l.kind !== "band") l.el.classList.toggle("crossed", crossed(l, x, y));
   });

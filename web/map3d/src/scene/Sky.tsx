@@ -4,12 +4,11 @@ import { BackSide, BufferGeometry, CubeCamera, Float32BufferAttribute, HalfFloat
 import { lite } from "../env";
 import { clock, goOf, riseOf, shipAt, starLit } from "../fleet";
 import { projectAt } from "../journey";
-import type { Vec } from "../place";
 import { get, useStore } from "../store";
 import { theme } from "../theme";
 import { ball, ease, orbitGeometry, orbitParams, useMaterial, useShape } from "./kit";
 import { NOISE } from "./glsl";
-import { bow, orbitAxes, orbitPlanes, planetBody } from "./world";
+import { bow, orbitAxes, orbitPlanes, planetBody, starAt, starSize } from "./world";
 
 const random = (seed: number) => () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
 
@@ -114,7 +113,9 @@ function Orbit({ band }: { band: number }) {
 const SOAR = 1.6, FROM_SHIP = 1;
 const start = new Vector3();
 /** How much of a star of today is seen, and where: the ones that have just been closed come from where their moon was. */
-const arrive = (id: string, to: Vec, at: Vector3) => {
+const arrive = (id: string, at: Vector3) => {
+  const to = starAt(id);
+  if (!to) return 0;
   const go = goOf(id) as { at: number; star?: boolean; from?: Vector3 } | undefined, rise = riseOf(id), { now } = clock;
   at.set(...to);
   if (go?.star) { if (!go.from) return 0; bow(go.from, to, (now - go.at) / SOAR, at); return Math.min(1, ((now - go.at) / SOAR) * 2.2); }
@@ -142,16 +143,15 @@ function Closed() {
   useFrame(({ camera }, dt) => {
     mat.uniforms.uShow.value = ease(mat.uniforms.uShow.value, get().alert ? 0.45 : 0.9, 4, dt);
     group.current!.children.forEach((m, i) => {
-      const lit = arrive(stars[i].id, stars[i].at, m.position);
+      const lit = arrive(stars[i], m.position);
       m.visible = lit > 0.01;
       m.quaternion.copy(camera.quaternion);
-      // They keep a readable size from far away, and never get in the way from close.
-      m.scale.setScalar(Math.min(1.15, m.getWorldPosition(at).distanceTo(camera.position) * 0.0062) * Math.max(0.01, lit));
+      m.scale.setScalar(starSize(m.getWorldPosition(at).distanceTo(camera.position)) * Math.max(0.01, lit));
     });
   });
   return (
     <group ref={group as never}>
-      {stars.map((s) => <mesh key={s.id} userData={{ star: s.id }} geometry={shape} material={mat} raycast={() => null} />)}
+      {stars.map((id) => <mesh key={id} userData={{ star: id }} geometry={shape} material={mat} raycast={() => null} />)}
     </group>
   );
 }
