@@ -12,9 +12,6 @@ Write the cards in the language of the user, short and without jargon. If the re
 ## Every card
 
 - **Look first** that it does not exist, also under another name. Edit the one there is.
-- **Assigned to the user, always.** The user is who `trelloReadMember` `get_me` returns.
-  - If `trelloWriteCard` offers an action to add a member, use it.
-  - If not, a rule of the board does it. After you create the card, check with `trelloReadMember` `list_by_card`. If the user is not there, tell them once for each board to create it in Automation > Rules: `when a card is added to the board by anyone, join the card`. The user has to create it: it adds whoever made the rule.
 - **Title**: the result, in a few words. Not "fix", "improve" or the name of a file alone.
 - **Editing**: change only what was asked. Read the card first: the user may have written on it. Never erase their words.
 - Tell the user the link of the card that you created or changed.
