@@ -70,6 +70,8 @@ Portable and readable. It can live in a private Git repository, but the folder i
 │   ├── verifier.md              rules for a verifier
 │   ├── sub-orchestrator.md      rules for a leader
 │   └── designer.md              rules for a designer
+├── .claude/skills/
+│   └── trello-cards/SKILL.md    how Central writes a Trello card
 ├── learnings/
 │   └── atlas-api.md             what this project has taught, given to every agent
 └── designs/                     private UI designs (mode 0700 / 0600, never links)
@@ -104,6 +106,11 @@ yours to move or remove.
 `brain init` writes copies of the built-in role files. From then on the copies win: a new version of the program does not change
 them. If a role file is missing, the built-in text is used. Older versions kept these rules in `templates/`: that folder is not
 read any more, `brain init` and `spawn` say so, and it is yours to remove. `config.toml` is described in [cli.md](cli.md#configtoml).
+
+`brain init` also writes the skill `trello-cards`, a copy of [`skills/trello-cards/SKILL.md`](../skills/trello-cards/SKILL.md).
+Claude Code loads it by itself, because Central starts in this folder. `ORCHESTRATOR.md` says to use it only for a project whose
+learnings have a **Trello** line. `.claude/` can hold things of yours, such as other skills or `settings.local.json`: their content
+and their permissions stay as they are.
 
 ### Runtime state: `~/.local/share/vesapa-galaxy/`
 

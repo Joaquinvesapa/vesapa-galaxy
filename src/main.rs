@@ -122,7 +122,7 @@ enum AccountsAction {
 
 #[derive(Debug, Subcommand)]
 enum BrainAction {
-    /// Initialize ~/.config/vesapa-galaxy/ with default config.toml, ORCHESTRATOR.md, and role files
+    /// Initialize ~/.config/vesapa-galaxy/ with default config.toml, ORCHESTRATOR.md, role files, and the trello-cards skill
     Init(BrainInitArgs),
     /// Scaffold learnings/<name>.md in the Markdown brain
     AddProject(BrainAddProjectArgs),

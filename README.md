@@ -204,6 +204,7 @@ src/                 the program
 web/map/             the page of the map, its tests and its layout check
 tests/               the program from outside, with stand-ins for hc and agy
 docs/                these documents
+skills/              the skills that brain init gives to Central
 odd/                 how the work was planned and what proved it
 ```
 

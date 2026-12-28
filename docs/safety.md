@@ -255,6 +255,7 @@ it as it is.
 ## Files and credentials
 
 - Folders with private state have mode `0700`, and files written by the program `0600`.
+- `.claude/` and `.claude/skills/` in the folder of the brain may be yours: if they exist, `brain init` keeps their permissions and adds only its skill.
 - Symbolic links are refused, not followed, in the folder of the brain, the designs store (and publish/checkout folders), the runs, the accounts, the locks, the reports and the learnings.
   A lock file, or a report that `close` reads, replaced by a link while it is being opened is refused too: a new file is created
   only if nothing is there, and an existing one must still be the same file once it is open. `close` does not fail on a report it

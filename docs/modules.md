@@ -180,9 +180,10 @@ fails and there is no token, its folder is deleted.
 
 - `BrainConfig`, `CentralConfig` and `DefaultsConfig`, with `load_config`: the file `config.toml`.
 - `init_brain` and `add_project`: create the files. Those that already exist stay as they are, unless `--force` is used.
-- `brain_status`: the size and the entries of each learnings file, and which are over 8 KB.
+- `brain_status`: which files there are, the size and the entries of each learnings file, and which are over 8 KB.
 - `learnings_for`: the learnings of the repository that `spawn` works on.
 - `DEFAULT_ORCHESTRATOR_MD`: the instructions of Central. The built-in rules of the roles are in `spawn.rs`.
+- `TRELLO_CARDS_SKILL`: the skill of Central for Trello cards, taken from `skills/trello-cards/SKILL.md` when it is built.
 
 **How it works.** It checks all the files first and writes later, so a problem with one does not leave the others half done. Tokens are estimated as one for every four characters. It is a rough figure, not a measure.
 

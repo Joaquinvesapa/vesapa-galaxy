@@ -142,7 +142,7 @@ fn test_brain_init_creates_expected_files_and_is_idempotent_without_force() {
         first_json["config_dir"].as_str().unwrap(),
         env.config_dir.to_str().unwrap()
     );
-    assert_eq!(first_json["created"].as_array().unwrap().len(), 6);
+    assert_eq!(first_json["created"].as_array().unwrap().len(), 7);
     assert_eq!(first_json["skipped"].as_array().unwrap().len(), 0);
 
     // Check 0700 directory permissions on config_dir, learnings/, roles/
@@ -173,6 +173,9 @@ fn test_brain_init_creates_expected_files_and_is_idempotent_without_force() {
         "/compact",
         "## 7. Designs",
         "## 8. Several at Once in One Repository",
+        "## 9. Trello, Only for a Project That Has a Board",
+        "Without that line nothing of this section applies",
+        "**Use the `trello-cards` skill**",
         "--design <id>",
         "--builds <id>",
     ] {
@@ -200,7 +203,7 @@ fn test_brain_init_creates_expected_files_and_is_idempotent_without_force() {
     );
     let second_json: Value = serde_json::from_slice(&second.stdout).expect("parse second json");
     assert_eq!(second_json["created"].as_array().unwrap().len(), 0);
-    assert_eq!(second_json["skipped"].as_array().unwrap().len(), 6);
+    assert_eq!(second_json["skipped"].as_array().unwrap().len(), 7);
     assert_eq!(
         fs::read_to_string(env.config_dir.join("ORCHESTRATOR.md")).unwrap(),
         "# Custom Manual\n"
@@ -229,7 +232,7 @@ fn test_brain_init_force_overwrites_and_refuses_symlinks() {
         String::from_utf8_lossy(&forced.stderr)
     );
     let forced_json: Value = serde_json::from_slice(&forced.stdout).unwrap();
-    assert_eq!(forced_json["created"].as_array().unwrap().len(), 6);
+    assert_eq!(forced_json["created"].as_array().unwrap().len(), 7);
     assert_eq!(forced_json["skipped"].as_array().unwrap().len(), 0);
     assert!(
         fs::read_to_string(&orchestrator_path)
@@ -1590,4 +1593,216 @@ fn test_brain_init_says_that_old_templates_are_not_read_and_leaves_them() {
         "OLD_TEMPLATE_RULE\n"
     );
     assert_eq!(fs::read_dir(&templates).unwrap().count(), 1);
+}
+
+const TRELLO_SKILL: &str = include_str!("../skills/trello-cards/SKILL.md");
+const TRELLO_SKILL_DIRS: [&str; 3] = [".claude", ".claude/skills", ".claude/skills/trello-cards"];
+const TRELLO_SKILL_FILE: &str = ".claude/skills/trello-cards/SKILL.md";
+
+fn mode_of(path: &Path) -> u32 {
+    fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+/// Every file under `dir` with its content and its mode, and every folder with its mode.
+fn tree_of(dir: &Path) -> std::collections::BTreeMap<PathBuf, (u32, Vec<u8>)> {
+    let mut tree = std::collections::BTreeMap::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            tree.insert(path.clone(), (mode_of(&path), Vec::new()));
+            tree.extend(tree_of(&path));
+        } else {
+            tree.insert(path.clone(), (mode_of(&path), fs::read(&path).unwrap()));
+        }
+    }
+    tree
+}
+
+fn init_json(env: &BrainCentralTestEnv, args: &[&str]) -> Value {
+    let out = env.run(&[&["brain", "init", "--json"], args].concat());
+    assert!(
+        out.status.success(),
+        "brain init failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).expect("parse init json")
+}
+
+#[test]
+fn test_brain_init_creates_the_trello_skill_where_central_starts() {
+    let env = BrainCentralTestEnv::new();
+    init_json(&env, &[]);
+
+    let plan = env.run(&["central", "--dry-run", "--json"]);
+    let plan: Value = serde_json::from_slice(&plan.stdout).unwrap();
+    let file = Path::new(plan["cwd"].as_str().unwrap()).join(TRELLO_SKILL_FILE);
+    assert_eq!(fs::read(&file).unwrap(), TRELLO_SKILL.as_bytes());
+    assert_eq!(mode_of(&file), 0o600);
+    for dir in TRELLO_SKILL_DIRS {
+        assert_eq!(mode_of(&env.config_dir.join(dir)), 0o700, "{dir}");
+    }
+}
+
+#[test]
+fn test_brain_init_adds_only_the_trello_skill_to_a_brain_without_it() {
+    let env = BrainCentralTestEnv::new();
+    init_json(&env, &[]);
+    let _ = fs::remove_dir_all(env.config_dir.join(".claude"));
+
+    // What the user has there, with modes that are not ours
+    let skills = env.config_dir.join(".claude/skills");
+    fs::create_dir_all(skills.join("mine")).unwrap();
+    fs::write(skills.join("mine/SKILL.md"), "mine\n").unwrap();
+    fs::write(env.config_dir.join(".claude/settings.local.json"), "{}\n").unwrap();
+    for dir in [".claude", ".claude/skills", ".claude/skills/mine"] {
+        fs::set_permissions(env.config_dir.join(dir), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    fs::write(env.config_dir.join("ORCHESTRATOR.md"), "# Mine\n").unwrap();
+    let before = tree_of(&env.config_dir);
+
+    let json = init_json(&env, &[]);
+    let file = env.config_dir.join(TRELLO_SKILL_FILE);
+    assert_eq!(json["created"], serde_json::json!([file]));
+    assert_eq!(json["skipped"].as_array().unwrap().len(), 6);
+
+    let mut after = tree_of(&env.config_dir);
+    assert_eq!(
+        after.remove(&file),
+        Some((0o600, TRELLO_SKILL.as_bytes().to_vec()))
+    );
+    assert_eq!(
+        after.remove(file.parent().unwrap()),
+        Some((0o700, Vec::new()))
+    );
+    assert_eq!(after, before);
+
+    // Neither does `--force` touch what is not ours
+    fs::set_permissions(file.parent().unwrap(), fs::Permissions::from_mode(0o755)).unwrap();
+    let before = tree_of(&env.config_dir.join(".claude"));
+    init_json(&env, &["--force"]);
+    assert_eq!(tree_of(&env.config_dir.join(".claude")), before);
+}
+
+#[test]
+fn test_brain_init_keeps_an_edited_trello_skill_until_force() {
+    let env = BrainCentralTestEnv::new();
+    init_json(&env, &[]);
+    let file = env.config_dir.join(TRELLO_SKILL_FILE);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, "edited\n").unwrap();
+
+    let json = init_json(&env, &[]);
+    assert!(
+        json["skipped"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!(file)),
+        "{json}"
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), "edited\n");
+
+    let json = init_json(&env, &["--force"]);
+    assert!(
+        json["created"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!(file)),
+        "{json}"
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), TRELLO_SKILL);
+}
+
+#[test]
+fn test_brain_init_and_its_dry_run_refuse_links_and_wrong_types_on_the_way_to_the_trello_skill() {
+    for rel in TRELLO_SKILL_DIRS.into_iter().chain([TRELLO_SKILL_FILE]) {
+        for kind in ["link", "dangling link", "wrong type"] {
+            let env = BrainCentralTestEnv::new();
+            let path = env.config_dir.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let outside = env._root.path().join("outside");
+            let is_file = rel == TRELLO_SKILL_FILE;
+            match (kind, is_file) {
+                ("link", true) => fs::write(&outside, "outside\n").unwrap(),
+                ("link", false) => fs::create_dir(&outside).unwrap(),
+                ("wrong type", true) => fs::create_dir(&path).unwrap(),
+                ("wrong type", false) => fs::write(&path, "a file\n").unwrap(),
+                _ => {}
+            }
+            if kind != "wrong type" {
+                symlink(&outside, &path).unwrap();
+            }
+            let expected = match (kind, is_file) {
+                ("wrong type", true) => "not a regular file",
+                ("wrong type", false) => "not a directory",
+                _ => "symlink",
+            };
+
+            for args in [
+                &["central", "--init", "--dry-run"][..],
+                &["brain", "init"],
+                &["brain", "init", "--force"],
+            ] {
+                let out = env.run(args);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                assert!(!out.status.success(), "{args:?} took {kind} at {rel}");
+                assert!(
+                    stderr.contains(expected) && stderr.contains(path.to_str().unwrap()),
+                    "{args:?}, {kind} at {rel}: {stderr}"
+                );
+                assert!(!env.config_dir.join("config.toml").exists(), "{args:?}");
+                if args[0] == "central" {
+                    assert!(!env.config_dir.join("roles").exists(), "dry run wrote");
+                }
+            }
+            if kind == "link" && !is_file {
+                assert_eq!(fs::read_dir(&outside).unwrap().count(), 0, "{rel}");
+            } else if kind == "link" {
+                assert_eq!(fs::read_to_string(&outside).unwrap(), "outside\n");
+            } else {
+                assert!(!outside.exists(), "{rel}");
+            }
+        }
+    }
+}
+
+#[test]
+fn test_brain_status_shows_if_the_trello_skill_is_there() {
+    let env = BrainCentralTestEnv::new();
+    let status = |present: bool| {
+        let json = env.run(&["brain", "status", "--json"]);
+        let json: Value = serde_json::from_slice(&json.stdout).unwrap();
+        assert_eq!(json["has_trello_cards_skill"], present, "{json}");
+        let text = env.run(&["brain", "status"]);
+        let text = String::from_utf8_lossy(&text.stdout).into_owned();
+        let label = if present { "present" } else { "missing" };
+        assert!(
+            text.contains(&format!("  {:<26}{label}\n", "skills/trello-cards:")),
+            "{text}"
+        );
+    };
+    status(false);
+    init_json(&env, &[]);
+    status(true);
+    fs::remove_file(env.config_dir.join(TRELLO_SKILL_FILE)).unwrap();
+    status(false);
+}
+
+#[test]
+fn test_central_starts_without_the_trello_skill_and_with_a_linked_claude_folder() {
+    let env = BrainCentralTestEnv::new();
+    init_json(&env, &[]);
+    let dot_claude = env.config_dir.join(".claude");
+    let _ = fs::remove_dir_all(&dot_claude);
+    assert!(env.run(&["central", "--here"]).status.success());
+    assert!(!dot_claude.exists());
+
+    let outside = env._root.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    symlink(&outside, &dot_claude).unwrap();
+    let out = env.run(&["central", "--here"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }

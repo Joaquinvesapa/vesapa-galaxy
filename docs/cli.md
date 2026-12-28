@@ -40,7 +40,8 @@ When a run calls these commands from its own terminal, some are limited. See [sa
 
 ### brain init
 
-Creates `config.toml`, `ORCHESTRATOR.md`, the four role files in `roles/` and the folder `learnings/`. Files that already exist stay as they are.
+Creates `config.toml`, `ORCHESTRATOR.md`, the four role files in `roles/`, the skill `.claude/skills/trello-cards/SKILL.md` and the folder `learnings/`.
+Files that already exist stay as they are, so running it again adds only what is missing. Nothing else in `.claude/` is touched.
 An old `templates/` or `projects/` folder is not read any more: it says so and leaves it as it is.
 
 ```sh
@@ -49,7 +50,7 @@ vesapa-galaxy brain init
 
 | Option | Meaning |
 |---|---|
-| `--force` | Overwrites `config.toml`, `ORCHESTRATOR.md` and the role files with the built-in ones. Your changes to them are lost. The learnings are not touched |
+| `--force` | Overwrites `config.toml`, `ORCHESTRATOR.md`, the role files and the skill with the built-in ones. Your changes to them are lost. The learnings are not touched |
 | `--json` | Output: `config_dir`, `created` and `skipped`, the last two as lists of paths |
 
 ### brain add-project
@@ -83,6 +84,7 @@ Brain: /brain
   roles/verifier.md:        present
   roles/sub-orch...md:      present
   roles/designer.md:        present
+  skills/trello-cards:      present
   Central cache footprint:  ~1354 tokens (ORCHESTRATOR.md + learnings/*.md)
 
 PROJECT    ENTRIES  BYTES  EST_TOKENS  SIZE
@@ -105,6 +107,7 @@ With `--json`:
   "has_verifier_role": true,
   "has_sub_orchestrator_role": true,
   "has_designer_role": true,
+  "has_trello_cards_skill": true,
   "projects": [
     {
       "name": "atlas-api",

@@ -83,6 +83,24 @@ impl Paths {
         self.config_dir.join("templates")
     }
 
+    /// What Claude Code reads by itself in the folder where Central starts. The user has things here too.
+    pub fn claude_dir(&self) -> PathBuf {
+        self.config_dir.join(".claude")
+    }
+
+    pub fn skills_dir(&self) -> PathBuf {
+        self.claude_dir().join("skills")
+    }
+
+    /// How Central writes a Trello card.
+    pub fn trello_cards_skill_dir(&self) -> PathBuf {
+        self.skills_dir().join("trello-cards")
+    }
+
+    pub fn trello_cards_skill_file(&self) -> PathBuf {
+        self.trello_cards_skill_dir().join("SKILL.md")
+    }
+
     /// Private design folders under `<config_dir>/designs/`.
     pub fn designs_dir(&self) -> PathBuf {
         self.config_dir.join("designs")
