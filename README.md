@@ -240,6 +240,11 @@ This is version 0.2.0 of a personal tool. Commands and files may change without 
   Each person must follow the terms of their own provider.
 - The map and its messages are only in Spanish.
 
+## Task board
+
+The owner keeps the ideas and tasks of this project on a private [Trello board](https://trello.com/b/VlZOvHsL/vesapa-galaxy).
+To report a bug or suggest something, open an issue.
+
 ## Documentation
 
 | Document | What it answers |

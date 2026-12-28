@@ -47,6 +47,14 @@ Rules for every test, in short:
 
 The details are in the `testing` skill, [`.claude/skills/testing/SKILL.md`](.claude/skills/testing/SKILL.md). Read it before you write, change or run tests.
 
+## Task board
+
+The owner's ideas and tasks are on a private Trello board: [vesapa-galaxy](https://trello.com/b/VlZOvHsL/vesapa-galaxy).
+
+- Lists: **Ideas** → **Por hacer** (to do) → **En curso** (in progress) → **A revisar** (to review) → **Listo** (done).
+- The owner and Central keep it up to date. Workers, verifiers and any other agent do not create, move or edit cards unless the user asks.
+- This repository is public: do not copy private content from the board into issues, commits or docs.
+
 ## Code conventions
 
 - Errors that a user will read name the path or command involved.
